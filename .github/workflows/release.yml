@@ -217,7 +217,7 @@ jobs:
             bundles: "nsis,msi"
             artifact_name: release-assets-windows
           - os: macos-latest
-            bundles: "dmg"
+            bundles: "app,dmg"
             artifact_name: release-assets-macos
           - os: ubuntu-latest
             bundles: "deb,appimage"
