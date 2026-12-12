@@ -294,6 +294,20 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          for var in \
+            TAURI_SIGNING_PRIVATE_KEY \
+            TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
+            CAIRN_UPDATER_PUBKEY \
+            APPLE_CERTIFICATE \
+            APPLE_CERTIFICATE_PASSWORD \
+            APPLE_SIGNING_IDENTITY \
+            APPLE_ID \
+            APPLE_PASSWORD \
+            APPLE_TEAM_ID; do
+            if [ -z "${!var:-}" ]; then
+              unset "$var"
+            fi
+          done
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${CAIRN_UPDATER_PUBKEY:-}" ]; then
             echo "Updater signing secrets configured: enabling createUpdaterArtifacts + signed pubkey"
             CONFIG_JSON=$(python3 -c 'import json, os; print(json.dumps({"build": {"beforeBuildCommand": ""}, "bundle": {"createUpdaterArtifacts": True}, "plugins": {"updater": {"pubkey": os.environ["CAIRN_UPDATER_PUBKEY"]}}}))')
