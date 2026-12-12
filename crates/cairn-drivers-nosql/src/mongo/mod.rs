@@ -20,12 +20,15 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bson::{doc, Bson, Document};
 use cairn_core::{
-    default_spill_dir, CairnError, CairnResult, CollectionMeta, DataSourceDriver, DocumentDriver,
-    DocumentExecutionOutcome, DocumentQuerySpec, EngineId, ExecutionContext, HealthStatus,
-    NdjsonPageWriter, Paradigm, Redactor,
+    default_spill_dir, now_epoch_ms, CairnError, CairnResult, CollectionMeta, DataSourceDriver,
+    DocumentDriver, DocumentExecutionOutcome, DocumentQuerySpec, EngineId, ExecutionContext,
+    HealthStatus, NdjsonPageWriter, Paradigm, Redactor, ServerMetricItem, ServerMetricsSnapshot,
+    ServerProcessEntry,
 };
 use futures_util::stream::{self, StreamExt, TryStreamExt};
-use mongodb::options::{ClientOptions, FindOptions, ReadPreference, SelectionCriteria};
+use mongodb::options::{
+    ClientOptions, FindOptions, ReadPreference, SelectionCriteria, Tls, TlsOptions,
+};
 use mongodb::Client;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -36,6 +39,7 @@ const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Document];
 const KILL_OP_MAX_RETRIES: usize = 5;
 const KILL_OP_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 const COUNT_CONCURRENCY: usize = 8;
+const INSERT_BATCH_CHUNK_SIZE: usize = 1_000;
 
 /// Default `maxTimeMS` applied when caller omits an explicit timeout.
 pub const DEFAULT_MONGO_MAX_TIME_MS: u64 = 30_000;
@@ -49,6 +53,7 @@ pub struct MongoConnectOptions {
     pub default_database: String,
     pub read_only: bool,
     pub prefer_secondary_read: bool,
+    pub tls_enabled: bool,
     pub default_max_time_ms: Option<u64>,
     pub spill_dir: Option<PathBuf>,
 }
@@ -60,9 +65,49 @@ impl fmt::Debug for MongoConnectOptions {
             .field("default_database", &self.default_database)
             .field("read_only", &self.read_only)
             .field("prefer_secondary_read", &self.prefer_secondary_read)
+            .field("tls_enabled", &self.tls_enabled)
             .field("default_max_time_ms", &self.default_max_time_ms)
             .field("spill_dir", &self.spill_dir)
             .finish()
+    }
+}
+
+/// Build validated `mongodb::options::ClientOptions` from `MongoConnectOptions`,
+/// ensuring `tls_enabled` enforces Pure Rust `rustls` TLS without erasing URI TLS settings.
+pub async fn build_mongo_client_options(opts: &MongoConnectOptions) -> CairnResult<ClientOptions> {
+    ensure_rustls_ring_provider();
+
+    let mut client_opts = ClientOptions::parse(&opts.connection_uri)
+        .await
+        .map_err(map_mongo_error)?;
+    client_opts.app_name = Some("cairn".to_string());
+
+    if opts.tls_enabled && !matches!(client_opts.tls, Some(Tls::Enabled(_))) {
+        client_opts.tls = Some(Tls::Enabled(TlsOptions::builder().build()));
+    }
+
+    if opts.read_only && opts.prefer_secondary_read {
+        client_opts.selection_criteria = Some(SelectionCriteria::ReadPreference(
+            ReadPreference::SecondaryPreferred { options: None },
+        ));
+    }
+
+    Ok(client_opts)
+}
+
+/// Parse a user-supplied MongoDB process/operation identifier into a BSON `opid`
+/// (integer for standalone/replica-set, string for sharded `mongos`).
+pub fn parse_mongo_kill_op_id(process_id: &str) -> CairnResult<Bson> {
+    let trimmed = process_id.trim();
+    if trimmed.is_empty() {
+        return Err(CairnError::invalid_input(
+            "MongoDB operation id cannot be empty",
+        ));
+    }
+    if let Ok(id) = trimmed.parse::<i64>() {
+        Ok(Bson::Int64(id))
+    } else {
+        Ok(Bson::String(trimmed.to_string()))
     }
 }
 
@@ -206,7 +251,7 @@ impl Drop for KillOpGuard {
 /// Pure-Rust async MongoDB driver (`mongodb >= 3.10.2`, `rustls-tls`).
 pub struct MongoDriver {
     client: RwLock<Option<Client>>,
-    default_database: String,
+    active_database: RwLock<String>,
     read_only: bool,
     default_max_time_ms: u64,
     spill_dir: PathBuf,
@@ -215,24 +260,12 @@ pub struct MongoDriver {
 
 impl MongoDriver {
     pub async fn connect(opts: MongoConnectOptions) -> CairnResult<Self> {
-        ensure_rustls_ring_provider();
-
-        let mut client_opts = ClientOptions::parse(&opts.connection_uri)
-            .await
-            .map_err(map_mongo_error)?;
-        client_opts.app_name = Some("cairn".to_string());
-
-        if opts.read_only && opts.prefer_secondary_read {
-            client_opts.selection_criteria = Some(SelectionCriteria::ReadPreference(
-                ReadPreference::SecondaryPreferred { options: None },
-            ));
-        }
-
+        let client_opts = build_mongo_client_options(&opts).await?;
         let client = Client::with_options(client_opts).map_err(map_mongo_error)?;
 
         Ok(Self {
             client: RwLock::new(Some(client)),
-            default_database: opts.default_database,
+            active_database: RwLock::new(opts.default_database),
             read_only: opts.read_only,
             default_max_time_ms: opts
                 .default_max_time_ms
@@ -244,6 +277,30 @@ impl MongoDriver {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Return the currently selected database name.
+    pub fn active_database(&self) -> CairnResult<String> {
+        self.active_database
+            .read()
+            .map(|guard| guard.clone())
+            .map_err(|_| CairnError::internal("mongodb active_database lock poisoned"))
+    }
+
+    /// Switch the active default database used by collection listing and diagnostics.
+    pub fn switch_database_impl(&self, database: &str) -> CairnResult<()> {
+        let trimmed = database.trim();
+        if trimmed.is_empty() {
+            return Err(CairnError::invalid_input(
+                "MongoDB database name cannot be empty",
+            ));
+        }
+        let mut guard = self
+            .active_database
+            .write()
+            .map_err(|_| CairnError::internal("mongodb active_database lock poisoned"))?;
+        *guard = trimmed.to_string();
+        Ok(())
     }
 
     fn get_client(&self) -> CairnResult<Client> {
@@ -354,6 +411,354 @@ impl MongoDriver {
         let res = coll.insert_one(doc).await.map_err(map_mongo_error)?;
         let ext = res.inserted_id.into_canonical_extjson();
         Ok(serde_json::to_string(&ext)?)
+    }
+
+    /// Insert a batch of Extended JSON documents into `database.collection` in 1,000-doc chunks.
+    pub async fn insert_documents_batch_impl(
+        &self,
+        ctx: &ExecutionContext,
+        database: &str,
+        collection: &str,
+        documents_json: &[String],
+    ) -> CairnResult<u64> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        if self.read_only || ctx.read_only {
+            return Err(CairnError::read_only_violation(
+                "MongoDB insert_documents_batch is blocked in read-only mode",
+            ));
+        }
+        if documents_json.is_empty() {
+            return Ok(0);
+        }
+
+        // Parse and validate every document upfront before mutating the collection.
+        let mut parsed_docs = Vec::with_capacity(documents_json.len());
+        for (idx, raw) in documents_json.iter().enumerate() {
+            let doc = parse_extended_json_document(raw).map_err(|e| {
+                CairnError::invalid_input(format!("invalid document at index {idx}: {e}"))
+            })?;
+            parsed_docs.push(doc);
+        }
+
+        let client = self.get_client()?;
+        let coll = client.database(database).collection::<Document>(collection);
+        let mut total_inserted = 0u64;
+
+        for chunk in parsed_docs.chunks(INSERT_BATCH_CHUNK_SIZE) {
+            if ctx.cancel.is_cancelled() {
+                return Err(CairnError::Cancelled);
+            }
+            let res = coll
+                .insert_many(chunk.iter().cloned())
+                .await
+                .map_err(map_mongo_error)?;
+            total_inserted = total_inserted.saturating_add(res.inserted_ids.len() as u64);
+        }
+        Ok(total_inserted)
+    }
+
+    /// List collections in a specific database (or the active database when `database` is `None`).
+    pub async fn list_collections_in_database_impl(
+        &self,
+        ctx: &ExecutionContext,
+        database: Option<&str>,
+    ) -> CairnResult<Vec<CollectionMeta>> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let target_db = match database.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(db_name) => db_name.to_string(),
+            None => self.active_database()?,
+        };
+        let client = self.get_client()?;
+        let db = client.database(&target_db);
+        let names = db.list_collection_names().await.map_err(map_mongo_error)?;
+        let cancel = ctx.cancel.clone();
+
+        let mut results: Vec<CollectionMeta> = stream::iter(names.into_iter().map(|name| {
+            let db_ref = db.clone();
+            let db_name = target_db.clone();
+            let cancel_ref = cancel.clone();
+            async move {
+                let est = if cancel_ref.is_cancelled() {
+                    None
+                } else {
+                    db_ref
+                        .collection::<Document>(&name)
+                        .estimated_document_count()
+                        .await
+                        .ok()
+                };
+                CollectionMeta {
+                    database: db_name,
+                    name,
+                    estimated_document_count: est,
+                }
+            }
+        }))
+        .buffer_unordered(COUNT_CONCURRENCY)
+        .collect()
+        .await;
+
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+
+        results.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(results)
+    }
+
+    /// List active MongoDB operations via `admin` `currentOp`.
+    pub async fn list_processes_impl(
+        &self,
+        ctx: &ExecutionContext,
+    ) -> CairnResult<Vec<ServerProcessEntry>> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let client = self.get_client()?;
+        let resp = client
+            .database("admin")
+            .run_command(doc! { "currentOp": 1, "active": true })
+            .await
+            .map_err(map_mongo_error)?;
+
+        let mut entries = Vec::new();
+        if let Ok(inprog) = resp.get_array("inprog") {
+            for item in inprog {
+                let Some(op_doc) = item.as_document() else {
+                    continue;
+                };
+                let id = match extract_op_id(op_doc) {
+                    Some(Bson::Int64(n)) => n.to_string(),
+                    Some(Bson::Int32(n)) => n.to_string(),
+                    Some(Bson::String(s)) => s,
+                    _ => continue,
+                };
+                let user = op_doc
+                    .get_array("effectiveUsers")
+                    .ok()
+                    .and_then(|arr| arr.first())
+                    .and_then(Bson::as_document)
+                    .and_then(|u| u.get_str("user").ok())
+                    .map(str::to_string);
+                let host = op_doc
+                    .get_str("client")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let database = op_doc
+                    .get_str("ns")
+                    .ok()
+                    .and_then(|ns| ns.split('.').next())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let command = op_doc
+                    .get_str("op")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let state = if op_doc.get_bool("waitingForLock").unwrap_or(false) {
+                    Some("waiting_for_lock".to_string())
+                } else {
+                    op_doc
+                        .get_str("desc")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                let duration_ms = op_doc
+                    .get("microsecs_running")
+                    .and_then(|v| match v {
+                        Bson::Int64(us) => u64::try_from(*us).ok().map(|u| u / 1_000),
+                        Bson::Int32(us) => u64::try_from(*us).ok().map(|u| u / 1_000),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        op_doc.get("secs_running").and_then(|v| match v {
+                            Bson::Int64(s) => u64::try_from(*s).ok().map(|u| u * 1_000),
+                            Bson::Int32(s) => u64::try_from(*s).ok().map(|u| u * 1_000),
+                            _ => None,
+                        })
+                    });
+                let info = op_doc
+                    .get_document("command")
+                    .ok()
+                    .and_then(|cmd_doc| document_to_extended_json(cmd_doc).ok())
+                    .map(|raw| Redactor::redact(&raw));
+
+                entries.push(ServerProcessEntry {
+                    id,
+                    user,
+                    host,
+                    database,
+                    command,
+                    state,
+                    duration_ms,
+                    info,
+                });
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Terminate an active MongoDB operation by `opid` (integer or sharded string).
+    pub async fn kill_process_impl(
+        &self,
+        ctx: &ExecutionContext,
+        process_id: &str,
+    ) -> CairnResult<bool> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        if self.read_only || ctx.read_only {
+            return Err(CairnError::read_only_violation(
+                "MongoDB killOp is blocked in read-only mode",
+            ));
+        }
+        let op_id = parse_mongo_kill_op_id(process_id)?;
+        let client = self.get_client()?;
+        let resp = client
+            .database("admin")
+            .run_command(build_kill_op_command_bson(op_id))
+            .await
+            .map_err(map_mongo_error)?;
+        let ok = match resp.get("ok") {
+            Some(Bson::Double(f)) => *f >= 1.0,
+            Some(Bson::Int32(i)) => *i >= 1,
+            Some(Bson::Int64(i)) => *i >= 1,
+            _ => true,
+        };
+        Ok(ok)
+    }
+
+    /// Collect live MongoDB `dbStats` (and optional `serverStatus`) diagnostics.
+    pub async fn server_metrics_impl(
+        &self,
+        ctx: &ExecutionContext,
+    ) -> CairnResult<ServerMetricsSnapshot> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let client = self.get_client()?;
+        let active_db = self.active_database()?;
+        let stats = client
+            .database(&active_db)
+            .run_command(doc! { "dbStats": 1 })
+            .await
+            .map_err(map_mongo_error)?;
+
+        let bson_num = |doc: &Document, key: &str| -> Option<f64> {
+            match doc.get(key)? {
+                Bson::Int32(v) => Some(f64::from(*v)),
+                Bson::Int64(v) => Some(*v as f64),
+                Bson::Double(v) if v.is_finite() => Some(*v),
+                _ => None,
+            }
+        };
+
+        let mut metrics = Vec::new();
+        if let Some(colls) = bson_num(&stats, "collections") {
+            metrics.push(ServerMetricItem {
+                key: "collections".to_string(),
+                label: "Collections".to_string(),
+                value: format!("{colls:.0}"),
+                unit: None,
+                category: "storage".to_string(),
+            });
+        }
+        if let Some(objs) = bson_num(&stats, "objects") {
+            metrics.push(ServerMetricItem {
+                key: "objects".to_string(),
+                label: "Documents".to_string(),
+                value: format!("{objs:.0}"),
+                unit: None,
+                category: "storage".to_string(),
+            });
+        }
+        if let Some(data_bytes) = bson_num(&stats, "dataSize") {
+            metrics.push(ServerMetricItem {
+                key: "data_size_mb".to_string(),
+                label: "Data Size".to_string(),
+                value: format!("{:.2}", data_bytes / (1024.0 * 1024.0)),
+                unit: Some("MiB".to_string()),
+                category: "storage".to_string(),
+            });
+        }
+        if let Some(storage_bytes) = bson_num(&stats, "storageSize") {
+            metrics.push(ServerMetricItem {
+                key: "storage_size_mb".to_string(),
+                label: "Storage Size".to_string(),
+                value: format!("{:.2}", storage_bytes / (1024.0 * 1024.0)),
+                unit: Some("MiB".to_string()),
+                category: "storage".to_string(),
+            });
+        }
+        if let Some(idx_bytes) = bson_num(&stats, "indexSize") {
+            metrics.push(ServerMetricItem {
+                key: "index_size_mb".to_string(),
+                label: "Index Size".to_string(),
+                value: format!("{:.2}", idx_bytes / (1024.0 * 1024.0)),
+                unit: Some("MiB".to_string()),
+                category: "storage".to_string(),
+            });
+        }
+
+        if let Ok(srv) = client
+            .database("admin")
+            .run_command(doc! { "serverStatus": 1 })
+            .await
+        {
+            if let Ok(conns) = srv.get_document("connections") {
+                if let Some(cur) = bson_num(conns, "current") {
+                    metrics.push(ServerMetricItem {
+                        key: "connections_current".to_string(),
+                        label: "Active Connections".to_string(),
+                        value: format!("{cur:.0}"),
+                        unit: None,
+                        category: "connections".to_string(),
+                    });
+                }
+                if let Some(avail) = bson_num(conns, "available") {
+                    metrics.push(ServerMetricItem {
+                        key: "connections_available".to_string(),
+                        label: "Available Connections".to_string(),
+                        value: format!("{avail:.0}"),
+                        unit: None,
+                        category: "connections".to_string(),
+                    });
+                }
+            }
+            if let Ok(mem) = srv.get_document("mem") {
+                if let Some(res) = bson_num(mem, "resident") {
+                    metrics.push(ServerMetricItem {
+                        key: "mem_resident_mb".to_string(),
+                        label: "Resident Memory".to_string(),
+                        value: format!("{res:.0}"),
+                        unit: Some("MiB".to_string()),
+                        category: "memory".to_string(),
+                    });
+                }
+            }
+            if let Some(uptime) = bson_num(&srv, "uptime") {
+                metrics.push(ServerMetricItem {
+                    key: "uptime_seconds".to_string(),
+                    label: "Uptime".to_string(),
+                    value: format!("{uptime:.0}"),
+                    unit: Some("s".to_string()),
+                    category: "server".to_string(),
+                });
+            }
+        }
+
+        Ok(ServerMetricsSnapshot {
+            engine: EngineId::MongoDb,
+            summary: format!("MongoDB database `{active_db}`"),
+            metrics,
+            collected_at_ms: now_epoch_ms(),
+        })
     }
 
     /// Replace a single document matching `filter_json` in `database.collection`.
@@ -496,7 +901,8 @@ impl DataSourceDriver for MongoDriver {
         }
         let client = self.get_client()?;
         let started = Instant::now();
-        let db = client.database(&self.default_database);
+        let active_db = self.active_database()?;
+        let db = client.database(&active_db);
         let _ = db
             .run_command(doc! { "ping": 1 })
             .await
@@ -554,46 +960,7 @@ impl DataSourceDriver for MongoDriver {
 #[async_trait]
 impl DocumentDriver for MongoDriver {
     async fn list_collections(&self, ctx: &ExecutionContext) -> CairnResult<Vec<CollectionMeta>> {
-        if ctx.cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
-        }
-        let client = self.get_client()?;
-        let db = client.database(&self.default_database);
-        let names = db.list_collection_names().await.map_err(map_mongo_error)?;
-        let default_db = self.default_database.clone();
-        let cancel = ctx.cancel.clone();
-
-        let mut results: Vec<CollectionMeta> = stream::iter(names.into_iter().map(|name| {
-            let db_ref = db.clone();
-            let db_name = default_db.clone();
-            let cancel_ref = cancel.clone();
-            async move {
-                let est = if cancel_ref.is_cancelled() {
-                    None
-                } else {
-                    db_ref
-                        .collection::<Document>(&name)
-                        .estimated_document_count()
-                        .await
-                        .ok()
-                };
-                CollectionMeta {
-                    database: db_name,
-                    name,
-                    estimated_document_count: est,
-                }
-            }
-        }))
-        .buffer_unordered(COUNT_CONCURRENCY)
-        .collect()
-        .await;
-
-        if ctx.cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
-        }
-
-        results.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(results)
+        self.list_collections_in_database_impl(ctx, None).await
     }
 
     async fn execute_find(
@@ -709,5 +1076,40 @@ impl DocumentDriver for MongoDriver {
     ) -> CairnResult<u64> {
         self.delete_document_impl(ctx, database, collection, filter_json)
             .await
+    }
+
+    async fn list_collections_in_database(
+        &self,
+        ctx: &ExecutionContext,
+        database: Option<&str>,
+    ) -> CairnResult<Vec<CollectionMeta>> {
+        self.list_collections_in_database_impl(ctx, database).await
+    }
+
+    async fn switch_database(&self, database: &str) -> CairnResult<()> {
+        self.switch_database_impl(database)
+    }
+
+    async fn insert_documents_batch(
+        &self,
+        ctx: &ExecutionContext,
+        database: &str,
+        collection: &str,
+        documents_json: &[String],
+    ) -> CairnResult<u64> {
+        self.insert_documents_batch_impl(ctx, database, collection, documents_json)
+            .await
+    }
+
+    async fn list_processes(&self, ctx: &ExecutionContext) -> CairnResult<Vec<ServerProcessEntry>> {
+        self.list_processes_impl(ctx).await
+    }
+
+    async fn kill_process(&self, ctx: &ExecutionContext, process_id: &str) -> CairnResult<bool> {
+        self.kill_process_impl(ctx, process_id).await
+    }
+
+    async fn server_metrics(&self, ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
+        self.server_metrics_impl(ctx).await
     }
 }

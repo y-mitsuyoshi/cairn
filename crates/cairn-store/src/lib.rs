@@ -13,6 +13,7 @@ pub mod keychain;
 pub mod known_hosts_repo;
 pub mod migrations;
 pub mod profile_repo;
+pub mod saved_queries_repo;
 pub mod schema_cache_repo;
 pub mod settings_repo;
 
@@ -25,9 +26,14 @@ use rusqlite::Connection;
 
 pub use audit_sink::StoreAuditSink;
 pub use history_repo::{HistoryEntry, HistoryRepo, MAX_HISTORY_ENTRIES};
-pub use keychain::{KeyringCredentialProvider, DEFAULT_KEYRING_SERVICE};
+pub use keychain::{
+    chunk_account_key, delete_secret_chunked, resolve_secret_chunked, split_secret_utf8_chunks,
+    store_secret_chunked, KeyringCredentialProvider, KeyringSlotStore, DEFAULT_KEYRING_SERVICE,
+    MAX_KEYRING_CHUNKS, WINDOWS_KEYRING_CHUNK_BYTES,
+};
 pub use known_hosts_repo::{HostKeyCheckResult, KnownHostEntry, KnownHostsRepo};
 pub use profile_repo::ProfileRepo;
+pub use saved_queries_repo::{SavedQuery, SavedQueryRepo};
 pub use schema_cache_repo::{SchemaCacheRepo, DEFAULT_SCHEMA_CACHE_TTL_SECS};
 pub use settings_repo::{AppSettings, SettingsRepo};
 
@@ -65,6 +71,8 @@ impl Store {
     }
 
     fn initialize(conn: Connection) -> CairnResult<Self> {
+        conn.pragma_update(None, "busy_timeout", 5_000_i64)
+            .map_err(map_store_err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(map_store_err)?;
         conn.pragma_update(None, "foreign_keys", true)
@@ -94,12 +102,67 @@ impl Store {
     pub fn known_hosts(&self) -> KnownHostsRepo {
         KnownHostsRepo::new(Arc::clone(&self.conn))
     }
+
+    pub fn saved_queries(&self) -> SavedQueryRepo {
+        SavedQueryRepo::new(Arc::clone(&self.conn))
+    }
+}
+
+#[cfg(unix)]
+fn current_unix_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 
 fn ensure_store_parent_dir(parent: &Path) -> CairnResult<()> {
-    // Delegate to `ensure_spill_dir`, which rejects symlinks, enforces `0700` on Unix
-    // even when the directory already exists, and applies an owner-only DACL on Windows.
-    ensure_spill_dir(parent)
+    match fs::symlink_metadata(parent) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Newly created app directory: enforce `0700` on Unix and owner-only DACL on Windows.
+            ensure_spill_dir(parent)
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CairnError::storage(format!(
+                    "refusing to use symlinked store parent directory `{}`",
+                    parent.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(CairnError::storage(format!(
+                    "store parent path `{}` exists and is not a directory",
+                    parent.display()
+                )));
+            }
+
+            // Avoid attempting to chmod/re-ACL shared or non-app-owned directories (such as
+            // root-owned `/tmp` in tests); the SQLite DB and `-wal`/`-shm` files themselves
+            // are still hardened to `0600`.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let is_sticky = (meta.mode() & 0o1000) != 0;
+                let is_shared_tmp = parent == Path::new("/tmp")
+                    || parent == Path::new("/var/tmp")
+                    || parent == std::env::temp_dir();
+                let owned_by_other = current_unix_uid().is_some_and(|uid| meta.uid() != uid);
+                if is_sticky || is_shared_tmp || owned_by_other {
+                    return Ok(());
+                }
+                ensure_spill_dir(parent)
+            }
+
+            #[cfg(not(unix))]
+            {
+                let is_root = parent.parent().is_none();
+                let is_shared_tmp = parent == std::env::temp_dir();
+                if is_root || is_shared_tmp {
+                    return Ok(());
+                }
+                ensure_spill_dir(parent)
+            }
+        }
+        Err(err) => Err(CairnError::io(err)),
+    }
 }
 
 fn prepare_secure_db_file(path: &Path) -> CairnResult<()> {

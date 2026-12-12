@@ -11,29 +11,38 @@ use cairn_core::{
     all_credential_kinds, CairnError, CairnResult, CollectionMeta, ConnectionConfig,
     CredentialKind, DataSourceDriver, DocumentDriver, DocumentExecutionOutcome, DocumentQuerySpec,
     EngineId, EnvironmentTag, ExecutionContext, ExecutionIntent, ExportFormat, HealthStatus,
-    KvValueType, NdjsonPageWriter, Paradigm, PolicyDecision, PreExecutionPolicy,
+    ImportFormat, KeyValueDriver, KvCommandOutcome, KvKeySummary, KvScanPage, KvTopology,
+    KvValueEntry, KvValueType, NdjsonPageWriter, Paradigm, ParamBindValue, ParamStyle,
+    PolicyDecision, PreExecutionPolicy, ServerMetricItem, ServerMetricsSnapshot,
+    ServerProcessEntry,
 };
 use cairn_desktop_lib::commands::{
-    clear_query_history_impl, close_result_session_impl, connect_redis_impl,
-    connect_spanner_sidecar_impl, connect_sqlite_impl, delete_document_impl, delete_kv_keys_impl,
-    delete_profile_impl, disconnect_source_impl, execute_document_aggregate_impl,
-    execute_document_find_impl, execute_kv_command_impl, execute_sql_impl, explain_sql_impl,
-    export_ndjson_session_impl, export_result_session_impl, fetch_arrow_page_impl,
-    fetch_ndjson_page_impl, format_sql_command_impl, get_app_settings_impl, get_cached_schema_impl,
-    get_effective_security_policy_impl, get_kv_value_impl, get_table_ddl_impl,
-    inject_uri_credentials, insert_document_impl, introspect_schema_impl, introspect_sqlite_impl,
-    invalidate_schema_cache_impl, list_document_databases_impl, list_known_hosts_impl,
-    list_profiles_impl, list_query_history_impl, percent_encode_userinfo, ping_connection_impl,
-    remove_known_host_impl, replace_document_impl, resolve_spanner_sidecar_binary,
-    resolve_spanner_sidecar_binary_from_dirs, save_profile_impl, scan_kv_keys_impl,
-    set_connection_read_only_impl, set_kv_value_impl, trust_known_host_impl,
-    update_app_settings_impl, update_kv_ttl_impl, ConnectRedisRequest,
-    ConnectSpannerSidecarRequest, ConnectSqliteRequest, ExecuteDocumentAggregateRequest,
-    ExecuteDocumentFindRequest, ExecuteKvCommandRequest, ExecuteSqlRequest, SaveProfileRequest,
+    clear_query_history_impl, close_result_session_impl, compute_column_stats_impl,
+    connect_redis_impl, connect_spanner_sidecar_impl, connect_sqlite_impl, delete_document_impl,
+    delete_kv_keys_impl, delete_profile_impl, delete_query_snippet_impl, disconnect_source_impl,
+    execute_document_aggregate_impl, execute_document_find_impl, execute_kv_command_impl,
+    execute_sql_impl, explain_sql_impl, explain_sql_structured_impl, export_ndjson_session_impl,
+    export_ndjson_to_path_impl, export_result_session_impl, export_result_to_path_impl,
+    extract_sql_params_impl, fetch_arrow_page_impl, fetch_ndjson_page_impl,
+    format_sql_command_impl, get_app_settings_impl, get_cached_schema_impl,
+    get_effective_security_policy_impl, get_kv_value_impl, get_server_metrics_impl,
+    get_table_ddl_impl, import_data_to_table_impl, import_documents_impl, inject_uri_credentials,
+    insert_document_impl, introspect_schema_impl, introspect_sqlite_impl,
+    invalidate_schema_cache_impl, kill_server_process_impl, list_collections_impl,
+    list_databases_impl, list_document_databases_impl, list_known_hosts_impl, list_profiles_impl,
+    list_query_history_impl, list_saved_queries_impl, list_saved_query_folders_impl,
+    list_server_processes_impl, percent_encode_userinfo, ping_connection_impl,
+    preview_import_content_impl, remove_known_host_impl, replace_document_impl,
+    resolve_spanner_sidecar_binary, resolve_spanner_sidecar_binary_from_dirs, save_profile_impl,
+    save_query_snippet_impl, scan_kv_keys_impl, set_connection_read_only_impl, set_kv_value_impl,
+    switch_database_impl, trust_known_host_impl, update_app_settings_impl, update_kv_ttl_impl,
+    ConnectRedisRequest, ConnectSpannerSidecarRequest, ConnectSqliteRequest,
+    ExecuteDocumentAggregateRequest, ExecuteDocumentFindRequest, ExecuteKvCommandRequest,
+    ExecuteSqlRequest, SaveProfileRequest,
 };
 use cairn_desktop_lib::state::{ActiveConnection, AppState};
 use cairn_drivers_nosql::RedisTopologyConfig;
-use cairn_store::AppSettings;
+use cairn_store::{AppSettings, SavedQuery};
 use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -68,6 +77,7 @@ async fn tauri_ipc_service_sqlite_e2e_binary_arrow_and_cleanup() {
                 .to_string(),
             confirmed_dangerous: Some(false),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -88,6 +98,7 @@ async fn tauri_ipc_service_sqlite_e2e_binary_arrow_and_cleanup() {
             sql: "SELECT id, label FROM events ORDER BY id ASC".to_string(),
             confirmed_dangerous: Some(false),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -171,6 +182,7 @@ async fn tauri_ipc_service_enforces_production_confirmation_and_read_only() {
             sql: "CREATE TABLE forbidden (id INT)".to_string(),
             confirmed_dangerous: Some(true),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -197,6 +209,7 @@ async fn tauri_ipc_service_enforces_production_confirmation_and_read_only() {
             sql: "CREATE TABLE prod_items (id INT)".to_string(),
             confirmed_dangerous: Some(false),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -211,6 +224,7 @@ async fn tauri_ipc_service_enforces_production_confirmation_and_read_only() {
             sql: "CREATE TABLE prod_items (id INT)".to_string(),
             confirmed_dangerous: Some(true),
             request_id: None,
+            params: None,
         },
     )
     .await;
@@ -243,6 +257,7 @@ async fn tauri_ipc_isolates_credentials_from_profile_store_and_caches_schema() {
             },
             password: Some("vault-only-secret".to_string()),
             secrets: None,
+            clear_secrets: None,
         },
     )
     .await
@@ -279,6 +294,7 @@ async fn tauri_ipc_isolates_credentials_from_profile_store_and_caches_schema() {
             sql: "CREATE TABLE cached_tbl (id INTEGER PRIMARY KEY, label TEXT)".to_string(),
             confirmed_dangerous: Some(false),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -486,6 +502,8 @@ async fn tauri_ipc_spanner_sidecar_resolution_and_connect() {
             read_only: Some(true),
             stale_read_secs: Some(15),
             emulator_host: Some("mock://local".to_string()),
+            access_token: None,
+            read_timestamp_rfc3339: None,
         },
     )
     .await
@@ -507,6 +525,38 @@ async fn tauri_ipc_spanner_sidecar_resolution_and_connect() {
         .await
         .unwrap();
     assert_eq!(schema.namespaces[0].tables.len(), 2);
+    let albums = schema.namespaces[0]
+        .tables
+        .iter()
+        .find(|t| t.name == "Albums")
+        .expect("Albums table");
+    assert_eq!(albums.parent_table.as_deref(), Some("Singers"));
+
+    let spanner_plan = explain_sql_structured_impl(
+        &state,
+        conn.connection_id,
+        "SELECT SingerId, FirstName FROM Singers".to_string(),
+        Some(false),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(spanner_plan.engine, EngineId::CloudSpanner);
+    assert!(!spanner_plan.root_nodes.is_empty());
+
+    let spanner_explain_arrow = explain_sql_impl(
+        &state,
+        conn.connection_id,
+        "SELECT SingerId, FirstName FROM Singers".to_string(),
+        Some(false),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(spanner_explain_arrow.result.is_result_set);
+    assert!(spanner_explain_arrow.result.total_rows >= 1);
 
     let exec = execute_sql_impl(
         &state,
@@ -515,6 +565,7 @@ async fn tauri_ipc_spanner_sidecar_resolution_and_connect() {
             sql: "SELECT SingerId, FirstName, LastName FROM Singers".to_string(),
             confirmed_dangerous: Some(false),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -630,6 +681,7 @@ async fn tauri_ipc_kv_saved_profile_auth_scan_get_and_execute() {
             },
             password: Some("p@ss:valkey/1".to_string()),
             secrets: None,
+            clear_secrets: None,
         },
     )
     .await
@@ -661,6 +713,7 @@ async fn tauri_ipc_kv_saved_profile_auth_scan_get_and_execute() {
         Some("app:*".to_string()),
         50,
         Some(":".to_string()),
+        None,
     )
     .await
     .unwrap();
@@ -762,6 +815,7 @@ async fn tauri_ipc_saved_profile_percent_encoded_userinfo_is_not_double_encoded(
             },
             password: Some("s3cr@t".to_string()),
             secrets: None,
+            clear_secrets: None,
         },
     )
     .await
@@ -830,6 +884,7 @@ async fn tauri_ipc_multi_statement_results_rollback_and_disconnect_spill_cleanup
                 .to_string(),
             confirmed_dangerous: Some(false),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -875,6 +930,7 @@ async fn tauri_ipc_multi_statement_results_rollback_and_disconnect_spill_cleanup
             sql: "SELECT id FROM items; SELECT * FROM nonexistent_table_boom;".to_string(),
             confirmed_dangerous: Some(false),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -925,6 +981,7 @@ async fn tauri_ipc_format_explain_ddl_ping_ro_toggle_export_history_and_known_ho
                 .to_string(),
             confirmed_dangerous: Some(false),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -974,6 +1031,7 @@ async fn tauri_ipc_format_explain_ddl_ping_ro_toggle_export_history_and_known_ho
             sql: "SELECT id, owner, formula FROM accounts ORDER BY id".to_string(),
             confirmed_dangerous: Some(false),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -1012,6 +1070,7 @@ async fn tauri_ipc_format_explain_ddl_ping_ro_toggle_export_history_and_known_ho
             sql: "INSERT INTO accounts VALUES (3, 'Blocked', 'x')".to_string(),
             confirmed_dangerous: Some(true),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -1086,6 +1145,7 @@ async fn tauri_ipc_format_explain_ddl_ping_ro_toggle_export_history_and_known_ho
             },
             password: None,
             secrets: Some(secrets),
+            clear_secrets: None,
         },
     )
     .await
@@ -1315,10 +1375,16 @@ async fn tauri_ipc_document_policy_audit_crud_aggregate_export_and_disconnect_cl
         .unwrap()
         .is_empty());
 
-    let ndjson_export =
-        export_ndjson_session_impl(&state, find_meta.session_id, ExportFormat::Json)
-            .await
-            .unwrap();
+    let ndjson_export = export_ndjson_session_impl(
+        &state,
+        find_meta.session_id,
+        ExportFormat::Json,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(ndjson_export.rows_exported, 2);
     assert!(ndjson_export.content.contains("65f1a2b3c4d5e6f708190001"));
 
@@ -1510,4 +1576,1138 @@ async fn tauri_ipc_kv_routes_through_di_policy_and_audits_mutations() {
     disconnect_source_impl(&custom_state, conn.connection_id)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn tauri_ipc_clear_secrets_disk_export_and_explain_guards() {
+    let dir = tempdir().unwrap();
+    let state = AppState::in_memory_for_test(dir.path().join("spill")).unwrap();
+    let profile_id = uuid::Uuid::new_v4();
+
+    // 1. Save multiple secret slots, then clear only SshPassword via clear_secrets
+    let mut secrets = HashMap::new();
+    secrets.insert(CredentialKind::DatabasePassword, "db-secret".to_string());
+    secrets.insert(CredentialKind::SshPassword, "ssh-secret".to_string());
+    secrets.insert(CredentialKind::CloudCredential, "gcp-token".to_string());
+
+    let profile = ConnectionConfig {
+        profile_id,
+        name: "Clear Secrets Test".to_string(),
+        engine: EngineId::Postgres,
+        environment: EnvironmentTag::Staging,
+        read_only: false,
+        host: Some("pg.staging".to_string()),
+        port: Some(5432),
+        database: Some("app".to_string()),
+        username: Some("svc".to_string()),
+        file_path: None,
+        tls_enabled: true,
+        ssh_enabled: true,
+        extra_options_json: None,
+    };
+
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile: profile.clone(),
+            password: None,
+            secrets: Some(secrets),
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile,
+            password: None,
+            secrets: None,
+            clear_secrets: Some(vec![CredentialKind::SshPassword]),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(state
+        .credentials
+        .resolve_secret(profile_id, CredentialKind::SshPassword)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        state
+            .credentials
+            .resolve_secret(profile_id, CredentialKind::DatabasePassword)
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "db-secret"
+    );
+    assert_eq!(
+        state
+            .credentials
+            .resolve_secret(profile_id, CredentialKind::CloudCredential)
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "gcp-token"
+    );
+
+    // 2. Streaming export to disk + CSV formula guard + traversal rejection + zero .tmp residue
+    let conn = connect_sqlite_impl(
+        &state,
+        ConnectSqliteRequest {
+            file_path: Some(":memory:".to_string()),
+            profile_id: Some(profile_id),
+            environment: Some(EnvironmentTag::Production),
+            read_only: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+
+    execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "CREATE TABLE ledger (id INTEGER PRIMARY KEY, note TEXT); \
+                  INSERT INTO ledger VALUES (1, '=CMD()'), (2, 'normal');"
+                .to_string(),
+            confirmed_dangerous: Some(true),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let sel = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "SELECT id, note FROM ledger ORDER BY id".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    let sid = sel.result.session_id.unwrap();
+
+    let export_dir = dir.path().join("exports");
+    let trav_err = export_result_to_path_impl(
+        &state,
+        sid,
+        ExportFormat::Csv,
+        &export_dir,
+        "../escape.csv".to_string(),
+        None,
+        None,
+        Some(true),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(trav_err, CairnError::InvalidInput(_)));
+
+    let file_res = export_result_to_path_impl(
+        &state,
+        sid,
+        ExportFormat::Csv,
+        &export_dir,
+        "ledger.csv".to_string(),
+        None,
+        None,
+        Some(true),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(file_res.rows_exported, 2);
+    assert!(file_res.bytes_written > 0);
+    let exported_text = std::fs::read_to_string(&file_res.path).unwrap();
+    assert!(exported_text.contains("'=CMD()"));
+    assert!(exported_text.contains("normal"));
+    let remaining_entries: Vec<_> = std::fs::read_dir(&export_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(remaining_entries, vec!["ledger.csv".to_string()]);
+
+    // 3. EXPLAIN strips leading EXPLAIN (no EXPLAIN EXPLAIN) and guards ANALYZE on Production
+    let already_explain = explain_sql_impl(
+        &state,
+        conn.connection_id,
+        "EXPLAIN QUERY PLAN SELECT * FROM ledger".to_string(),
+        Some(false),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(already_explain.result.is_result_set);
+
+    let prod_analyze_err = explain_sql_impl(
+        &state,
+        conn.connection_id,
+        "SELECT * FROM ledger".to_string(),
+        Some(true),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        prod_analyze_err,
+        CairnError::ConfirmationRequired(_)
+    ));
+
+    let prod_analyze_ok = explain_sql_impl(
+        &state,
+        conn.connection_id,
+        "SELECT * FROM ledger".to_string(),
+        Some(true),
+        Some(true),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(prod_analyze_ok.result.is_result_set);
+
+    // 4. Verify camelCase JSON deserialization of new Round-2 request fields
+    let mongo_req: cairn_desktop_lib::commands::ConnectMongodbRequest = serde_json::from_str(
+        r#"{"connectionUri":"mongodb://localhost:27017","defaultDatabase":"app","tlsEnabled":true}"#,
+    )
+    .unwrap();
+    assert!(mongo_req.tls_enabled);
+
+    let spanner_req: ConnectSpannerSidecarRequest = serde_json::from_str(
+        r#"{
+            "projectId":"p","instanceId":"i","databaseId":"d",
+            "accessToken":"ya29.tok","readTimestampRfc3339":"2026-12-12T00:00:00Z"
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(spanner_req.access_token.as_deref(), Some("ya29.tok"));
+    assert_eq!(
+        spanner_req.read_timestamp_rfc3339.as_deref(),
+        Some("2026-12-12T00:00:00Z")
+    );
+
+    disconnect_source_impl(&state, conn.connection_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn tauri_ipc_round2_saved_queries_params_sqli_explain_and_10k_column_stats() {
+    let dir = tempdir().unwrap();
+    let state = AppState::in_memory_for_test(dir.path().join("spill")).unwrap();
+
+    // 1. Saved Queries / Snippets CRUD + folder/tag/search/profile filtering
+    let profile_id = uuid::Uuid::new_v4();
+    let snippet_a = save_query_snippet_impl(
+        &state,
+        SavedQuery {
+            id: uuid::Uuid::new_v4(),
+            title: "Active Users By Min ID".to_string(),
+            description: Some("Parameterized diagnostics snippet".to_string()),
+            folder: Some("Diagnostics".to_string()),
+            engine: Some(EngineId::Sqlite),
+            profile_id: Some(profile_id),
+            paradigm: Paradigm::Relational,
+            query_text: "SELECT id, name FROM users WHERE id >= :min_id AND name = {{target_name}}"
+                .to_string(),
+            tags: vec!["users".to_string(), "ops".to_string()],
+            params_schema_json: None,
+            pinned: true,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(snippet_a.created_at_ms > 0);
+
+    let snippet_b = save_query_snippet_impl(
+        &state,
+        SavedQuery {
+            id: uuid::Uuid::new_v4(),
+            title: "Redis Memory Check".to_string(),
+            description: None,
+            folder: Some("Cache".to_string()),
+            engine: Some(EngineId::Valkey),
+            profile_id: None,
+            paradigm: Paradigm::KeyValue,
+            query_text: "INFO memory".to_string(),
+            tags: vec!["redis".to_string()],
+            params_schema_json: None,
+            pinned: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        },
+    )
+    .await
+    .unwrap();
+
+    let folders = list_saved_query_folders_impl(&state).await.unwrap();
+    assert_eq!(
+        folders,
+        vec!["Cache".to_string(), "Diagnostics".to_string()]
+    );
+
+    let by_folder = list_saved_queries_impl(
+        &state,
+        Some("Diagnostics".to_string()),
+        Some("ops".to_string()),
+        Some(profile_id),
+        Some("Active".to_string()),
+        Some(20),
+    )
+    .await
+    .unwrap();
+    assert_eq!(by_folder.len(), 1);
+    assert_eq!(by_folder[0].id, snippet_a.id);
+
+    assert!(delete_query_snippet_impl(&state, snippet_b.id)
+        .await
+        .unwrap());
+    assert!(!delete_query_snippet_impl(&state, snippet_b.id)
+        .await
+        .unwrap());
+
+    // 2. Lexer-safe SQL parameter extraction (ignoring PG ::cast, strings, and comments)
+    let specs = extract_sql_params_impl(
+        "SELECT id::text, ':literal_ignored' FROM {{tbl}} \
+         WHERE id >= :min_id -- :comment_ignored\n \
+         AND name = :user_name AND id <= :min_id",
+        Some("postgres"),
+    );
+    assert_eq!(specs.len(), 3);
+    assert_eq!(specs[0].name, "tbl");
+    assert_eq!(specs[0].style, ParamStyle::Mustache);
+    assert_eq!(specs[1].name, "min_id");
+    assert_eq!(specs[1].style, ParamStyle::Colon);
+    assert_eq!(specs[1].occurrences, 2);
+    assert_eq!(specs[2].name, "user_name");
+
+    // 3. Connect SQLite & verify parameterized execution + SQLi resistance
+    let conn = connect_sqlite_impl(
+        &state,
+        ConnectSqliteRequest {
+            file_path: Some(":memory:".to_string()),
+            profile_id: Some(profile_id),
+            environment: Some(EnvironmentTag::Development),
+            read_only: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+
+    execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL); \
+                  INSERT INTO users VALUES (1, 'Alice', 95.5), (2, 'Bob', 80.0);"
+                .to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Attempt SQL injection via string parameter — safely escaped as literal, returns 0 rows, table intact!
+    let mut sqli_params = HashMap::new();
+    sqli_params.insert(
+        "tbl".to_string(),
+        ParamBindValue::Identifier("users".into()),
+    );
+    sqli_params.insert("min_id".to_string(), ParamBindValue::Int(1));
+    sqli_params.insert(
+        "user_name".to_string(),
+        ParamBindValue::String("' OR '1'='1'; DROP TABLE users; --".to_string()),
+    );
+    let sqli_res = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "SELECT id, name FROM {{tbl}} WHERE id >= :min_id AND name = :user_name"
+                .to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: Some(sqli_params),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sqli_res.result.total_rows, 0);
+
+    // Legitimate bound query finds Alice cleanly (proving `users` was NOT dropped!)
+    let mut ok_params = HashMap::new();
+    ok_params.insert(
+        "tbl".to_string(),
+        ParamBindValue::Identifier("users".into()),
+    );
+    ok_params.insert("min_id".to_string(), ParamBindValue::Int(1));
+    ok_params.insert(
+        "user_name".to_string(),
+        ParamBindValue::String("Alice".to_string()),
+    );
+    let ok_res = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "SELECT id, name FROM {{tbl}} WHERE id >= :min_id AND name = :user_name"
+                .to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: Some(ok_params),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_res.result.total_rows, 1);
+
+    // Missing parameter returns InvalidInput
+    let missing_err = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "SELECT * FROM users WHERE id = :missing_param".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: Some(HashMap::new()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(missing_err, CairnError::InvalidInput(_)));
+
+    // 4. Structured EXPLAIN on SQLite returns parsed tree + warnings + raw plan
+    let plan = explain_sql_structured_impl(
+        &state,
+        conn.connection_id,
+        "SELECT id, name FROM users WHERE name = 'Alice'".to_string(),
+        Some(false),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.engine, EngineId::Sqlite);
+    assert!(!plan.root_nodes.is_empty());
+    assert!(plan.raw_plan.contains("SCAN"));
+
+    // 5. O(1)-RAM Column Statistics over 10,500 rows (spans >2 Arrow 4096-row batches!)
+    let big_res = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "WITH RECURSIVE cnt(x) AS ( \
+                    SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 10500 \
+                  ) \
+                  SELECT \
+                    CASE WHEN x % 10 = 0 THEN NULL ELSE x END AS metric, \
+                    CASE WHEN x % 3 = 0 THEN 'tier_a' ELSE 'tier_b' END AS tier \
+                  FROM cnt"
+                .to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(big_res.result.total_rows, 10_500);
+    let big_sid = big_res.result.session_id.unwrap();
+
+    let num_stats = compute_column_stats_impl(&state, big_sid, 0, Some(5))
+        .await
+        .unwrap();
+    assert_eq!(num_stats.column_name, "metric");
+    assert_eq!(num_stats.total_rows, 10_500);
+    assert_eq!(num_stats.null_count, 1_050);
+    assert_eq!(num_stats.non_null_count, 9_450);
+    assert_eq!(num_stats.distinct_count, 9_450);
+    assert!(num_stats.distinct_is_exact);
+    assert_eq!(num_stats.min_value.as_deref(), Some("1"));
+    assert_eq!(num_stats.max_value.as_deref(), Some("10499"));
+    assert!(num_stats.numeric_mean.is_some());
+    assert!(num_stats.numeric_stddev.is_some());
+
+    let str_stats = compute_column_stats_impl(&state, big_sid, 1, Some(5))
+        .await
+        .unwrap();
+    assert_eq!(str_stats.column_name, "tier");
+    assert_eq!(str_stats.distinct_count, 2);
+    assert_eq!(str_stats.top_values[0].value, "tier_b");
+    assert_eq!(str_stats.top_values[0].count, 7_000);
+    assert_eq!(str_stats.top_values[1].value, "tier_a");
+    assert_eq!(str_stats.top_values[1].count, 3_500);
+
+    // 6. SQLite diagnostics: list_databases & get_server_metrics
+    let dbs = list_databases_impl(&state, conn.connection_id)
+        .await
+        .unwrap();
+    assert!(dbs.contains(&"main".to_string()));
+
+    let metrics = get_server_metrics_impl(&state, conn.connection_id)
+        .await
+        .unwrap();
+    assert_eq!(metrics.engine, EngineId::Sqlite);
+    assert!(!metrics.metrics.is_empty());
+
+    disconnect_source_impl(&state, conn.connection_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn tauri_ipc_round2_export_import_roundtrip_and_transactional_rollback() {
+    let dir = tempdir().unwrap();
+    let state = AppState::in_memory_for_test(dir.path().join("spill")).unwrap();
+
+    let conn = connect_sqlite_impl(
+        &state,
+        ConnectSqliteRequest {
+            file_path: Some(":memory:".to_string()),
+            profile_id: None,
+            environment: Some(EnvironmentTag::Development),
+            read_only: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+
+    execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "CREATE TABLE src_orders (id INTEGER PRIMARY KEY, customer TEXT, amount TEXT); \
+                  INSERT INTO src_orders VALUES \
+                    (1, 'Alice O''Neil', '120.50'), \
+                    (2, 'Bob, Jr.', '45.00'), \
+                    (3, 'Carol', NULL), \
+                    (4, 'Dave', '99.99'), \
+                    (5, 'Eve', '10.00'); \
+                  CREATE TABLE dst_orders (id INTEGER PRIMARY KEY, buyer TEXT, total TEXT);"
+                .to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1. Stream source query to disk CSV via export_result_to_path_impl
+    let sel = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "SELECT id, customer, amount FROM src_orders ORDER BY id".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    let sid = sel.result.session_id.unwrap();
+    let export_dir = dir.path().join("disk_exports");
+    let exported = export_result_to_path_impl(
+        &state,
+        sid,
+        ExportFormat::Csv,
+        &export_dir,
+        "orders.csv".to_string(),
+        None,
+        None,
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(exported.rows_exported, 5);
+    let csv_content = std::fs::read_to_string(&exported.path).unwrap();
+
+    // 2. Preview CSV content with delimiter & column type inference
+    let preview = preview_import_content_impl(csv_content.clone(), None, Some(3))
+        .await
+        .unwrap();
+    assert_eq!(preview.detected_format, ImportFormat::Csv);
+    assert_eq!(preview.delimiter, Some(','));
+    assert_eq!(preview.estimated_rows, 5);
+    assert_eq!(preview.sample_rows.len(), 3);
+    assert_eq!(preview.columns[0].name, "id");
+    assert_eq!(preview.columns[0].inferred_type, "integer");
+
+    // 3. Batch-import exported CSV into dst_orders (batch_size=2 -> 3 batches)
+    let mut mapping = HashMap::new();
+    mapping.insert("id".to_string(), "id".to_string());
+    mapping.insert("customer".to_string(), "buyer".to_string());
+    mapping.insert("amount".to_string(), "total".to_string());
+
+    let outcome = import_data_to_table_impl(
+        &state,
+        conn.connection_id,
+        None,
+        "dst_orders".to_string(),
+        csv_content,
+        Some("csv".to_string()),
+        mapping.clone(),
+        Some(2),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.rows_imported, 5);
+    assert_eq!(outcome.batches_executed, 3);
+
+    let check = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "SELECT id, buyer, total FROM dst_orders ORDER BY id".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(check.result.total_rows, 5);
+
+    // 4. Transactional rollback on constraint violation in batch 2 leaves 0 newly inserted rows!
+    execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "CREATE TABLE atomic_target (id INTEGER PRIMARY KEY, label TEXT)".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut atomic_map = HashMap::new();
+    atomic_map.insert("id".to_string(), "id".to_string());
+    atomic_map.insert("label".to_string(), "label".to_string());
+
+    // Batch 1 inserts ids 10, 11; Batch 2 collides on PK 10 -> MUST roll back Batch 1 too!
+    let colliding_json = r#"[
+        {"id": 10, "label": "first"},
+        {"id": 11, "label": "second"},
+        {"id": 10, "label": "duplicate_boom"}
+    ]"#
+    .to_string();
+
+    let rollback_err = import_data_to_table_impl(
+        &state,
+        conn.connection_id,
+        None,
+        "atomic_target".to_string(),
+        colliding_json,
+        Some("json".to_string()),
+        atomic_map,
+        Some(2),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(rollback_err, CairnError::Protocol(_)),
+        "expected constraint error on duplicate PK, got: {rollback_err:?}"
+    );
+
+    let after_rollback = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "SELECT id FROM atomic_target".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        after_rollback.result.total_rows, 0,
+        "transactional rollback must leave 0 rows when batch 2 fails"
+    );
+
+    disconnect_source_impl(&state, conn.connection_id)
+        .await
+        .unwrap();
+}
+
+struct MockRound2DocumentDriver {
+    spill_dir: std::path::PathBuf,
+    active_db: Mutex<String>,
+    inserted_batches: Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait]
+impl DataSourceDriver for MockRound2DocumentDriver {
+    fn engine_id(&self) -> EngineId {
+        EngineId::MongoDb
+    }
+
+    fn supported_paradigms(&self) -> &'static [Paradigm] {
+        &[Paradigm::Document]
+    }
+
+    async fn ping(&self, _ctx: &ExecutionContext) -> CairnResult<HealthStatus> {
+        Ok(HealthStatus {
+            ok: true,
+            latency_ms: 1,
+            server_version: Some("MongoDB 8 Mock".to_string()),
+            detail: None,
+        })
+    }
+
+    async fn disconnect(&self) -> CairnResult<()> {
+        Ok(())
+    }
+
+    fn document(&self) -> Option<&dyn DocumentDriver> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl DocumentDriver for MockRound2DocumentDriver {
+    async fn list_collections(&self, ctx: &ExecutionContext) -> CairnResult<Vec<CollectionMeta>> {
+        self.list_collections_in_database(ctx, None).await
+    }
+
+    async fn list_collections_in_database(
+        &self,
+        _ctx: &ExecutionContext,
+        database: Option<&str>,
+    ) -> CairnResult<Vec<CollectionMeta>> {
+        let db = database
+            .map(str::to_string)
+            .unwrap_or_else(|| self.active_db.lock().unwrap().clone());
+        let name = if db == "analytics" {
+            "events"
+        } else {
+            "orders"
+        };
+        Ok(vec![CollectionMeta {
+            database: db,
+            name: name.to_string(),
+            estimated_document_count: Some(2),
+        }])
+    }
+
+    async fn switch_database(&self, database: &str) -> CairnResult<()> {
+        *self.active_db.lock().unwrap() = database.to_string();
+        Ok(())
+    }
+
+    async fn list_databases(&self, _ctx: &ExecutionContext) -> CairnResult<Vec<String>> {
+        Ok(vec!["shop".to_string(), "analytics".to_string()])
+    }
+
+    async fn execute_find(
+        &self,
+        _ctx: &ExecutionContext,
+        _spec: DocumentQuerySpec,
+    ) -> CairnResult<DocumentExecutionOutcome> {
+        let mut w = NdjsonPageWriter::create(&self.spill_dir)?;
+        w.push_json_line(r#"{"_id":"1","formula":"=HYPERLINK(\"http://evil\")"}"#)?;
+        w.push_json_line(r#"{"_id":"2","formula":"safe"}"#)?;
+        Ok(DocumentExecutionOutcome {
+            handle: w.finish()?,
+            elapsed_ms: 1,
+        })
+    }
+
+    async fn cancel_operation(&self, _request_id: uuid::Uuid) -> CairnResult<()> {
+        Ok(())
+    }
+
+    async fn insert_documents_batch(
+        &self,
+        _ctx: &ExecutionContext,
+        _database: &str,
+        _collection: &str,
+        documents_json: &[String],
+    ) -> CairnResult<u64> {
+        self.inserted_batches
+            .lock()
+            .unwrap()
+            .push(documents_json.to_vec());
+        Ok(documents_json.len() as u64)
+    }
+
+    async fn list_processes(
+        &self,
+        _ctx: &ExecutionContext,
+    ) -> CairnResult<Vec<ServerProcessEntry>> {
+        Ok(vec![ServerProcessEntry {
+            id: "4242".to_string(),
+            user: Some("svc".to_string()),
+            host: Some("127.0.0.1".to_string()),
+            database: Some("analytics".to_string()),
+            command: Some("aggregate".to_string()),
+            state: Some("active".to_string()),
+            duration_ms: Some(120),
+            info: Some("db.events.aggregate(...)".to_string()),
+        }])
+    }
+
+    async fn kill_process(&self, _ctx: &ExecutionContext, process_id: &str) -> CairnResult<bool> {
+        Ok(process_id == "4242")
+    }
+
+    async fn server_metrics(&self, _ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
+        Ok(ServerMetricsSnapshot {
+            engine: EngineId::MongoDb,
+            summary: "MongoDB mock healthy".to_string(),
+            metrics: vec![ServerMetricItem {
+                key: "collections".to_string(),
+                label: "Collections".to_string(),
+                value: "2".to_string(),
+                unit: None,
+                category: "storage".to_string(),
+            }],
+            collected_at_ms: 1_700_000_000_000,
+        })
+    }
+}
+
+struct MockRound2KvDriver {
+    last_cursor_token: Mutex<Option<String>>,
+    selected_db: Mutex<u8>,
+}
+
+#[async_trait]
+impl DataSourceDriver for MockRound2KvDriver {
+    fn engine_id(&self) -> EngineId {
+        EngineId::Valkey
+    }
+
+    fn supported_paradigms(&self) -> &'static [Paradigm] {
+        &[Paradigm::KeyValue]
+    }
+
+    async fn ping(&self, _ctx: &ExecutionContext) -> CairnResult<HealthStatus> {
+        Ok(HealthStatus {
+            ok: true,
+            latency_ms: 1,
+            server_version: Some("Valkey 8 Mock".to_string()),
+            detail: None,
+        })
+    }
+
+    async fn disconnect(&self) -> CairnResult<()> {
+        Ok(())
+    }
+
+    fn key_value(&self) -> Option<&dyn KeyValueDriver> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl KeyValueDriver for MockRound2KvDriver {
+    async fn topology_info(&self, _ctx: &ExecutionContext) -> CairnResult<KvTopology> {
+        Ok(KvTopology::Standalone)
+    }
+
+    async fn scan_keys(
+        &self,
+        _ctx: &ExecutionContext,
+        _cursor: u64,
+        _pattern: Option<&str>,
+        _count: u32,
+    ) -> CairnResult<KvScanPage> {
+        Ok(KvScanPage {
+            next_cursor: 0,
+            next_cursor_token: None,
+            keys: Vec::new(),
+        })
+    }
+
+    async fn scan_keys_with_token(
+        &self,
+        _ctx: &ExecutionContext,
+        cursor_token: Option<&str>,
+        _pattern: Option<&str>,
+        _count: u32,
+        _delimiter: &str,
+    ) -> CairnResult<KvScanPage> {
+        *self.last_cursor_token.lock().unwrap() = cursor_token.map(str::to_string);
+        Ok(KvScanPage {
+            next_cursor: 0,
+            next_cursor_token: Some("41:99".to_string()),
+            keys: vec![KvKeySummary {
+                key: "cluster:slot:40".to_string(),
+                value_type: Some(KvValueType::String),
+                ttl_seconds: Some(60),
+            }],
+        })
+    }
+
+    async fn get_value(&self, _ctx: &ExecutionContext, key: &str) -> CairnResult<KvValueEntry> {
+        Ok(KvValueEntry {
+            key: key.to_string(),
+            value_type: KvValueType::Hash,
+            ttl_seconds: None,
+            payload_json: r#"{"a":"1"}"#.to_string(),
+            total_count: Some(500),
+            truncated: true,
+        })
+    }
+
+    async fn execute_command(
+        &self,
+        _ctx: &ExecutionContext,
+        _command: &[String],
+    ) -> CairnResult<KvCommandOutcome> {
+        Ok(KvCommandOutcome {
+            reply_text: "1".to_string(),
+            elapsed_ms: 1,
+        })
+    }
+
+    async fn select_database(&self, _ctx: &ExecutionContext, db_index: u8) -> CairnResult<()> {
+        *self.selected_db.lock().unwrap() = db_index;
+        Ok(())
+    }
+
+    async fn list_clients(&self, _ctx: &ExecutionContext) -> CairnResult<Vec<ServerProcessEntry>> {
+        Ok(vec![ServerProcessEntry {
+            id: "77".to_string(),
+            user: Some("default".to_string()),
+            host: Some("127.0.0.1:50000".to_string()),
+            database: Some("3".to_string()),
+            command: Some("scan".to_string()),
+            state: Some("N".to_string()),
+            duration_ms: Some(1000),
+            info: None,
+        }])
+    }
+
+    async fn server_metrics(&self, _ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
+        Ok(ServerMetricsSnapshot {
+            engine: EngineId::Valkey,
+            summary: "Valkey mock healthy".to_string(),
+            metrics: vec![ServerMetricItem {
+                key: "used_memory_human".to_string(),
+                label: "Used Memory".to_string(),
+                value: "1.2M".to_string(),
+                unit: None,
+                category: "memory".to_string(),
+            }],
+            collected_at_ms: 1_700_000_000_000,
+        })
+    }
+}
+
+#[tokio::test]
+async fn tauri_ipc_round2_document_and_kv_pro_commands_and_cluster_cursor() {
+    let dir = tempdir().unwrap();
+    let spill_dir = dir.path().join("spill");
+    let state = AppState::in_memory_for_test(spill_dir.clone()).unwrap();
+
+    let doc_driver = Arc::new(MockRound2DocumentDriver {
+        spill_dir,
+        active_db: Mutex::new("shop".to_string()),
+        inserted_batches: Mutex::new(Vec::new()),
+    });
+    let kv_driver = Arc::new(MockRound2KvDriver {
+        last_cursor_token: Mutex::new(None),
+        selected_db: Mutex::new(0),
+    });
+
+    let doc_conn_id = uuid::Uuid::new_v4();
+    let kv_conn_id = uuid::Uuid::new_v4();
+    let profile_id = uuid::Uuid::new_v4();
+    {
+        let mut conns = state.connections.write().await;
+        conns.insert(
+            doc_conn_id,
+            ActiveConnection {
+                profile_id,
+                environment: EnvironmentTag::Development,
+                read_only: false,
+                driver: Arc::clone(&doc_driver) as Arc<dyn DataSourceDriver>,
+            },
+        );
+        conns.insert(
+            kv_conn_id,
+            ActiveConnection {
+                profile_id,
+                environment: EnvironmentTag::Development,
+                read_only: false,
+                driver: Arc::clone(&kv_driver) as Arc<dyn DataSourceDriver>,
+            },
+        );
+    }
+
+    // 1. Document list_collections(database) & switch_database
+    let analytics_colls = list_collections_impl(&state, doc_conn_id, Some("analytics".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(analytics_colls[0].database, "analytics");
+    assert_eq!(analytics_colls[0].name, "events");
+
+    let sw_doc = switch_database_impl(&state, doc_conn_id, "analytics".to_string())
+        .await
+        .unwrap();
+    assert_eq!(sw_doc.database, "analytics");
+    let after_sw = list_collections_impl(&state, doc_conn_id, None)
+        .await
+        .unwrap();
+    assert_eq!(after_sw[0].name, "events");
+
+    // 2. Document NDJSON export with csv_formula_guard + atomic disk export
+    let find_meta = execute_document_find_impl(
+        &state,
+        ExecuteDocumentFindRequest {
+            connection_id: doc_conn_id,
+            database: "analytics".to_string(),
+            collection: "events".to_string(),
+            filter_json: "{}".to_string(),
+            projection_json: None,
+            sort_json: None,
+            limit: None,
+            max_time_ms: None,
+            confirmed_dangerous: Some(false),
+            request_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let guarded_csv = export_ndjson_session_impl(
+        &state,
+        find_meta.session_id,
+        ExportFormat::Csv,
+        None,
+        None,
+        Some(true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(guarded_csv.rows_exported, 2);
+    assert!(guarded_csv.content.contains("'=HYPERLINK"));
+
+    let export_dir = dir.path().join("doc_exports");
+    let trav_err = export_ndjson_to_path_impl(
+        &state,
+        find_meta.session_id,
+        ExportFormat::Ndjson,
+        &export_dir,
+        "../bad.ndjson".to_string(),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(trav_err, CairnError::InvalidInput(_)));
+
+    let disk_doc = export_ndjson_to_path_impl(
+        &state,
+        find_meta.session_id,
+        ExportFormat::Csv,
+        &export_dir,
+        "events.csv".to_string(),
+        None,
+        None,
+        Some(true),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(disk_doc.rows_exported, 2);
+    assert!(std::fs::read_to_string(&disk_doc.path)
+        .unwrap()
+        .contains("'=HYPERLINK"));
+
+    // 3. Batch import_documents + Document diagnostics
+    let doc_import = import_documents_impl(
+        &state,
+        doc_conn_id,
+        "analytics".to_string(),
+        "events".to_string(),
+        "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n".to_string(),
+        Some("ndjson".to_string()),
+        Some(2),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(doc_import.rows_imported, 3);
+    assert_eq!(doc_import.batches_executed, 2);
+    assert_eq!(doc_driver.inserted_batches.lock().unwrap().len(), 2);
+
+    let doc_dbs = list_databases_impl(&state, doc_conn_id).await.unwrap();
+    assert_eq!(doc_dbs, vec!["shop".to_string(), "analytics".to_string()]);
+    let doc_procs = list_server_processes_impl(&state, doc_conn_id)
+        .await
+        .unwrap();
+    assert_eq!(doc_procs[0].id, "4242");
+    let doc_killed = kill_server_process_impl(&state, doc_conn_id, "4242".to_string(), Some(false))
+        .await
+        .unwrap();
+    assert!(doc_killed.killed);
+    let doc_metrics = get_server_metrics_impl(&state, doc_conn_id).await.unwrap();
+    assert_eq!(doc_metrics.engine, EngineId::MongoDb);
+
+    // 4. KV Cluster lossless string cursor_token (> JS MAX_SAFE_INTEGER) + DB switch + diagnostics
+    let kv_scan = scan_kv_keys_impl(
+        &state,
+        kv_conn_id,
+        0,
+        Some("cluster:*".to_string()),
+        100,
+        Some(":".to_string()),
+        Some("40:18446744073709551615".to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        kv_driver.last_cursor_token.lock().unwrap().as_deref(),
+        Some("40:18446744073709551615")
+    );
+    assert_eq!(kv_scan.page.next_cursor_token.as_deref(), Some("41:99"));
+
+    let kv_dbs = list_databases_impl(&state, kv_conn_id).await.unwrap();
+    assert_eq!(kv_dbs.len(), 16);
+    let sw_kv = switch_database_impl(&state, kv_conn_id, "3".to_string())
+        .await
+        .unwrap();
+    assert_eq!(sw_kv.database, "3");
+    assert_eq!(*kv_driver.selected_db.lock().unwrap(), 3);
+
+    let kv_clients = list_server_processes_impl(&state, kv_conn_id)
+        .await
+        .unwrap();
+    assert_eq!(kv_clients[0].id, "77");
+    let kv_metrics = get_server_metrics_impl(&state, kv_conn_id).await.unwrap();
+    assert_eq!(kv_metrics.engine, EngineId::Valkey);
+
+    disconnect_source_impl(&state, doc_conn_id).await.unwrap();
+    disconnect_source_impl(&state, kv_conn_id).await.unwrap();
 }

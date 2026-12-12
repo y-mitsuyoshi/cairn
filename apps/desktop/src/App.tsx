@@ -6,6 +6,7 @@ import { SqlEditor, type SqlEditorHandle } from "./components/SqlEditor";
 import { ToastContainer } from "./components/ToastContainer";
 import { VirtualResultGrid } from "./components/VirtualResultGrid";
 import type { PaletteCommand } from "./components/palette/CommandPalette";
+import type { ParamBindValue, QueryParamSpec } from "./ipc/tauriClient";
 import { useSessionStore } from "./store/sessionStore";
 import { useStagingStore } from "./store/stagingStore";
 import { quoteQualifiedTableName } from "./utils/exportData";
@@ -33,6 +34,33 @@ const LazyKnownHostsModal = lazy(() =>
 const LazyTableDdlModal = lazy(() =>
   import("./components/modals/TableDdlModal").then((m) => ({ default: m.TableDdlModal })),
 );
+const LazyErDiagramModal = lazy(() =>
+  import("./components/modals/ErDiagramModal").then((m) => ({ default: m.ErDiagramModal })),
+);
+const LazyExplainPlanModal = lazy(() =>
+  import("./components/modals/ExplainPlanModal").then((m) => ({ default: m.ExplainPlanModal })),
+);
+const LazySavedQueriesDrawer = lazy(() =>
+  import("./components/modals/SavedQueriesDrawer").then((m) => ({
+    default: m.SavedQueriesDrawer,
+  })),
+);
+const LazyQueryParamsModal = lazy(() =>
+  import("./components/modals/QueryParamsModal").then((m) => ({ default: m.QueryParamsModal })),
+);
+const LazyDataImportModal = lazy(() =>
+  import("./components/modals/DataImportModal").then((m) => ({ default: m.DataImportModal })),
+);
+const LazyServerMonitorModal = lazy(() =>
+  import("./components/modals/ServerMonitorModal").then((m) => ({
+    default: m.ServerMonitorModal,
+  })),
+);
+const LazySecurityUpdatesModal = lazy(() =>
+  import("./components/modals/SecurityUpdatesModal").then((m) => ({
+    default: m.SecurityUpdatesModal,
+  })),
+);
 
 export interface AppProps {
   store?: typeof useSessionStore | undefined;
@@ -43,11 +71,13 @@ const WorkspaceHeaderBar = memo(function WorkspaceHeaderBar({
   onOpenDiff,
   onOpenPalette,
   onOpenHistory,
+  onOpenSavedQueries,
 }: {
   store: typeof useSessionStore;
   onOpenDiff: () => void;
   onOpenPalette: () => void;
   onOpenHistory: () => void;
+  onOpenSavedQueries: () => void;
 }) {
   const paradigm = store((s) => s.activeParadigm);
   const tabs = store((s) => s.tabs);
@@ -59,12 +89,25 @@ const WorkspaceHeaderBar = memo(function WorkspaceHeaderBar({
   const closeTab = store((s) => s.closeTab);
   const duplicateTab = store((s) => s.duplicateTab);
   const switchTab = store((s) => s.switchTab);
+  const renameTab = store((s) => s.renameTab);
+
+  const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
 
   const updatesCount = useStagingStore(
     (s) => Object.keys(s.updates).length + s.inserts.length + Object.keys(s.deletes).length,
   );
 
   const isProd = (connection?.environment ?? environment) === "production";
+
+  const commitRename = () => {
+    if (renamingTabId) {
+      if (renameDraft.trim()) {
+        renameTab(renamingTabId, renameDraft.trim());
+      }
+      setRenamingTabId(null);
+    }
+  };
 
   return (
     <div className="border-b border-slate-200 bg-slate-100/80 text-xs dark:border-slate-800 dark:bg-slate-900/70">
@@ -79,11 +122,18 @@ const WorkspaceHeaderBar = memo(function WorkspaceHeaderBar({
         <div role="tablist" aria-label="Workspace tabs" className="flex items-center gap-1">
           {tabs.map((tab) => {
             const isActive = tab.id === activeTabId;
+            const tabIsProd = tab.connection?.environment === "production";
+            const tabConnected = Boolean(tab.connection);
             return (
               <div
                 key={tab.id}
                 role="tab"
                 aria-selected={isActive}
+                title={
+                  tab.connection
+                    ? `${tab.title} — ${tab.connection.engine} (${tab.connection.environment})`
+                    : `${tab.title} (double-click to rename)`
+                }
                 className={`group flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] ${
                   isActive
                     ? isProd
@@ -92,14 +142,47 @@ const WorkspaceHeaderBar = memo(function WorkspaceHeaderBar({
                     : "border-transparent text-slate-600 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800"
                 }`}
               >
-                <button
-                  type="button"
-                  onClick={() => switchTab(tab.id)}
-                  className="max-w-32 truncate text-left"
-                >
-                  {isProd && isActive ? "● " : ""}
-                  {tab.title}
-                </button>
+                {renamingTabId === tab.id ? (
+                  <input
+                    type="text"
+                    aria-label="Rename tab"
+                    autoFocus
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onBlur={commitRename}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitRename();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        setRenamingTabId(null);
+                      }
+                    }}
+                    className="w-28 rounded border border-emerald-500 bg-white px-1 py-0 text-[11px] text-slate-900 focus:outline-none dark:bg-slate-950 dark:text-slate-100"
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => switchTab(tab.id)}
+                    onDoubleClick={() => {
+                      setRenamingTabId(tab.id);
+                      setRenameDraft(tab.title);
+                    }}
+                    className="flex max-w-36 items-center gap-1 truncate text-left"
+                  >
+                    {tabConnected ? (
+                      <span
+                        className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                          tabIsProd ? "bg-red-500" : "bg-emerald-500"
+                        }`}
+                      />
+                    ) : isProd && isActive ? (
+                      <span className="text-red-500">●</span>
+                    ) : null}
+                    <span className="truncate">{tab.title}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   aria-label={`Duplicate tab ${tab.title}`}
@@ -144,6 +227,14 @@ const WorkspaceHeaderBar = memo(function WorkspaceHeaderBar({
               SQL Diff ({updatesCount})
             </button>
           ) : null}
+          <button
+            type="button"
+            onClick={onOpenSavedQueries}
+            title="Saved Queries & Snippets (Cmd/Ctrl+S)"
+            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            Saved
+          </button>
           <button
             type="button"
             onClick={onOpenHistory}
@@ -196,11 +287,16 @@ const WorkspaceHeaderBar = memo(function WorkspaceHeaderBar({
 const SqlEditorSection = memo(function SqlEditorSection({
   store,
   heightPx,
+  onOpenSavedQueries,
+  onPromptParams,
 }: {
   store: typeof useSessionStore;
   heightPx: number;
+  onOpenSavedQueries: () => void;
+  onPromptParams: (sql: string, specs: QueryParamSpec[], isSelection: boolean) => void;
 }) {
   const editorRef = useRef<SqlEditorHandle | null>(null);
+  const activeTabId = store((s) => s.activeTabId);
   const connection = store((s) => s.connection);
   const engine = store((s) => s.engine);
   const spannerDialect = store((s) => s.spannerDialect);
@@ -211,6 +307,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
   const isExecuting = store((s) => s.isExecuting);
 
   const setSql = store((s) => s.setSql);
+  const extractSqlParams = store((s) => s.extractSqlParams);
   const executeQuery = store((s) => s.executeQuery);
   const executeSqlText = store((s) => s.executeSqlText);
   const formatActiveSql = store((s) => s.formatActiveSql);
@@ -222,13 +319,20 @@ const SqlEditorSection = memo(function SqlEditorSection({
   const handleRun = useCallback(
     (selectedSql?: string) => {
       const sel = selectedSql ?? editorRef.current?.getSelectedSql() ?? "";
-      if (sel.trim()) {
-        void executeSqlText(sel);
-      } else {
-        void executeQuery(false);
-      }
+      const isSelection = sel.trim().length > 0;
+      const sqlToRun = isSelection ? sel : store.getState().sql;
+
+      void extractSqlParams(sqlToRun).then((specs) => {
+        if (specs.length > 0) {
+          onPromptParams(sqlToRun, specs, isSelection);
+        } else if (isSelection) {
+          void executeSqlText(sel);
+        } else {
+          void executeQuery(false);
+        }
+      });
     },
-    [executeQuery, executeSqlText],
+    [executeQuery, executeSqlText, extractSqlParams, onPromptParams, store],
   );
 
   return (
@@ -255,10 +359,19 @@ const SqlEditorSection = memo(function SqlEditorSection({
           type="button"
           disabled={!connection || !sql.trim() || isExecuting}
           onClick={() => void explainActiveSql(false)}
-          title="Run EXPLAIN query plan"
+          title="Run visual EXPLAIN query plan"
           className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
         >
           EXPLAIN
+        </button>
+        <button
+          type="button"
+          disabled={!connection || !sql.trim() || isExecuting}
+          onClick={() => void explainActiveSql(true)}
+          title="Run EXPLAIN ANALYZE with actual runtime timings"
+          className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+        >
+          ANALYZE
         </button>
         <button
           type="button"
@@ -281,6 +394,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
 
       <SqlEditor
         editorRef={editorRef}
+        tabId={activeTabId}
         value={sql}
         engine={connection?.engine ?? engine}
         spannerDialect={spannerDialect}
@@ -290,6 +404,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
         heightPx={heightPx}
         onChange={setSql}
         onExecute={handleRun}
+        onSaveSnippet={onOpenSavedQueries}
       />
     </>
   );
@@ -298,9 +413,17 @@ const SqlEditorSection = memo(function SqlEditorSection({
 const RelationalWorkspace = memo(function RelationalWorkspace({
   store,
   onInspectDdl,
+  onOpenErDiagram,
+  onImportTable,
+  onOpenSavedQueries,
+  onPromptParams,
 }: {
   store: typeof useSessionStore;
   onInspectDdl: (namespace: string, table: string) => void;
+  onOpenErDiagram: () => void;
+  onImportTable: (namespace: string, table: string) => void;
+  onOpenSavedQueries: () => void;
+  onPromptParams: (sql: string, specs: QueryParamSpec[], isSelection: boolean) => void;
 }) {
   const connection = store((s) => s.connection);
   const engine = store((s) => s.engine);
@@ -313,6 +436,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   const activeResultIndex = store((s) => s.activeResultIndex);
   const resultMeta = store((s) => s.resultMeta);
   const pageData = store((s) => s.pageData);
+  const pageCache = store((s) => s.pageCache);
   const pageOffset = store((s) => s.pageOffset);
   const pageSize = store((s) => s.pageSize);
   const pendingConfirmation = store((s) => s.pendingConfirmation);
@@ -321,25 +445,59 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   const refreshSchema = store((s) => s.refreshSchema);
   const setSql = store((s) => s.setSql);
   const executeQuery = store((s) => s.executeQuery);
+  const executeSqlText = store((s) => s.executeSqlText);
   const selectResultSet = store((s) => s.selectResultSet);
   const loadPage = store((s) => s.loadPage);
+  const fetchPageIntoCache = store((s) => s.fetchPageIntoCache);
+  const computeColumnStats = store((s) => s.computeColumnStats);
   const exportCurrentResult = store((s) => s.exportCurrentResult);
+  const exportCurrentResultToFile = store((s) => s.exportCurrentResultToFile);
   const dismissConfirmation = store((s) => s.dismissConfirmation);
   const clearError = store((s) => s.clearError);
 
   const [editorHeightPx, setEditorHeightPx] = useState(176);
+  const [sidebarWidthPx, setSidebarWidthPx] = useState(256);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   const handleStartSplitDrag = (startY: number) => {
+    dragCleanupRef.current?.();
     const initial = editorHeightPx;
     const onMove = (e: MouseEvent) => {
-      setEditorHeightPx(Math.max(100, Math.min(480, initial + (e.clientY - startY))));
+      const maxH = Math.max(180, Math.min(480, window.innerHeight - 260));
+      setEditorHeightPx(Math.max(100, Math.min(maxH, initial + (e.clientY - startY))));
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
+      dragCleanupRef.current = null;
     };
+    dragCleanupRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
+  };
+
+  const handleStartSidebarDrag = (startX: number) => {
+    dragCleanupRef.current?.();
+    const initial = sidebarWidthPx;
+    const onMove = (e: MouseEvent) => {
+      setSidebarWidthPx(Math.max(180, Math.min(480, initial + (e.clientX - startX))));
+    };
+    const cleanup = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", cleanup);
+      dragCleanupRef.current = null;
+    };
+    dragCleanupRef.current = cleanup;
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", cleanup);
   };
 
   const handlePreviewTable = useCallback(
@@ -358,6 +516,14 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
     [refreshSchema],
   );
 
+  const handleRunVisualSql = useCallback(
+    (visualSql: string) => {
+      setSql(visualSql);
+      void executeSqlText(visualSql, { updateEditor: true });
+    },
+    [setSql, executeSqlText],
+  );
+
   return (
     <div className="flex min-h-0 flex-1">
       <SchemaExplorer
@@ -366,13 +532,36 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
         spannerDialect={spannerDialect}
         schema={schema}
         isRefreshing={isRefreshingSchema}
+        widthPx={sidebarWidthPx}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
         onRefresh={handleRefreshSchema}
         onPreviewTable={handlePreviewTable}
         onInspectDdl={onInspectDdl}
+        onOpenErDiagram={onOpenErDiagram}
+        onOpenImport={onImportTable}
       />
 
+      {!sidebarCollapsed ? (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize Schema Explorer"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            handleStartSidebarDrag(e.clientX);
+          }}
+          className="w-1 cursor-col-resize bg-slate-200/70 transition-colors hover:bg-emerald-500/60 dark:bg-slate-800/80"
+        />
+      ) : null}
+
       <main className="flex min-w-0 flex-1 flex-col">
-        <SqlEditorSection store={store} heightPx={editorHeightPx} />
+        <SqlEditorSection
+          store={store}
+          heightPx={editorHeightPx}
+          onOpenSavedQueries={onOpenSavedQueries}
+          onPromptParams={onPromptParams}
+        />
 
         {/* Draggable vertical split handle */}
         <div
@@ -449,9 +638,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                 }`}
               >
                 Result {idx + 1}{" "}
-                {rs.isResultSet
-                  ? `(${rs.totalRows})`
-                  : `(${rs.rowsAffected ?? 0} aff)`}
+                {rs.isResultSet ? `(${rs.totalRows})` : `(${rs.rowsAffected ?? 0} aff)`}
               </button>
             ))}
           </div>
@@ -460,6 +647,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
         <VirtualResultGrid
           meta={resultMeta}
           pageData={pageData}
+          pageCache={pageCache}
           pageOffset={pageOffset}
           pageSize={pageSize}
           engine={connection?.engine ?? engine}
@@ -468,8 +656,14 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
           readOnly={connection?.readOnly ?? readOnly}
           isLoading={isLoadingPage}
           onPageChange={(offset) => void loadPage(offset)}
+          onFetchCachePage={(pIdx) => fetchPageIntoCache(pIdx)}
+          onComputeColumnStats={(colIdx) => computeColumnStats(colIdx)}
+          onRunVisualSql={handleRunVisualSql}
           onExportRequest={(fmt, scope, guard) =>
             void exportCurrentResult(fmt, scope, { csvFormulaGuard: guard })
+          }
+          onExportToFile={(fmt, fileName, guard) =>
+            void exportCurrentResultToFile(fmt, fileName, { csvFormulaGuard: guard })
           }
         />
       </main>
@@ -479,8 +673,10 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
 
 const DocumentWorkspace = memo(function DocumentWorkspace({
   store,
+  onOpenImport,
 }: {
   store: typeof useSessionStore;
+  onOpenImport: () => void;
 }) {
   const connection = store((s) => s.connection);
   const environment = store((s) => s.environment);
@@ -502,6 +698,7 @@ const DocumentWorkspace = memo(function DocumentWorkspace({
   const docElapsedMs = store((s) => s.docElapsedMs);
   const isDocLoading = store((s) => s.isDocLoading);
   const errorMessage = store((s) => s.errorMessage);
+  const pendingDocConfirmation = store((s) => s.pendingDocConfirmation);
 
   const setDocMode = store((s) => s.setDocMode);
   const setDocDatabase = store((s) => s.setDocDatabase);
@@ -518,8 +715,11 @@ const DocumentWorkspace = memo(function DocumentWorkspace({
   const insertDocument = store((s) => s.insertDocument);
   const replaceDocument = store((s) => s.replaceDocument);
   const deleteDocument = store((s) => s.deleteDocument);
+  const confirmPendingDocAction = store((s) => s.confirmPendingDocAction);
+  const dismissDocConfirmation = store((s) => s.dismissDocConfirmation);
   const loadDocumentPage = store((s) => s.loadDocumentPage);
   const exportCurrentDocuments = store((s) => s.exportCurrentDocuments);
+  const exportCurrentDocumentsToFile = store((s) => s.exportCurrentDocumentsToFile);
   const clearError = store((s) => s.clearError);
 
   return (
@@ -551,6 +751,7 @@ const DocumentWorkspace = memo(function DocumentWorkspace({
         environment={connection?.environment ?? environment}
         isLoading={isDocLoading}
         errorMessage={errorMessage}
+        pendingConfirmation={pendingDocConfirmation}
         onModeChange={setDocMode}
         onDatabaseChange={setDocDatabase}
         onCollectionChange={setDocCollection}
@@ -563,15 +764,19 @@ const DocumentWorkspace = memo(function DocumentWorkspace({
         onSortChange={setDocSortJson}
         onPipelineChange={setDocPipelineJson}
         onLimitChange={setDocLimit}
-        onRefreshCollections={() => void refreshCollections()}
+        onRefreshCollections={(db) => void refreshCollections(db)}
         onRunFind={() => void executeDocumentFind()}
         onRunAggregate={(confirmed) => void executeDocumentAggregate(confirmed)}
         onCancel={() => void cancelDocumentQuery()}
         onInsertDocument={insertDocument}
         onReplaceDocument={replaceDocument}
         onDeleteDocument={deleteDocument}
+        onConfirmPendingAction={() => void confirmPendingDocAction()}
+        onDismissConfirmation={dismissDocConfirmation}
         onPageChange={(offset) => void loadDocumentPage(offset)}
-        onExport={(fmt, scope) => void exportCurrentDocuments(fmt, scope)}
+        onExport={(fmt, scope, guard) => void exportCurrentDocuments(fmt, scope, guard)}
+        onExportToFile={(fmt, fn, guard) => void exportCurrentDocumentsToFile(fmt, fn, guard)}
+        onOpenImport={onOpenImport}
         onClearError={clearError}
       />
     </Suspense>
@@ -589,6 +794,7 @@ const KeyValueWorkspace = memo(function KeyValueWorkspace({
   const kvTree = store((s) => s.kvTree);
   const kvKeyMetadata = store((s) => s.kvKeyMetadata);
   const kvNextCursor = store((s) => s.kvNextCursor);
+  const kvNextCursorToken = store((s) => s.kvNextCursorToken);
   const kvScanComplete = store((s) => s.kvScanComplete);
   const kvScanAppend = store((s) => s.kvScanAppend);
   const kvPattern = store((s) => s.kvPattern);
@@ -606,6 +812,7 @@ const KeyValueWorkspace = memo(function KeyValueWorkspace({
   const scanKvKeys = store((s) => s.scanKvKeys);
   const selectKvKey = store((s) => s.selectKvKey);
   const runKvCommand = store((s) => s.runKvCommand);
+  const confirmPendingKvAction = store((s) => s.confirmPendingKvAction);
   const dismissKvConfirmation = store((s) => s.dismissKvConfirmation);
   const setKvValue = store((s) => s.setKvValue);
   const updateKvTtl = store((s) => s.updateKvTtl);
@@ -624,6 +831,7 @@ const KeyValueWorkspace = memo(function KeyValueWorkspace({
         tree={kvTree}
         keyMetadata={kvKeyMetadata}
         nextCursor={kvNextCursor}
+        nextCursorToken={kvNextCursorToken}
         scanComplete={kvScanComplete}
         scanAppend={kvScanAppend}
         pattern={kvPattern}
@@ -641,15 +849,11 @@ const KeyValueWorkspace = memo(function KeyValueWorkspace({
         onPatternChange={setKvPattern}
         onDelimiterChange={setKvDelimiter}
         onScanAppendChange={setKvScanAppend}
-        onScanNext={(cursor) => void scanKvKeys(cursor)}
+        onScanNext={(cursor, token) => void scanKvKeys(cursor, token)}
         onSelectKey={(key) => void selectKvKey(key)}
         onRunCommand={(parts) => void runKvCommand(parts, false)}
         onClearCliOutput={clearKvCliOutput}
-        onConfirmCommand={() => {
-          if (pendingKvConfirmation) {
-            void runKvCommand(pendingKvConfirmation.command, true);
-          }
-        }}
+        onConfirmCommand={() => void confirmPendingKvAction()}
         onDismissConfirmation={dismissKvConfirmation}
         onSetValue={setKvValue}
         onUpdateTtl={updateKvTtl}
@@ -665,41 +869,67 @@ export function App({ store = useSessionStore }: AppProps) {
   const engine = store((s) => s.engine);
   const spannerDialect = store((s) => s.spannerDialect);
   const connection = store((s) => s.connection);
+  const environment = store((s) => s.environment);
   const schema = store((s) => s.schema);
+  const databases = store((s) => s.databases);
+  const docDatabase = store((s) => s.docDatabase);
+  const docCollection = store((s) => s.docCollection);
+  const sql = store((s) => s.sql);
+  const activeTabId = store((s) => s.activeTabId);
   const profiles = store((s) => s.profiles);
   const readOnly = store((s) => s.readOnly);
   const isExecuting = store((s) => s.isExecuting);
   const appSettings = store((s) => s.appSettings);
   const securityPolicy = store((s) => s.securityPolicy);
+  const updateCheckStatus = store((s) => s.updateCheckStatus);
   const queryHistory = store((s) => s.queryHistory);
+  const savedQueries = store((s) => s.savedQueries);
+  const savedQueryFolders = store((s) => s.savedQueryFolders);
   const knownHosts = store((s) => s.knownHosts);
+  const explainPlan = store((s) => s.explainPlan);
+  const serverProcesses = store((s) => s.serverProcesses);
+  const serverMetrics = store((s) => s.serverMetrics);
 
   const loadAppSettings = store((s) => s.loadAppSettings);
   const loadProfiles = store((s) => s.loadProfiles);
+  const restoreWorkspaceTabs = store((s) => s.restoreWorkspaceTabs);
   const setActiveParadigm = store((s) => s.setActiveParadigm);
   const setSql = store((s) => s.setSql);
   const setReadOnly = store((s) => s.setReadOnly);
   const connect = store((s) => s.connect);
   const disconnect = store((s) => s.disconnect);
+  const switchDatabase = store((s) => s.switchDatabase);
   const executeQuery = store((s) => s.executeQuery);
   const executeSqlText = store((s) => s.executeSqlText);
   const cancelActiveQuery = store((s) => s.cancelActiveQuery);
   const formatActiveSql = store((s) => s.formatActiveSql);
   const explainActiveSql = store((s) => s.explainActiveSql);
+  const clearExplainPlan = store((s) => s.clearExplainPlan);
   const refreshSchema = store((s) => s.refreshSchema);
   const refreshCollections = store((s) => s.refreshCollections);
   const scanKvKeys = store((s) => s.scanKvKeys);
   const exportCurrentResult = store((s) => s.exportCurrentResult);
+  const exportCurrentResultToFile = store((s) => s.exportCurrentResultToFile);
+  const previewImportContent = store((s) => s.previewImportContent);
+  const importDataToTable = store((s) => s.importDataToTable);
+  const importDocuments = store((s) => s.importDocuments);
   const selectProfile = store((s) => s.selectProfile);
   const toggleAirGapped = store((s) => s.toggleAirGapped);
   const setTheme = store((s) => s.setTheme);
+  const checkForUpdates = store((s) => s.checkForUpdates);
   const addTab = store((s) => s.addTab);
   const closeTab = store((s) => s.closeTab);
   const switchTab = store((s) => s.switchTab);
   const loadQueryHistory = store((s) => s.loadQueryHistory);
   const clearQueryHistory = store((s) => s.clearQueryHistory);
+  const loadSavedQueries = store((s) => s.loadSavedQueries);
+  const saveQuerySnippet = store((s) => s.saveQuerySnippet);
+  const deleteQuerySnippet = store((s) => s.deleteQuerySnippet);
   const loadKnownHosts = store((s) => s.loadKnownHosts);
+  const trustKnownHost = store((s) => s.trustKnownHost);
   const removeKnownHost = store((s) => s.removeKnownHost);
+  const loadServerDiagnostics = store((s) => s.loadServerDiagnostics);
+  const killServerProcess = store((s) => s.killServerProcess);
   const getTableDdl = store((s) => s.getTableDdl);
 
   const updatesCount = useStagingStore(
@@ -709,7 +939,26 @@ export function App({ store = useSessionStore }: AppProps) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [savedQueriesOpen, setSavedQueriesOpen] = useState(false);
   const [knownHostsOpen, setKnownHostsOpen] = useState(false);
+  const [erDiagramOpen, setErDiagramOpen] = useState(false);
+  const [serverMonitorOpen, setServerMonitorOpen] = useState(false);
+  const [securityModalOpen, setSecurityModalOpen] = useState(false);
+  const [importModal, setImportModal] = useState<{
+    open: boolean;
+    mode: "relational" | "document";
+    namespace: string;
+    table: string;
+  }>({ open: false, mode: "relational", namespace: "", table: "" });
+  const [paramPrompt, setParamPrompt] = useState<{
+    open: boolean;
+    sql: string;
+    specs: QueryParamSpec[];
+    isSelection: boolean;
+  }>({ open: false, sql: "", specs: [], isSelection: false });
+  const [recentParamsByTab, setRecentParamsByTab] = useState<
+    Record<string, Record<string, ParamBindValue>>
+  >({});
   const [ddlModal, setDdlModal] = useState<{
     open: boolean;
     title: string;
@@ -718,9 +967,12 @@ export function App({ store = useSessionStore }: AppProps) {
   }>({ open: false, title: "", ddl: null, isLoading: false });
 
   useEffect(() => {
+    if (store === useSessionStore) {
+      restoreWorkspaceTabs();
+    }
     void loadAppSettings();
     void loadProfiles();
-  }, [loadAppSettings, loadProfiles]);
+  }, [store, restoreWorkspaceTabs, loadAppSettings, loadProfiles]);
 
   // Preload paradigm chunks proactively when user picks MongoDB / Redis / Valkey for instant switch.
   useEffect(() => {
@@ -731,7 +983,21 @@ export function App({ store = useSessionStore }: AppProps) {
     }
   }, [engine]);
 
-  // Global keyboard shortcuts: Cmd/Ctrl+K (palette), Cmd/Ctrl+T (new tab), Cmd/Ctrl+W (close tab), Cmd/Ctrl+1..9
+  const anyModalOpen =
+    paletteOpen ||
+    diffOpen ||
+    historyOpen ||
+    savedQueriesOpen ||
+    knownHostsOpen ||
+    erDiagramOpen ||
+    serverMonitorOpen ||
+    securityModalOpen ||
+    importModal.open ||
+    paramPrompt.open ||
+    ddlModal.open ||
+    Boolean(explainPlan);
+
+  // Global keyboard shortcuts: block tab shortcuts when any modal/drawer is open!
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) {
@@ -741,7 +1007,12 @@ export function App({ store = useSessionStore }: AppProps) {
       if (key === "k") {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
-      } else if (key === "t" && !e.shiftKey) {
+        return;
+      }
+      if (anyModalOpen) {
+        return;
+      }
+      if (key === "t" && !e.shiftKey) {
         e.preventDefault();
         addTab();
       } else if (key === "w" && !e.shiftKey) {
@@ -761,7 +1032,7 @@ export function App({ store = useSessionStore }: AppProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [addTab, closeTab, store, switchTab]);
+  }, [addTab, anyModalOpen, closeTab, store, switchTab]);
 
   const handleInspectDdl = useCallback(
     (namespace: string, table: string) => {
@@ -774,6 +1045,17 @@ export function App({ store = useSessionStore }: AppProps) {
     [getTableDdl],
   );
 
+  const handleImportTable = useCallback((namespace: string, table: string) => {
+    setImportModal({ open: true, mode: "relational", namespace, table });
+  }, []);
+
+  const handlePromptParams = useCallback(
+    (targetSql: string, specs: QueryParamSpec[], isSelection: boolean) => {
+      setParamPrompt({ open: true, sql: targetSql, specs, isSelection });
+    },
+    [],
+  );
+
   const isRelationalConnected = Boolean(
     connection &&
       connection.engine !== "mongo_db" &&
@@ -781,6 +1063,7 @@ export function App({ store = useSessionStore }: AppProps) {
       connection.engine !== "valkey",
   );
   const effectiveRo = connection?.readOnly ?? readOnly;
+  const effectiveEnv = connection?.environment ?? environment;
   const activeEngine = connection?.engine ?? engine;
 
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
@@ -804,8 +1087,14 @@ export function App({ store = useSessionStore }: AppProps) {
         {
           id: "explain-sql",
           category: "Query",
-          label: "Explain Active SQL Query Plan",
+          label: "Explain Active SQL Query Plan (Visual)",
           action: () => void explainActiveSql(false),
+        },
+        {
+          id: "explain-analyze-sql",
+          category: "Query",
+          label: "Explain Analyze Active SQL (Actual Timings)",
+          action: () => void explainActiveSql(true),
         },
       );
     }
@@ -826,6 +1115,13 @@ export function App({ store = useSessionStore }: AppProps) {
         label: "Open New Workspace Tab",
         shortcut: "Cmd/Ctrl+T",
         action: () => addTab(),
+      },
+      {
+        id: "open-saved-queries",
+        category: "Query",
+        label: "Open Saved Queries & Snippets",
+        shortcut: "Cmd/Ctrl+S",
+        action: () => setSavedQueriesOpen(true),
       },
       {
         id: "open-history",
@@ -850,6 +1146,12 @@ export function App({ store = useSessionStore }: AppProps) {
             void toggleAirGapped(!appSettings.air_gapped);
           }
         },
+      },
+      {
+        id: "open-security-updates",
+        category: "Security",
+        label: "Open Security Posture & Signed Updates",
+        action: () => setSecurityModalOpen(true),
       },
       {
         id: "toggle-theme",
@@ -904,8 +1206,33 @@ export function App({ store = useSessionStore }: AppProps) {
     );
 
     if (connection) {
+      base.push({
+        id: "open-server-monitor",
+        category: "Diagnostics",
+        label: "Open Server Monitor & Active Processes",
+        action: () => setServerMonitorOpen(true),
+      });
+
       if (isRelationalConnected) {
         base.push(
+          {
+            id: "open-er-diagram",
+            category: "Schema",
+            label: "Open Interactive Schema ER Diagram",
+            action: () => setErDiagramOpen(true),
+          },
+          {
+            id: "open-relational-import",
+            category: "Import",
+            label: "Import CSV / JSON / NDJSON into Table",
+            action: () =>
+              setImportModal({
+                open: true,
+                mode: "relational",
+                namespace: "",
+                table: useStagingStore.getState().tableName,
+              }),
+          },
           {
             id: "refresh-schema",
             category: "Schema",
@@ -917,6 +1244,16 @@ export function App({ store = useSessionStore }: AppProps) {
             category: "Export",
             label: "Export Full Result Set as CSV",
             action: () => void exportCurrentResult("csv", "all"),
+          },
+          {
+            id: "export-csv-file",
+            category: "Export",
+            label: "Stream Full Result Set to CSV File",
+            action: () =>
+              void exportCurrentResultToFile(
+                "csv",
+                `${useStagingStore.getState().tableName || "cairn-export"}.csv`,
+              ),
           },
           {
             id: "export-json-all",
@@ -932,18 +1269,36 @@ export function App({ store = useSessionStore }: AppProps) {
           },
         );
       } else if (connection.engine === "mongo_db") {
-        base.push({
-          id: "refresh-collections",
-          category: "Document",
-          label: "Refresh MongoDB Collections",
-          action: () => void refreshCollections(),
-        });
+        base.push(
+          {
+            id: "refresh-collections",
+            category: "Document",
+            label: "Refresh MongoDB Collections",
+            action: () => void refreshCollections(),
+          },
+          {
+            id: "open-doc-import",
+            category: "Import",
+            label: "Import JSON / NDJSON / CSV into MongoDB Collection",
+            action: () =>
+              setImportModal({ open: true, mode: "document", namespace: "", table: "" }),
+          },
+        );
       } else {
         base.push({
           id: "scan-kv",
           category: "Key-Value",
           label: "Run Redis/Valkey SCAN from Cursor 0",
           action: () => void scanKvKeys(0),
+        });
+      }
+
+      for (const db of databases) {
+        base.push({
+          id: `switch-db-${db}`,
+          category: "Database",
+          label: `Switch Database: ${db}`,
+          action: () => void switchDatabase(db),
         });
       }
     }
@@ -954,7 +1309,9 @@ export function App({ store = useSessionStore }: AppProps) {
         category: "Profile",
         label: `Load Profile: ${prof.name} (${prof.engine} · ${prof.environment})`,
         action: () => {
-          selectProfile(prof);
+          if (!connection) {
+            selectProfile(prof);
+          }
         },
       });
     }
@@ -987,12 +1344,14 @@ export function App({ store = useSessionStore }: AppProps) {
     cancelActiveQuery,
     connect,
     connection,
+    databases,
     disconnect,
     effectiveRo,
     engine,
     executeQuery,
     explainActiveSql,
     exportCurrentResult,
+    exportCurrentResultToFile,
     formatActiveSql,
     isExecuting,
     isRelationalConnected,
@@ -1008,6 +1367,7 @@ export function App({ store = useSessionStore }: AppProps) {
     setSql,
     setTheme,
     spannerDialect,
+    switchDatabase,
     toggleAirGapped,
     updatesCount,
   ]);
@@ -1017,6 +1377,8 @@ export function App({ store = useSessionStore }: AppProps) {
       <ConnectionBar
         store={store}
         onOpenKnownHosts={() => setKnownHostsOpen(true)}
+        onOpenServerMonitor={() => setServerMonitorOpen(true)}
+        onOpenSecurityUpdates={() => setSecurityModalOpen(true)}
       />
 
       <WorkspaceHeaderBar
@@ -1024,14 +1386,27 @@ export function App({ store = useSessionStore }: AppProps) {
         onOpenDiff={() => setDiffOpen(true)}
         onOpenPalette={() => setPaletteOpen(true)}
         onOpenHistory={() => setHistoryOpen(true)}
+        onOpenSavedQueries={() => setSavedQueriesOpen(true)}
       />
 
       {paradigm === "document" ? (
-        <DocumentWorkspace store={store} />
+        <DocumentWorkspace
+          store={store}
+          onOpenImport={() =>
+            setImportModal({ open: true, mode: "document", namespace: "", table: "" })
+          }
+        />
       ) : paradigm === "key_value" ? (
         <KeyValueWorkspace store={store} />
       ) : (
-        <RelationalWorkspace store={store} onInspectDdl={handleInspectDdl} />
+        <RelationalWorkspace
+          store={store}
+          onInspectDdl={handleInspectDdl}
+          onOpenErDiagram={() => setErDiagramOpen(true)}
+          onImportTable={handleImportTable}
+          onOpenSavedQueries={() => setSavedQueriesOpen(true)}
+          onPromptParams={handlePromptParams}
+        />
       )}
 
       {paletteOpen ? (
@@ -1064,11 +1439,36 @@ export function App({ store = useSessionStore }: AppProps) {
             open={historyOpen}
             entries={queryHistory}
             onClose={() => setHistoryOpen(false)}
-            onRefresh={(search) => void loadQueryHistory(search)}
-            onClear={() => void clearQueryHistory()}
+            onRefresh={(search, allProfiles) => void loadQueryHistory(search, 100, allProfiles)}
+            onClear={(allProfiles) => void clearQueryHistory(allProfiles)}
             onSelectSql={(histSql) => {
               setActiveParadigm("relational");
               setSql(histSql);
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {savedQueriesOpen ? (
+        <Suspense fallback={null}>
+          <LazySavedQueriesDrawer
+            open={savedQueriesOpen}
+            queries={savedQueries}
+            folders={savedQueryFolders}
+            currentSql={sql}
+            activeEngine={activeEngine}
+            activeParadigm={paradigm}
+            onClose={() => setSavedQueriesOpen(false)}
+            onRefresh={(opts) => void loadSavedQueries(opts)}
+            onSaveSnippet={saveQuerySnippet}
+            onDeleteSnippet={deleteQuerySnippet}
+            onLoadIntoCurrentTab={(snippetSql) => {
+              setActiveParadigm("relational");
+              setSql(snippetSql);
+            }}
+            onOpenInNewTab={(snippetSql, title) => {
+              addTab("relational", title);
+              setSql(snippetSql);
             }}
           />
         </Suspense>
@@ -1081,6 +1481,7 @@ export function App({ store = useSessionStore }: AppProps) {
             hosts={knownHosts}
             onClose={() => setKnownHostsOpen(false)}
             onRefresh={() => void loadKnownHosts()}
+            onTrustHost={(host, fingerprint, opts) => trustKnownHost(host, fingerprint, opts)}
             onRemoveHost={(hostPort) => void removeKnownHost(hostPort)}
           />
         </Suspense>
@@ -1094,6 +1495,102 @@ export function App({ store = useSessionStore }: AppProps) {
             ddl={ddlModal.ddl}
             isLoading={ddlModal.isLoading}
             onClose={() => setDdlModal((prev) => ({ ...prev, open: false }))}
+          />
+        </Suspense>
+      ) : null}
+
+      {erDiagramOpen ? (
+        <Suspense fallback={null}>
+          <LazyErDiagramModal
+            open={erDiagramOpen}
+            schema={schema}
+            engine={activeEngine}
+            spannerDialect={spannerDialect}
+            onClose={() => setErDiagramOpen(false)}
+            onPreviewTable={(qualifiedName, previewSql) => {
+              useStagingStore.getState().setTableName(qualifiedName);
+              setSql(previewSql);
+              void executeQuery(false);
+            }}
+            onInspectDdl={handleInspectDdl}
+          />
+        </Suspense>
+      ) : null}
+
+      {explainPlan ? (
+        <Suspense fallback={null}>
+          <LazyExplainPlanModal
+            open={Boolean(explainPlan)}
+            plan={explainPlan}
+            onClose={clearExplainPlan}
+          />
+        </Suspense>
+      ) : null}
+
+      {paramPrompt.open ? (
+        <Suspense fallback={null}>
+          <LazyQueryParamsModal
+            open={paramPrompt.open}
+            sql={paramPrompt.sql}
+            specs={paramPrompt.specs}
+            engine={activeEngine}
+            spannerDialect={spannerDialect}
+            initialValues={recentParamsByTab[activeTabId]}
+            onClose={() => setParamPrompt((prev) => ({ ...prev, open: false }))}
+            onExecute={(params) => {
+              setRecentParamsByTab((prev) => ({ ...prev, [activeTabId]: params }));
+              const targetSql = paramPrompt.sql;
+              setParamPrompt((prev) => ({ ...prev, open: false }));
+              void executeSqlText(targetSql, { params });
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {importModal.open ? (
+        <Suspense fallback={null}>
+          <LazyDataImportModal
+            open={importModal.open}
+            mode={importModal.mode}
+            schema={schema}
+            initialNamespace={importModal.namespace}
+            initialTable={importModal.table}
+            initialDatabase={docDatabase}
+            initialCollection={docCollection}
+            readOnly={effectiveRo}
+            environment={effectiveEnv}
+            onClose={() => setImportModal((prev) => ({ ...prev, open: false }))}
+            onPreviewContent={previewImportContent}
+            onImportRelational={importDataToTable}
+            onImportDocuments={importDocuments}
+          />
+        </Suspense>
+      ) : null}
+
+      {serverMonitorOpen ? (
+        <Suspense fallback={null}>
+          <LazyServerMonitorModal
+            open={serverMonitorOpen}
+            connected={Boolean(connection)}
+            readOnly={effectiveRo}
+            environment={effectiveEnv}
+            processes={serverProcesses}
+            metrics={serverMetrics}
+            onClose={() => setServerMonitorOpen(false)}
+            onRefresh={() => loadServerDiagnostics()}
+            onKillProcess={killServerProcess}
+          />
+        </Suspense>
+      ) : null}
+
+      {securityModalOpen ? (
+        <Suspense fallback={null}>
+          <LazySecurityUpdatesModal
+            open={securityModalOpen}
+            policy={securityPolicy}
+            updateStatus={updateCheckStatus}
+            onClose={() => setSecurityModalOpen(false)}
+            onCheckUpdates={checkForUpdates}
           />
         </Suspense>
       ) : null}

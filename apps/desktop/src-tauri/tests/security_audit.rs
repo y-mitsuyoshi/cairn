@@ -1,19 +1,25 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use cairn_core::{
-    CairnError, ConnectionConfig, CredentialKind, EngineId, EnvironmentTag, Redactor, SecretString,
+    CairnError, CairnResult, ConnectionConfig, CredentialKind, DataSourceDriver, EngineId,
+    EnvironmentTag, ExecutionContext, HealthStatus, Paradigm, Redactor, RelationalDriver,
+    RelationalExecutionOutcome, RelationalSchema, SecretString, SqlDialect,
 };
 use cairn_desktop_lib::commands::{
     check_for_updates_preflight_impl, connect_spanner_sidecar_impl, connect_sqlite_impl,
-    execute_sql_impl, resolve_spanner_sidecar_binary_strict, set_connection_read_only_impl,
-    update_app_settings_impl, ConnectMongodbRequest, ConnectMysqlRequest, ConnectPostgresRequest,
-    ConnectRedisRequest, ConnectSpannerSidecarRequest, ConnectSqliteRequest, ExecuteSqlRequest,
-    SaveProfileRequest, SshConnectInput,
+    execute_sql_impl, explain_sql_structured_impl, import_data_to_table_impl,
+    is_local_spanner_emulator, kill_server_process_impl, list_query_history_impl,
+    resolve_spanner_sidecar_binary_strict, sanitize_export_filename, set_connection_read_only_impl,
+    strip_leading_explain_clause, update_app_settings_impl, ConnectMongodbRequest,
+    ConnectMysqlRequest, ConnectPostgresRequest, ConnectRedisRequest, ConnectSpannerSidecarRequest,
+    ConnectSqliteRequest, ExecuteSqlRequest, SaveProfileRequest, SshConnectInput,
 };
 use cairn_desktop_lib::ensure_rustls_crypto_provider;
-use cairn_desktop_lib::state::AppState;
+use cairn_desktop_lib::state::{ActiveConnection, AppState};
 use cairn_desktop_lib::updater::{
     load_enterprise_policy, load_enterprise_policy_fail_closed, EffectiveSecurityPolicy,
     EnterprisePolicy,
@@ -177,6 +183,7 @@ async fn enterprise_policy_enforces_read_only_production_and_air_gap_across_conn
             sql: "CREATE TABLE forbidden (id INT)".to_string(),
             confirmed_dangerous: Some(true),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -204,11 +211,144 @@ async fn enterprise_policy_enforces_read_only_production_and_air_gap_across_conn
             read_only: Some(true),
             stale_read_secs: None,
             emulator_host: None,
+            access_token: None,
+            read_timestamp_rfc3339: None,
         },
     )
     .await
     .unwrap_err();
     assert!(matches!(spanner_err, CairnError::PolicyDenied(_)));
+
+    // 4. Non-loopback emulator_host MUST NOT bypass Air-Gapped mode!
+    for spoofed in [
+        "https://spanner.googleapis.com",
+        "http://localhost@evil.com:9020",
+        "http://127.0.0.1.attacker.io:9020",
+        "169.254.169.254:80",
+    ] {
+        let spoof_err = connect_spanner_sidecar_impl(
+            &state,
+            ConnectSpannerSidecarRequest {
+                profile_id: None,
+                binary_path: None,
+                expected_sha256: None,
+                project_id: "prod-proj".to_string(),
+                instance_id: "prod-inst".to_string(),
+                database_id: "prod-db".to_string(),
+                dialect: Some("google_sql".to_string()),
+                environment: Some(EnvironmentTag::Production),
+                read_only: Some(true),
+                stale_read_secs: None,
+                emulator_host: Some(spoofed.to_string()),
+                access_token: None,
+                read_timestamp_rfc3339: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(spoof_err, CairnError::PolicyDenied(_)),
+            "expected PolicyDenied for spoofed emulator_host `{spoofed}`, got: {spoof_err:?}"
+        );
+    }
+}
+
+#[test]
+fn spanner_emulator_loopback_validation_and_export_filename_sanitization() {
+    // Allowed local/mock emulators
+    for ok in [
+        "mock://local",
+        "MOCK://unit-test",
+        "localhost:9020",
+        "http://localhost:9020",
+        "https://127.0.0.1:9020/v1",
+        "127.0.0.1:9020",
+        "[::1]:9020",
+        "http://[::1]:9020",
+        "::1",
+    ] {
+        assert!(
+            is_local_spanner_emulator(ok),
+            "expected `{ok}` to be recognized as local emulator"
+        );
+    }
+
+    // Blocked remote/spoofed/malformed hosts
+    for bad in [
+        "",
+        "   ",
+        "https://spanner.googleapis.com",
+        "http://localhost@evil.com:9020",
+        "http://127.0.0.1.evil.com:9020",
+        "http://localhost.evil.com:9020",
+        "0.0.0.0:9020",
+        "169.254.169.254:80",
+        "file:///etc/passwd",
+        "http://127.0.0.1:9020\nHost: evil",
+        "localhost:99999",
+    ] {
+        assert!(
+            !is_local_spanner_emulator(bad),
+            "expected `{bad}` to be rejected as non-local"
+        );
+    }
+
+    // Safe export filenames
+    assert_eq!(
+        sanitize_export_filename("users_2026-12-13.csv").unwrap(),
+        "users_2026-12-13.csv"
+    );
+    assert_eq!(
+        sanitize_export_filename("  report.ndjson  ").unwrap(),
+        "report.ndjson"
+    );
+
+    // Path traversal / reserved device / control-char rejection
+    for bad_name in [
+        "",
+        "   ",
+        "../evil.csv",
+        "..\\evil.csv",
+        "/etc/passwd",
+        "C:\\Windows\\evil.csv",
+        "sub/dir.csv",
+        "foo..bar.csv",
+        ".hidden",
+        "trailing.",
+        "CON.csv",
+        "nul.json",
+        "COM1",
+        "bad\0name.csv",
+        "line\nbreak.csv",
+    ] {
+        assert!(
+            sanitize_export_filename(bad_name).is_err(),
+            "expected sanitize_export_filename to reject `{bad_name}`"
+        );
+    }
+
+    // EXPLAIN prefix stripping prevents EXPLAIN EXPLAIN
+    assert_eq!(
+        strip_leading_explain_clause(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM users",
+            cairn_core::SqlDialect::Postgres
+        ),
+        "SELECT * FROM users"
+    );
+    assert_eq!(
+        strip_leading_explain_clause(
+            "EXPLAIN QUERY PLAN SELECT id FROM items",
+            cairn_core::SqlDialect::Sqlite
+        ),
+        "SELECT id FROM items"
+    );
+    assert_eq!(
+        strip_leading_explain_clause(
+            "EXPLAIN FORMAT=JSON SELECT 1",
+            cairn_core::SqlDialect::Mysql
+        ),
+        "SELECT 1"
+    );
 }
 
 #[test]
@@ -353,8 +493,26 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
         read_only: Some(true),
         prefer_secondary_read: Some(true),
         default_max_time_ms: Some(5000),
+        tls_enabled: true,
     };
     assert!(!format!("{mongo_req:?}").contains("MONGO_URI_SECRET"));
+
+    let spanner_req = ConnectSpannerSidecarRequest {
+        profile_id: None,
+        binary_path: None,
+        expected_sha256: None,
+        project_id: "proj".to_string(),
+        instance_id: "inst".to_string(),
+        database_id: "db".to_string(),
+        dialect: Some("google_sql".to_string()),
+        environment: Some(EnvironmentTag::Production),
+        read_only: Some(true),
+        stale_read_secs: None,
+        emulator_host: None,
+        access_token: Some("ya29.SPANNER_OAUTH_SECRET_TOKEN".to_string()),
+        read_timestamp_rfc3339: None,
+    };
+    assert!(!format!("{spanner_req:?}").contains("SPANNER_OAUTH_SECRET_TOKEN"));
 
     let redis_req = ConnectRedisRequest {
         profile_id: None,
@@ -387,6 +545,7 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
         },
         password: Some("PROFILE_PW_SECRET".to_string()),
         secrets: Some(secrets),
+        clear_secrets: None,
     };
     let save_dbg = format!("{save_req:?}");
     assert!(!save_dbg.contains("PROFILE_PW_SECRET"));
@@ -421,4 +580,248 @@ fn redaction_and_zero_plaintext_secret_audit_across_errors_and_store() {
     assert!(!entry.redacted_sql.contains("secret_jwt_token_999"));
     assert!(!entry.redacted_sql.contains("AKIA_FAKE_KEY"));
     assert_eq!(Redactor::redact("clean query"), "clean query");
+}
+
+struct MockKillableRelationalDriver;
+
+#[async_trait]
+impl DataSourceDriver for MockKillableRelationalDriver {
+    fn engine_id(&self) -> EngineId {
+        EngineId::Postgres
+    }
+
+    fn supported_paradigms(&self) -> &'static [Paradigm] {
+        &[Paradigm::Relational]
+    }
+
+    async fn ping(&self, _ctx: &ExecutionContext) -> CairnResult<HealthStatus> {
+        Ok(HealthStatus {
+            ok: true,
+            latency_ms: 1,
+            server_version: Some("MockPG".to_string()),
+            detail: None,
+        })
+    }
+
+    async fn disconnect(&self) -> CairnResult<()> {
+        Ok(())
+    }
+
+    fn relational(&self) -> Option<&dyn RelationalDriver> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl RelationalDriver for MockKillableRelationalDriver {
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::Postgres
+    }
+
+    async fn introspect_schema(&self, _ctx: &ExecutionContext) -> CairnResult<RelationalSchema> {
+        Ok(RelationalSchema {
+            namespaces: Vec::new(),
+        })
+    }
+
+    async fn execute_query(
+        &self,
+        _ctx: &ExecutionContext,
+        _sql: &str,
+    ) -> CairnResult<RelationalExecutionOutcome> {
+        Ok(RelationalExecutionOutcome::Affected {
+            rows_affected: 0,
+            elapsed_ms: 1,
+        })
+    }
+
+    async fn cancel_query(&self, _request_id: uuid::Uuid) -> CairnResult<()> {
+        Ok(())
+    }
+
+    async fn kill_process(&self, _ctx: &ExecutionContext, process_id: &str) -> CairnResult<bool> {
+        Ok(process_id == "9988")
+    }
+}
+
+#[tokio::test]
+async fn round2_import_kill_process_and_explain_analyze_enforce_ro_and_prod_policy() {
+    let dir = tempdir().unwrap();
+    let state = AppState::in_memory_for_test(dir.path().join("spill")).unwrap();
+
+    let prod_rw = connect_sqlite_impl(
+        &state,
+        ConnectSqliteRequest {
+            file_path: Some(":memory:".to_string()),
+            profile_id: None,
+            environment: Some(EnvironmentTag::Production),
+            read_only: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+
+    execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: prod_rw.connection_id,
+            sql: "CREATE TABLE customers (id INTEGER PRIMARY KEY, secret_note TEXT)".to_string(),
+            confirmed_dangerous: Some(true),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut mapping = HashMap::new();
+    mapping.insert("id".to_string(), "id".to_string());
+    mapping.insert("secret_note".to_string(), "secret_note".to_string());
+    let csv = "id,secret_note\n1,SENSITIVE_SSN_98765\n".to_string();
+
+    // 1. import_data_to_table requires confirmation in Production
+    let prod_import_err = import_data_to_table_impl(
+        &state,
+        prod_rw.connection_id,
+        None,
+        "customers".to_string(),
+        csv.clone(),
+        Some("csv".to_string()),
+        mapping.clone(),
+        Some(100),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        prod_import_err,
+        CairnError::ConfirmationRequired(_)
+    ));
+
+    // 2. Confirmed import succeeds and NEVER logs raw row PII in audit history
+    let import_ok = import_data_to_table_impl(
+        &state,
+        prod_rw.connection_id,
+        None,
+        "customers".to_string(),
+        csv.clone(),
+        Some("csv".to_string()),
+        mapping.clone(),
+        Some(100),
+        Some(true),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(import_ok.rows_imported, 1);
+
+    let history = list_query_history_impl(&state, None, None, Some(50))
+        .await
+        .unwrap();
+    assert!(history
+        .iter()
+        .all(|h| !h.redacted_sql.contains("SENSITIVE_SSN_98765")));
+    assert!(history
+        .iter()
+        .any(|h| h.redacted_sql.contains("IMPORT_DATA_TO_TABLE")));
+
+    // 3. Read-Only mode denies import_data_to_table and mutating EXPLAIN ANALYZE
+    set_connection_read_only_impl(&state, prod_rw.connection_id, true)
+        .await
+        .unwrap();
+    let ro_import_err = import_data_to_table_impl(
+        &state,
+        prod_rw.connection_id,
+        None,
+        "customers".to_string(),
+        csv,
+        Some("csv".to_string()),
+        mapping,
+        Some(100),
+        Some(true),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(ro_import_err, CairnError::ReadOnlyViolation(_)));
+
+    let ro_explain_write_err = explain_sql_structured_impl(
+        &state,
+        prod_rw.connection_id,
+        "DELETE FROM customers WHERE id = 1".to_string(),
+        Some(true),
+        Some(true),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        ro_explain_write_err,
+        CairnError::ReadOnlyViolation(_)
+    ));
+
+    let prod_explain_confirm_err = explain_sql_structured_impl(
+        &state,
+        prod_rw.connection_id,
+        "SELECT * FROM customers".to_string(),
+        Some(true),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        prod_explain_confirm_err,
+        CairnError::ConfirmationRequired(_)
+    ));
+
+    // 4. kill_server_process enforces Read-Only and Production confirmation + audits execution
+    let mock_ro_id = uuid::Uuid::new_v4();
+    let mock_prod_rw_id = uuid::Uuid::new_v4();
+    let profile_id = uuid::Uuid::new_v4();
+    {
+        let mut conns = state.connections.write().await;
+        conns.insert(
+            mock_ro_id,
+            ActiveConnection {
+                profile_id,
+                environment: EnvironmentTag::Production,
+                read_only: true,
+                driver: Arc::new(MockKillableRelationalDriver),
+            },
+        );
+        conns.insert(
+            mock_prod_rw_id,
+            ActiveConnection {
+                profile_id,
+                environment: EnvironmentTag::Production,
+                read_only: false,
+                driver: Arc::new(MockKillableRelationalDriver),
+            },
+        );
+    }
+
+    let kill_ro_err = kill_server_process_impl(&state, mock_ro_id, "9988".to_string(), Some(true))
+        .await
+        .unwrap_err();
+    assert!(matches!(kill_ro_err, CairnError::ReadOnlyViolation(_)));
+
+    let kill_prod_err =
+        kill_server_process_impl(&state, mock_prod_rw_id, "9988".to_string(), Some(false))
+            .await
+            .unwrap_err();
+    assert!(matches!(kill_prod_err, CairnError::ConfirmationRequired(_)));
+
+    let kill_ok = kill_server_process_impl(&state, mock_prod_rw_id, "9988".to_string(), Some(true))
+        .await
+        .unwrap();
+    assert!(kill_ok.killed);
+
+    let after_kill = list_query_history_impl(&state, Some(profile_id), None, Some(20))
+        .await
+        .unwrap();
+    assert!(after_kill
+        .iter()
+        .any(|h| h.redacted_sql.contains("KILL_SERVER_PROCESS 9988") && h.status == "succeeded"));
 }

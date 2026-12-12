@@ -1,19 +1,25 @@
 //! Tauri v2 IPC command handlers and testable service implementations.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arrow_array::{RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
 use cairn_core::{
-    all_credential_kinds, format_sql, split_statements, AuditOutcome, CairnError, CairnResult,
-    CollectionMeta, ColumnSummary, ConnectionConfig, CredentialKind, DataSourceDriver,
+    all_credential_kinds, bind_query_params, extract_query_params, format_sql, format_sql_literal,
+    lex_sql, parse_import_json_documents, parse_import_rows, preview_import_text,
+    quote_sql_identifier, split_statements, ArrowPageWriter, AuditOutcome, CairnError, CairnResult,
+    CollectionMeta, ColumnStats, ColumnSummary, ConnectionConfig, CredentialKind, DataSourceDriver,
     DocumentOpKind, DocumentQuerySpec, EngineId, EnvironmentTag, ExecutionContext, ExecutionIntent,
-    ExportFormat, ExportOptions, HealthStatus, KvCommandOutcome, KvScanPage, KvValueEntry,
-    KvValueType, PolicyDecision, QueryResultMeta, RedactedAuditEvent, Redactor,
-    RelationalExecutionOutcome, RelationalSchema, SecretString, SqlDialect,
+    ExplainPlanResult, ExportFormat, ExportOptions, HealthStatus, ImportFormat, ImportPreview,
+    KvCommandOutcome, KvScanPage, KvTopology, KvValueEntry, KvValueType, ParamBindValue,
+    PolicyDecision, QueryParamSpec, QueryResultMeta, RedactedAuditEvent, Redactor,
+    RelationalExecutionOutcome, RelationalSchema, SecretString, ServerMetricsSnapshot,
+    ServerProcessEntry, SqlDialect, SqlStatement, SqlToken, SqlTokenKind,
 };
 use cairn_drivers_nosql::{
     build_prefix_tree, MongoConnectOptions, MongoDriver, PrefixTreeNode, RedisConnectOptions,
@@ -25,7 +31,7 @@ use cairn_drivers_sql::{
 };
 use cairn_plugin_host::{PluginManifest, SidecarDriver};
 use cairn_store::{
-    AppSettings, HistoryEntry, HostKeyCheckResult, KnownHostEntry, Store,
+    AppSettings, HistoryEntry, HostKeyCheckResult, KnownHostEntry, SavedQuery, Store,
     DEFAULT_SCHEMA_CACHE_TTL_SECS, MAX_HISTORY_ENTRIES,
 };
 use serde::{Deserialize, Serialize};
@@ -40,6 +46,11 @@ use crate::updater::{evaluate_update_check_preflight, EffectiveSecurityPolicy, U
 /// Upper bound on inline string exports returned over IPC to prevent host/WebView OOM.
 pub const MAX_INLINE_EXPORT_BYTES: usize = 50 * 1024 * 1024;
 const DEFAULT_HISTORY_LIMIT: usize = 200;
+const DEFAULT_SAVED_QUERIES_LIMIT: usize = 200;
+const MAX_SAVED_QUERIES_LIMIT: usize = 1_000;
+const DEFAULT_IMPORT_BATCH_SIZE: usize = 500;
+const MAX_SQL_IMPORT_BATCH_SIZE: usize = 2_000;
+const MAX_DOC_IMPORT_BATCH_SIZE: usize = 1_000;
 const SQL_PREVIEW_MAX_CHARS: usize = 160;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,6 +248,8 @@ pub struct ExecuteSqlRequest {
     pub sql: String,
     pub confirmed_dangerous: Option<bool>,
     pub request_id: Option<Uuid>,
+    #[serde(default)]
+    pub params: Option<HashMap<String, ParamBindValue>>,
 }
 
 /// Per-statement execution metadata for multi-statement SQL scripts.
@@ -291,6 +304,34 @@ pub struct ExportSessionResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExportToFileResponse {
+    pub path: String,
+    pub rows_exported: u64,
+    pub bytes_written: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportExecutionResponse {
+    pub rows_imported: u64,
+    pub batches_executed: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchDatabaseResponse {
+    pub database: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillProcessResponse {
+    pub killed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InsertDocumentResponse {
     pub inserted_id: String,
 }
@@ -329,6 +370,8 @@ pub struct ConnectMongodbRequest {
     pub read_only: Option<bool>,
     pub prefer_secondary_read: Option<bool>,
     pub default_max_time_ms: Option<u64>,
+    #[serde(default)]
+    pub tls_enabled: bool,
 }
 
 impl fmt::Debug for ConnectMongodbRequest {
@@ -341,6 +384,7 @@ impl fmt::Debug for ConnectMongodbRequest {
             .field("read_only", &self.read_only)
             .field("prefer_secondary_read", &self.prefer_secondary_read)
             .field("default_max_time_ms", &self.default_max_time_ms)
+            .field("tls_enabled", &self.tls_enabled)
             .finish()
     }
 }
@@ -437,6 +481,10 @@ pub struct ConnectSpannerSidecarRequest {
     pub read_only: Option<bool>,
     pub stale_read_secs: Option<u64>,
     pub emulator_host: Option<String>,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub read_timestamp_rfc3339: Option<String>,
 }
 
 impl fmt::Debug for ConnectSpannerSidecarRequest {
@@ -459,6 +507,8 @@ impl fmt::Debug for ConnectSpannerSidecarRequest {
                 "emulator_host",
                 &self.emulator_host.as_deref().map(Redactor::redact),
             )
+            .field("access_token", &redacted_opt(&self.access_token))
+            .field("read_timestamp_rfc3339", &self.read_timestamp_rfc3339)
             .finish()
     }
 }
@@ -473,6 +523,9 @@ pub struct SaveProfileRequest {
     /// `ssh_password`, `ssh_private_key`, `ssh_passphrase`, `cloud_credential`).
     #[serde(default)]
     pub secrets: Option<HashMap<CredentialKind, String>>,
+    /// Optional list of `CredentialKind` slots to explicitly remove from `CredentialProvider`.
+    #[serde(default)]
+    pub clear_secrets: Option<Vec<CredentialKind>>,
 }
 
 impl fmt::Debug for SaveProfileRequest {
@@ -482,6 +535,7 @@ impl fmt::Debug for SaveProfileRequest {
             .field("profile", &self.profile)
             .field("password", &redacted_opt(&self.password))
             .field("secrets_count", &secret_count)
+            .field("clear_secrets", &self.clear_secrets)
             .finish()
     }
 }
@@ -693,7 +747,13 @@ async fn register_connection(
 ) -> CairnResult<ConnectResponse> {
     let connection_id = Uuid::new_v4();
     let ctx = ExecutionContext::new(profile_id, environment, read_only);
-    let health = driver.ping(&ctx).await?;
+    let health = match driver.ping(&ctx).await {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = driver.disconnect().await;
+            return Err(err);
+        }
+    };
     let engine = driver.engine_id();
 
     let mut conns = state.connections.write().await;
@@ -715,6 +775,67 @@ async fn register_connection(
         read_only,
         health,
     })
+}
+
+async fn evaluate_and_audit_relational_policy(
+    state: &AppState,
+    ctx: &ExecutionContext,
+    engine: EngineId,
+    policy_sql: &str,
+    statements: &[SqlStatement],
+    audit_cmd: &str,
+) -> CairnResult<()> {
+    let decision = state
+        .policy
+        .evaluate(&ExecutionIntent::RelationalSql {
+            context: ctx.clone(),
+            engine,
+            sql: policy_sql.to_string(),
+            statements: statements.to_vec(),
+        })
+        .await?;
+
+    match decision {
+        PolicyDecision::Allow => Ok(()),
+        PolicyDecision::Deny { reason } => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    ctx,
+                    engine,
+                    audit_cmd,
+                    AuditOutcome::Denied,
+                    0,
+                    None,
+                    Some(if ctx.read_only {
+                        "READ_ONLY_VIOLATION".to_string()
+                    } else {
+                        "POLICY_DENIED".to_string()
+                    }),
+                ))
+                .await;
+            Err(if ctx.read_only {
+                CairnError::read_only_violation(reason)
+            } else {
+                CairnError::policy_denied(reason)
+            })
+        }
+        PolicyDecision::RequireConfirmation { reason } => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    ctx,
+                    engine,
+                    audit_cmd,
+                    AuditOutcome::ConfirmationRequired,
+                    0,
+                    None,
+                    Some("CONFIRMATION_REQUIRED".to_string()),
+                ))
+                .await;
+            Err(CairnError::confirmation_required(reason))
+        }
+    }
 }
 
 async fn lookup_connection(
@@ -1230,6 +1351,88 @@ pub fn inject_uri_credentials(uri: &str, username: Option<&str>, password: Optio
     }
 }
 
+/// Returns `true` ONLY when `host` explicitly points to an in-process mock (`mock://...`)
+/// or a parsed loopback host (`localhost`, `127.0.0.0/8`, `[::1]`, `::1`).
+///
+/// Rejects remote hosts, userinfo tricks (`http://localhost@evil.com`), control characters,
+/// and subdomain spoofing (`127.0.0.1.evil.com`) so Air-Gapped mode can never be bypassed.
+pub fn is_local_spanner_emulator(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("mock://") {
+        return true;
+    }
+
+    let without_scheme = if let Some(sep) = trimmed.find("://") {
+        let scheme = &trimmed[..sep];
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return false;
+        }
+        &trimmed[sep + 3..]
+    } else {
+        trimmed
+    };
+
+    let authority_end = without_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(without_scheme.len());
+    let authority = &without_scheme[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(close_idx) = rest.find(']') else {
+            return false;
+        };
+        let ip_str = &rest[..close_idx];
+        let after = &rest[close_idx + 1..];
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        return ip_str
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+
+    let colon_count = authority.bytes().filter(|&b| b == b':').count();
+    let host_part = if colon_count == 0 {
+        authority
+    } else if colon_count == 1 {
+        let Some((h, port_str)) = authority.split_once(':') else {
+            return false;
+        };
+        if port_str.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        return authority
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    };
+
+    if host_part.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+
+    host_part
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 pub async fn connect_spanner_sidecar_impl(
     state: &AppState,
     req: ConnectSpannerSidecarRequest,
@@ -1238,23 +1441,31 @@ pub async fn connect_spanner_sidecar_impl(
     let (read_only, effective_policy) =
         resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
-    let is_emulator = req
+    let is_local_emulator = req
         .emulator_host
         .as_deref()
-        .is_some_and(|h| !h.trim().is_empty());
-    if effective_policy.air_gapped && !is_emulator {
+        .is_some_and(is_local_spanner_emulator);
+    if effective_policy.air_gapped && !is_local_emulator {
         return Err(CairnError::policy_denied(
-            "Air-Gapped mode blocks launching external-network sidecar plugin `cairn-plugin-spanner`",
+            "Air-Gapped mode blocks launching external-network sidecar plugin `cairn-plugin-spanner` (only loopback or mock:// emulators are allowed)",
         ));
     }
     let binary_path = resolve_spanner_sidecar_binary(req.binary_path.as_deref())?;
+
+    let resolved_access_token = resolve_password(
+        state,
+        profile_id,
+        req.access_token,
+        CredentialKind::CloudCredential,
+    )
+    .await?;
 
     let manifest = PluginManifest {
         plugin_id: "cairn-plugin-spanner".to_string(),
         binary_path,
         expected_sha256: req.expected_sha256,
         engine: EngineId::CloudSpanner,
-        requires_external_network: !is_emulator,
+        requires_external_network: !is_local_emulator,
     };
 
     let core_dialect = match req.dialect.as_deref() {
@@ -1262,18 +1473,29 @@ pub async fn connect_spanner_sidecar_impl(
         _ => SqlDialect::SpannerGoogleSql,
     };
 
+    let mut connect_params = serde_json::json!({
+        "projectId": req.project_id,
+        "instanceId": req.instance_id,
+        "databaseId": req.database_id,
+        "dialect": req.dialect.unwrap_or_else(|| "google_sql".to_string()),
+        "readOnly": read_only,
+        "staleReadSecs": req.stale_read_secs,
+        "emulatorHost": req.emulator_host,
+        "readTimestampRfc3339": req.read_timestamp_rfc3339,
+    });
+    if let Some(token) = resolved_access_token.as_ref() {
+        if let Some(obj) = connect_params.as_object_mut() {
+            obj.insert(
+                "accessToken".to_string(),
+                serde_json::Value::String(token.expose().to_string()),
+            );
+        }
+    }
+
     let driver = SidecarDriver::spawn_and_connect(
         manifest,
         effective_policy.air_gapped,
-        serde_json::json!({
-            "projectId": req.project_id,
-            "instanceId": req.instance_id,
-            "databaseId": req.database_id,
-            "dialect": req.dialect.unwrap_or_else(|| "google_sql".to_string()),
-            "readOnly": read_only,
-            "staleReadSecs": req.stale_read_secs,
-            "emulatorHost": req.emulator_host,
-        }),
+        connect_params,
         core_dialect,
         Some(state.spill_dir.clone()),
     )
@@ -1427,6 +1649,12 @@ pub async fn save_profile_impl(state: &AppState, req: SaveProfileRequest) -> Cai
     })
     .await?;
 
+    if let Some(to_clear) = req.clear_secrets {
+        for kind in to_clear {
+            let _ = state.credentials.delete_secret(profile_id, kind).await;
+        }
+    }
+
     if let Some(pw) = req.password.filter(|s| !s.is_empty()) {
         state
             .credentials
@@ -1526,19 +1754,262 @@ pub fn format_sql_command_impl(sql: &str, dialect: Option<&str>) -> FormatSqlRes
     }
 }
 
-pub async fn explain_sql_impl(
+/// Strip leading `EXPLAIN` / `EXPLAIN QUERY PLAN` / `EXPLAIN ANALYZE` / `EXPLAIN (...)` /
+/// `EXPLAIN FORMAT=...` clauses so running EXPLAIN on an already-EXPLAINed statement never
+/// produces `EXPLAIN EXPLAIN ...`.
+pub fn strip_leading_explain_clause(sql: &str, dialect: SqlDialect) -> String {
+    let mut current = sql.trim().to_string();
+    for _ in 0..4 {
+        let tokens = lex_sql(&current, dialect);
+        let non_trivia: Vec<&SqlToken> = tokens
+            .iter()
+            .filter(|t| {
+                !matches!(
+                    t.kind,
+                    SqlTokenKind::Whitespace
+                        | SqlTokenKind::LineComment
+                        | SqlTokenKind::BlockComment
+                )
+            })
+            .collect();
+        let Some(first) = non_trivia.first() else {
+            break;
+        };
+        if first.kind != SqlTokenKind::Word {
+            break;
+        }
+        let first_kw = current
+            .get(first.start..first.end)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if first_kw != "EXPLAIN" {
+            break;
+        }
+
+        let mut idx = 1usize;
+        while idx < non_trivia.len() {
+            let tok = non_trivia[idx];
+            if tok.kind == SqlTokenKind::LParen {
+                let mut depth = 1usize;
+                idx += 1;
+                while idx < non_trivia.len() && depth > 0 {
+                    match non_trivia[idx].kind {
+                        SqlTokenKind::LParen => depth += 1,
+                        SqlTokenKind::RParen => depth -= 1,
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+                continue;
+            }
+            if tok.kind == SqlTokenKind::Word {
+                let word = current
+                    .get(tok.start..tok.end)
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                match word.as_str() {
+                    "ANALYZE" | "ANALYSE" | "VERBOSE" | "EXTENDED" | "PARTITIONS" => {
+                        idx += 1;
+                        continue;
+                    }
+                    "QUERY" => {
+                        if let Some(next_tok) = non_trivia.get(idx + 1) {
+                            if next_tok.kind == SqlTokenKind::Word
+                                && current
+                                    .get(next_tok.start..next_tok.end)
+                                    .unwrap_or("")
+                                    .eq_ignore_ascii_case("PLAN")
+                            {
+                                idx += 2;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    "FORMAT" => {
+                        if let Some(eq_tok) = non_trivia.get(idx + 1) {
+                            if current.get(eq_tok.start..eq_tok.end) == Some("=")
+                                && non_trivia.get(idx + 2).is_some()
+                            {
+                                idx += 3;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            break;
+        }
+
+        let Some(target_tok) = non_trivia.get(idx) else {
+            break;
+        };
+        let next = current
+            .get(target_tok.start..)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if next.is_empty() || next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+/// Strictly validate and sanitize a user-supplied export filename into a single safe basename.
+///
+/// Rejects path separators (`/`, `\`), parent traversal (`..`), drive prefixes (`:`), NUL/control
+/// characters, dot-prefixed/trailing-dot names, and Windows reserved device names so WebView IPC
+/// can NEVER escape the dedicated `cairn-exports` directory.
+pub fn sanitize_export_filename(raw: &str) -> CairnResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CairnError::invalid_input(
+            "export file name must not be empty",
+        ));
+    }
+    if trimmed.len() > 200 {
+        return Err(CairnError::invalid_input(
+            "export file name must be at most 200 bytes",
+        ));
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return Err(CairnError::invalid_input(
+            "export file name must be a plain basename without path separators or traversal segments",
+        ));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.starts_with('.') || trimmed.ends_with('.') {
+        return Err(CairnError::invalid_input(
+            "export file name must not start or end with '.'",
+        ));
+    }
+
+    let stem_upper = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_uppercase();
+    if matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err(CairnError::invalid_input(
+            "export file name uses a reserved OS device name",
+        ));
+    }
+
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(trimmed.to_string()),
+        _ => Err(CairnError::invalid_input(
+            "export file name must be a single safe file name",
+        )),
+    }
+}
+
+/// Resolve the default user export directory (`<home>/Downloads/cairn-exports` or `<home>/cairn-exports`).
+pub fn default_export_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(home_dir) = home {
+        let downloads = home_dir.join("Downloads");
+        if downloads.is_dir() {
+            return downloads.join("cairn-exports");
+        }
+        return home_dir.join("cairn-exports");
+    }
+    std::env::temp_dir().join("cairn-exports")
+}
+
+fn create_private_temp_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn finalize_atomic_export(tmp_path: &Path, dest_path: &Path) -> CairnResult<()> {
+    #[cfg(windows)]
+    {
+        if dest_path.exists() {
+            let _ = std::fs::remove_file(dest_path);
+        }
+    }
+    std::fs::rename(tmp_path, dest_path).map_err(|e| {
+        let _ = std::fs::remove_file(tmp_path);
+        let msg = format!("failed to finalize export file: {e}");
+        CairnError::io(io::Error::new(e.kind(), msg))
+    })
+}
+
+pub fn extract_sql_params_impl(sql: &str, dialect: Option<&str>) -> Vec<QueryParamSpec> {
+    extract_query_params(sql, resolve_sql_dialect(dialect))
+}
+
+fn parse_import_format(raw: Option<&str>) -> CairnResult<Option<ImportFormat>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match trimmed.to_ascii_lowercase().as_str() {
+        "csv" | "tsv" => Ok(Some(ImportFormat::Csv)),
+        "json" => Ok(Some(ImportFormat::Json)),
+        "ndjson" | "jsonl" => Ok(Some(ImportFormat::Ndjson)),
+        other => Err(CairnError::invalid_input(format!(
+            "unsupported import format `{other}` (expected csv, tsv, json, or ndjson)"
+        ))),
+    }
+}
+
+pub async fn explain_sql_structured_impl(
     state: &AppState,
     connection_id: Uuid,
     sql: String,
     analyze: Option<bool>,
     confirmed_dangerous: Option<bool>,
     request_id: Option<Uuid>,
-) -> CairnResult<ExecuteSqlResponse> {
-    let (driver, _profile_id, _environment, _read_only) =
+) -> CairnResult<ExplainPlanResult> {
+    let (driver, profile_id, environment, conn_read_only) =
         lookup_connection(state, connection_id).await?;
+    let (read_only, _policy) =
+        resolve_effective_read_only(state, environment, conn_read_only).await?;
     let rel = driver
         .relational()
         .ok_or_else(|| CairnError::invalid_input("driver does not support relational paradigm"))?;
+    let engine = driver.engine_id();
     let dialect = rel.dialect();
 
     let statements = split_statements(&sql, dialect);
@@ -1553,25 +2024,257 @@ pub async fn explain_sql_impl(
         ));
     }
 
-    let target_sql = &statements[0].raw_slice;
+    let target_sql = strip_leading_explain_clause(&statements[0].raw_slice, dialect);
+    let target_stmts = split_statements(&target_sql, dialect);
+    if target_stmts.is_empty() {
+        return Err(CairnError::invalid_input(
+            "EXPLAIN input contains no executable SQL statement",
+        ));
+    }
+    if target_stmts.len() > 1 {
+        return Err(CairnError::invalid_input(
+            "EXPLAIN supports a single SQL statement at a time",
+        ));
+    }
+
     let use_analyze = analyze.unwrap_or(false);
-    let explain_sql = match dialect {
-        SqlDialect::Sqlite => format!("EXPLAIN QUERY PLAN {target_sql}"),
-        SqlDialect::Postgres => {
+    let req_id = request_id.unwrap_or_else(Uuid::new_v4);
+    let cancel_token = CancellationToken::new();
+    let mut ctx = ExecutionContext::new(profile_id, environment, read_only)
+        .with_confirmed_dangerous(confirmed_dangerous.unwrap_or(false))
+        .with_cancellation_token(cancel_token.clone());
+    ctx.request_id = req_id;
+
+    let policy_sql = if use_analyze {
+        format!("EXPLAIN ANALYZE {target_sql}")
+    } else {
+        format!("EXPLAIN {target_sql}")
+    };
+    let policy_stmts = split_statements(&policy_sql, dialect);
+    evaluate_and_audit_relational_policy(
+        state,
+        &ctx,
+        engine,
+        &policy_sql,
+        &policy_stmts,
+        &policy_sql,
+    )
+    .await?;
+
+    if use_analyze && environment.is_production() && !ctx.confirmed_dangerous {
+        let _ = state
+            .audit
+            .record(RedactedAuditEvent::new(
+                &ctx,
+                engine,
+                &policy_sql,
+                AuditOutcome::ConfirmationRequired,
+                0,
+                None,
+                Some("CONFIRMATION_REQUIRED".to_string()),
+            ))
+            .await;
+        return Err(CairnError::confirmation_required(
+            "EXPLAIN ANALYZE executes the query on Production environment and requires explicit confirmation",
+        ));
+    }
+
+    state
+        .register_cancel(req_id, connection_id, cancel_token)
+        .await;
+    let started = Instant::now();
+    let res = rel.explain_structured(&ctx, &target_sql, use_analyze).await;
+    state.remove_cancel(req_id).await;
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match res {
+        Ok(plan) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &policy_sql,
+                    AuditOutcome::Succeeded,
+                    elapsed_ms,
+                    Some(plan.root_nodes.len() as u64),
+                    None,
+                ))
+                .await;
+            Ok(plan)
+        }
+        Err(err) => {
+            let outcome = if matches!(err, CairnError::Cancelled) {
+                AuditOutcome::Cancelled
+            } else {
+                AuditOutcome::Failed
+            };
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &policy_sql,
+                    outcome,
+                    elapsed_ms,
+                    None,
+                    Some(err.code().to_string()),
+                ))
+                .await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn explain_sql_impl(
+    state: &AppState,
+    connection_id: Uuid,
+    sql: String,
+    analyze: Option<bool>,
+    confirmed_dangerous: Option<bool>,
+    request_id: Option<Uuid>,
+) -> CairnResult<ExecuteSqlResponse> {
+    let (driver, profile_id, environment, conn_read_only) =
+        lookup_connection(state, connection_id).await?;
+    let (read_only, _policy) =
+        resolve_effective_read_only(state, environment, conn_read_only).await?;
+    let rel = driver
+        .relational()
+        .ok_or_else(|| CairnError::invalid_input("driver does not support relational paradigm"))?;
+    let engine = driver.engine_id();
+    let dialect = rel.dialect();
+
+    let statements = split_statements(&sql, dialect);
+    if statements.is_empty() {
+        return Err(CairnError::invalid_input(
+            "EXPLAIN input contains no executable SQL statement",
+        ));
+    }
+    if statements.len() > 1 {
+        return Err(CairnError::invalid_input(
+            "EXPLAIN supports a single SQL statement at a time",
+        ));
+    }
+
+    let target_sql = strip_leading_explain_clause(&statements[0].raw_slice, dialect);
+    let use_analyze = analyze.unwrap_or(false);
+
+    if engine == EngineId::CloudSpanner {
+        let req_id = request_id.unwrap_or_else(Uuid::new_v4);
+        let started = Instant::now();
+        let plan = explain_sql_structured_impl(
+            state,
+            connection_id,
+            target_sql.clone(),
+            Some(use_analyze),
+            confirmed_dangerous,
+            Some(req_id),
+        )
+        .await?;
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let lines: Vec<String> = if plan.raw_plan.is_empty() {
+            Vec::new()
+        } else {
+            plan.raw_plan.lines().map(str::to_string).collect()
+        };
+        let spill_dir = state.spill_dir.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "QUERY PLAN",
+                DataType::Utf8,
+                false,
+            )]));
+            let mut writer = ArrowPageWriter::create(&spill_dir, Arc::clone(&schema))?;
+            if !lines.is_empty() {
+                let col = Arc::new(StringArray::from(lines));
+                let batch = RecordBatch::try_new(schema, vec![col]).map_err(|e| {
+                    CairnError::internal(format!("failed to build spanner explain batch: {e}"))
+                })?;
+                writer.write_batch(&batch)?;
+            }
+            writer.finish()
+        })
+        .await
+        .map_err(|e| CairnError::internal(format!("spanner explain spill task failed: {e}")))??;
+
+        let total_rows = handle.total_rows;
+        let session_id = state.register_arrow_session(connection_id, handle).await;
+        let columns = vec![ColumnSummary {
+            name: "QUERY PLAN".to_string(),
+            data_type: "Utf8".to_string(),
+            nullable: false,
+        }];
+        let sql_preview = build_sql_preview(&target_sql);
+        let meta = QueryResultMeta {
+            session_id: Some(session_id),
+            columns: columns.clone(),
+            total_rows,
+            rows_affected: None,
+            elapsed_ms,
+            is_result_set: true,
+        };
+        let stmt_meta = StatementResultMeta {
+            statement_index: 0,
+            sql_preview,
+            result_id: Some(session_id),
+            columns,
+            total_rows,
+            rows_affected: None,
+            elapsed_ms,
+            is_result_set: true,
+        };
+        return Ok(ExecuteSqlResponse {
+            request_id: req_id,
+            result: meta,
+            results: vec![stmt_meta],
+        });
+    }
+
+    if use_analyze && environment.is_production() && !confirmed_dangerous.unwrap_or(false) {
+        let ctx = ExecutionContext::new(profile_id, environment, read_only)
+            .with_confirmed_dangerous(false);
+        let audit_cmd = format!("EXPLAIN ANALYZE {target_sql}");
+        let _ = state
+            .audit
+            .record(RedactedAuditEvent::new(
+                &ctx,
+                engine,
+                &audit_cmd,
+                AuditOutcome::ConfirmationRequired,
+                0,
+                None,
+                Some("CONFIRMATION_REQUIRED".to_string()),
+            ))
+            .await;
+        return Err(CairnError::confirmation_required(
+            "EXPLAIN ANALYZE executes the query on Production environment and requires explicit confirmation",
+        ));
+    }
+
+    let explain_sql = match (engine, dialect) {
+        (_, SqlDialect::Sqlite) => format!("EXPLAIN QUERY PLAN {target_sql}"),
+        (_, SqlDialect::Postgres) => {
             if use_analyze {
                 format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) {target_sql}")
             } else {
                 format!("EXPLAIN (FORMAT TEXT) {target_sql}")
             }
         }
-        SqlDialect::Mysql => {
+        (EngineId::MariaDb, _) => {
+            if use_analyze {
+                format!("ANALYZE {target_sql}")
+            } else {
+                format!("EXPLAIN {target_sql}")
+            }
+        }
+        (_, SqlDialect::Mysql) => {
             if use_analyze {
                 format!("EXPLAIN ANALYZE {target_sql}")
             } else {
                 format!("EXPLAIN {target_sql}")
             }
         }
-        SqlDialect::SpannerGoogleSql | SqlDialect::Ansi => format!("EXPLAIN {target_sql}"),
+        (_, SqlDialect::SpannerGoogleSql | SqlDialect::Ansi) => format!("EXPLAIN {target_sql}"),
     };
 
     execute_sql_impl(
@@ -1581,6 +2284,7 @@ pub async fn explain_sql_impl(
             sql: explain_sql,
             confirmed_dangerous,
             request_id,
+            params: None,
         },
     )
     .await
@@ -1601,7 +2305,13 @@ pub async fn execute_sql_impl(
     let engine = driver.engine_id();
     let dialect: SqlDialect = rel.dialect();
 
-    let statements = split_statements(&req.sql, dialect);
+    let effective_sql = if let Some(param_map) = req.params.as_ref() {
+        bind_query_params(&req.sql, dialect, param_map)?
+    } else {
+        req.sql.clone()
+    };
+
+    let statements = split_statements(&effective_sql, dialect);
     if statements.is_empty() {
         return Err(CairnError::invalid_input(
             "SQL input contains no executable statements",
@@ -1615,57 +2325,15 @@ pub async fn execute_sql_impl(
         .with_cancellation_token(cancel_token.clone());
     ctx.request_id = request_id;
 
-    let decision = state
-        .policy
-        .evaluate(&ExecutionIntent::RelationalSql {
-            context: ctx.clone(),
-            engine,
-            sql: req.sql.clone(),
-            statements: statements.clone(),
-        })
-        .await?;
-
-    match decision {
-        PolicyDecision::Allow => {}
-        PolicyDecision::Deny { reason } => {
-            let _ = state
-                .audit
-                .record(RedactedAuditEvent::new(
-                    &ctx,
-                    engine,
-                    &req.sql,
-                    AuditOutcome::Denied,
-                    0,
-                    None,
-                    Some(if read_only {
-                        "READ_ONLY_VIOLATION".to_string()
-                    } else {
-                        "POLICY_DENIED".to_string()
-                    }),
-                ))
-                .await;
-            return Err(if read_only {
-                CairnError::read_only_violation(reason)
-            } else {
-                CairnError::policy_denied(reason)
-            });
-        }
-        PolicyDecision::RequireConfirmation { reason } => {
-            let _ = state
-                .audit
-                .record(RedactedAuditEvent::new(
-                    &ctx,
-                    engine,
-                    &req.sql,
-                    AuditOutcome::ConfirmationRequired,
-                    0,
-                    None,
-                    Some("CONFIRMATION_REQUIRED".to_string()),
-                ))
-                .await;
-            return Err(CairnError::confirmation_required(reason));
-        }
-    }
+    evaluate_and_audit_relational_policy(
+        state,
+        &ctx,
+        engine,
+        &effective_sql,
+        &statements,
+        &effective_sql,
+    )
+    .await?;
 
     state
         .register_cancel(request_id, req.connection_id, cancel_token)
@@ -1762,7 +2430,7 @@ pub async fn execute_sql_impl(
                 .record(RedactedAuditEvent::new(
                     &ctx,
                     engine,
-                    &req.sql,
+                    &effective_sql,
                     AuditOutcome::Succeeded,
                     meta.elapsed_ms,
                     rows_for_audit,
@@ -1790,7 +2458,7 @@ pub async fn execute_sql_impl(
                 .record(RedactedAuditEvent::new(
                     &ctx,
                     engine,
-                    &req.sql,
+                    &effective_sql,
                     audit_outcome,
                     total_elapsed_ms,
                     None,
@@ -1800,6 +2468,28 @@ pub async fn execute_sql_impl(
             Err(err)
         }
     }
+}
+
+pub async fn compute_column_stats_impl(
+    state: &AppState,
+    result_id: Uuid,
+    column_index: usize,
+    top_k: Option<usize>,
+) -> CairnResult<ColumnStats> {
+    let handle = {
+        let sessions = state.result_sessions.read().await;
+        sessions
+            .get(&result_id)
+            .cloned()
+            .ok_or_else(|| CairnError::not_found("result session not found"))?
+    };
+
+    let k = top_k.unwrap_or(10).clamp(1, 100);
+    let cancel = CancellationToken::new();
+
+    tokio::task::spawn_blocking(move || handle.compute_column_stats(column_index, k, &cancel))
+        .await
+        .map_err(|e| CairnError::internal(format!("column stats task failed: {e}")))?
 }
 
 pub async fn fetch_arrow_page_impl(
@@ -1819,6 +2509,204 @@ pub async fn fetch_arrow_page_impl(
     tokio::task::spawn_blocking(move || handle.read_slice_ipc(offset, limit))
         .await
         .map_err(|e| CairnError::internal(format!("arrow slice read task failed: {e}")))?
+}
+
+fn stream_to_atomic_file<F>(
+    target_dir: &Path,
+    safe_name: &str,
+    write_fn: F,
+) -> CairnResult<ExportToFileResponse>
+where
+    F: FnOnce(&mut io::BufWriter<std::fs::File>) -> CairnResult<cairn_core::ExportSummary>,
+{
+    let dir_display = target_dir.display();
+    std::fs::create_dir_all(target_dir).map_err(|e| {
+        let msg = format!("failed to create export directory `{dir_display}`: {e}");
+        CairnError::io(io::Error::new(e.kind(), msg))
+    })?;
+
+    let dest_path = target_dir.join(safe_name);
+    let tmp_path = target_dir.join(format!(".{safe_name}.{}.tmp", Uuid::new_v4().simple()));
+    let tmp_display = tmp_path.display();
+    let file = create_private_temp_file(&tmp_path).map_err(|e| {
+        let msg = format!("failed to create temporary export file `{tmp_display}`: {e}");
+        CairnError::io(io::Error::new(e.kind(), msg))
+    })?;
+    let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
+
+    let summary = match write_fn(&mut writer) {
+        Ok(s) => s,
+        Err(err) => {
+            drop(writer);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    let inner_file = match writer.into_inner() {
+        Ok(f) => f,
+        Err(err) => {
+            let io_err = err.into_error();
+            let _ = std::fs::remove_file(&tmp_path);
+            let msg = format!("failed to flush buffered export file: {io_err}");
+            return Err(CairnError::io(io::Error::new(io_err.kind(), msg)));
+        }
+    };
+    if let Err(err) = inner_file.sync_data() {
+        drop(inner_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        let msg = format!("failed to sync export file to disk: {err}");
+        return Err(CairnError::io(io::Error::new(err.kind(), msg)));
+    }
+    drop(inner_file);
+
+    finalize_atomic_export(&tmp_path, &dest_path)?;
+
+    Ok(ExportToFileResponse {
+        path: dest_path.to_string_lossy().into_owned(),
+        rows_exported: summary.rows_exported,
+        bytes_written: summary.bytes_written,
+    })
+}
+
+async fn resolve_session_audit_meta(
+    state: &AppState,
+    session_id: Uuid,
+) -> (Option<Uuid>, Uuid, EnvironmentTag, bool, EngineId) {
+    let owner_conn = {
+        let owners = state.session_owners.read().await;
+        owners.get(&session_id).copied()
+    };
+    if let Some(conn_id) = owner_conn {
+        if let Ok((driver, profile_id, env, ro)) = lookup_connection(state, conn_id).await {
+            return (Some(conn_id), profile_id, env, ro, driver.engine_id());
+        }
+    }
+    (
+        owner_conn,
+        Uuid::nil(),
+        EnvironmentTag::Development,
+        true,
+        EngineId::Sqlite,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn export_result_to_path_impl(
+    state: &AppState,
+    result_id: Uuid,
+    format: ExportFormat,
+    target_dir: &Path,
+    file_name: String,
+    table_name: Option<String>,
+    dialect: Option<String>,
+    csv_formula_guard: Option<bool>,
+    request_id: Option<Uuid>,
+) -> CairnResult<ExportToFileResponse> {
+    let safe_name = sanitize_export_filename(&file_name)?;
+    let handle = {
+        let sessions = state.result_sessions.read().await;
+        sessions
+            .get(&result_id)
+            .cloned()
+            .ok_or_else(|| CairnError::not_found("result session not found"))?
+    };
+
+    let (owner_conn, profile_id, env, ro, engine) =
+        resolve_session_audit_meta(state, result_id).await;
+    let req_id = request_id.unwrap_or_else(Uuid::new_v4);
+    let cancel = CancellationToken::new();
+    let mut ctx =
+        ExecutionContext::new(profile_id, env, ro).with_cancellation_token(cancel.clone());
+    ctx.request_id = req_id;
+    state
+        .register_cancel(req_id, owner_conn.unwrap_or_else(Uuid::nil), cancel.clone())
+        .await;
+
+    let opts = ExportOptions {
+        table_name,
+        dialect: dialect.as_deref().map(|d| resolve_sql_dialect(Some(d))),
+        csv_formula_guard: csv_formula_guard.unwrap_or(false),
+    };
+    let dir_owned = target_dir.to_path_buf();
+    let name_for_task = safe_name.clone();
+    let started = Instant::now();
+
+    let res = tokio::task::spawn_blocking(move || {
+        stream_to_atomic_file(&dir_owned, &name_for_task, |writer| {
+            handle.export_to_writer(format, &opts, writer, &cancel)
+        })
+    })
+    .await
+    .map_err(|e| CairnError::internal(format!("arrow disk export task failed: {e}")))?;
+
+    state.remove_cancel(req_id).await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let audit_cmd = format!("EXPORT_RESULT_TO_FILE {format:?} {safe_name}");
+
+    match res {
+        Ok(resp) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    AuditOutcome::Succeeded,
+                    elapsed_ms,
+                    Some(resp.rows_exported),
+                    None,
+                ))
+                .await;
+            Ok(resp)
+        }
+        Err(err) => {
+            let outcome = if matches!(err, CairnError::Cancelled) {
+                AuditOutcome::Cancelled
+            } else {
+                AuditOutcome::Failed
+            };
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    outcome,
+                    elapsed_ms,
+                    None,
+                    Some(err.code().to_string()),
+                ))
+                .await;
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn export_result_to_file_impl(
+    state: &AppState,
+    result_id: Uuid,
+    format: ExportFormat,
+    file_name: String,
+    table_name: Option<String>,
+    dialect: Option<String>,
+    csv_formula_guard: Option<bool>,
+    request_id: Option<Uuid>,
+) -> CairnResult<ExportToFileResponse> {
+    let target_dir = default_export_dir();
+    export_result_to_path_impl(
+        state,
+        result_id,
+        format,
+        &target_dir,
+        file_name,
+        table_name,
+        dialect,
+        csv_formula_guard,
+        request_id,
+    )
+    .await
 }
 
 pub async fn export_result_session_impl(
@@ -1858,10 +2746,131 @@ pub async fn export_result_session_impl(
     .map_err(|e| CairnError::internal(format!("arrow export task failed: {e}")))?
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn export_ndjson_to_path_impl(
+    state: &AppState,
+    result_id: Uuid,
+    format: ExportFormat,
+    target_dir: &Path,
+    file_name: String,
+    table_name: Option<String>,
+    dialect: Option<String>,
+    csv_formula_guard: Option<bool>,
+    request_id: Option<Uuid>,
+) -> CairnResult<ExportToFileResponse> {
+    let safe_name = sanitize_export_filename(&file_name)?;
+    let handle = {
+        let sessions = state.ndjson_sessions.read().await;
+        sessions
+            .get(&result_id)
+            .cloned()
+            .ok_or_else(|| CairnError::not_found("document result session not found"))?
+    };
+
+    let (owner_conn, profile_id, env, ro, engine) =
+        resolve_session_audit_meta(state, result_id).await;
+    let req_id = request_id.unwrap_or_else(Uuid::new_v4);
+    let cancel = CancellationToken::new();
+    let mut ctx =
+        ExecutionContext::new(profile_id, env, ro).with_cancellation_token(cancel.clone());
+    ctx.request_id = req_id;
+    state
+        .register_cancel(req_id, owner_conn.unwrap_or_else(Uuid::nil), cancel.clone())
+        .await;
+
+    let opts = ExportOptions {
+        table_name,
+        dialect: dialect.as_deref().map(|d| resolve_sql_dialect(Some(d))),
+        csv_formula_guard: csv_formula_guard.unwrap_or(false),
+    };
+    let dir_owned = target_dir.to_path_buf();
+    let name_for_task = safe_name.clone();
+    let started = Instant::now();
+
+    let res = tokio::task::spawn_blocking(move || {
+        stream_to_atomic_file(&dir_owned, &name_for_task, |writer| {
+            handle.export_to_writer(format, &opts, writer, &cancel)
+        })
+    })
+    .await
+    .map_err(|e| CairnError::internal(format!("ndjson disk export task failed: {e}")))?;
+
+    state.remove_cancel(req_id).await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let audit_cmd = format!("EXPORT_NDJSON_TO_FILE {format:?} {safe_name}");
+
+    match res {
+        Ok(resp) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    AuditOutcome::Succeeded,
+                    elapsed_ms,
+                    Some(resp.rows_exported),
+                    None,
+                ))
+                .await;
+            Ok(resp)
+        }
+        Err(err) => {
+            let outcome = if matches!(err, CairnError::Cancelled) {
+                AuditOutcome::Cancelled
+            } else {
+                AuditOutcome::Failed
+            };
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    outcome,
+                    elapsed_ms,
+                    None,
+                    Some(err.code().to_string()),
+                ))
+                .await;
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn export_ndjson_to_file_impl(
+    state: &AppState,
+    result_id: Uuid,
+    format: ExportFormat,
+    file_name: String,
+    table_name: Option<String>,
+    dialect: Option<String>,
+    csv_formula_guard: Option<bool>,
+    request_id: Option<Uuid>,
+) -> CairnResult<ExportToFileResponse> {
+    let target_dir = default_export_dir();
+    export_ndjson_to_path_impl(
+        state,
+        result_id,
+        format,
+        &target_dir,
+        file_name,
+        table_name,
+        dialect,
+        csv_formula_guard,
+        request_id,
+    )
+    .await
+}
+
 pub async fn export_ndjson_session_impl(
     state: &AppState,
     result_id: Uuid,
     format: ExportFormat,
+    table_name: Option<String>,
+    dialect: Option<String>,
+    csv_formula_guard: Option<bool>,
 ) -> CairnResult<ExportSessionResponse> {
     let handle = {
         let sessions = state.ndjson_sessions.read().await;
@@ -1871,11 +2880,16 @@ pub async fn export_ndjson_session_impl(
             .ok_or_else(|| CairnError::not_found("document result session not found"))?
     };
 
+    let opts = ExportOptions {
+        table_name,
+        dialect: dialect.as_deref().map(|d| resolve_sql_dialect(Some(d))),
+        csv_formula_guard: csv_formula_guard.unwrap_or(false),
+    };
     let cancel = CancellationToken::new();
 
     tokio::task::spawn_blocking(move || {
         let mut writer = BoundedVecWriter::new(MAX_INLINE_EXPORT_BYTES);
-        let summary = handle.export_to_writer(format, &mut writer, &cancel)?;
+        let summary = handle.export_to_writer(format, &opts, &mut writer, &cancel)?;
         let content = writer.into_utf8()?;
         Ok(ExportSessionResponse {
             content,
@@ -1955,6 +2969,669 @@ pub async fn clear_query_history_impl(
     .await
 }
 
+pub async fn list_saved_queries_impl(
+    state: &AppState,
+    folder: Option<String>,
+    tag: Option<String>,
+    profile_id: Option<Uuid>,
+    search: Option<String>,
+    limit: Option<usize>,
+) -> CairnResult<Vec<SavedQuery>> {
+    let clamped_limit = limit
+        .unwrap_or(DEFAULT_SAVED_QUERIES_LIMIT)
+        .clamp(1, MAX_SAVED_QUERIES_LIMIT);
+    run_store_blocking(state.store.clone(), move |store| {
+        store.saved_queries().list_filtered(
+            folder.as_deref(),
+            tag.as_deref(),
+            profile_id,
+            search.as_deref(),
+            clamped_limit,
+        )
+    })
+    .await
+}
+
+pub async fn save_query_snippet_impl(
+    state: &AppState,
+    snippet: SavedQuery,
+) -> CairnResult<SavedQuery> {
+    run_store_blocking(state.store.clone(), move |store| {
+        store.saved_queries().upsert(&snippet)
+    })
+    .await
+}
+
+pub async fn delete_query_snippet_impl(state: &AppState, id: Uuid) -> CairnResult<bool> {
+    run_store_blocking(state.store.clone(), move |store| {
+        store.saved_queries().delete(id)
+    })
+    .await
+}
+
+pub async fn list_saved_query_folders_impl(state: &AppState) -> CairnResult<Vec<String>> {
+    run_store_blocking(state.store.clone(), |store| {
+        store.saved_queries().list_folders()
+    })
+    .await
+}
+
+pub async fn preview_import_content_impl(
+    content: String,
+    format: Option<String>,
+    sample_rows: Option<usize>,
+) -> CairnResult<ImportPreview> {
+    let parsed_format = parse_import_format(format.as_deref())?;
+    let limit = sample_rows.unwrap_or(20).clamp(1, 200);
+    tokio::task::spawn_blocking(move || preview_import_text(&content, parsed_format, limit))
+        .await
+        .map_err(|e| CairnError::internal(format!("import preview task failed: {e}")))?
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn import_data_to_table_impl(
+    state: &AppState,
+    connection_id: Uuid,
+    namespace: Option<String>,
+    table: String,
+    content: String,
+    format: Option<String>,
+    column_mapping: HashMap<String, String>,
+    batch_size: Option<usize>,
+    confirmed_dangerous: Option<bool>,
+    request_id: Option<Uuid>,
+) -> CairnResult<ImportExecutionResponse> {
+    let table_trimmed = table.trim().to_string();
+    if table_trimmed.is_empty() {
+        return Err(CairnError::invalid_input(
+            "import target table name must not be empty",
+        ));
+    }
+    if content.trim().is_empty() {
+        return Err(CairnError::invalid_input(
+            "import content must not be empty",
+        ));
+    }
+
+    let parsed_format = parse_import_format(format.as_deref())?;
+    let (driver, profile_id, environment, conn_read_only) =
+        lookup_connection(state, connection_id).await?;
+    let (read_only, _policy) =
+        resolve_effective_read_only(state, environment, conn_read_only).await?;
+    let rel = driver
+        .relational()
+        .ok_or_else(|| CairnError::invalid_input("driver does not support relational paradigm"))?;
+    let engine = driver.engine_id();
+    let dialect = rel.dialect();
+
+    let batch = tokio::task::spawn_blocking(move || parse_import_rows(&content, parsed_format))
+        .await
+        .map_err(|e| CairnError::internal(format!("import parse task failed: {e}")))??;
+
+    let mut mapped_cols: Vec<(usize, String)> = Vec::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    for (src_idx, src_name) in batch.columns.iter().enumerate() {
+        if let Some(target_raw) = column_mapping.get(src_name) {
+            let target = target_raw.trim();
+            if target.is_empty() {
+                continue;
+            }
+            let target_lower = target.to_ascii_lowercase();
+            if !seen_targets.insert(target_lower) {
+                return Err(CairnError::invalid_input(format!(
+                    "duplicate target column `{target}` in columnMapping"
+                )));
+            }
+            mapped_cols.push((src_idx, target.to_string()));
+        }
+    }
+    if mapped_cols.is_empty() {
+        return Err(CairnError::invalid_input(
+            "columnMapping must map at least one source column to a target table column",
+        ));
+    }
+
+    let ns_trimmed = namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let qualified_table = match ns_trimmed {
+        Some(ns) => format!(
+            "{}.{}",
+            quote_sql_identifier(ns, dialect),
+            quote_sql_identifier(&table_trimmed, dialect)
+        ),
+        None => quote_sql_identifier(&table_trimmed, dialect),
+    };
+    let col_list = mapped_cols
+        .iter()
+        .map(|(_, dst)| quote_sql_identifier(dst, dialect))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let req_id = request_id.unwrap_or_else(Uuid::new_v4);
+    let cancel_token = CancellationToken::new();
+    let mut ctx = ExecutionContext::new(profile_id, environment, read_only)
+        .with_confirmed_dangerous(confirmed_dangerous.unwrap_or(false))
+        .with_cancellation_token(cancel_token.clone());
+    ctx.request_id = req_id;
+
+    let policy_sql = format!("INSERT INTO {qualified_table} ({col_list}) VALUES (NULL)");
+    let policy_stmts = split_statements(&policy_sql, dialect);
+    let audit_cmd = format!(
+        "IMPORT_DATA_TO_TABLE {qualified_table} (rows={})",
+        batch.rows.len()
+    );
+    evaluate_and_audit_relational_policy(
+        state,
+        &ctx,
+        engine,
+        &policy_sql,
+        &policy_stmts,
+        &audit_cmd,
+    )
+    .await?;
+
+    if batch.rows.is_empty() {
+        let _ = state
+            .audit
+            .record(RedactedAuditEvent::new(
+                &ctx,
+                engine,
+                &audit_cmd,
+                AuditOutcome::Succeeded,
+                0,
+                Some(0),
+                None,
+            ))
+            .await;
+        return Ok(ImportExecutionResponse {
+            rows_imported: 0,
+            batches_executed: 0,
+            elapsed_ms: 0,
+        });
+    }
+
+    let effective_batch_size = batch_size
+        .unwrap_or(DEFAULT_IMPORT_BATCH_SIZE)
+        .clamp(1, MAX_SQL_IMPORT_BATCH_SIZE);
+    let use_explicit_tx = !matches!(engine, EngineId::CloudSpanner);
+
+    state
+        .register_cancel(req_id, connection_id, cancel_token)
+        .await;
+    let started = Instant::now();
+    let mut tx_started = false;
+    let mut rows_imported: u64 = 0;
+    let mut batches_executed: u64 = 0;
+
+    let import_res: CairnResult<()> = async {
+        if use_explicit_tx {
+            rel.execute_query(&ctx, "BEGIN").await?;
+            tx_started = true;
+        }
+        for chunk in batch.rows.chunks(effective_batch_size) {
+            if ctx.cancel.is_cancelled() {
+                return Err(CairnError::Cancelled);
+            }
+            let mut values_sql = String::with_capacity(chunk.len() * 64);
+            for (row_idx, row) in chunk.iter().enumerate() {
+                if row_idx > 0 {
+                    values_sql.push_str(", ");
+                }
+                values_sql.push('(');
+                for (col_pos, (src_idx, _)) in mapped_cols.iter().enumerate() {
+                    if col_pos > 0 {
+                        values_sql.push_str(", ");
+                    }
+                    let cell = row.get(*src_idx).and_then(|v| v.as_deref());
+                    values_sql.push_str(&format_sql_literal(cell, dialect));
+                }
+                values_sql.push(')');
+            }
+            let insert_sql =
+                format!("INSERT INTO {qualified_table} ({col_list}) VALUES {values_sql}");
+            rel.execute_query(&ctx, &insert_sql).await?;
+            rows_imported = rows_imported.saturating_add(chunk.len() as u64);
+            batches_executed = batches_executed.saturating_add(1);
+        }
+        if use_explicit_tx {
+            rel.execute_query(&ctx, "COMMIT").await?;
+            tx_started = false;
+        }
+        Ok(())
+    }
+    .await;
+
+    if import_res.is_err() && tx_started {
+        let rollback_ctx = ExecutionContext::new(profile_id, environment, read_only)
+            .with_confirmed_dangerous(true);
+        let _ = rel.execute_query(&rollback_ctx, "ROLLBACK").await;
+    }
+
+    state.remove_cancel(req_id).await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    match import_res {
+        Ok(()) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    AuditOutcome::Succeeded,
+                    elapsed_ms,
+                    Some(rows_imported),
+                    None,
+                ))
+                .await;
+            Ok(ImportExecutionResponse {
+                rows_imported,
+                batches_executed,
+                elapsed_ms,
+            })
+        }
+        Err(err) => {
+            let outcome = if matches!(err, CairnError::Cancelled) {
+                AuditOutcome::Cancelled
+            } else {
+                AuditOutcome::Failed
+            };
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    outcome,
+                    elapsed_ms,
+                    None,
+                    Some(err.code().to_string()),
+                ))
+                .await;
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn import_documents_impl(
+    state: &AppState,
+    connection_id: Uuid,
+    database: String,
+    collection: String,
+    content: String,
+    format: Option<String>,
+    batch_size: Option<usize>,
+    confirmed_dangerous: Option<bool>,
+    request_id: Option<Uuid>,
+) -> CairnResult<ImportExecutionResponse> {
+    let db_trimmed = database.trim().to_string();
+    let coll_trimmed = collection.trim().to_string();
+    if db_trimmed.is_empty() || coll_trimmed.is_empty() {
+        return Err(CairnError::invalid_input(
+            "import target database and collection must not be empty",
+        ));
+    }
+    if content.trim().is_empty() {
+        return Err(CairnError::invalid_input(
+            "import content must not be empty",
+        ));
+    }
+
+    let parsed_format = parse_import_format(format.as_deref())?;
+    let (driver, profile_id, environment, conn_read_only) =
+        lookup_connection(state, connection_id).await?;
+    let (read_only, _policy) =
+        resolve_effective_read_only(state, environment, conn_read_only).await?;
+    let doc_driver = driver
+        .document()
+        .ok_or_else(|| CairnError::invalid_input("driver does not support document paradigm"))?;
+    let engine = driver.engine_id();
+
+    let docs =
+        tokio::task::spawn_blocking(move || parse_import_json_documents(&content, parsed_format))
+            .await
+            .map_err(|e| {
+                CairnError::internal(format!("document import parse task failed: {e}"))
+            })??;
+
+    let req_id = request_id.unwrap_or_else(Uuid::new_v4);
+    let cancel_token = CancellationToken::new();
+    let mut ctx = ExecutionContext::new(profile_id, environment, read_only)
+        .with_confirmed_dangerous(confirmed_dangerous.unwrap_or(false))
+        .with_cancellation_token(cancel_token.clone());
+    ctx.request_id = req_id;
+
+    let audit_cmd = format!(
+        "IMPORT_DOCUMENTS {db_trimmed}.{coll_trimmed} (docs={})",
+        docs.len()
+    );
+    evaluate_and_audit_document_policy(
+        state,
+        &ctx,
+        engine,
+        &db_trimmed,
+        &coll_trimmed,
+        DocumentOpKind::Insert,
+        false,
+        &audit_cmd,
+    )
+    .await?;
+
+    if docs.is_empty() {
+        let _ = state
+            .audit
+            .record(RedactedAuditEvent::new(
+                &ctx,
+                engine,
+                &audit_cmd,
+                AuditOutcome::Succeeded,
+                0,
+                Some(0),
+                None,
+            ))
+            .await;
+        return Ok(ImportExecutionResponse {
+            rows_imported: 0,
+            batches_executed: 0,
+            elapsed_ms: 0,
+        });
+    }
+
+    let effective_batch_size = batch_size
+        .unwrap_or(DEFAULT_IMPORT_BATCH_SIZE)
+        .clamp(1, MAX_DOC_IMPORT_BATCH_SIZE);
+
+    state
+        .register_cancel(req_id, connection_id, cancel_token)
+        .await;
+    let started = Instant::now();
+    let mut rows_imported: u64 = 0;
+    let mut batches_executed: u64 = 0;
+
+    let import_res: CairnResult<()> = async {
+        for chunk in docs.chunks(effective_batch_size) {
+            if ctx.cancel.is_cancelled() {
+                return Err(CairnError::Cancelled);
+            }
+            let inserted = doc_driver
+                .insert_documents_batch(&ctx, &db_trimmed, &coll_trimmed, chunk)
+                .await?;
+            rows_imported = rows_imported.saturating_add(inserted);
+            batches_executed = batches_executed.saturating_add(1);
+        }
+        Ok(())
+    }
+    .await;
+
+    state.remove_cancel(req_id).await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    match import_res {
+        Ok(()) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    AuditOutcome::Succeeded,
+                    elapsed_ms,
+                    Some(rows_imported),
+                    None,
+                ))
+                .await;
+            Ok(ImportExecutionResponse {
+                rows_imported,
+                batches_executed,
+                elapsed_ms,
+            })
+        }
+        Err(err) => {
+            let outcome = if matches!(err, CairnError::Cancelled) {
+                AuditOutcome::Cancelled
+            } else {
+                AuditOutcome::Failed
+            };
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    outcome,
+                    elapsed_ms,
+                    None,
+                    Some(err.code().to_string()),
+                ))
+                .await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn list_databases_impl(
+    state: &AppState,
+    connection_id: Uuid,
+) -> CairnResult<Vec<String>> {
+    let (driver, profile_id, environment, read_only) =
+        lookup_connection(state, connection_id).await?;
+    let ctx = ExecutionContext::new(profile_id, environment, read_only);
+    if let Some(rel) = driver.relational() {
+        rel.list_databases(&ctx).await
+    } else if let Some(doc) = driver.document() {
+        doc.list_databases(&ctx).await
+    } else if let Some(kv) = driver.key_value() {
+        match kv.topology_info(&ctx).await? {
+            KvTopology::Cluster => Ok(vec!["0".to_string()]),
+            KvTopology::Standalone | KvTopology::Sentinel => {
+                Ok((0u8..16).map(|n| n.to_string()).collect())
+            }
+        }
+    } else {
+        Err(CairnError::unsupported(
+            "database listing is not supported by this driver",
+        ))
+    }
+}
+
+pub async fn switch_database_impl(
+    state: &AppState,
+    connection_id: Uuid,
+    database: String,
+) -> CairnResult<SwitchDatabaseResponse> {
+    let db_trimmed = database.trim();
+    if db_trimmed.is_empty() {
+        return Err(CairnError::invalid_input(
+            "target database name must not be empty",
+        ));
+    }
+
+    let (driver, profile_id, environment, conn_read_only) =
+        lookup_connection(state, connection_id).await?;
+    let (read_only, _policy) =
+        resolve_effective_read_only(state, environment, conn_read_only).await?;
+    let ctx = ExecutionContext::new(profile_id, environment, read_only);
+
+    if let Some(rel) = driver.relational() {
+        rel.switch_database(db_trimmed).await?;
+        let _ = run_store_blocking(state.store.clone(), move |store| {
+            store.schema_cache().invalidate(profile_id)
+        })
+        .await;
+        Ok(SwitchDatabaseResponse {
+            database: db_trimmed.to_string(),
+        })
+    } else if let Some(doc) = driver.document() {
+        doc.switch_database(db_trimmed).await?;
+        let _ = run_store_blocking(state.store.clone(), move |store| {
+            store.schema_cache().invalidate(profile_id)
+        })
+        .await;
+        Ok(SwitchDatabaseResponse {
+            database: db_trimmed.to_string(),
+        })
+    } else if let Some(kv) = driver.key_value() {
+        let idx_str = db_trimmed
+            .strip_prefix("db")
+            .or_else(|| db_trimmed.strip_prefix("DB"))
+            .unwrap_or(db_trimmed);
+        let db_index = idx_str.parse::<u8>().map_err(|_| {
+            CairnError::invalid_input(format!(
+                "invalid Redis/Valkey database index `{db_trimmed}` (expected integer 0..15)"
+            ))
+        })?;
+        kv.select_database(&ctx, db_index).await?;
+        Ok(SwitchDatabaseResponse {
+            database: db_index.to_string(),
+        })
+    } else {
+        Err(CairnError::unsupported(
+            "database switching is not supported by this driver",
+        ))
+    }
+}
+
+pub async fn list_server_processes_impl(
+    state: &AppState,
+    connection_id: Uuid,
+) -> CairnResult<Vec<ServerProcessEntry>> {
+    let (driver, profile_id, environment, read_only) =
+        lookup_connection(state, connection_id).await?;
+    let ctx = ExecutionContext::new(profile_id, environment, read_only);
+    if let Some(rel) = driver.relational() {
+        rel.list_processes(&ctx).await
+    } else if let Some(doc) = driver.document() {
+        doc.list_processes(&ctx).await
+    } else if let Some(kv) = driver.key_value() {
+        kv.list_clients(&ctx).await
+    } else {
+        Err(CairnError::unsupported(
+            "server process listing is not supported by this driver",
+        ))
+    }
+}
+
+pub async fn kill_server_process_impl(
+    state: &AppState,
+    connection_id: Uuid,
+    process_id: String,
+    confirmed_dangerous: Option<bool>,
+) -> CairnResult<KillProcessResponse> {
+    let pid = process_id.trim();
+    if pid.is_empty() {
+        return Err(CairnError::invalid_input("process ID must not be empty"));
+    }
+
+    let (driver, profile_id, environment, conn_read_only) =
+        lookup_connection(state, connection_id).await?;
+    let (read_only, _policy) =
+        resolve_effective_read_only(state, environment, conn_read_only).await?;
+    let engine = driver.engine_id();
+    let ctx = ExecutionContext::new(profile_id, environment, read_only)
+        .with_confirmed_dangerous(confirmed_dangerous.unwrap_or(false));
+    let audit_cmd = format!("KILL_SERVER_PROCESS {pid}");
+    let started = Instant::now();
+
+    let kill_res: CairnResult<bool> = if let Some(rel) = driver.relational() {
+        let policy_sql = format!("KILL QUERY {pid}");
+        let policy_stmts = split_statements(&policy_sql, rel.dialect());
+        evaluate_and_audit_relational_policy(
+            state,
+            &ctx,
+            engine,
+            &policy_sql,
+            &policy_stmts,
+            &audit_cmd,
+        )
+        .await?;
+        rel.kill_process(&ctx, pid).await
+    } else if let Some(doc) = driver.document() {
+        evaluate_and_audit_document_policy(
+            state,
+            &ctx,
+            engine,
+            "admin",
+            "$cmd",
+            DocumentOpKind::DeleteOne,
+            false,
+            &audit_cmd,
+        )
+        .await?;
+        doc.kill_process(&ctx, pid).await
+    } else if let Some(kv) = driver.key_value() {
+        let cmd = vec![
+            "CLIENT".to_string(),
+            "KILL".to_string(),
+            "ID".to_string(),
+            pid.to_string(),
+        ];
+        evaluate_and_audit_kv_policy(state, &ctx, engine, &cmd, &audit_cmd).await?;
+        let outcome = kv.execute_command(&ctx, &cmd).await?;
+        Ok(outcome.reply_text.trim() != "0")
+    } else {
+        Err(CairnError::unsupported(
+            "server process termination is not supported by this driver",
+        ))
+    };
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match kill_res {
+        Ok(killed) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    AuditOutcome::Succeeded,
+                    elapsed_ms,
+                    Some(u64::from(killed)),
+                    None,
+                ))
+                .await;
+            Ok(KillProcessResponse { killed })
+        }
+        Err(err) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    AuditOutcome::Failed,
+                    elapsed_ms,
+                    None,
+                    Some(err.code().to_string()),
+                ))
+                .await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn get_server_metrics_impl(
+    state: &AppState,
+    connection_id: Uuid,
+) -> CairnResult<ServerMetricsSnapshot> {
+    let (driver, profile_id, environment, read_only) =
+        lookup_connection(state, connection_id).await?;
+    let ctx = ExecutionContext::new(profile_id, environment, read_only);
+    if let Some(rel) = driver.relational() {
+        rel.server_metrics(&ctx).await
+    } else if let Some(doc) = driver.document() {
+        doc.server_metrics(&ctx).await
+    } else if let Some(kv) = driver.key_value() {
+        kv.server_metrics(&ctx).await
+    } else {
+        Err(CairnError::unsupported(
+            "server metrics collection is not supported by this driver",
+        ))
+    }
+}
+
 pub async fn list_known_hosts_impl(state: &AppState) -> CairnResult<Vec<KnownHostEntry>> {
     run_store_blocking(state.store.clone(), |store| store.known_hosts().list()).await
 }
@@ -2032,6 +3709,7 @@ pub async fn connect_mongodb_impl(
         default_database: req.default_database,
         read_only,
         prefer_secondary_read: req.prefer_secondary_read.unwrap_or(false),
+        tls_enabled: req.tls_enabled,
         default_max_time_ms: req.default_max_time_ms,
         spill_dir: Some(state.spill_dir.clone()),
     })
@@ -2056,6 +3734,7 @@ pub async fn list_document_databases_impl(
 pub async fn list_collections_impl(
     state: &AppState,
     connection_id: Uuid,
+    database: Option<String>,
 ) -> CairnResult<Vec<CollectionMeta>> {
     let (driver, profile_id, environment, read_only) =
         lookup_connection(state, connection_id).await?;
@@ -2063,7 +3742,8 @@ pub async fn list_collections_impl(
         .document()
         .ok_or_else(|| CairnError::invalid_input("driver does not support document paradigm"))?;
     let ctx = ExecutionContext::new(profile_id, environment, read_only);
-    doc_driver.list_collections(&ctx).await
+    let db_opt = database.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    doc_driver.list_collections_in_database(&ctx, db_opt).await
 }
 
 pub async fn execute_document_find_impl(
@@ -2631,6 +4311,7 @@ pub async fn scan_kv_keys_impl(
     pattern: Option<String>,
     count: u32,
     delimiter: Option<String>,
+    cursor_token: Option<String>,
 ) -> CairnResult<KvScanResponse> {
     let (driver, profile_id, environment, read_only) =
         lookup_connection(state, connection_id).await?;
@@ -2638,11 +4319,24 @@ pub async fn scan_kv_keys_impl(
         .key_value()
         .ok_or_else(|| CairnError::invalid_input("driver does not support key-value paradigm"))?;
     let ctx = ExecutionContext::new(profile_id, environment, read_only);
+    let delim = delimiter.as_deref().unwrap_or(":");
+    let effective_token = cursor_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| (cursor != 0).then(|| cursor.to_string()));
     let page = kv
-        .scan_keys(&ctx, cursor, pattern.as_deref(), count)
+        .scan_keys_with_token(
+            &ctx,
+            effective_token.as_deref(),
+            pattern.as_deref(),
+            count,
+            delim,
+        )
         .await?;
     let key_names: Vec<String> = page.keys.iter().map(|k| k.key.clone()).collect();
-    let tree = build_prefix_tree(&key_names, delimiter.as_deref().unwrap_or(":"));
+    let tree = build_prefix_tree(&key_names, delim);
     Ok(KvScanResponse { page, tree })
 }
 
@@ -3189,6 +4883,11 @@ pub fn format_sql_command(
 }
 
 #[tauri::command]
+pub fn extract_sql_params(sql: String, dialect: Option<String>) -> Vec<QueryParamSpec> {
+    extract_sql_params_impl(&sql, dialect.as_deref())
+}
+
+#[tauri::command]
 pub async fn explain_sql(
     state: State<'_, AppState>,
     connection_id: Uuid,
@@ -3210,11 +4909,44 @@ pub async fn explain_sql(
 }
 
 #[tauri::command]
+pub async fn explain_sql_structured(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+    sql: String,
+    analyze: Option<bool>,
+    confirmed_dangerous: Option<bool>,
+    request_id: Option<Uuid>,
+) -> Result<ExplainPlanResult, IpcError> {
+    explain_sql_structured_impl(
+        &state,
+        connection_id,
+        sql,
+        analyze,
+        confirmed_dangerous,
+        request_id,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn execute_sql(
     state: State<'_, AppState>,
     req: ExecuteSqlRequest,
 ) -> Result<ExecuteSqlResponse, IpcError> {
     execute_sql_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn compute_column_stats(
+    state: State<'_, AppState>,
+    result_id: Uuid,
+    column_index: usize,
+    top_k: Option<usize>,
+) -> Result<ColumnStats, IpcError> {
+    compute_column_stats_impl(&state, result_id, column_index, top_k)
+        .await
+        .map_err(Into::into)
 }
 
 /// Binary IPC command returning raw Apache Arrow IPC stream bytes directly via `tauri::ipc::Response`.
@@ -3229,6 +4961,32 @@ pub async fn fetch_arrow_page(
         .await
         .map_err(IpcError::from)?;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn export_result_to_file(
+    state: State<'_, AppState>,
+    result_id: Uuid,
+    format: ExportFormat,
+    file_name: String,
+    table_name: Option<String>,
+    dialect: Option<String>,
+    csv_formula_guard: Option<bool>,
+    request_id: Option<Uuid>,
+) -> Result<ExportToFileResponse, IpcError> {
+    export_result_to_file_impl(
+        &state,
+        result_id,
+        format,
+        file_name,
+        table_name,
+        dialect,
+        csv_formula_guard,
+        request_id,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -3292,6 +5050,166 @@ pub async fn clear_query_history(
 }
 
 #[tauri::command]
+pub async fn list_saved_queries(
+    state: State<'_, AppState>,
+    folder: Option<String>,
+    tag: Option<String>,
+    profile_id: Option<Uuid>,
+    search: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<SavedQuery>, IpcError> {
+    list_saved_queries_impl(&state, folder, tag, profile_id, search, limit)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn save_query_snippet(
+    state: State<'_, AppState>,
+    snippet: SavedQuery,
+) -> Result<SavedQuery, IpcError> {
+    save_query_snippet_impl(&state, snippet)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn delete_query_snippet(state: State<'_, AppState>, id: Uuid) -> Result<bool, IpcError> {
+    delete_query_snippet_impl(&state, id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_saved_query_folders(state: State<'_, AppState>) -> Result<Vec<String>, IpcError> {
+    list_saved_query_folders_impl(&state)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn preview_import_content(
+    content: String,
+    format: Option<String>,
+    sample_rows: Option<usize>,
+) -> Result<ImportPreview, IpcError> {
+    preview_import_content_impl(content, format, sample_rows)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn import_data_to_table(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+    namespace: Option<String>,
+    table: String,
+    content: String,
+    format: Option<String>,
+    column_mapping: HashMap<String, String>,
+    batch_size: Option<usize>,
+    confirmed_dangerous: Option<bool>,
+    request_id: Option<Uuid>,
+) -> Result<ImportExecutionResponse, IpcError> {
+    import_data_to_table_impl(
+        &state,
+        connection_id,
+        namespace,
+        table,
+        content,
+        format,
+        column_mapping,
+        batch_size,
+        confirmed_dangerous,
+        request_id,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn import_documents(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+    database: String,
+    collection: String,
+    content: String,
+    format: Option<String>,
+    batch_size: Option<usize>,
+    confirmed_dangerous: Option<bool>,
+    request_id: Option<Uuid>,
+) -> Result<ImportExecutionResponse, IpcError> {
+    import_documents_impl(
+        &state,
+        connection_id,
+        database,
+        collection,
+        content,
+        format,
+        batch_size,
+        confirmed_dangerous,
+        request_id,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_databases(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+) -> Result<Vec<String>, IpcError> {
+    list_databases_impl(&state, connection_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn switch_database(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+    database: String,
+) -> Result<SwitchDatabaseResponse, IpcError> {
+    switch_database_impl(&state, connection_id, database)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_server_processes(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+) -> Result<Vec<ServerProcessEntry>, IpcError> {
+    list_server_processes_impl(&state, connection_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn kill_server_process(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+    process_id: String,
+    confirmed_dangerous: Option<bool>,
+) -> Result<KillProcessResponse, IpcError> {
+    kill_server_process_impl(&state, connection_id, process_id, confirmed_dangerous)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_server_metrics(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+) -> Result<ServerMetricsSnapshot, IpcError> {
+    get_server_metrics_impl(&state, connection_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn list_known_hosts(state: State<'_, AppState>) -> Result<Vec<KnownHostEntry>, IpcError> {
     list_known_hosts_impl(&state).await.map_err(Into::into)
 }
@@ -3342,8 +5260,9 @@ pub async fn list_document_databases(
 pub async fn list_collections(
     state: State<'_, AppState>,
     connection_id: Uuid,
+    database: Option<String>,
 ) -> Result<Vec<CollectionMeta>, IpcError> {
-    list_collections_impl(&state, connection_id)
+    list_collections_impl(&state, connection_id, database)
         .await
         .map_err(Into::into)
 }
@@ -3469,10 +5388,46 @@ pub async fn export_ndjson_session(
     state: State<'_, AppState>,
     result_id: Uuid,
     format: ExportFormat,
+    table_name: Option<String>,
+    dialect: Option<String>,
+    csv_formula_guard: Option<bool>,
 ) -> Result<ExportSessionResponse, IpcError> {
-    export_ndjson_session_impl(&state, result_id, format)
-        .await
-        .map_err(Into::into)
+    export_ndjson_session_impl(
+        &state,
+        result_id,
+        format,
+        table_name,
+        dialect,
+        csv_formula_guard,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn export_ndjson_to_file(
+    state: State<'_, AppState>,
+    result_id: Uuid,
+    format: ExportFormat,
+    file_name: String,
+    table_name: Option<String>,
+    dialect: Option<String>,
+    csv_formula_guard: Option<bool>,
+    request_id: Option<Uuid>,
+) -> Result<ExportToFileResponse, IpcError> {
+    export_ndjson_to_file_impl(
+        &state,
+        result_id,
+        format,
+        file_name,
+        table_name,
+        dialect,
+        csv_formula_guard,
+        request_id,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -3497,14 +5452,23 @@ pub async fn connect_redis(
 pub async fn scan_kv_keys(
     state: State<'_, AppState>,
     connection_id: Uuid,
-    cursor: u64,
+    cursor: Option<u64>,
     pattern: Option<String>,
-    count: u32,
+    count: Option<u32>,
     delimiter: Option<String>,
+    cursor_token: Option<String>,
 ) -> Result<KvScanResponse, IpcError> {
-    scan_kv_keys_impl(&state, connection_id, cursor, pattern, count, delimiter)
-        .await
-        .map_err(Into::into)
+    scan_kv_keys_impl(
+        &state,
+        connection_id,
+        cursor.unwrap_or(0),
+        pattern,
+        count.unwrap_or(200),
+        delimiter,
+        cursor_token,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 #[tauri::command]

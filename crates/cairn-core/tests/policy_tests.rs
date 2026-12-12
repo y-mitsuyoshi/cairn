@@ -435,6 +435,7 @@ impl KeyValueDriver for StubDriver {
     ) -> CairnResult<KvScanPage> {
         Ok(KvScanPage {
             next_cursor: 0,
+            next_cursor_token: None,
             keys: vec![],
         })
     }
@@ -467,7 +468,92 @@ async fn default_trait_methods_return_unsupported() {
         "UNSUPPORTED"
     );
     assert_eq!(
-        stub.list_databases(&ctx).await.unwrap_err().code(),
+        <StubDriver as RelationalDriver>::list_databases(&stub, &ctx)
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        <StubDriver as RelationalDriver>::switch_database(&stub, "db")
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        <StubDriver as RelationalDriver>::list_processes(&stub, &ctx)
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        <StubDriver as RelationalDriver>::kill_process(&stub, &ctx, "1")
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        <StubDriver as RelationalDriver>::server_metrics(&stub, &ctx)
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        stub.explain_structured(&ctx, "SELECT 1", false)
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        <StubDriver as DocumentDriver>::list_databases(&stub, &ctx)
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert!(stub
+        .list_collections_in_database(&ctx, Some("analytics"))
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        <StubDriver as DocumentDriver>::switch_database(&stub, "analytics")
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        stub.insert_documents_batch(&ctx, "db", "c", &["{}".to_string()])
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        <StubDriver as DocumentDriver>::list_processes(&stub, &ctx)
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        <StubDriver as DocumentDriver>::kill_process(&stub, &ctx, "1")
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        <StubDriver as DocumentDriver>::server_metrics(&stub, &ctx)
+            .await
+            .unwrap_err()
+            .code(),
         "UNSUPPORTED"
     );
     assert_eq!(
@@ -519,4 +605,172 @@ async fn default_trait_methods_return_unsupported() {
             .code(),
         "UNSUPPORTED"
     );
+    let scan_page = stub
+        .scan_keys_with_token(&ctx, Some("0"), None, 50, ":")
+        .await
+        .unwrap();
+    assert_eq!(scan_page.next_cursor, 0);
+    assert_eq!(scan_page.next_cursor_token, None);
+    assert_eq!(
+        stub.scan_keys_with_token(&ctx, Some("bad-token"), None, 50, ":")
+            .await
+            .unwrap_err()
+            .code(),
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        stub.select_database(&ctx, 1).await.unwrap_err().code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        stub.list_clients(&ctx).await.unwrap_err().code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        <StubDriver as KeyValueDriver>::server_metrics(&stub, &ctx)
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+}
+
+#[test]
+fn redactor_covers_round2_credential_keys_camelcase_redis_hello_migrate_and_pg_dollar_passwords() {
+    let payload = r#"{
+        "database_password": "DbPw1",
+        "api_token": "ApiTok2",
+        "ssh_password": "SshPw3",
+        "ssh_private_key": "SshKey4",
+        "ssh_passphrase": "SshPhrase5",
+        "cloud_credential": "CloudCred6",
+        "accessToken": "AccTok7",
+        "refreshToken": "RefTok8",
+        "clientSecret": "CliSec9",
+        "privateKey": "PrivKey10",
+        "apiToken": "CamelApiTok11",
+        "dbPassword": "CamelDbPw12",
+        "DBPassword": "AcronymDbPw13",
+        "APIToken": "AcronymApiTok14",
+        "tlsClientKeyPem": "RawPemMat15",
+        "custom_secret": "SufSec16"
+    }"#;
+    let redacted = Redactor::redact(payload);
+    for secret in [
+        "DbPw1",
+        "ApiTok2",
+        "SshPw3",
+        "SshKey4",
+        "SshPhrase5",
+        "CloudCred6",
+        "AccTok7",
+        "RefTok8",
+        "CliSec9",
+        "PrivKey10",
+        "CamelApiTok11",
+        "CamelDbPw12",
+        "AcronymDbPw13",
+        "AcronymApiTok14",
+        "RawPemMat15",
+        "SufSec16",
+    ] {
+        assert!(!redacted.contains(secret), "leaked {secret} in {redacted}");
+    }
+
+    let hello = Redactor::redact("HELLO 3 AUTH alice SuperHelloPass SETNAME cairn");
+    assert!(!hello.contains("SuperHelloPass"));
+    assert_eq!(hello, "HELLO 3 AUTH alice [REDACTED] SETNAME cairn");
+
+    let migrate1 = Redactor::redact("MIGRATE 10.0.0.1 6379 mykey 0 5000 COPY AUTH MigSecret1");
+    assert!(!migrate1.contains("MigSecret1"));
+    assert!(migrate1.contains("AUTH [REDACTED]"));
+
+    let migrate2 =
+        Redactor::redact("MIGRATE 10.0.0.1 6379 \"\" 0 5000 AUTH2 bob MigSecret2 KEYS k1");
+    assert!(!migrate2.contains("MigSecret2"));
+    assert!(migrate2.contains("AUTH2 bob [REDACTED] KEYS k1"));
+
+    let pg_dollar = Redactor::redact("ALTER USER alice WITH PASSWORD $$dollar_pw_secret!$$;");
+    assert!(!pg_dollar.contains("dollar_pw_secret"));
+    assert_eq!(pg_dollar, "ALTER USER alice WITH PASSWORD $$[REDACTED]$$;");
+
+    let pg_tagged = Redactor::redact("ALTER ROLE bob WITH PASSWORD $pw$my'secret;pw$pw$;");
+    assert!(!pg_tagged.contains("my'secret;pw"));
+    assert_eq!(
+        pg_tagged,
+        "ALTER ROLE bob WITH PASSWORD $pw$[REDACTED]$pw$;"
+    );
+}
+
+#[tokio::test]
+async fn policy_allows_safe_redis_diagnostic_subcommands_and_blocks_mutators_in_ro() {
+    let policy = DefaultSafetyPolicy::new();
+    let pid = Uuid::new_v4();
+    let prod_ro = ExecutionContext::new(pid, EnvironmentTag::Production, true);
+    let dev_rw = ExecutionContext::new(pid, EnvironmentTag::Development, false);
+
+    for safe_cmd in [
+        vec!["SELECT", "2"],
+        vec!["ROLE"],
+        vec!["MEMORY", "USAGE", "user:1"],
+        vec!["MEMORY", "STATS"],
+        vec!["MEMORY", "DOCTOR"],
+        vec!["CLIENT", "LIST"],
+        vec!["CLIENT", "INFO"],
+        vec!["CLIENT", "ID"],
+        vec!["CLIENT", "GETNAME"],
+        vec!["SLOWLOG", "GET", "10"],
+        vec!["SLOWLOG", "LEN"],
+        vec!["OBJECT", "ENCODING", "user:1"],
+        vec!["OBJECT", "FREQ", "user:1"],
+        vec!["OBJECT", "IDLETIME", "user:1"],
+        vec!["OBJECT", "REFCOUNT", "user:1"],
+    ] {
+        let dec = policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: prod_ro.clone(),
+                engine: EngineId::Redis,
+                command: safe_cmd.iter().map(|s| s.to_string()).collect(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            dec,
+            PolicyDecision::Allow,
+            "expected Allow for {safe_cmd:?}"
+        );
+    }
+
+    for mutating_cmd in [
+        vec!["CLIENT", "KILL", "ID", "1"],
+        vec!["MEMORY", "PURGE"],
+        vec!["SLOWLOG", "RESET"],
+    ] {
+        let command: Vec<String> = mutating_cmd.iter().map(|s| s.to_string()).collect();
+        let ro_dec = policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: prod_ro.clone(),
+                engine: EngineId::Valkey,
+                command: command.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(ro_dec, PolicyDecision::Deny { .. }),
+            "expected Deny in RO for {mutating_cmd:?}"
+        );
+
+        let rw_dec = policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: dev_rw.clone(),
+                engine: EngineId::Valkey,
+                command,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(rw_dec, PolicyDecision::RequireConfirmation { .. }),
+            "expected RequireConfirmation for {mutating_cmd:?}"
+        );
+    }
 }

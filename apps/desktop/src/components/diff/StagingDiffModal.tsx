@@ -37,13 +37,20 @@ export function StagingDiffModal({
   const [commitError, setCommitError] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) {
       setCommitError(null);
       setIsCommitting(false);
+      if (previouslyFocusedRef.current) {
+        previouslyFocusedRef.current.focus();
+        previouslyFocusedRef.current = null;
+      }
       return;
     }
+    previouslyFocusedRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     requestAnimationFrame(() => closeBtnRef.current?.focus());
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -72,13 +79,11 @@ export function StagingDiffModal({
     setCommitError(null);
     try {
       const outcome = await onCommitSql(sqlPreview);
-      // P0 safety: clear staged buffer ONLY when commit actually succeeds.
       if (!outcome || outcome.ok) {
         clearAll();
         onClose();
         useToastStore.getState().pushToast("Staged transaction committed", "success");
       } else if (outcome.needsConfirmation) {
-        // Keep staged changes intact while the confirmation banner is shown to the user.
         onClose();
       } else {
         setCommitError(outcome.error ?? "Transaction failed; staged edits were preserved.");
@@ -95,7 +100,7 @@ export function StagingDiffModal({
       role="dialog"
       aria-modal="true"
       aria-label="Staged SQL Diff Preview"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-6 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-6 backdrop-blur-xs dark:bg-slate-950/80"
       onClick={onClose}
       onKeyDown={(e) => {
         if (e.key === "Tab" && dialogRef.current) {
@@ -135,7 +140,7 @@ export function StagingDiffModal({
             ref={closeBtnRef}
             type="button"
             onClick={onClose}
-            className="rounded border border-slate-300 px-2 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             Close
           </button>
@@ -170,7 +175,7 @@ export function StagingDiffModal({
           </div>
         ) : null}
 
-        <pre className="min-h-40 flex-1 overflow-auto bg-slate-950 p-4 font-mono text-xs leading-relaxed text-emerald-300">
+        <pre className="min-h-40 flex-1 overflow-auto bg-slate-100 p-4 font-mono text-xs leading-relaxed text-slate-900 dark:bg-slate-950 dark:text-emerald-300">
           {sqlPreview || "-- No staged changes."}
         </pre>
 
@@ -182,7 +187,7 @@ export function StagingDiffModal({
                 clearAll();
                 onClose();
               }}
-              className="rounded border border-slate-300 px-3 py-1.5 text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="rounded border border-slate-300 bg-white px-3 py-1.5 text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
             >
               Discard All
             </button>
@@ -195,7 +200,7 @@ export function StagingDiffModal({
                 }
                 useToastStore.getState().pushToast("Copied staged SQL diff", "info", 2000);
               }}
-              className="rounded border border-slate-300 px-2.5 py-1.5 text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
             >
               Copy SQL
             </button>

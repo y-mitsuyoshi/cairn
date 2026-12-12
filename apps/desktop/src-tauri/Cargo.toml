@@ -26,6 +26,8 @@ required-features = ["live-db-tests"]
 tauri-build.workspace = true
 
 [dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
 base64.workspace = true
 cairn-core.workspace = true
 cairn-drivers-nosql.workspace = true
@@ -42,7 +44,6 @@ tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-arrow-array.workspace = true
 arrow-ipc.workspace = true
 async-trait.workspace = true
 tempfile.workspace = true

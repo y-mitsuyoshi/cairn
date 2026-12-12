@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cairn_core::{
-    default_spill_dir, CairnError, CairnResult, ColumnMeta, DataSourceDriver, EngineId,
-    ExecutionContext, ForeignKeyMeta, HealthStatus, IndexMeta, Paradigm, RelationalDriver,
-    RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, SqlDialect, TableMeta,
+    default_spill_dir, now_epoch_ms, parse_sqlite_explain_rows, CairnError, CairnResult,
+    ColumnMeta, DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult, ForeignKeyMeta,
+    HealthStatus, IndexMeta, Paradigm, RelationalDriver, RelationalExecutionOutcome,
+    RelationalSchema, SchemaNamespace, ServerMetricItem, ServerMetricsSnapshot, SqlDialect,
+    TableMeta,
 };
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
 use tokio_util::sync::CancellationToken;
@@ -155,6 +157,110 @@ impl SqliteDriver {
         })
         .await
         .map_err(|e| CairnError::internal(format!("sqlite set_read_only task failed: {e}")))?
+    }
+
+    /// List attached SQLite databases (`PRAGMA database_list`).
+    pub async fn list_databases_impl(&self, ctx: &ExecutionContext) -> CairnResult<Vec<String>> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| CairnError::internal("sqlite connection mutex poisoned"))?;
+            let mut stmt = guard
+                .prepare("PRAGMA database_list")
+                .map_err(map_sqlite_error)?;
+            let names: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(map_sqlite_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_error)?;
+            Ok(names)
+        })
+        .await
+        .map_err(|e| CairnError::internal(format!("sqlite database_list task failed: {e}")))?
+    }
+
+    /// Collect raw SQLite engine diagnostics (`page_count`, `page_size`, `freelist_count`,
+    /// `journal_mode`, `cache_size`, `foreign_keys`).
+    pub async fn fetch_metrics_raw(
+        &self,
+        ctx: &ExecutionContext,
+    ) -> CairnResult<(i64, i64, i64, String, i64, i64)> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| CairnError::internal("sqlite connection mutex poisoned"))?;
+            let page_count: i64 = guard
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .unwrap_or(0);
+            let page_size: i64 = guard
+                .query_row("PRAGMA page_size", [], |r| r.get(0))
+                .unwrap_or(4096);
+            let freelist_count: i64 = guard
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                .unwrap_or(0);
+            let journal_mode: String = guard
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap_or_else(|_| "unknown".to_string());
+            let cache_size: i64 = guard
+                .query_row("PRAGMA cache_size", [], |r| r.get(0))
+                .unwrap_or(0);
+            let foreign_keys: i64 = guard
+                .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                .unwrap_or(0);
+            Ok((
+                page_count,
+                page_size,
+                freelist_count,
+                journal_mode,
+                cache_size,
+                foreign_keys,
+            ))
+        })
+        .await
+        .map_err(|e| CairnError::internal(format!("sqlite metrics task failed: {e}")))?
+    }
+
+    /// Execute `EXPLAIN QUERY PLAN` and return raw `(id, parent, notused, detail)` rows.
+    pub async fn fetch_explain_query_plan_rows(
+        &self,
+        ctx: &ExecutionContext,
+        sql: &str,
+    ) -> CairnResult<Vec<(i64, i64, i64, String)>> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let cleaned = crate::strip_leading_explain_prefix(sql);
+        let explain_sql = format!("EXPLAIN QUERY PLAN {cleaned}");
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| CairnError::internal("sqlite connection mutex poisoned"))?;
+            let mut stmt = guard.prepare(&explain_sql).map_err(map_sqlite_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(map_sqlite_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_error)?;
+            Ok(rows)
+        })
+        .await
+        .map_err(|e| CairnError::internal(format!("sqlite explain task failed: {e}")))?
     }
 }
 
@@ -365,6 +471,7 @@ impl RelationalDriver for SqliteDriver {
                     columns,
                     indexes,
                     foreign_keys,
+                    parent_table: None,
                 });
             }
 
@@ -403,16 +510,23 @@ impl RelationalDriver for SqliteDriver {
             active.insert(request_id, (Arc::clone(&interrupt), request_cancel.clone()));
         }
 
-        // Watch per-request CancellationToken and re-issue sqlite3_interrupt() until the
-        // blocking task finishes so cancellation before `sqlite3_step` never gets lost.
+        // Watch per-request CancellationToken and re-issue sqlite3_interrupt() ONLY while
+        // this query holds the SQLite connection mutex (`in_flight == true`).
         let watcher_interrupt = Arc::clone(&interrupt);
         let watcher_done = CancellationToken::new();
         let watcher_done_child = watcher_done.clone();
+        let watcher_done_blocking = watcher_done.clone();
         let watcher_cancel = request_cancel.clone();
+        let in_flight = Arc::new(AtomicBool::new(true));
+        let in_flight_watcher = Arc::clone(&in_flight);
+        let in_flight_blocking = Arc::clone(&in_flight);
         let watcher_handle = tokio::spawn(async move {
             tokio::select! {
                 () = watcher_cancel.cancelled() => {
                     loop {
+                        if !in_flight_watcher.load(Ordering::Acquire) {
+                            break;
+                        }
                         watcher_interrupt.interrupt();
                         tokio::select! {
                             () = watcher_done_child.cancelled() => break,
@@ -430,35 +544,51 @@ impl RelationalDriver for SqliteDriver {
             let guard = conn
                 .lock()
                 .map_err(|_| CairnError::internal("sqlite connection mutex poisoned"))?;
-            if blocking_cancel.is_cancelled() {
-                return Err(CairnError::Cancelled);
-            }
 
-            let mut stmt = guard.prepare(&sql_owned).map_err(map_sqlite_error)?;
-            if blocking_cancel.is_cancelled() {
-                return Err(CairnError::Cancelled);
-            }
+            let inner = (|| {
+                if blocking_cancel.is_cancelled() {
+                    return Err(CairnError::Cancelled);
+                }
 
-            if stmt.column_count() > 0 {
-                let (handle, columns) =
-                    stream_statement_to_arrow_cancellable(&mut stmt, &spill_dir, &blocking_cancel)?;
-                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                Ok(RelationalExecutionOutcome::ResultSet {
-                    handle,
-                    columns,
-                    elapsed_ms,
-                })
-            } else {
-                let affected = stmt.execute([]).map_err(map_sqlite_error)?;
-                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                Ok(RelationalExecutionOutcome::Affected {
-                    rows_affected: affected as u64,
-                    elapsed_ms,
-                })
-            }
+                let mut stmt = guard.prepare(&sql_owned).map_err(map_sqlite_error)?;
+                if blocking_cancel.is_cancelled() {
+                    return Err(CairnError::Cancelled);
+                }
+
+                if stmt.column_count() > 0 {
+                    let (handle, columns) = stream_statement_to_arrow_cancellable(
+                        &mut stmt,
+                        &spill_dir,
+                        &blocking_cancel,
+                    )?;
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    Ok(RelationalExecutionOutcome::ResultSet {
+                        handle,
+                        columns,
+                        elapsed_ms,
+                    })
+                } else {
+                    let affected = stmt.execute([]).map_err(map_sqlite_error)?;
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    Ok(RelationalExecutionOutcome::Affected {
+                        rows_affected: affected as u64,
+                        elapsed_ms,
+                    })
+                }
+            })();
+
+            // Cancel interrupt watcher BEFORE dropping `guard` so a stray `sqlite3_interrupt()`
+            // can never strike a queued sibling query on the same connection.
+            in_flight_blocking.store(false, Ordering::Release);
+            watcher_done_blocking.cancel();
+            drop(guard);
+            inner
         })
         .await;
 
+        in_flight.store(false, Ordering::Release);
         watcher_done.cancel();
         let _ = watcher_handle.await;
 
@@ -498,5 +628,85 @@ impl RelationalDriver for SqliteDriver {
 
     async fn set_read_only(&self, read_only: bool) -> CairnResult<()> {
         self.apply_read_only(read_only).await
+    }
+
+    async fn list_databases(&self, ctx: &ExecutionContext) -> CairnResult<Vec<String>> {
+        self.list_databases_impl(ctx).await
+    }
+
+    async fn server_metrics(&self, ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
+        let (page_count, page_size, freelist_count, journal_mode, cache_size, foreign_keys) =
+            self.fetch_metrics_raw(ctx).await?;
+        let db_bytes = page_count.saturating_mul(page_size).max(0) as u64;
+        let free_bytes = freelist_count.saturating_mul(page_size).max(0) as u64;
+
+        let metrics = vec![
+            ServerMetricItem {
+                key: "database_size_kb".to_string(),
+                label: "Database Size".to_string(),
+                value: format!("{:.2}", db_bytes as f64 / 1024.0),
+                unit: Some("KiB".to_string()),
+                category: "storage".to_string(),
+            },
+            ServerMetricItem {
+                key: "page_count".to_string(),
+                label: "Page Count".to_string(),
+                value: page_count.to_string(),
+                unit: Some("pages".to_string()),
+                category: "storage".to_string(),
+            },
+            ServerMetricItem {
+                key: "page_size".to_string(),
+                label: "Page Size".to_string(),
+                value: page_size.to_string(),
+                unit: Some("bytes".to_string()),
+                category: "storage".to_string(),
+            },
+            ServerMetricItem {
+                key: "freelist_count".to_string(),
+                label: "Freelist Pages".to_string(),
+                value: format!("{freelist_count} ({:.2} KiB)", free_bytes as f64 / 1024.0),
+                unit: None,
+                category: "storage".to_string(),
+            },
+            ServerMetricItem {
+                key: "journal_mode".to_string(),
+                label: "Journal Mode".to_string(),
+                value: journal_mode.clone(),
+                unit: None,
+                category: "engine".to_string(),
+            },
+            ServerMetricItem {
+                key: "cache_size".to_string(),
+                label: "Cache Size".to_string(),
+                value: cache_size.to_string(),
+                unit: None,
+                category: "memory".to_string(),
+            },
+            ServerMetricItem {
+                key: "foreign_keys".to_string(),
+                label: "Foreign Keys".to_string(),
+                value: if foreign_keys != 0 { "ON" } else { "OFF" }.to_string(),
+                unit: None,
+                category: "engine".to_string(),
+            },
+        ];
+
+        Ok(ServerMetricsSnapshot {
+            engine: EngineId::Sqlite,
+            summary: format!("SQLite ({journal_mode}, {page_count} pages × {page_size}B)"),
+            metrics,
+            collected_at_ms: now_epoch_ms(),
+        })
+    }
+
+    async fn explain_structured(
+        &self,
+        ctx: &ExecutionContext,
+        sql: &str,
+        analyze: bool,
+    ) -> CairnResult<ExplainPlanResult> {
+        let rows = self.fetch_explain_query_plan_rows(ctx, sql).await?;
+        Ok(parse_sqlite_explain_rows(&rows, analyze))
     }
 }

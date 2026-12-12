@@ -1,13 +1,15 @@
 //! Secure temporary file spill pagers (Apache Arrow IPC & indexed NDJSON) with
-//! per-PID directory isolation, cached viewport readers, and O(1)-RAM streaming export.
+//! per-PID directory isolation, O(log B) prefix-sum lookup, 2-batch LRU viewport caching,
+//! and O(1)-RAM streaming export.
 //!
 //! Security & resource guarantees:
 //! - Spill directory uses a per-user base path and per-PID subdirectory (`pid-<pid>`)
 //!   to avoid shared `/tmp` collisions and protect live sibling `cairn` instances from sweeps.
 //! - Unix: rejects symlinks (`symlink_metadata`), verifies directory ownership, enforces `0700`
 //!   on directories and `0600` (`create_new`) on spill files.
-//! - Windows: applies an inheritable owner-only DACL via safe `icacls` invocation on directory
-//!   creation, degrading gracefully if `icacls` is unavailable in restricted sandboxes.
+//! - Windows: resolves the current user SID via `whoami /user /fo csv /nh` (fallback `USERNAME`)
+//!   and applies an inheritable owner-only DACL via safe `icacls` invocation (for both newly
+//!   created and pre-existing directories), degrading gracefully if `icacls` is unavailable.
 //! - Deterministic RAII cleanup on `Drop` (closing cached handles before unlink for Windows).
 //! - Startup orphan sweep removes only dead-PID subdirectories and legacy loose spill files.
 
@@ -39,6 +41,7 @@ use crate::lexer::{format_sql_literal, quote_sql_identifier};
 const WRITE_BUF_CAPACITY: usize = 64 * 1024;
 const JS_MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
 const PID_DIR_PREFIX: &str = "pid-";
+const MAX_CACHED_BATCHES: usize = 2;
 
 /// Output format for full-dataset streaming export from Arrow IPC / NDJSON spill files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,27 +114,72 @@ fn current_unix_uid() -> Option<u32> {
     fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 
+/// Parse the Windows user SID from `whoami /user /fo csv /nh` output (`"DOMAIN\User","S-1-5-21-..."`).
+pub fn parse_windows_whoami_sid(csv_output: &str) -> Option<String> {
+    let line = csv_output.lines().find(|l| !l.trim().is_empty())?.trim();
+    let last_part = line.rsplit(',').next()?.trim().trim_matches('"').trim();
+    if last_part.starts_with("S-1-")
+        && last_part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        Some(format!("*{last_part}"))
+    } else {
+        None
+    }
+}
+
 /// Apply an inheritable owner-only DACL on Windows using safe `icacls` invocation.
 ///
-/// If `icacls` is unavailable in a minimal/restricted environment, this degrades gracefully
-/// without failing directory creation.
+/// Prefers the exact user SID resolved via `whoami /user /fo csv /nh` (falling back to
+/// `USERDOMAIN\USERNAME` / `USERNAME`), and caches already-hardened directory paths for the
+/// lifetime of the process so repeated spill writes incur zero subprocess overhead.
 #[cfg(windows)]
 fn apply_windows_owner_only_dir_acl(dir: &Path) {
+    use std::collections::HashSet;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+    use std::sync::OnceLock;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let Ok(username) = std::env::var("USERNAME") else {
-        return;
-    };
-    let trimmed = username.trim();
-    if trimmed.is_empty() {
-        return;
+    static HARDENED_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let cache = HARDENED_DIRS.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(guard) = cache.lock() {
+        if guard.contains(dir) {
+            return;
+        }
     }
-    let principal = match std::env::var("USERDOMAIN") {
-        Ok(domain) if !domain.trim().is_empty() => format!("{}\\{trimmed}", domain.trim()),
-        _ => trimmed.to_string(),
+
+    static USER_PRINCIPAL: OnceLock<Option<String>> = OnceLock::new();
+    let principal = USER_PRINCIPAL.get_or_init(|| {
+        if let Ok(output) = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(sid) = parse_windows_whoami_sid(&stdout) {
+                    return Some(sid);
+                }
+            }
+        }
+        let username = std::env::var("USERNAME").ok()?;
+        let trimmed = username.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        match std::env::var("USERDOMAIN") {
+            Ok(domain) if !domain.trim().is_empty() => {
+                Some(format!("{}\\{trimmed}", domain.trim()))
+            }
+            _ => Some(trimmed.to_string()),
+        }
+    });
+
+    let Some(principal) = principal.as_deref() else {
+        return;
     };
     let grant_spec = format!("{principal}:(OI)(CI)F");
 
@@ -140,6 +188,10 @@ fn apply_windows_owner_only_dir_acl(dir: &Path) {
         .args(["/inheritance:r", "/grant:r", &grant_spec])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(dir.to_path_buf());
+    }
 }
 
 /// Ensure a directory exists with restrictive permissions (`0700` on Unix, owner-only DACL on Windows)
@@ -184,10 +236,6 @@ pub fn ensure_spill_dir(dir: &Path) -> CairnResult<()> {
             {
                 fs::create_dir_all(dir)?;
             }
-            #[cfg(windows)]
-            {
-                apply_windows_owner_only_dir_acl(dir);
-            }
         }
         Err(err) => return Err(CairnError::io(err)),
     }
@@ -205,6 +253,11 @@ pub fn ensure_spill_dir(dir: &Path) -> CairnResult<()> {
         }
         let perms = fs::Permissions::from_mode(0o700);
         fs::set_permissions(dir, perms)?;
+    }
+
+    #[cfg(windows)]
+    {
+        apply_windows_owner_only_dir_acl(dir);
     }
 
     Ok(())
@@ -252,6 +305,9 @@ fn is_process_alive(pid: u32) -> bool {
 
     #[cfg(all(unix, not(target_os = "linux")))]
     {
+        if i32::try_from(pid).is_err() {
+            return false;
+        }
         if let Ok(output) = std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "pid="])
             .output()
@@ -359,7 +415,6 @@ pub fn sweep_orphan_spill_files(dir: &Path, max_age: Duration) -> CairnResult<us
                         continue;
                     }
                     removed += sweep_spill_files_in_dir(&path, now, max_age)?;
-                    // Remove the dead-PID subdirectory if it is now empty.
                     let _ = fs::remove_dir(&path);
                 }
             }
@@ -385,6 +440,7 @@ pub struct ArrowPageWriter {
     schema: SchemaRef,
     writer: Option<FileWriter<BufWriter<File>>>,
     batch_row_counts: Vec<usize>,
+    batch_row_offsets: Vec<u64>,
     total_rows: u64,
     finished: bool,
 }
@@ -404,6 +460,7 @@ impl ArrowPageWriter {
             schema,
             writer: Some(writer),
             batch_row_counts: Vec::new(),
+            batch_row_offsets: Vec::new(),
             total_rows: 0,
             finished: false,
         })
@@ -421,6 +478,7 @@ impl ArrowPageWriter {
         writer.write(batch)?;
         self.batch_row_counts.push(rows);
         self.total_rows = self.total_rows.saturating_add(rows as u64);
+        self.batch_row_offsets.push(self.total_rows);
         Ok(())
     }
 
@@ -438,8 +496,9 @@ impl ArrowPageWriter {
             file_path: self.file_path.clone(),
             schema: Arc::clone(&self.schema),
             batch_row_counts: std::mem::take(&mut self.batch_row_counts),
+            batch_row_offsets: std::mem::take(&mut self.batch_row_offsets),
             total_rows: self.total_rows,
-            reader_cache: Mutex::new(None),
+            reader_state: Mutex::new(ArrowReaderState::default()),
         })
     }
 }
@@ -454,15 +513,22 @@ impl Drop for ArrowPageWriter {
     }
 }
 
-/// Handle to a finalized Arrow IPC spill file with cached viewport slicing, streaming export,
-/// and RAII cleanup.
+#[derive(Default)]
+struct ArrowReaderState {
+    reader: Option<FileReader<File>>,
+    lru_batches: Vec<(usize, RecordBatch)>,
+}
+
+/// Handle to a finalized Arrow IPC spill file with O(log B) prefix-sum lookup, 2-batch LRU
+/// viewport caching, O(1)-RAM streaming export, projected column stats, and RAII cleanup.
 pub struct ArrowPageHandle {
     pub session_id: Uuid,
     pub file_path: PathBuf,
     pub schema: SchemaRef,
     batch_row_counts: Vec<usize>,
+    batch_row_offsets: Vec<u64>,
     pub total_rows: u64,
-    reader_cache: Mutex<Option<FileReader<File>>>,
+    reader_state: Mutex<ArrowReaderState>,
 }
 
 impl fmt::Debug for ArrowPageHandle {
@@ -477,11 +543,25 @@ impl fmt::Debug for ArrowPageHandle {
 }
 
 impl ArrowPageHandle {
+    pub(crate) fn has_batches(&self) -> bool {
+        !self.batch_row_counts.is_empty() && self.total_rows > 0
+    }
+
+    /// Open an independent single-column projected `FileReader` for analytics/stats scans
+    /// without contending with the viewport reader cache.
+    pub(crate) fn open_projected_reader(
+        &self,
+        column_index: usize,
+    ) -> CairnResult<FileReader<File>> {
+        let file = File::open(&self.file_path)?;
+        Ok(FileReader::try_new(file, Some(vec![column_index]))?)
+    }
+
     /// Extract `[offset .. offset + limit)` rows and serialize ONLY that viewport slice
     /// as an Arrow IPC Stream byte buffer for Tauri Binary IPC transfer.
     ///
-    /// Reuses a cached `FileReader<File>` to avoid re-opening and re-parsing the Arrow IPC
-    /// footer on every virtual scroll page request.
+    /// Uses `O(log B)` `partition_point` lookup over prefix-sum batch offsets and a 2-batch
+    /// LRU cache so consecutive virtual scroll slices within a 4,096-row batch serve from RAM.
     pub fn read_slice_ipc(&self, offset: u64, limit: usize) -> CairnResult<Vec<u8>> {
         let mut out_bytes = Vec::new();
         let mut stream_writer = StreamWriter::try_new(&mut out_bytes, &self.schema)?;
@@ -492,37 +572,52 @@ impl ArrowPageHandle {
             return Ok(out_bytes);
         }
 
-        let mut guard = self
-            .reader_cache
+        let start_batch_idx = self.batch_row_offsets.partition_point(|&end| end <= offset);
+        let mut batch_start_row = if start_batch_idx == 0 {
+            0
+        } else {
+            self.batch_row_offsets[start_batch_idx - 1]
+        };
+
+        let mut state = self
+            .reader_state
             .lock()
             .map_err(|_| CairnError::internal("arrow reader cache mutex poisoned"))?;
-        if guard.is_none() {
-            let file = File::open(&self.file_path)?;
-            let reader = FileReader::try_new(file, None)?;
-            *guard = Some(reader);
-        }
-        let reader = guard
-            .as_mut()
-            .ok_or_else(|| CairnError::internal("arrow reader cache uninitialized"))?;
 
         let mut remaining = limit;
-        let mut batch_start_row: u64 = 0;
-
-        for (batch_idx, &batch_rows) in self.batch_row_counts.iter().enumerate() {
+        for batch_idx in start_batch_idx..self.batch_row_counts.len() {
             if remaining == 0 {
                 break;
             }
-            let batch_end_row = batch_start_row.saturating_add(batch_rows as u64);
-            if batch_end_row <= offset {
-                batch_start_row = batch_end_row;
-                continue;
-            }
+            let batch_end_row = self.batch_row_offsets[batch_idx];
 
-            reader.set_index(batch_idx)?;
-            let batch = reader
-                .next()
-                .transpose()?
-                .ok_or_else(|| CairnError::internal("unexpected end of arrow IPC file"))?;
+            let batch = if let Some(pos) = state
+                .lru_batches
+                .iter()
+                .position(|(cached_idx, _)| *cached_idx == batch_idx)
+            {
+                let entry = state.lru_batches.remove(pos);
+                let cloned = entry.1.clone();
+                state.lru_batches.insert(0, entry);
+                cloned
+            } else {
+                if state.reader.is_none() {
+                    let file = File::open(&self.file_path)?;
+                    state.reader = Some(FileReader::try_new(file, None)?);
+                }
+                let reader = state
+                    .reader
+                    .as_mut()
+                    .ok_or_else(|| CairnError::internal("arrow reader cache uninitialized"))?;
+                reader.set_index(batch_idx)?;
+                let decoded = reader
+                    .next()
+                    .transpose()?
+                    .ok_or_else(|| CairnError::internal("unexpected end of arrow IPC file"))?;
+                state.lru_batches.insert(0, (batch_idx, decoded.clone()));
+                state.lru_batches.truncate(MAX_CACHED_BATCHES);
+                decoded
+            };
 
             let slice_start = usize::try_from(offset.saturating_sub(batch_start_row))
                 .map_err(|_| CairnError::invalid_input("row offset overflow"))?;
@@ -538,7 +633,7 @@ impl ArrowPageHandle {
             batch_start_row = batch_end_row;
         }
 
-        drop(guard);
+        drop(state);
         stream_writer.finish()?;
         drop(stream_writer);
         Ok(out_bytes)
@@ -596,7 +691,7 @@ impl ArrowPageHandle {
             ExportFormat::Ndjson | ExportFormat::Sql => {}
         }
 
-        if !self.batch_row_counts.is_empty() && self.total_rows > 0 {
+        if self.has_batches() {
             // Open an independent FileReader so concurrent viewport reads are not blocked.
             let file = File::open(&self.file_path)?;
             let reader = FileReader::try_new(file, None)?;
@@ -680,9 +775,10 @@ impl ArrowPageHandle {
 
 impl Drop for ArrowPageHandle {
     fn drop(&mut self) {
-        // Drop any cached open file handle BEFORE deleting the file (critical on Windows).
-        if let Ok(mut guard) = self.reader_cache.lock() {
-            let _ = guard.take();
+        // Drop any cached open file handle & batches BEFORE deleting the file (critical on Windows).
+        if let Ok(mut guard) = self.reader_state.lock() {
+            guard.lru_batches.clear();
+            let _ = guard.reader.take();
         }
         let _ = fs::remove_file(&self.file_path);
     }
@@ -859,10 +955,12 @@ impl NdjsonPageHandle {
     }
 
     /// Stream the ENTIRE NDJSON spill file to `writer` in O(1) memory as NDJSON, JSON array,
-    /// flattened CSV, or SQL `INSERT` statements.
+    /// flattened CSV (honoring `opts.csv_formula_guard`), or dialect-quoted SQL `INSERT`
+    /// statements (honoring `opts.table_name` and `opts.dialect`).
     pub fn export_to_writer<W: Write>(
         &self,
         format: ExportFormat,
+        opts: &ExportOptions,
         writer: &mut W,
         cancel: &CancellationToken,
     ) -> CairnResult<ExportSummary> {
@@ -960,7 +1058,7 @@ impl NdjsonPageHandle {
                         if idx > 0 {
                             cw.write_all(b",")?;
                         }
-                        write_csv_cell(&mut cw, Some(col), false)?;
+                        write_csv_cell(&mut cw, Some(col), opts.csv_formula_guard)?;
                     }
                     cw.write_all(b"\n")?;
                 }
@@ -987,7 +1085,7 @@ impl NdjsonPageHandle {
                                 other if col == "document" => json_value_to_csv_cell(other),
                                 _ => None,
                             };
-                            write_csv_cell(&mut cw, cell_opt.as_deref(), false)?;
+                            write_csv_cell(&mut cw, cell_opt.as_deref(), opts.csv_formula_guard)?;
                         }
                         cw.write_all(b"\n")?;
                         rows_exported = rows_exported.saturating_add(1);
@@ -996,6 +1094,14 @@ impl NdjsonPageHandle {
                 }
             }
             ExportFormat::Sql => {
+                let dialect = opts.dialect.unwrap_or(SqlDialect::Ansi);
+                let table_ident = quote_sql_identifier(
+                    opts.table_name.as_deref().unwrap_or("documents"),
+                    dialect,
+                );
+                let col_ident = quote_sql_identifier("document", dialect);
+                let prefix = format!("INSERT INTO {table_ident} ({col_ident}) VALUES (");
+
                 let mut reader = BufReader::new(File::open(&self.data_path)?);
                 let mut line = String::new();
                 while reader.read_line(&mut line)? > 0 {
@@ -1004,8 +1110,8 @@ impl NdjsonPageHandle {
                     }
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        let lit = format_sql_literal(Some(trimmed), SqlDialect::Ansi);
-                        cw.write_all(b"INSERT INTO \"documents\" (\"document\") VALUES (")?;
+                        let lit = format_sql_literal(Some(trimmed), dialect);
+                        cw.write_all(prefix.as_bytes())?;
                         cw.write_all(lit.as_bytes())?;
                         cw.write_all(b");\n")?;
                         rows_exported = rows_exported.saturating_add(1);
@@ -1056,7 +1162,7 @@ impl<W: Write> Write for CountingWriter<'_, W> {
     }
 }
 
-fn encode_hex_prefixed(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex_prefixed(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(2 + bytes.len() * 2);
     out.push_str("0x");
@@ -1067,7 +1173,7 @@ fn encode_hex_prefixed(bytes: &[u8]) -> String {
     out
 }
 
-fn arrow_cell_to_text(array: &dyn Array, row_idx: usize) -> Option<String> {
+pub(crate) fn arrow_cell_to_text(array: &dyn Array, row_idx: usize) -> Option<String> {
     if array.is_null(row_idx) {
         return None;
     }

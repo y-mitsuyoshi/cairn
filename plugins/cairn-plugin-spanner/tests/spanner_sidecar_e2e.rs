@@ -89,14 +89,26 @@ async fn spanner_sidecar_e2e_manifest_arrow_ipc_interleaved_and_crash_isolation(
     assert!(health.server_version.unwrap().contains("GoogleSQL"));
     assert!(health.detail.unwrap().contains("stale_read=15s"));
 
-    // 5. Introspect schema verifies Interleaved Tables parent-child relation
+    // 5. Introspect schema verifies Interleaved Tables parent-child relation & parent_table
     let rel = driver.relational().unwrap();
     let schema = rel.introspect_schema(&ctx).await.unwrap();
     let tables = &schema.namespaces[0].tables;
     assert_eq!(tables.len(), 2);
     assert_eq!(tables[0].name, "Singers");
+    assert_eq!(tables[0].parent_table, None);
     assert_eq!(tables[1].name, "Albums");
+    assert_eq!(tables[1].parent_table.as_deref(), Some("Singers"));
     assert!(tables[1].kind.contains("interleaved_table(parent=Singers)"));
+
+    // 5b. Structured EXPLAIN PLAN / PROFILE on mock Spanner sidecar
+    let plan = rel
+        .explain_structured(&ctx, "SELECT * FROM Singers", true)
+        .await
+        .unwrap();
+    assert_eq!(plan.engine, EngineId::CloudSpanner);
+    assert!(plan.analyzed);
+    assert!(!plan.root_nodes.is_empty());
+    assert_eq!(plan.execution_time_ms, Some(1.2));
 
     // 6. Execute SELECT -> streams 0x02 Arrow IPC over stdio into 0600 ArrowPageHandle
     let outcome = rel
@@ -341,6 +353,11 @@ async fn spanner_sidecar_speaks_real_rest_v1_emulator_protocol_end_to_end() {
                     })
                 } else if method == "DELETE" && path.ends_with("/sessions/s1") {
                     serde_json::json!({})
+                } else if method == "PATCH" && path.ends_with("/ddl") {
+                    serde_json::json!({
+                        "name": "projects/emu-p/instances/emu-i/databases/emu-d/operations/ddl1",
+                        "done": true
+                    })
                 } else if method == "POST" && path.ends_with(":executeSql") {
                     let parsed_body: serde_json::Value =
                         serde_json::from_str(body).unwrap_or_default();
@@ -348,7 +365,46 @@ async fn spanner_sidecar_speaks_real_rest_v1_emulator_protocol_end_to_end() {
                         .get("sql")
                         .and_then(|s| s.as_str())
                         .unwrap_or("");
-                    if sql.contains("INFORMATION_SCHEMA.TABLES") {
+                    let query_mode = parsed_body
+                        .get("queryMode")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("NORMAL");
+                    if query_mode == "PLAN" || query_mode == "PROFILE" {
+                        serde_json::json!({
+                            "stats": {
+                                "queryPlan": {
+                                    "planNodes": [
+                                        {
+                                            "index": 0,
+                                            "kind": "RELATIONAL",
+                                            "displayName": "Distributed Union",
+                                            "childLinks": [{ "childIndex": 1 }]
+                                        },
+                                        {
+                                            "index": 1,
+                                            "kind": "RELATIONAL",
+                                            "displayName": "Table Scan",
+                                            "metadata": {
+                                                "scan_target": "Singers",
+                                                "scan_type": "TableScan"
+                                            },
+                                            "childLinks": [],
+                                            "executionStats": {
+                                                "rows": { "total": "1" },
+                                                "latency": { "total": "2.5", "unit": "msecs" }
+                                            }
+                                        }
+                                    ]
+                                },
+                                "queryStats": {
+                                    "elapsed_time": "2.5 msecs"
+                                }
+                            }
+                        })
+                    } else if sql.contains("SLOW_REST_QUERY") {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        serde_json::json!({})
+                    } else if sql.contains("INFORMATION_SCHEMA.TABLES") {
                         serde_json::json!({
                             "rows": [
                                 ["Singers", "BASE TABLE", null],
@@ -450,7 +506,62 @@ async fn spanner_sidecar_speaks_real_rest_v1_emulator_protocol_end_to_end() {
         schema.namespaces[0].tables[1].kind,
         "interleaved_table(parent=Singers)"
     );
+    assert_eq!(
+        schema.namespaces[0].tables[1].parent_table.as_deref(),
+        Some("Singers")
+    );
     assert_eq!(schema.namespaces[0].tables[1].foreign_keys.len(), 1);
+
+    // Structured EXPLAIN PROFILE over REST v1
+    let profile_plan = rel
+        .explain_structured(&ctx, "SELECT SingerId FROM Singers", true)
+        .await
+        .unwrap();
+    assert_eq!(profile_plan.engine, EngineId::CloudSpanner);
+    assert!(profile_plan.analyzed);
+    assert_eq!(profile_plan.execution_time_ms, Some(2.5));
+    assert!(!profile_plan.root_nodes.is_empty());
+
+    // Toggle to Read-Write and verify DDL routes to PATCH .../ddl (`updateDdl`)
+    rel.set_read_only(false).await.unwrap();
+    let rw_ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+    let ddl_outcome = rel
+        .execute_query(
+            &rw_ctx,
+            "CREATE TABLE Tracks (SingerId INT64, TrackId INT64) PRIMARY KEY (SingerId, TrackId)",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        ddl_outcome,
+        RelationalExecutionOutcome::Affected {
+            rows_affected: 0,
+            ..
+        }
+    ));
+    rel.set_read_only(true).await.unwrap();
+
+    // Prompt cancel on in-flight REST HTTP request shuts down socket immediately
+    let cancel_ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, true);
+    let cancel_tok = cancel_ctx.cancel.clone();
+    let driver_arc = Arc::new(driver);
+    let driver_for_slow = Arc::clone(&driver_arc);
+    let slow_task = tokio::spawn(async move {
+        driver_for_slow
+            .relational()
+            .unwrap()
+            .execute_query(&cancel_ctx, "SELECT /* SLOW_REST_QUERY */ 1")
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    cancel_tok.cancel();
+    let cancelled = tokio::time::timeout(Duration::from_secs(2), slow_task)
+        .await
+        .expect("REST cancel must return promptly")
+        .unwrap();
+    assert!(matches!(cancelled, Err(CairnError::Cancelled)));
+
+    let rel = driver_arc.relational().unwrap();
 
     let outcome = rel
         .execute_query(&ctx, "SELECT SingerId, FirstName, Active FROM Singers")
@@ -495,13 +606,16 @@ async fn spanner_sidecar_speaks_real_rest_v1_emulator_protocol_end_to_end() {
         .unwrap()
         .value(0));
 
-    driver.disconnect().await.unwrap();
+    driver_arc.disconnect().await.unwrap();
     server_task.abort();
 
     let paths = recorded_paths.lock().unwrap();
     assert!(paths
         .iter()
         .any(|p| p.starts_with("POST /v1/projects/emu-p/")));
+    assert!(paths
+        .iter()
+        .any(|p| p == "PATCH /v1/projects/emu-p/instances/emu-i/databases/emu-d/ddl"));
     assert!(paths.iter().any(|p| p.contains(":executeSql")));
     assert!(paths
         .iter()

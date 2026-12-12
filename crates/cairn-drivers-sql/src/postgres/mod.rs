@@ -24,16 +24,17 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use cairn_core::{
-    default_spill_dir, ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnMeta,
-    ColumnSummary, DataSourceDriver, EngineId, ExecutionContext, ForeignKeyMeta, HealthStatus,
-    IndexMeta, Paradigm, RelationalDriver, RelationalExecutionOutcome, RelationalSchema,
-    SchemaNamespace, SecretString, SqlDialect, TableMeta,
+    default_spill_dir, now_epoch_ms, parse_postgres_explain_json, ArrowPageHandle, ArrowPageWriter,
+    CairnError, CairnResult, ColumnMeta, ColumnSummary, DataSourceDriver, EngineId,
+    ExecutionContext, ExplainPlanResult, ForeignKeyMeta, HealthStatus, IndexMeta, Paradigm,
+    RelationalDriver, RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, SecretString,
+    ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry, SqlDialect, TableMeta,
 };
 use futures_util::TryStreamExt;
 use tokio::net::TcpStream;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 use tokio_postgres::tls::MakeTlsConnect;
-use tokio_postgres::types::Type;
+use tokio_postgres::types::{Kind, Type};
 use tokio_postgres::{CancelToken, Client, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
@@ -46,6 +47,36 @@ const STREAM_BATCH_ROWS: usize = 4_096;
 
 type TableKey = (String, String);
 type FkGroupMap = HashMap<TableKey, BTreeMap<String, (String, Vec<String>, Vec<String>)>>;
+type PgProcessRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<u64>,
+    Option<String>,
+);
+type OpenedPgClient = (
+    Arc<Client>,
+    CancelToken,
+    tokio::task::JoinHandle<()>,
+    Option<rustls::ClientConfig>,
+);
+
+/// Raw PostgreSQL server diagnostics snapshot prior to DTO conversion.
+#[derive(Debug, Clone)]
+pub struct PgMetricsRaw {
+    pub database: String,
+    pub database_size_bytes: i64,
+    pub num_backends: i64,
+    pub max_connections: i64,
+    pub xact_commit: i64,
+    pub xact_rollback: i64,
+    pub blks_hit: i64,
+    pub blks_read: i64,
+    pub deadlocks: i64,
+}
 
 /// SQL command applied immediately on session connect when Read-Only mode is enabled.
 pub const POSTGRES_READ_ONLY_SQL: &str = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY";
@@ -53,6 +84,7 @@ pub const POSTGRES_READ_ONLY_SQL: &str = "SET SESSION CHARACTERISTICS AS TRANSAC
 pub const POSTGRES_READ_WRITE_SQL: &str = "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE";
 
 /// Connection parameters for PostgreSQL.
+#[derive(Clone)]
 pub struct PostgresConnectOptions {
     pub host: String,
     pub port: u16,
@@ -74,18 +106,124 @@ fn make_rustls_stream_connect(
     tls_connect
 }
 
-/// Pure-Rust async PostgreSQL driver.
-pub struct PostgresDriver {
+struct PgConnState {
     client: Arc<Client>,
     cancel_token: CancelToken,
+    conn_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+async fn open_pg_client(
+    opts: &PostgresConnectOptions,
+    tunnel_local_addr: Option<SocketAddr>,
+    read_only: bool,
+) -> CairnResult<OpenedPgClient> {
+    let tls_hostname = opts.host.clone();
+
+    let mut pg_cfg = tokio_postgres::Config::new();
+    pg_cfg.host(&opts.host);
+    pg_cfg.port(opts.port);
+    pg_cfg.dbname(&opts.database);
+    pg_cfg.user(&opts.username);
+    if let Some(pw) = &opts.password {
+        pg_cfg.password(pw.expose());
+    }
+    pg_cfg.application_name("cairn");
+
+    let (client, conn_task, tls_for_cancel) = if let Some(local_addr) = tunnel_local_addr {
+        let tcp = TcpStream::connect(local_addr).await.map_err(|e| {
+            CairnError::network(format!(
+                "failed to connect to SSH tunnel loopback {local_addr}: {e}"
+            ))
+        })?;
+        if opts.tls.enabled {
+            let rustls_cfg = build_rustls_config(&opts.tls)?;
+            let tls_connect = make_rustls_stream_connect(rustls_cfg.clone(), &tls_hostname);
+            let (client, connection) = pg_cfg
+                .connect_raw(tcp, tls_connect)
+                .await
+                .map_err(map_pg_error)?;
+            let task = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            (client, task, Some(rustls_cfg))
+        } else {
+            let (client, connection) =
+                pg_cfg.connect_raw(tcp, NoTls).await.map_err(map_pg_error)?;
+            let task = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            (client, task, None)
+        }
+    } else if opts.tls.enabled {
+        let rustls_cfg = build_rustls_config(&opts.tls)?;
+        let tls_connector = MakeRustlsConnect::new(rustls_cfg.clone());
+        let (client, connection) = pg_cfg.connect(tls_connector).await.map_err(map_pg_error)?;
+        let task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        (client, task, Some(rustls_cfg))
+    } else {
+        let (client, connection) = pg_cfg.connect(NoTls).await.map_err(map_pg_error)?;
+        let task = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        (client, task, None)
+    };
+
+    if read_only {
+        client
+            .batch_execute(POSTGRES_READ_ONLY_SQL)
+            .await
+            .map_err(map_pg_error)?;
+    }
+
+    let cancel_token = client.cancel_token();
+    Ok((Arc::new(client), cancel_token, conn_task, tls_for_cancel))
+}
+
+fn update_tx_state_from_sql(in_tx: &AtomicBool, sql: &str) {
+    let mut s = sql.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest
+                .split_once('\n')
+                .map(|(_, tail)| tail)
+                .unwrap_or("")
+                .trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("/*") {
+            if let Some((_, tail)) = rest.split_once("*/") {
+                s = tail.trim_start();
+                continue;
+            }
+            return;
+        }
+        break;
+    }
+    let upper = s.to_ascii_uppercase();
+    if upper.starts_with("BEGIN") || upper.starts_with("START TRANSACTION") {
+        in_tx.store(true, Ordering::SeqCst);
+    } else if upper.starts_with("COMMIT")
+        || upper.starts_with("END")
+        || (upper.starts_with("ROLLBACK") && !upper.contains(" TO "))
+    {
+        in_tx.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Pure-Rust async PostgreSQL driver with transparent reconnect and SSH tunnel persistence.
+pub struct PostgresDriver {
+    conn_state: AsyncRwLock<PgConnState>,
+    opts: AsyncRwLock<PostgresConnectOptions>,
     tls_for_cancel: Option<rustls::ClientConfig>,
     tls_hostname: String,
     tunnel_local_addr: Option<SocketAddr>,
     active_requests: Arc<Mutex<HashMap<Uuid, CancelToken>>>,
     tunnel: AsyncMutex<Option<SshTunnelHandle>>,
-    conn_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     spill_dir: PathBuf,
     read_only: Arc<AtomicBool>,
+    in_transaction: AtomicBool,
 }
 
 impl PostgresDriver {
@@ -101,82 +239,66 @@ impl PostgresDriver {
 
         let tunnel_local_addr = tunnel.as_ref().map(SshTunnelHandle::local_addr);
         let tls_hostname = opts.host.clone();
+        let spill_dir = opts.spill_dir.clone().unwrap_or_else(default_spill_dir);
+        let initial_ro = opts.read_only;
 
-        let mut pg_cfg = tokio_postgres::Config::new();
-        pg_cfg.host(&opts.host);
-        pg_cfg.port(opts.port);
-        pg_cfg.dbname(&opts.database);
-        pg_cfg.user(&opts.username);
-        if let Some(pw) = &opts.password {
-            pg_cfg.password(pw.expose());
-        }
-        pg_cfg.application_name("cairn");
+        let (client, cancel_token, conn_task, tls_for_cancel) =
+            open_pg_client(&opts, tunnel_local_addr, initial_ro).await?;
 
-        let (client, conn_task, tls_for_cancel) = if let Some(local_addr) = tunnel_local_addr {
-            let tcp = TcpStream::connect(local_addr).await.map_err(|e| {
-                CairnError::network(format!(
-                    "failed to connect to SSH tunnel loopback {local_addr}: {e}"
-                ))
-            })?;
-            if opts.tls.enabled {
-                let rustls_cfg = build_rustls_config(&opts.tls)?;
-                let tls_connect = make_rustls_stream_connect(rustls_cfg.clone(), &tls_hostname);
-                let (client, connection) = pg_cfg
-                    .connect_raw(tcp, tls_connect)
-                    .await
-                    .map_err(map_pg_error)?;
-                let task = tokio::spawn(async move {
-                    let _ = connection.await;
-                });
-                (client, task, Some(rustls_cfg))
-            } else {
-                let (client, connection) =
-                    pg_cfg.connect_raw(tcp, NoTls).await.map_err(map_pg_error)?;
-                let task = tokio::spawn(async move {
-                    let _ = connection.await;
-                });
-                (client, task, None)
-            }
-        } else if opts.tls.enabled {
-            let rustls_cfg = build_rustls_config(&opts.tls)?;
-            let tls_connector = MakeRustlsConnect::new(rustls_cfg.clone());
-            let (client, connection) = pg_cfg.connect(tls_connector).await.map_err(map_pg_error)?;
-            let task = tokio::spawn(async move {
-                let _ = connection.await;
-            });
-            (client, task, Some(rustls_cfg))
-        } else {
-            let (client, connection) = pg_cfg.connect(NoTls).await.map_err(map_pg_error)?;
-            let task = tokio::spawn(async move {
-                let _ = connection.await;
-            });
-            (client, task, None)
-        };
-
-        if opts.read_only {
-            client
-                .batch_execute(POSTGRES_READ_ONLY_SQL)
-                .await
-                .map_err(map_pg_error)?;
-        }
-
-        let cancel_token = client.cancel_token();
         Ok(Self {
-            client: Arc::new(client),
-            cancel_token,
+            conn_state: AsyncRwLock::new(PgConnState {
+                client,
+                cancel_token,
+                conn_task: Some(conn_task),
+            }),
+            opts: AsyncRwLock::new(opts),
             tls_for_cancel,
             tls_hostname,
             tunnel_local_addr,
             active_requests: Arc::new(Mutex::new(HashMap::new())),
             tunnel: AsyncMutex::new(tunnel),
-            conn_task: Mutex::new(Some(conn_task)),
-            spill_dir: opts.spill_dir.unwrap_or_else(default_spill_dir),
-            read_only: Arc::new(AtomicBool::new(opts.read_only)),
+            spill_dir,
+            read_only: Arc::new(AtomicBool::new(initial_ro)),
+            in_transaction: AtomicBool::new(false),
         })
     }
 
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::SeqCst)
+    }
+
+    /// Obtain a live `Client` and `CancelToken`, transparently reconnecting on the same
+    /// SSH tunnel / TLS configuration if the connection dropped outside an active transaction.
+    async fn ensure_client(&self) -> CairnResult<(Arc<Client>, CancelToken)> {
+        {
+            let guard = self.conn_state.read().await;
+            if !guard.client.is_closed() {
+                return Ok((Arc::clone(&guard.client), guard.cancel_token.clone()));
+            }
+        }
+
+        if self.in_transaction.swap(false, Ordering::SeqCst) {
+            return Err(CairnError::network(
+                "PostgreSQL connection closed during an active transaction; transaction was rolled back — retry to reconnect",
+            ));
+        }
+
+        let mut state = self.conn_state.write().await;
+        if !state.client.is_closed() {
+            return Ok((Arc::clone(&state.client), state.cancel_token.clone()));
+        }
+
+        let current_opts = self.opts.read().await.clone();
+        let (client, cancel_token, conn_task, _tls) =
+            open_pg_client(&current_opts, self.tunnel_local_addr, self.is_read_only()).await?;
+
+        if let Some(old_task) = state.conn_task.replace(conn_task) {
+            old_task.abort();
+        }
+        state.client = Arc::clone(&client);
+        state.cancel_token = cancel_token.clone();
+
+        Ok((client, cancel_token))
     }
 
     async fn send_cancel(
@@ -203,14 +325,209 @@ impl PostgresDriver {
 
     /// Dynamically apply PostgreSQL session read-only / read-write transaction characteristics.
     pub async fn apply_read_only(&self, read_only: bool) -> CairnResult<()> {
+        let (client, _) = self.ensure_client().await?;
         let sql = if read_only {
             POSTGRES_READ_ONLY_SQL
         } else {
             POSTGRES_READ_WRITE_SQL
         };
-        self.client.batch_execute(sql).await.map_err(map_pg_error)?;
+        client.batch_execute(sql).await.map_err(map_pg_error)?;
         self.read_only.store(read_only, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// List non-template PostgreSQL databases visible on the server (`pg_database`).
+    pub async fn list_databases_impl(&self, ctx: &ExecutionContext) -> CairnResult<Vec<String>> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let (client, _) = self.ensure_client().await?;
+        let rows = client
+            .query(
+                "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname",
+                &[],
+            )
+            .await
+            .map_err(map_pg_error)?;
+        let mut names = Vec::with_capacity(rows.len());
+        for row in rows {
+            names.push(row.try_get::<_, String>(0).map_err(map_pg_error)?);
+        }
+        Ok(names)
+    }
+
+    /// Switch PostgreSQL database by reconnecting on the same SSH tunnel & TLS config with
+    /// the target `dbname`, re-applying the current Read-Only session state.
+    pub async fn switch_database_impl(&self, database: &str) -> CairnResult<()> {
+        let trimmed = database.trim();
+        if trimmed.is_empty() {
+            return Err(CairnError::invalid_input(
+                "PostgreSQL database name cannot be empty",
+            ));
+        }
+
+        let mut opts_guard = self.opts.write().await;
+        let mut new_opts = opts_guard.clone();
+        new_opts.database = trimmed.to_string();
+
+        let (client, cancel_token, conn_task, _tls) =
+            open_pg_client(&new_opts, self.tunnel_local_addr, self.is_read_only()).await?;
+
+        let mut state = self.conn_state.write().await;
+        if let Some(old_task) = state.conn_task.replace(conn_task) {
+            old_task.abort();
+        }
+        state.client = client;
+        state.cancel_token = cancel_token;
+        *opts_guard = new_opts;
+        self.in_transaction.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Inspect active PostgreSQL sessions via `pg_stat_activity`.
+    pub async fn fetch_processes_raw(
+        &self,
+        ctx: &ExecutionContext,
+    ) -> CairnResult<Vec<PgProcessRow>> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let (client, _) = self.ensure_client().await?;
+        let rows = client
+            .query(
+                "SELECT pid::text, \
+                        COALESCE(usename, ''), \
+                        COALESCE(client_addr::text, ''), \
+                        COALESCE(datname, ''), \
+                        COALESCE(backend_type, ''), \
+                        COALESCE(state, ''), \
+                        COALESCE((EXTRACT(EPOCH FROM (clock_timestamp() - COALESCE(query_start, state_change))) * 1000)::bigint, 0), \
+                        COALESCE(query, '') \
+                 FROM pg_stat_activity \
+                 WHERE pid <> pg_backend_pid() \
+                 ORDER BY query_start ASC NULLS LAST \
+                 LIMIT 200",
+                &[],
+            )
+            .await
+            .map_err(map_pg_error)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let pid: String = row.try_get(0).map_err(map_pg_error)?;
+            let user_s: String = row.try_get(1).map_err(map_pg_error)?;
+            let host_s: String = row.try_get(2).map_err(map_pg_error)?;
+            let db_s: String = row.try_get(3).map_err(map_pg_error)?;
+            let cmd_s: String = row.try_get(4).map_err(map_pg_error)?;
+            let state_s: String = row.try_get(5).map_err(map_pg_error)?;
+            let dur_i64: i64 = row.try_get(6).map_err(map_pg_error)?;
+            let query_s: String = row.try_get(7).map_err(map_pg_error)?;
+
+            out.push((
+                pid,
+                (!user_s.is_empty()).then_some(user_s),
+                (!host_s.is_empty()).then_some(host_s),
+                (!db_s.is_empty()).then_some(db_s),
+                (!cmd_s.is_empty()).then_some(cmd_s),
+                (!state_s.is_empty()).then_some(state_s),
+                u64::try_from(dur_i64).ok(),
+                (!query_s.is_empty()).then(|| cairn_core::Redactor::redact(&query_s)),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Cancel an active PostgreSQL backend query safely via `pg_cancel_backend($1)`.
+    pub async fn kill_process_impl(
+        &self,
+        ctx: &ExecutionContext,
+        process_id: &str,
+    ) -> CairnResult<bool> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        if self.is_read_only() || ctx.read_only {
+            return Err(CairnError::read_only_violation(
+                "PostgreSQL pg_cancel_backend is blocked in read-only mode",
+            ));
+        }
+        let pid = process_id.trim().parse::<i32>().map_err(|_| {
+            CairnError::invalid_input(format!("invalid PostgreSQL backend pid `{process_id}`"))
+        })?;
+        let (client, _) = self.ensure_client().await?;
+        let row = client
+            .query_one("SELECT pg_cancel_backend($1)", &[&pid])
+            .await
+            .map_err(map_pg_error)?;
+        let cancelled: bool = row.try_get(0).unwrap_or(false);
+        Ok(cancelled)
+    }
+
+    /// Collect live PostgreSQL database size, connections, transactions, and cache hit ratio.
+    pub async fn fetch_pg_metrics_raw(&self, ctx: &ExecutionContext) -> CairnResult<PgMetricsRaw> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let (client, _) = self.ensure_client().await?;
+        let row = client
+            .query_one(
+                "SELECT current_database(), \
+                        pg_database_size(current_database()), \
+                        COALESCE(d.numbackends::bigint, 0), \
+                        COALESCE(current_setting('max_connections')::bigint, 0), \
+                        COALESCE(d.xact_commit, 0), \
+                        COALESCE(d.xact_rollback, 0), \
+                        COALESCE(d.blks_hit, 0), \
+                        COALESCE(d.blks_read, 0), \
+                        COALESCE(d.deadlocks, 0) \
+                 FROM pg_stat_database d \
+                 WHERE d.datname = current_database()",
+                &[],
+            )
+            .await
+            .map_err(map_pg_error)?;
+
+        Ok(PgMetricsRaw {
+            database: row.try_get(0).map_err(map_pg_error)?,
+            database_size_bytes: row.try_get(1).map_err(map_pg_error)?,
+            num_backends: row.try_get(2).map_err(map_pg_error)?,
+            max_connections: row.try_get(3).map_err(map_pg_error)?,
+            xact_commit: row.try_get(4).map_err(map_pg_error)?,
+            xact_rollback: row.try_get(5).map_err(map_pg_error)?,
+            blks_hit: row.try_get(6).map_err(map_pg_error)?,
+            blks_read: row.try_get(7).map_err(map_pg_error)?,
+            deadlocks: row.try_get(8).map_err(map_pg_error)?,
+        })
+    }
+
+    /// Execute `EXPLAIN (FORMAT JSON)` or `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` and return
+    /// the raw JSON plan text.
+    pub async fn fetch_explain_json_raw(
+        &self,
+        ctx: &ExecutionContext,
+        sql: &str,
+        analyze: bool,
+    ) -> CairnResult<String> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let cleaned = crate::strip_leading_explain_prefix(sql);
+        let explain_sql = if analyze {
+            format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {cleaned}")
+        } else {
+            format!("EXPLAIN (FORMAT JSON) {cleaned}")
+        };
+        let (client, _) = self.ensure_client().await?;
+        let rows = client
+            .query(&explain_sql, &[])
+            .await
+            .map_err(map_pg_error)?;
+        let mut chunks = Vec::with_capacity(rows.len());
+        for row in rows {
+            let cell: RawTextCell = row.try_get(0).map_err(map_pg_error)?;
+            chunks.push(cell.0);
+        }
+        Ok(chunks.join("\n"))
     }
 
     /// Reconstruct DDL for a PostgreSQL table, view, or materialized view.
@@ -219,13 +536,13 @@ impl PostgresDriver {
         namespace: Option<&str>,
         table: &str,
     ) -> CairnResult<String> {
+        let (client, _) = self.ensure_client().await?;
         let schema_name = namespace
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("public");
 
-        let rel_row = self
-            .client
+        let rel_row = client
             .query_opt(
                 "SELECT c.relkind::text, \
                         CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) ELSE NULL END \
@@ -262,8 +579,7 @@ impl PostgresDriver {
             return Ok(format!("CREATE MATERIALIZED VIEW {qualified} AS\n{def}"));
         }
 
-        let col_rows = self
-            .client
+        let col_rows = client
             .query(
                 "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), \
                         a.attnotnull, pg_get_expr(d.adbin, d.adrelid) \
@@ -279,8 +595,7 @@ impl PostgresDriver {
             .await
             .map_err(map_pg_error)?;
 
-        let con_rows = self
-            .client
+        let con_rows = client
             .query(
                 "SELECT c.conname, pg_get_constraintdef(c.oid, true) \
                  FROM pg_constraint c \
@@ -293,8 +608,7 @@ impl PostgresDriver {
             .await
             .map_err(map_pg_error)?;
 
-        let idx_rows = self
-            .client
+        let idx_rows = client
             .query(
                 "SELECT pg_get_indexdef(ix.indexrelid) \
                  FROM pg_index ix \
@@ -710,11 +1024,272 @@ fn is_pg_array_type(ty: &Type) -> bool {
     ) || matches!(ty.kind(), tokio_postgres::types::Kind::Array(_))
 }
 
+fn decode_pg_timetz(raw: &[u8]) -> Result<String, String> {
+    if raw.len() != 12 {
+        return Err(format!("invalid PG TIMETZ byte length: {}", raw.len()));
+    }
+    let mut time_b = [0u8; 8];
+    time_b.copy_from_slice(&raw[0..8]);
+    let us = i64::from_be_bytes(time_b);
+    let zone_west_secs = i32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let time_part = format_time_us(us);
+    // PostgreSQL stores TIMETZ zone as seconds WEST of UTC (e.g. UTC+02:00 == -7200).
+    let east_secs = -i64::from(zone_west_secs);
+    let sign = if east_secs >= 0 { '+' } else { '-' };
+    let abs_secs = east_secs.unsigned_abs();
+    let off_h = abs_secs / 3600;
+    let off_m = (abs_secs % 3600) / 60;
+    let off_s = abs_secs % 60;
+    if off_s == 0 {
+        Ok(format!("{time_part}{sign}{off_h:02}:{off_m:02}"))
+    } else {
+        Ok(format!("{time_part}{sign}{off_h:02}:{off_m:02}:{off_s:02}"))
+    }
+}
+
+fn decode_pg_interval(raw: &[u8]) -> Result<String, String> {
+    if raw.len() != 16 {
+        return Err(format!("invalid PG INTERVAL byte length: {}", raw.len()));
+    }
+    let mut us_b = [0u8; 8];
+    us_b.copy_from_slice(&raw[0..8]);
+    let us = i64::from_be_bytes(us_b);
+    let days = i32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let months = i32::from_be_bytes([raw[12], raw[13], raw[14], raw[15]]);
+
+    let years = months / 12;
+    let rem_months = months % 12;
+    let mut parts: Vec<String> = Vec::new();
+    if years != 0 {
+        let unit = if years.abs() == 1 { "year" } else { "years" };
+        parts.push(format!("{years} {unit}"));
+    }
+    if rem_months != 0 {
+        let unit = if rem_months.abs() == 1 { "mon" } else { "mons" };
+        parts.push(format!("{rem_months} {unit}"));
+    }
+    if days != 0 {
+        let unit = if days.abs() == 1 { "day" } else { "days" };
+        parts.push(format!("{days} {unit}"));
+    }
+    if us != 0 || parts.is_empty() {
+        let neg = us < 0;
+        let abs_us = i128::from(us).unsigned_abs();
+        let total_secs = abs_us / 1_000_000;
+        let rem_us = abs_us % 1_000_000;
+        let hh = total_secs / 3600;
+        let mm = (total_secs % 3600) / 60;
+        let ss = total_secs % 60;
+        let sign = if neg { "-" } else { "" };
+        if rem_us == 0 {
+            parts.push(format!("{sign}{hh:02}:{mm:02}:{ss:02}"));
+        } else {
+            let frac = format!("{rem_us:06}");
+            let trimmed = frac.trim_end_matches('0');
+            parts.push(format!("{sign}{hh:02}:{mm:02}:{ss:02}.{trimmed}"));
+        }
+    }
+    Ok(parts.join(" "))
+}
+
+fn decode_pg_money(raw: &[u8]) -> Result<String, String> {
+    if raw.len() != 8 {
+        return Err(format!("invalid PG MONEY byte length: {}", raw.len()));
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(raw);
+    let cents = i64::from_be_bytes(b);
+    let neg = cents < 0;
+    let abs_cents = i128::from(cents).unsigned_abs();
+    let whole = abs_cents / 100;
+    let frac = abs_cents % 100;
+    let sign = if neg { "-" } else { "" };
+    Ok(format!("{sign}{whole}.{frac:02}"))
+}
+
+fn decode_pg_macaddr(raw: &[u8]) -> Result<String, String> {
+    if raw.len() != 6 {
+        return Err(format!("invalid PG MACADDR byte length: {}", raw.len()));
+    }
+    Ok(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]
+    ))
+}
+
+fn decode_pg_macaddr8(raw: &[u8]) -> Result<String, String> {
+    if raw.len() != 8 {
+        return Err(format!("invalid PG MACADDR8 byte length: {}", raw.len()));
+    }
+    Ok(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]
+    ))
+}
+
+fn decode_pg_bit(raw: &[u8]) -> Result<String, String> {
+    if raw.len() < 4 {
+        return Err(format!(
+            "truncated PG BIT/VARBIT payload ({} bytes)",
+            raw.len()
+        ));
+    }
+    let bit_len = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if bit_len < 0 {
+        return Err(format!("negative PG BIT length: {bit_len}"));
+    }
+    let nbits = bit_len as usize;
+    let expected_len = 4usize
+        .checked_add(nbits.div_ceil(8))
+        .ok_or_else(|| "PG BIT length overflow".to_string())?;
+    if raw.len() != expected_len {
+        return Err(format!(
+            "PG BIT length mismatch: expected {expected_len} bytes for {nbits} bits, got {}",
+            raw.len()
+        ));
+    }
+    let mut out = String::with_capacity(nbits);
+    for i in 0..nbits {
+        let byte = raw[4 + (i / 8)];
+        let bit = (byte >> (7 - (i % 8))) & 1;
+        out.push(if bit != 0 { '1' } else { '0' });
+    }
+    Ok(out)
+}
+
+fn quote_pg_range_bound(val: &str) -> String {
+    let needs_quote = val.is_empty()
+        || val.bytes().any(|b| {
+            b.is_ascii_whitespace() || matches!(b, b',' | b'(' | b')' | b'[' | b']' | b'"' | b'\\')
+        });
+    if !needs_quote {
+        return val.to_string();
+    }
+    let mut out = String::with_capacity(val.len() + 2);
+    out.push('"');
+    for ch in val.chars() {
+        if ch == '"' || ch == '\\' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn decode_pg_range(elem_ty: &Type, raw: &[u8]) -> Result<String, String> {
+    const RANGE_EMPTY: u8 = 0x01;
+    const RANGE_LB_INC: u8 = 0x02;
+    const RANGE_UB_INC: u8 = 0x04;
+    const RANGE_LB_INF: u8 = 0x08;
+    const RANGE_UB_INF: u8 = 0x10;
+
+    let Some(&flags) = raw.first() else {
+        return Err("empty PG range binary payload".to_string());
+    };
+    if (flags & RANGE_EMPTY) != 0 {
+        return Ok("empty".to_string());
+    }
+
+    let mut pos = 1usize;
+    let lower = if (flags & RANGE_LB_INF) != 0 {
+        String::new()
+    } else {
+        if pos + 4 > raw.len() {
+            return Err("truncated PG range lower bound length".to_string());
+        }
+        let len = i32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        pos += 4;
+        if len < 0 {
+            return Err(format!("negative PG range lower bound length: {len}"));
+        }
+        let end = pos
+            .checked_add(len as usize)
+            .ok_or_else(|| "PG range lower bound offset overflow".to_string())?;
+        if end > raw.len() {
+            return Err("truncated PG range lower bound payload".to_string());
+        }
+        let decoded = decode_pg_binary_to_string(elem_ty, &raw[pos..end])?;
+        pos = end;
+        quote_pg_range_bound(&decoded)
+    };
+
+    let upper = if (flags & RANGE_UB_INF) != 0 {
+        String::new()
+    } else {
+        if pos + 4 > raw.len() {
+            return Err("truncated PG range upper bound length".to_string());
+        }
+        let len = i32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        pos += 4;
+        if len < 0 {
+            return Err(format!("negative PG range upper bound length: {len}"));
+        }
+        let end = pos
+            .checked_add(len as usize)
+            .ok_or_else(|| "PG range upper bound offset overflow".to_string())?;
+        if end > raw.len() {
+            return Err("truncated PG range upper bound payload".to_string());
+        }
+        let decoded = decode_pg_binary_to_string(elem_ty, &raw[pos..end])?;
+        quote_pg_range_bound(&decoded)
+    };
+
+    let open = if (flags & RANGE_LB_INC) != 0 {
+        '['
+    } else {
+        '('
+    };
+    let close = if (flags & RANGE_UB_INC) != 0 {
+        ']'
+    } else {
+        ')'
+    };
+    Ok(format!("{open}{lower},{upper}{close}"))
+}
+
+fn decode_pg_multirange(range_ty: &Type, raw: &[u8]) -> Result<String, String> {
+    if raw.len() < 4 {
+        return Err(format!(
+            "truncated PG multirange header ({} bytes)",
+            raw.len()
+        ));
+    }
+    let count = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let mut pos = 4usize;
+    let mut parts = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        if pos + 4 > raw.len() {
+            return Err("truncated PG multirange element length".to_string());
+        }
+        let len = i32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
+        pos += 4;
+        if len < 0 {
+            return Err(format!("negative PG multirange element length: {len}"));
+        }
+        let end = pos
+            .checked_add(len as usize)
+            .ok_or_else(|| "PG multirange element offset overflow".to_string())?;
+        if end > raw.len() {
+            return Err("truncated PG multirange element payload".to_string());
+        }
+        parts.push(decode_pg_binary_to_string(range_ty, &raw[pos..end])?);
+        pos = end;
+    }
+    Ok(format!("{{{}}}", parts.join(",")))
+}
+
 /// Pure-Rust decoder from PostgreSQL Extended Query Protocol binary wire bytes into
 /// canonical lossless UTF-8 display strings.
 pub fn decode_pg_binary_to_string(ty: &Type, raw: &[u8]) -> Result<String, String> {
     if is_pg_array_type(ty) {
         return decode_pg_array(raw);
+    }
+    if let Kind::Range(elem_ty) = ty.kind() {
+        return decode_pg_range(elem_ty, raw);
+    }
+    if let Kind::Multirange(range_ty) = ty.kind() {
+        return decode_pg_multirange(range_ty, raw);
     }
 
     match *ty {
@@ -788,6 +1363,7 @@ pub fn decode_pg_binary_to_string(ty: &Type, raw: &[u8]) -> Result<String, Strin
             let us = i64::from_be_bytes(b);
             Ok(format_time_us(us))
         }
+        Type::TIMETZ => decode_pg_timetz(raw),
         Type::TIMESTAMP => {
             if raw.len() != 8 {
                 return Err(format!("invalid PG TIMESTAMP byte length: {}", raw.len()));
@@ -804,6 +1380,17 @@ pub fn decode_pg_binary_to_string(ty: &Type, raw: &[u8]) -> Result<String, Strin
             b.copy_from_slice(raw);
             Ok(format_pg_timestamp_us(i64::from_be_bytes(b), true))
         }
+        Type::INTERVAL => decode_pg_interval(raw),
+        Type::MONEY => decode_pg_money(raw),
+        Type::MACADDR => decode_pg_macaddr(raw),
+        Type::MACADDR8 => decode_pg_macaddr8(raw),
+        Type::BIT | Type::VARBIT => decode_pg_bit(raw),
+        Type::INT4_RANGE => decode_pg_range(&Type::INT4, raw),
+        Type::INT8_RANGE => decode_pg_range(&Type::INT8, raw),
+        Type::NUM_RANGE => decode_pg_range(&Type::NUMERIC, raw),
+        Type::TS_RANGE => decode_pg_range(&Type::TIMESTAMP, raw),
+        Type::TSTZ_RANGE => decode_pg_range(&Type::TIMESTAMPTZ, raw),
+        Type::DATE_RANGE => decode_pg_range(&Type::DATE, raw),
         Type::NUMERIC => decode_pg_numeric(raw),
         Type::INET | Type::CIDR => decode_pg_inet(raw),
         Type::JSONB => {
@@ -1037,6 +1624,9 @@ async fn stream_pg_rows_to_arrow(
 }
 
 pub fn map_pg_error(err: tokio_postgres::Error) -> CairnError {
+    if err.is_closed() {
+        return CairnError::network(err.to_string());
+    }
     if let Some(db_err) = err.as_db_error() {
         let code = db_err.code().code();
         // 57014 = query_canceled
@@ -1051,8 +1641,21 @@ pub fn map_pg_error(err: tokio_postgres::Error) -> CairnError {
         if code.starts_with("28") {
             return CairnError::auth_failed(db_err.message());
         }
+        return CairnError::protocol(err.to_string());
     }
-    CairnError::protocol(err.to_string())
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("connection closed")
+        || lower.contains("broken pipe")
+        || lower.contains("connection reset")
+        || lower.contains("unexpected eof")
+        || lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("io error")
+    {
+        return CairnError::network(msg);
+    }
+    CairnError::protocol(msg)
 }
 
 #[async_trait]
@@ -1070,8 +1673,8 @@ impl DataSourceDriver for PostgresDriver {
             return Err(CairnError::Cancelled);
         }
         let started = Instant::now();
-        let row = self
-            .client
+        let (client, _) = self.ensure_client().await?;
+        let row = client
             .query_one("SELECT version()", &[])
             .await
             .map_err(map_pg_error)?;
@@ -1103,8 +1706,9 @@ impl DataSourceDriver for PostgresDriver {
             )
             .await;
         }
-        if let Ok(mut guard) = self.conn_task.lock() {
-            if let Some(task) = guard.take() {
+        {
+            let mut state = self.conn_state.write().await;
+            if let Some(task) = state.conn_task.take() {
                 task.abort();
             }
         }
@@ -1131,9 +1735,10 @@ impl RelationalDriver for PostgresDriver {
             return Err(CairnError::Cancelled);
         }
 
+        let (client, _) = self.ensure_client().await?;
+
         // Query tables, partitioned tables, views, and materialized views uniformly via pg_class.
-        let table_rows = self
-            .client
+        let table_rows = client
             .query(
                 "SELECT ns.nspname, c.relname, c.relkind::text \
                  FROM pg_class c \
@@ -1147,8 +1752,7 @@ impl RelationalDriver for PostgresDriver {
             .await
             .map_err(map_pg_error)?;
 
-        let col_rows = self
-            .client
+        let col_rows = client
             .query(
                 "SELECT ns.nspname, c.relname, a.attname, \
                         pg_catalog.format_type(a.atttypid, a.atttypmod), \
@@ -1174,8 +1778,7 @@ impl RelationalDriver for PostgresDriver {
             .map_err(map_pg_error)?;
 
         // Preserve exact composite index column ordering via unnest(ix.indkey) WITH ORDINALITY.
-        let idx_rows = self
-            .client
+        let idx_rows = client
             .query(
                 "SELECT ns.nspname, t.relname, i.relname, ix.indisunique, a.attname \
                  FROM pg_index ix \
@@ -1193,8 +1796,7 @@ impl RelationalDriver for PostgresDriver {
             .map_err(map_pg_error)?;
 
         // Preserve exact composite foreign key column ordering via unnest(conkey, confkey) WITH ORDINALITY.
-        let fk_rows = self
-            .client
+        let fk_rows = client
             .query(
                 "SELECT ns.nspname, t.relname, c.conname, \
                         ref_ns.nspname, ref_t.relname, \
@@ -1324,6 +1926,7 @@ impl RelationalDriver for PostgresDriver {
                     columns,
                     indexes,
                     foreign_keys,
+                    parent_table: None,
                 });
         }
 
@@ -1345,19 +1948,20 @@ impl RelationalDriver for PostgresDriver {
             return Err(CairnError::Cancelled);
         }
 
+        let (client, cancel_token) = self.ensure_client().await?;
         let request_id = ctx.request_id;
         {
             let mut active = self
                 .active_requests
                 .lock()
                 .map_err(|_| CairnError::internal("active requests mutex poisoned"))?;
-            active.insert(request_id, self.cancel_token.clone());
+            active.insert(request_id, cancel_token.clone());
         }
 
         let watcher_done = tokio_util::sync::CancellationToken::new();
         let watcher_done_child = watcher_done.clone();
         let cancel_token_ctx = ctx.cancel.clone();
-        let pg_cancel = self.cancel_token.clone();
+        let pg_cancel = cancel_token;
         let tls_cancel = self.tls_for_cancel.clone();
         let tls_host = self.tls_hostname.clone();
         let tunnel_addr = self.tunnel_local_addr;
@@ -1372,10 +1976,10 @@ impl RelationalDriver for PostgresDriver {
 
         let started = Instant::now();
         let result = async {
-            let stmt = self.client.prepare(sql).await.map_err(map_pg_error)?;
+            let stmt = client.prepare(sql).await.map_err(map_pg_error)?;
             if !stmt.columns().is_empty() {
                 let (handle, columns) =
-                    stream_pg_rows_to_arrow(&self.client, &stmt, &self.spill_dir).await?;
+                    stream_pg_rows_to_arrow(&client, &stmt, &self.spill_dir).await?;
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 Ok(RelationalExecutionOutcome::ResultSet {
                     handle,
@@ -1383,11 +1987,7 @@ impl RelationalDriver for PostgresDriver {
                     elapsed_ms,
                 })
             } else {
-                let affected = self
-                    .client
-                    .execute(&stmt, &[])
-                    .await
-                    .map_err(map_pg_error)?;
+                let affected = client.execute(&stmt, &[]).await.map_err(map_pg_error)?;
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 Ok(RelationalExecutionOutcome::Affected {
                     rows_affected: affected,
@@ -1401,6 +2001,10 @@ impl RelationalDriver for PostgresDriver {
         let _ = watcher.await;
         if let Ok(mut active) = self.active_requests.lock() {
             active.remove(&request_id);
+        }
+
+        if result.is_ok() {
+            update_tx_state_from_sql(&self.in_transaction, sql);
         }
 
         result
@@ -1440,5 +2044,114 @@ impl RelationalDriver for PostgresDriver {
 
     async fn set_read_only(&self, read_only: bool) -> CairnResult<()> {
         self.apply_read_only(read_only).await
+    }
+
+    async fn list_databases(&self, ctx: &ExecutionContext) -> CairnResult<Vec<String>> {
+        self.list_databases_impl(ctx).await
+    }
+
+    async fn switch_database(&self, database: &str) -> CairnResult<()> {
+        self.switch_database_impl(database).await
+    }
+
+    async fn list_processes(&self, ctx: &ExecutionContext) -> CairnResult<Vec<ServerProcessEntry>> {
+        let rows = self.fetch_processes_raw(ctx).await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, user, host, database, command, state, duration_ms, info)| {
+                    ServerProcessEntry {
+                        id,
+                        user,
+                        host,
+                        database,
+                        command,
+                        state,
+                        duration_ms,
+                        info,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    async fn kill_process(&self, ctx: &ExecutionContext, process_id: &str) -> CairnResult<bool> {
+        self.kill_process_impl(ctx, process_id).await
+    }
+
+    async fn server_metrics(&self, ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
+        let raw = self.fetch_pg_metrics_raw(ctx).await?;
+        let total_blks = raw.blks_hit.saturating_add(raw.blks_read);
+        let cache_hit_pct = if total_blks > 0 {
+            (raw.blks_hit as f64 / total_blks as f64) * 100.0
+        } else {
+            100.0
+        };
+        let size_mb = raw.database_size_bytes.max(0) as f64 / (1024.0 * 1024.0);
+
+        let metrics = vec![
+            ServerMetricItem {
+                key: "database_size_mb".to_string(),
+                label: "Database Size".to_string(),
+                value: format!("{size_mb:.2}"),
+                unit: Some("MiB".to_string()),
+                category: "storage".to_string(),
+            },
+            ServerMetricItem {
+                key: "active_connections".to_string(),
+                label: "Active Connections".to_string(),
+                value: format!("{} / {}", raw.num_backends, raw.max_connections),
+                unit: None,
+                category: "connections".to_string(),
+            },
+            ServerMetricItem {
+                key: "cache_hit_ratio".to_string(),
+                label: "Buffer Cache Hit Ratio".to_string(),
+                value: format!("{cache_hit_pct:.2}"),
+                unit: Some("%".to_string()),
+                category: "cache".to_string(),
+            },
+            ServerMetricItem {
+                key: "xact_commit".to_string(),
+                label: "Committed Transactions".to_string(),
+                value: raw.xact_commit.to_string(),
+                unit: None,
+                category: "throughput".to_string(),
+            },
+            ServerMetricItem {
+                key: "xact_rollback".to_string(),
+                label: "Rolled-Back Transactions".to_string(),
+                value: raw.xact_rollback.to_string(),
+                unit: None,
+                category: "throughput".to_string(),
+            },
+            ServerMetricItem {
+                key: "deadlocks".to_string(),
+                label: "Deadlocks".to_string(),
+                value: raw.deadlocks.to_string(),
+                unit: None,
+                category: "health".to_string(),
+            },
+        ];
+
+        Ok(ServerMetricsSnapshot {
+            engine: EngineId::Postgres,
+            summary: format!(
+                "PostgreSQL `{}` ({size_mb:.2} MiB, {}/{} conns, {cache_hit_pct:.1}% hit)",
+                raw.database, raw.num_backends, raw.max_connections
+            ),
+            metrics,
+            collected_at_ms: now_epoch_ms(),
+        })
+    }
+
+    async fn explain_structured(
+        &self,
+        ctx: &ExecutionContext,
+        sql: &str,
+        analyze: bool,
+    ) -> CairnResult<ExplainPlanResult> {
+        let raw_json = self.fetch_explain_json_raw(ctx, sql, analyze).await?;
+        parse_postgres_explain_json(&raw_json, analyze)
     }
 }

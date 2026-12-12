@@ -13,16 +13,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
 use async_trait::async_trait;
 use cairn_core::{
-    CairnError, CairnResult, DataSourceDriver, DefaultSafetyPolicy, EngineId, ExecutionContext,
-    ExecutionIntent, HealthStatus, KeyValueDriver, KvCommandOutcome, KvKeySummary, KvScanPage,
-    KvTopology, KvValueEntry, KvValueType, Paradigm, PolicyDecision, PreExecutionPolicy, Redactor,
+    now_epoch_ms, CairnError, CairnResult, DataSourceDriver, DefaultSafetyPolicy, EngineId,
+    ExecutionContext, ExecutionIntent, HealthStatus, KeyValueDriver, KvCommandOutcome,
+    KvKeySummary, KvScanPage, KvTopology, KvValueEntry, KvValueType, Paradigm, PolicyDecision,
+    PreExecutionPolicy, Redactor, ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry,
 };
+use futures_util::stream::{self, StreamExt};
 use redis::aio::MultiplexedConnection;
 use redis::cluster::ClusterClient;
 use redis::cluster_async::ClusterConnection;
@@ -41,8 +43,11 @@ pub const MAX_SCAN_COUNT: u32 = 1_000;
 /// Maximum number of items fetched per collection inspection call (`LRANGE`/`ZRANGE`/`HSCAN`/`SSCAN`).
 pub const MAX_COLLECTION_ITEMS: isize = 200;
 
-/// Maximum number of scanned keys enriched with pipelined `TYPE`/`TTL` per page.
+/// Maximum number of scanned keys enriched with `TYPE`/`TTL` per page.
 const MAX_ENRICH_KEYS: usize = 100;
+
+/// Maximum concurrent per-key `TYPE`/`TTL` enrichment tasks on Cluster connections.
+const CLUSTER_ENRICH_CONCURRENCY: usize = 8;
 
 /// Maximum raw 48-bit node cursor that fits directly inside a bit-packed `u64` cluster cursor.
 const CLUSTER_CURSOR_MASK: u64 = (1u64 << 48) - 1;
@@ -234,6 +239,275 @@ fn parse_cluster_slots_primaries(val: &Value) -> Vec<(String, u16)> {
     primaries.into_iter().collect()
 }
 
+fn parse_initial_db_from_url(url: &str) -> u8 {
+    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let path_and_query = without_scheme
+        .split_once('/')
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let path = path_and_query.split(['?', '#']).next().unwrap_or("").trim();
+    path.parse::<u8>().unwrap_or(0)
+}
+
+/// Validated Redis/Valkey write payload parsed strictly BEFORE mutating any key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ValidatedKvWrite {
+    String(String),
+    Hash(Vec<(String, String)>),
+    List(Vec<String>),
+    Set(Vec<String>),
+    ZSet(Vec<(String, f64)>),
+    Stream(Vec<(String, String)>),
+}
+
+/// Validate a Redis/Valkey write payload strictly upfront so malformed JSON or invalid
+/// ZSet scores NEVER delete an existing key.
+pub fn validate_kv_write_payload(
+    value_type: KvValueType,
+    value_json: &str,
+) -> CairnResult<ValidatedKvWrite> {
+    match value_type {
+        KvValueType::String => {
+            let text = match serde_json::from_str::<serde_json::Value>(value_json) {
+                Ok(serde_json::Value::String(s)) => s,
+                _ => value_json.to_string(),
+            };
+            Ok(ValidatedKvWrite::String(text))
+        }
+        KvValueType::Hash => {
+            let parsed: serde_json::Value = serde_json::from_str(value_json).map_err(|e| {
+                CairnError::invalid_input(format!("Hash payload must be a JSON object: {e}"))
+            })?;
+            let serde_json::Value::Object(map) = parsed else {
+                return Err(CairnError::invalid_input(
+                    "Hash payload must be a JSON object",
+                ));
+            };
+            if map.is_empty() {
+                return Err(CairnError::invalid_input(
+                    "Hash payload must contain at least one field",
+                ));
+            }
+            let pairs = map
+                .into_iter()
+                .map(|(field, val)| (field, json_leaf_to_redis_str(&val)))
+                .collect();
+            Ok(ValidatedKvWrite::Hash(pairs))
+        }
+        KvValueType::List => {
+            let parsed: serde_json::Value = serde_json::from_str(value_json).map_err(|e| {
+                CairnError::invalid_input(format!("List payload must be a JSON array: {e}"))
+            })?;
+            let serde_json::Value::Array(items) = parsed else {
+                return Err(CairnError::invalid_input(
+                    "List payload must be a JSON array",
+                ));
+            };
+            if items.is_empty() {
+                return Err(CairnError::invalid_input(
+                    "List payload must contain at least one element",
+                ));
+            }
+            Ok(ValidatedKvWrite::List(
+                items.iter().map(json_leaf_to_redis_str).collect(),
+            ))
+        }
+        KvValueType::Set => {
+            let parsed: serde_json::Value = serde_json::from_str(value_json).map_err(|e| {
+                CairnError::invalid_input(format!("Set payload must be a JSON array: {e}"))
+            })?;
+            let serde_json::Value::Array(items) = parsed else {
+                return Err(CairnError::invalid_input(
+                    "Set payload must be a JSON array",
+                ));
+            };
+            if items.is_empty() {
+                return Err(CairnError::invalid_input(
+                    "Set payload must contain at least one member",
+                ));
+            }
+            Ok(ValidatedKvWrite::Set(
+                items.iter().map(json_leaf_to_redis_str).collect(),
+            ))
+        }
+        KvValueType::ZSet => {
+            let parsed: serde_json::Value = serde_json::from_str(value_json).map_err(|e| {
+                CairnError::invalid_input(format!(
+                    "ZSet payload must be a JSON array of {{member, score}} objects: {e}"
+                ))
+            })?;
+            let serde_json::Value::Array(items) = parsed else {
+                return Err(CairnError::invalid_input(
+                    "ZSet payload must be a JSON array",
+                ));
+            };
+            if items.is_empty() {
+                return Err(CairnError::invalid_input(
+                    "ZSet payload must contain at least one member",
+                ));
+            }
+            let mut entries = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let obj = item.as_object().ok_or_else(|| {
+                    CairnError::invalid_input(format!(
+                        "ZSet entry {idx} must be a JSON object with `member` and `score`"
+                    ))
+                })?;
+                let member = obj
+                    .get("member")
+                    .map(json_leaf_to_redis_str)
+                    .ok_or_else(|| {
+                        CairnError::invalid_input(format!(
+                            "ZSet entry {idx} missing `member` field"
+                        ))
+                    })?;
+                let raw_score = obj.get("score").ok_or_else(|| {
+                    CairnError::invalid_input(format!("ZSet entry {idx} missing `score` field"))
+                })?;
+                let score = match raw_score {
+                    serde_json::Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+                    serde_json::Value::String(s) => {
+                        s.trim().parse::<f64>().ok().filter(|f| f.is_finite())
+                    }
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    CairnError::invalid_input(format!(
+                        "ZSet entry {idx} has non-numeric or non-finite score `{raw_score}`"
+                    ))
+                })?;
+                entries.push((member, score));
+            }
+            Ok(ValidatedKvWrite::ZSet(entries))
+        }
+        KvValueType::Stream => {
+            let parsed: serde_json::Value = serde_json::from_str(value_json).map_err(|e| {
+                CairnError::invalid_input(format!(
+                    "Stream entry payload must be a JSON object of field/value pairs: {e}"
+                ))
+            })?;
+            let serde_json::Value::Object(map) = parsed else {
+                return Err(CairnError::invalid_input(
+                    "Stream entry payload must be a JSON object",
+                ));
+            };
+            if map.is_empty() {
+                return Err(CairnError::invalid_input(
+                    "Stream entry must contain at least one field",
+                ));
+            }
+            let pairs = map
+                .into_iter()
+                .map(|(field, val)| (field, json_leaf_to_redis_str(&val)))
+                .collect();
+            Ok(ValidatedKvWrite::Stream(pairs))
+        }
+        KvValueType::Unknown => Err(CairnError::invalid_input(
+            "cannot write Key-Value entry with unknown value_type",
+        )),
+    }
+}
+
+/// Parsed snapshot of Redis / Valkey `INFO` output.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParsedRedisInfo {
+    pub fields: BTreeMap<String, String>,
+    pub keyspace_dbs: BTreeMap<String, (u64, u64)>,
+}
+
+/// Parse Redis / Valkey `INFO` text into key-value fields and per-DB keyspace `(keys, expires)` counts.
+pub fn parse_redis_info(raw: &str) -> ParsedRedisInfo {
+    let mut out = ParsedRedisInfo::default();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let k = key.trim();
+        let v = val.trim();
+        out.fields.insert(k.to_string(), v.to_string());
+
+        if k.starts_with("db") && k[2..].chars().all(|c| c.is_ascii_digit()) && k.len() > 2 {
+            let mut keys = 0u64;
+            let mut expires = 0u64;
+            for part in v.split(',') {
+                if let Some((pk, pv)) = part.split_once('=') {
+                    if pk.trim() == "keys" {
+                        keys = pv.trim().parse::<u64>().unwrap_or(0);
+                    } else if pk.trim() == "expires" {
+                        expires = pv.trim().parse::<u64>().unwrap_or(0);
+                    }
+                }
+            }
+            out.keyspace_dbs.insert(k.to_string(), (keys, expires));
+        }
+    }
+    out
+}
+
+/// Parsed line from Redis / Valkey `CLIENT LIST`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRedisClient {
+    pub id: String,
+    pub user: Option<String>,
+    pub addr: Option<String>,
+    pub db: Option<String>,
+    pub cmd: Option<String>,
+    pub flags: Option<String>,
+    pub age_secs: Option<u64>,
+    pub raw_redacted: String,
+}
+
+/// Parse Redis / Valkey `CLIENT LIST` lines into structured client descriptors.
+pub fn parse_redis_client_list(raw: &str) -> Vec<ParsedRedisClient> {
+    let mut clients = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut id = String::new();
+        let mut user = None;
+        let mut addr = None;
+        let mut db = None;
+        let mut cmd = None;
+        let mut flags = None;
+        let mut age_secs = None;
+        for token in trimmed.split_whitespace() {
+            let Some((k, v)) = token.split_once('=') else {
+                continue;
+            };
+            match k {
+                "id" => id = v.to_string(),
+                "user" if !v.is_empty() => user = Some(v.to_string()),
+                "addr" if !v.is_empty() => addr = Some(v.to_string()),
+                "db" if !v.is_empty() => db = Some(format!("db{v}")),
+                "cmd" if !v.is_empty() => cmd = Some(v.to_string()),
+                "flags" if !v.is_empty() => flags = Some(v.to_string()),
+                "age" => age_secs = v.parse::<u64>().ok(),
+                _ => {}
+            }
+        }
+        if id.is_empty() {
+            id = format!("client-{}", clients.len() + 1);
+        }
+        clients.push(ParsedRedisClient {
+            id,
+            user,
+            addr,
+            db,
+            cmd,
+            flags,
+            age_secs,
+            raw_redacted: Redactor::redact(trimmed),
+        });
+    }
+    clients
+}
+
 /// Pure-Rust async Redis / Valkey driver supporting Standalone, Cluster, and Sentinel.
 pub struct RedisDriver {
     engine: EngineId,
@@ -242,6 +516,7 @@ pub struct RedisDriver {
     cluster_nodes: Vec<(String, u16)>,
     cluster_cursor_tokens: Mutex<HashMap<u64, (usize, u64)>>,
     next_cursor_token: AtomicU64,
+    selected_db: AtomicU8,
     read_only: bool,
     policy: DefaultSafetyPolicy,
 }
@@ -255,8 +530,9 @@ impl RedisDriver {
             _ => EngineId::Redis,
         };
 
-        let (topology, handle, cluster_nodes) = match opts.topology {
+        let (topology, handle, cluster_nodes, initial_db) = match opts.topology {
             RedisTopologyConfig::Standalone { url } => {
+                let initial_db = parse_initial_db_from_url(&url);
                 let client = redis::Client::open(url).map_err(map_redis_error)?;
                 let conn = client
                     .get_multiplexed_async_connection()
@@ -266,6 +542,7 @@ impl RedisDriver {
                     KvTopology::Standalone,
                     RedisConnHandle::Standalone(conn),
                     Vec::new(),
+                    initial_db,
                 )
             }
             RedisTopologyConfig::Cluster { nodes } => {
@@ -297,6 +574,7 @@ impl RedisDriver {
                     KvTopology::Cluster,
                     RedisConnHandle::Cluster(conn),
                     discovered,
+                    0u8,
                 )
             }
             RedisTopologyConfig::Sentinel {
@@ -372,6 +650,7 @@ impl RedisDriver {
                     KvTopology::Sentinel,
                     RedisConnHandle::Standalone(conn),
                     Vec::new(),
+                    0u8,
                 )
             }
         };
@@ -383,6 +662,7 @@ impl RedisDriver {
             cluster_nodes,
             cluster_cursor_tokens: Mutex::new(HashMap::new()),
             next_cursor_token: AtomicU64::new(1),
+            selected_db: AtomicU8::new(initial_db),
             read_only: opts.read_only,
             policy: DefaultSafetyPolicy::new(),
         })
@@ -435,26 +715,73 @@ impl RedisDriver {
             return summaries;
         }
 
-        // Bounded pipelined TYPE/TTL enrichment on Standalone/Sentinel connections (1 round-trip).
-        if let RedisConnHandle::Standalone(mut conn) = self.conn.clone() {
-            let enrich_len = summaries.len().min(MAX_ENRICH_KEYS);
-            let mut pipe = redis::pipe();
-            for item in summaries.iter().take(enrich_len) {
-                pipe.cmd("TYPE").arg(&item.key);
-                pipe.cmd("TTL").arg(&item.key);
+        match self.conn.clone() {
+            RedisConnHandle::Standalone(mut conn) => {
+                // Bounded pipelined TYPE/TTL enrichment on Standalone/Sentinel connections (1 round-trip).
+                let enrich_len = summaries.len().min(MAX_ENRICH_KEYS);
+                let mut pipe = redis::pipe();
+                for item in summaries.iter().take(enrich_len) {
+                    pipe.cmd("TYPE").arg(&item.key);
+                    pipe.cmd("TTL").arg(&item.key);
+                }
+                if let Ok(replies) = pipe.query_async::<Vec<Value>>(&mut conn).await {
+                    if replies.len() == enrich_len * 2 {
+                        for (idx, summary) in summaries.iter_mut().take(enrich_len).enumerate() {
+                            let ty_val = &replies[idx * 2];
+                            let ttl_val = &replies[idx * 2 + 1];
+                            let parsed_ty = parse_kv_type(&value_to_string(ty_val));
+                            if parsed_ty != KvValueType::Unknown {
+                                summary.value_type = Some(parsed_ty);
+                            }
+                            if let Value::Int(secs) = ttl_val {
+                                summary.ttl_seconds = (*secs >= 0).then_some(*secs);
+                            }
+                        }
+                    }
+                }
             }
-            if let Ok(replies) = pipe.query_async::<Vec<Value>>(&mut conn).await {
-                if replies.len() == enrich_len * 2 {
-                    for (idx, summary) in summaries.iter_mut().take(enrich_len).enumerate() {
-                        let ty_val = &replies[idx * 2];
-                        let ttl_val = &replies[idx * 2 + 1];
-                        let parsed_ty = parse_kv_type(&value_to_string(ty_val));
-                        if parsed_ty != KvValueType::Unknown {
-                            summary.value_type = Some(parsed_ty);
+            RedisConnHandle::Cluster(cluster_conn) => {
+                // Bounded concurrent per-key TYPE/TTL enrichment on Cluster connections
+                // (avoids CROSSSLOT while keeping lock-free multiplexed throughput).
+                let enrich_len = summaries.len().min(MAX_ENRICH_KEYS);
+                let targets: Vec<(usize, String)> = summaries
+                    .iter()
+                    .take(enrich_len)
+                    .enumerate()
+                    .map(|(i, s)| (i, s.key.clone()))
+                    .collect();
+
+                let enriched: Vec<(usize, Option<KvValueType>, Option<i64>)> =
+                    stream::iter(targets.into_iter().map(|(idx, key)| {
+                        let mut c = cluster_conn.clone();
+                        async move {
+                            let ty = redis::cmd("TYPE")
+                                .arg(&key)
+                                .query_async::<Value>(&mut c)
+                                .await
+                                .ok()
+                                .map(|v| parse_kv_type(&value_to_string(&v)))
+                                .filter(|&t| t != KvValueType::Unknown);
+                            let ttl = redis::cmd("TTL")
+                                .arg(&key)
+                                .query_async::<Value>(&mut c)
+                                .await
+                                .ok()
+                                .and_then(|v| match v {
+                                    Value::Int(secs) if secs >= 0 => Some(secs),
+                                    _ => None,
+                                });
+                            (idx, ty, ttl)
                         }
-                        if let Value::Int(secs) = ttl_val {
-                            summary.ttl_seconds = (*secs >= 0).then_some(*secs);
-                        }
+                    }))
+                    .buffer_unordered(CLUSTER_ENRICH_CONCURRENCY)
+                    .collect()
+                    .await;
+
+                for (idx, ty, ttl) in enriched {
+                    if let Some(summary) = summaries.get_mut(idx) {
+                        summary.value_type = ty;
+                        summary.ttl_seconds = ttl;
                     }
                 }
             }
@@ -555,7 +882,135 @@ impl RedisDriver {
         }
     }
 
+    /// Switch the active logical Redis/Valkey database (`SELECT <db_index>`).
+    /// Returns `CairnError::Unsupported` on Cluster topology (Cluster only has DB 0).
+    pub async fn select_database_impl(
+        &self,
+        ctx: &ExecutionContext,
+        db_index: u8,
+    ) -> CairnResult<()> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        match self.conn.clone() {
+            RedisConnHandle::Cluster(_) => Err(CairnError::unsupported(
+                "Redis/Valkey Cluster only supports logical database 0; SELECT is unsupported",
+            )),
+            RedisConnHandle::Standalone(mut conn) => {
+                let _ = redis::cmd("SELECT")
+                    .arg(db_index)
+                    .query_async::<Value>(&mut conn)
+                    .await
+                    .map_err(map_redis_error)?;
+                self.selected_db.store(db_index, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn selected_db(&self) -> u8 {
+        self.selected_db.load(Ordering::SeqCst)
+    }
+
+    /// Execute a server-level diagnostic command (`INFO`, `CLIENT LIST`) routed to node 0 on Cluster.
+    async fn query_server_node(&self, cmd: Cmd) -> CairnResult<Value> {
+        match self.conn.clone() {
+            RedisConnHandle::Standalone(mut conn) => {
+                cmd.query_async(&mut conn).await.map_err(map_redis_error)
+            }
+            RedisConnHandle::Cluster(mut cluster_conn) => {
+                if let Some((host, port)) = self.cluster_nodes.first() {
+                    let routing = RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                        host: host.clone(),
+                        port: *port,
+                    });
+                    cluster_conn
+                        .route_command(cmd, routing)
+                        .await
+                        .map_err(map_redis_error)
+                } else {
+                    cmd.query_async(&mut cluster_conn)
+                        .await
+                        .map_err(map_redis_error)
+                }
+            }
+        }
+    }
+
+    /// Fetch parsed `INFO` diagnostics snapshot from Redis / Valkey.
+    pub async fn fetch_parsed_info(&self, ctx: &ExecutionContext) -> CairnResult<ParsedRedisInfo> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let val = self.query_server_node(redis::cmd("INFO")).await?;
+        Ok(parse_redis_info(&value_to_string(&val)))
+    }
+
+    /// Fetch parsed `CLIENT LIST` entries from Redis / Valkey.
+    pub async fn fetch_parsed_clients(
+        &self,
+        ctx: &ExecutionContext,
+    ) -> CairnResult<Vec<ParsedRedisClient>> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let mut cmd = redis::cmd("CLIENT");
+        cmd.arg("LIST");
+        let val = self.query_server_node(cmd).await?;
+        Ok(parse_redis_client_list(&value_to_string(&val)))
+    }
+
+    /// Build a structured `ServerMetricsSnapshot` from Redis / Valkey `INFO`.
+    pub async fn server_metrics_impl(
+        &self,
+        ctx: &ExecutionContext,
+    ) -> CairnResult<ServerMetricsSnapshot> {
+        let info = self.fetch_parsed_info(ctx).await?;
+        Ok(build_redis_metrics_snapshot(
+            self.engine,
+            self.topology,
+            self.selected_db(),
+            &info,
+        ))
+    }
+
+    /// Return connected clients parsed from `CLIENT LIST`.
+    pub async fn list_clients_impl(
+        &self,
+        ctx: &ExecutionContext,
+    ) -> CairnResult<Vec<ServerProcessEntry>> {
+        let parsed = self.fetch_parsed_clients(ctx).await?;
+        Ok(parsed
+            .into_iter()
+            .map(|c| ServerProcessEntry {
+                id: c.id,
+                user: c.user,
+                host: c.addr,
+                database: c.db,
+                command: c.cmd,
+                state: c.flags,
+                duration_ms: c.age_secs.map(|s| s.saturating_mul(1_000)),
+                info: Some(c.raw_redacted),
+            })
+            .collect())
+    }
+
+    /// Fetch collection cardinality (`HLEN`/`LLEN`/`SCARD`/`ZCARD`/`XLEN`) best-effort.
+    async fn fetch_cardinality(
+        conn: &mut RedisConnHandle,
+        cmd_name: &str,
+        key: &str,
+    ) -> Option<u64> {
+        match conn.query_value(redis::cmd(cmd_name).arg(key)).await {
+            Ok(Value::Int(n)) if n >= 0 => Some(n as u64),
+            _ => None,
+        }
+    }
+
     /// Create or update a key's value across String, Hash, List, Set, ZSet, and Stream types.
+    ///
+    /// Strictly validates ALL inputs before sending any command to Redis, and executes
+    /// `DEL` + write + `EXPIRE` atomically inside `MULTI`/`EXEC` on Standalone/Sentinel.
     pub async fn set_value_impl(
         &self,
         ctx: &ExecutionContext,
@@ -572,172 +1027,147 @@ impl RedisDriver {
                 "Redis/Valkey set_value is blocked in read-only mode",
             ));
         }
-
-        let mut conn = self.conn.clone();
-        match value_type {
-            KvValueType::String => {
-                let text = match serde_json::from_str::<serde_json::Value>(value_json) {
-                    Ok(serde_json::Value::String(s)) => s,
-                    _ => value_json.to_string(),
-                };
-                let mut cmd = redis::cmd("SET");
-                cmd.arg(key).arg(text);
-                if let Some(ttl) = ttl_seconds.filter(|&s| s > 0) {
-                    cmd.arg("EX").arg(ttl);
-                }
-                let _ = conn.query_value(&cmd).await?;
-                return Ok(());
-            }
-            KvValueType::Hash => {
-                let parsed: serde_json::Value = serde_json::from_str(value_json).map_err(|e| {
-                    CairnError::invalid_input(format!("Hash payload must be a JSON object: {e}"))
-                })?;
-                let serde_json::Value::Object(map) = parsed else {
-                    return Err(CairnError::invalid_input(
-                        "Hash payload must be a JSON object",
-                    ));
-                };
-                if map.is_empty() {
-                    return Err(CairnError::invalid_input(
-                        "Hash payload must contain at least one field",
-                    ));
-                }
-                let _ = conn.query_value(redis::cmd("DEL").arg(key)).await?;
-                let mut cmd = redis::cmd("HSET");
-                cmd.arg(key);
-                for (field, val) in map {
-                    cmd.arg(field).arg(json_leaf_to_redis_str(&val));
-                }
-                let _ = conn.query_value(&cmd).await?;
-            }
-            KvValueType::List => {
-                let parsed: serde_json::Value = serde_json::from_str(value_json).map_err(|e| {
-                    CairnError::invalid_input(format!("List payload must be a JSON array: {e}"))
-                })?;
-                let serde_json::Value::Array(items) = parsed else {
-                    return Err(CairnError::invalid_input(
-                        "List payload must be a JSON array",
-                    ));
-                };
-                if items.is_empty() {
-                    return Err(CairnError::invalid_input(
-                        "List payload must contain at least one element",
-                    ));
-                }
-                let _ = conn.query_value(redis::cmd("DEL").arg(key)).await?;
-                let mut cmd = redis::cmd("RPUSH");
-                cmd.arg(key);
-                for item in items {
-                    cmd.arg(json_leaf_to_redis_str(&item));
-                }
-                let _ = conn.query_value(&cmd).await?;
-            }
-            KvValueType::Set => {
-                let parsed: serde_json::Value = serde_json::from_str(value_json).map_err(|e| {
-                    CairnError::invalid_input(format!("Set payload must be a JSON array: {e}"))
-                })?;
-                let serde_json::Value::Array(items) = parsed else {
-                    return Err(CairnError::invalid_input(
-                        "Set payload must be a JSON array",
-                    ));
-                };
-                if items.is_empty() {
-                    return Err(CairnError::invalid_input(
-                        "Set payload must contain at least one member",
-                    ));
-                }
-                let _ = conn.query_value(redis::cmd("DEL").arg(key)).await?;
-                let mut cmd = redis::cmd("SADD");
-                cmd.arg(key);
-                for item in items {
-                    cmd.arg(json_leaf_to_redis_str(&item));
-                }
-                let _ = conn.query_value(&cmd).await?;
-            }
-            KvValueType::ZSet => {
-                let parsed: serde_json::Value = serde_json::from_str(value_json).map_err(|e| {
-                    CairnError::invalid_input(format!(
-                        "ZSet payload must be a JSON array of {{member, score}} objects: {e}"
-                    ))
-                })?;
-                let serde_json::Value::Array(items) = parsed else {
-                    return Err(CairnError::invalid_input(
-                        "ZSet payload must be a JSON array",
-                    ));
-                };
-                if items.is_empty() {
-                    return Err(CairnError::invalid_input(
-                        "ZSet payload must contain at least one member",
-                    ));
-                }
-                let _ = conn.query_value(redis::cmd("DEL").arg(key)).await?;
-                let mut cmd = redis::cmd("ZADD");
-                cmd.arg(key);
-                for item in items {
-                    let obj = item.as_object().ok_or_else(|| {
-                        CairnError::invalid_input(
-                            "each ZSet entry must be a JSON object with `member` and `score`",
-                        )
-                    })?;
-                    let member =
-                        obj.get("member")
-                            .map(json_leaf_to_redis_str)
-                            .ok_or_else(|| {
-                                CairnError::invalid_input("ZSet entry missing `member` field")
-                            })?;
-                    let score = obj
-                        .get("score")
-                        .map(json_leaf_to_redis_str)
-                        .ok_or_else(|| {
-                            CairnError::invalid_input("ZSet entry missing `score` field")
-                        })?;
-                    cmd.arg(score).arg(member);
-                }
-                let _ = conn.query_value(&cmd).await?;
-            }
-            KvValueType::Stream => {
-                let parsed: serde_json::Value = serde_json::from_str(value_json).map_err(|e| {
-                    CairnError::invalid_input(format!(
-                        "Stream entry payload must be a JSON object of field/value pairs: {e}"
-                    ))
-                })?;
-                let serde_json::Value::Object(map) = parsed else {
-                    return Err(CairnError::invalid_input(
-                        "Stream entry payload must be a JSON object",
-                    ));
-                };
-                if map.is_empty() {
-                    return Err(CairnError::invalid_input(
-                        "Stream entry must contain at least one field",
-                    ));
-                }
-                let mut cmd = redis::cmd("XADD");
-                cmd.arg(key).arg("*");
-                for (field, val) in map {
-                    cmd.arg(field).arg(json_leaf_to_redis_str(&val));
-                }
-                let _ = conn.query_value(&cmd).await?;
-            }
-            KvValueType::Unknown => {
+        if let Some(secs) = ttl_seconds {
+            if secs <= 0 {
                 return Err(CairnError::invalid_input(
-                    "cannot write Key-Value entry with unknown value_type",
+                    "TTL must be a positive number of seconds (pass null/None to clear TTL)",
                 ));
             }
         }
 
-        if let Some(ttl) = ttl_seconds {
-            if ttl > 0 {
-                let _ = conn
-                    .query_value(redis::cmd("EXPIRE").arg(key).arg(ttl))
-                    .await?;
-            } else {
-                let _ = conn.query_value(redis::cmd("PERSIST").arg(key)).await?;
+        // Validate 100% of payload upfront before mutating Redis.
+        let validated = validate_kv_write_payload(value_type, value_json)?;
+
+        match validated {
+            ValidatedKvWrite::String(text) => {
+                let mut cmd = redis::cmd("SET");
+                cmd.arg(key).arg(text);
+                if let Some(ttl) = ttl_seconds {
+                    cmd.arg("EX").arg(ttl);
+                }
+                let mut conn = self.conn.clone();
+                let _ = conn.query_value(&cmd).await?;
+                Ok(())
+            }
+            ValidatedKvWrite::Stream(fields) => {
+                let mut write_cmd = redis::cmd("XADD");
+                write_cmd.arg(key).arg("*");
+                for (field, val) in fields {
+                    write_cmd.arg(field).arg(val);
+                }
+                match self.conn.clone() {
+                    RedisConnHandle::Standalone(mut conn) => {
+                        if let Some(ttl) = ttl_seconds {
+                            let mut pipe = redis::pipe();
+                            pipe.atomic();
+                            pipe.add_command(write_cmd).ignore();
+                            pipe.cmd("EXPIRE").arg(key).arg(ttl).ignore();
+                            pipe.query_async::<()>(&mut conn)
+                                .await
+                                .map_err(map_redis_error)?;
+                        } else {
+                            let _ = write_cmd
+                                .query_async::<Value>(&mut conn)
+                                .await
+                                .map_err(map_redis_error)?;
+                        }
+                    }
+                    RedisConnHandle::Cluster(mut conn) => {
+                        let _ = write_cmd
+                            .query_async::<Value>(&mut conn)
+                            .await
+                            .map_err(map_redis_error)?;
+                        if let Some(ttl) = ttl_seconds {
+                            let _ = redis::cmd("EXPIRE")
+                                .arg(key)
+                                .arg(ttl)
+                                .query_async::<Value>(&mut conn)
+                                .await
+                                .map_err(map_redis_error)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            other => {
+                let write_cmd = match other {
+                    ValidatedKvWrite::Hash(pairs) => {
+                        let mut cmd = redis::cmd("HSET");
+                        cmd.arg(key);
+                        for (field, val) in pairs {
+                            cmd.arg(field).arg(val);
+                        }
+                        cmd
+                    }
+                    ValidatedKvWrite::List(items) => {
+                        let mut cmd = redis::cmd("RPUSH");
+                        cmd.arg(key);
+                        for item in items {
+                            cmd.arg(item);
+                        }
+                        cmd
+                    }
+                    ValidatedKvWrite::Set(members) => {
+                        let mut cmd = redis::cmd("SADD");
+                        cmd.arg(key);
+                        for member in members {
+                            cmd.arg(member);
+                        }
+                        cmd
+                    }
+                    ValidatedKvWrite::ZSet(entries) => {
+                        let mut cmd = redis::cmd("ZADD");
+                        cmd.arg(key);
+                        for (member, score) in entries {
+                            cmd.arg(score).arg(member);
+                        }
+                        cmd
+                    }
+                    ValidatedKvWrite::String(_) | ValidatedKvWrite::Stream(_) => {
+                        return Err(CairnError::internal("unreachable kv write variant"));
+                    }
+                };
+
+                match self.conn.clone() {
+                    RedisConnHandle::Standalone(mut conn) => {
+                        let mut pipe = redis::pipe();
+                        pipe.atomic();
+                        pipe.cmd("DEL").arg(key).ignore();
+                        pipe.add_command(write_cmd).ignore();
+                        if let Some(ttl) = ttl_seconds {
+                            pipe.cmd("EXPIRE").arg(key).arg(ttl).ignore();
+                        }
+                        pipe.query_async::<()>(&mut conn)
+                            .await
+                            .map_err(map_redis_error)?;
+                    }
+                    RedisConnHandle::Cluster(mut conn) => {
+                        let _ = redis::cmd("DEL")
+                            .arg(key)
+                            .query_async::<Value>(&mut conn)
+                            .await
+                            .map_err(map_redis_error)?;
+                        let _ = write_cmd
+                            .query_async::<Value>(&mut conn)
+                            .await
+                            .map_err(map_redis_error)?;
+                        if let Some(ttl) = ttl_seconds {
+                            let _ = redis::cmd("EXPIRE")
+                                .arg(key)
+                                .arg(ttl)
+                                .query_async::<Value>(&mut conn)
+                                .await
+                                .map_err(map_redis_error)?;
+                        }
+                    }
+                }
+                Ok(())
             }
         }
-        Ok(())
     }
 
-    /// Update a key's TTL (`EXPIRE` when `Some(secs >= 0)`, or `PERSIST` when `None` / negative).
+    /// Update a key's TTL (`EXPIRE` when `Some(secs > 0)`, or `PERSIST` when `None`).
+    /// Rejects `Some(secs)` where `secs <= 0` to prevent accidental `EXPIRE key 0` key deletion.
     pub async fn update_ttl_impl(
         &self,
         ctx: &ExecutionContext,
@@ -754,11 +1184,16 @@ impl RedisDriver {
         }
         let mut conn = self.conn.clone();
         let reply = match ttl_seconds {
-            Some(secs) if secs >= 0 => {
+            Some(secs) if secs <= 0 => {
+                return Err(CairnError::invalid_input(
+                    "TTL must be a positive number of seconds (pass null/None to clear TTL via PERSIST)",
+                ));
+            }
+            Some(secs) => {
                 conn.query_value(redis::cmd("EXPIRE").arg(key).arg(secs))
                     .await?
             }
-            _ => conn.query_value(redis::cmd("PERSIST").arg(key)).await?,
+            None => conn.query_value(redis::cmd("PERSIST").arg(key)).await?,
         };
         Ok(matches!(reply, Value::Int(1) | Value::Boolean(true)))
     }
@@ -1085,6 +1520,9 @@ fn parse_scan_reply(value: Value) -> CairnResult<(u64, Vec<String>)> {
 }
 
 pub fn map_redis_error(err: redis::RedisError) -> CairnError {
+    if err.is_io_error() || err.is_connection_dropped() || err.is_connection_refusal() {
+        return CairnError::network(err.to_string());
+    }
     let msg = err.to_string();
     if msg.contains("NOAUTH") || msg.contains("WRONGPASS") {
         return CairnError::auth_failed(msg);
@@ -1164,20 +1602,84 @@ impl KeyValueDriver for RedisDriver {
                 let (next_pos, raw_keys) = self
                     .scan_cluster_node(node_idx, raw_cursor, pattern, count)
                     .await?;
-                let next_cursor = match next_pos {
-                    Some((ni, nc)) => self.encode_next_cluster_cursor_u64(ni, nc),
-                    None => 0,
+                let (next_cursor, next_cursor_token) = match next_pos {
+                    Some((ni, nc)) => (
+                        self.encode_next_cluster_cursor_u64(ni, nc),
+                        Some(encode_cluster_cursor(ni, nc)),
+                    ),
+                    None => (0, None),
                 };
                 let keys = self.enrich_scanned_keys(raw_keys).await;
-                Ok(KvScanPage { next_cursor, keys })
+                Ok(KvScanPage {
+                    next_cursor,
+                    next_cursor_token,
+                    keys,
+                })
             }
             RedisConnHandle::Standalone(_) => {
                 let cmd = build_safe_scan_command(cursor, pattern, count);
                 let mut conn = self.conn.clone();
                 let reply = conn.query_value(&cmd).await?;
                 let (next_cursor, raw_keys) = parse_scan_reply(reply)?;
+                let next_cursor_token = (next_cursor != 0).then(|| next_cursor.to_string());
                 let keys = self.enrich_scanned_keys(raw_keys).await;
-                Ok(KvScanPage { next_cursor, keys })
+                Ok(KvScanPage {
+                    next_cursor,
+                    next_cursor_token,
+                    keys,
+                })
+            }
+        }
+    }
+
+    async fn scan_keys_with_token(
+        &self,
+        ctx: &ExecutionContext,
+        cursor_token: Option<&str>,
+        pattern: Option<&str>,
+        count: u32,
+        _delimiter: &str,
+    ) -> CairnResult<KvScanPage> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let token_str = cursor_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("0");
+        let (node_idx, raw_cursor) = decode_cluster_cursor(token_str)?;
+
+        match self.conn {
+            RedisConnHandle::Cluster(_) => {
+                let (next_pos, raw_keys) = self
+                    .scan_cluster_node(node_idx, raw_cursor, pattern, count)
+                    .await?;
+                let (next_cursor, next_cursor_token) = match next_pos {
+                    Some((ni, nc)) => (
+                        self.encode_next_cluster_cursor_u64(ni, nc),
+                        Some(encode_cluster_cursor(ni, nc)),
+                    ),
+                    None => (0, None),
+                };
+                let keys = self.enrich_scanned_keys(raw_keys).await;
+                Ok(KvScanPage {
+                    next_cursor,
+                    next_cursor_token,
+                    keys,
+                })
+            }
+            RedisConnHandle::Standalone(_) => {
+                let cmd = build_safe_scan_command(raw_cursor, pattern, count);
+                let mut conn = self.conn.clone();
+                let reply = conn.query_value(&cmd).await?;
+                let (next_cursor, raw_keys) = parse_scan_reply(reply)?;
+                let next_cursor_token = (next_cursor != 0).then(|| next_cursor.to_string());
+                let keys = self.enrich_scanned_keys(raw_keys).await;
+                Ok(KvScanPage {
+                    next_cursor,
+                    next_cursor_token,
+                    keys,
+                })
             }
         }
     }
@@ -1197,15 +1699,17 @@ impl KeyValueDriver for RedisDriver {
             _ => None,
         };
 
-        let payload_json = match value_type {
+        let (payload_json, total_count, truncated) = match value_type {
             KvValueType::String => {
                 let raw = conn.query_value(redis::cmd("GET").arg(key)).await?;
-                match raw {
+                let json = match raw {
                     Value::Nil => "null".to_string(),
                     other => serde_json::to_string(&value_to_string(&other))?,
-                }
+                };
+                (json, None, false)
             }
             KvValueType::Hash => {
+                let total_count = Self::fetch_cardinality(&mut conn, "HLEN", key).await;
                 let raw = conn
                     .query_value(
                         redis::cmd("HSCAN")
@@ -1215,16 +1719,23 @@ impl KeyValueDriver for RedisDriver {
                             .arg(MAX_COLLECTION_ITEMS),
                     )
                     .await?;
-                let (_cur, flat) = parse_scan_reply(raw)?;
+                let (next_cur, flat) = parse_scan_reply(raw)?;
                 let mut map = serde_json::Map::new();
                 for pair in flat.chunks(2) {
                     if let [field, val] = pair {
                         map.insert(field.clone(), serde_json::Value::String(val.clone()));
                     }
                 }
-                serde_json::Value::Object(map).to_string()
+                let fetched = map.len() as u64;
+                let truncated = next_cur != 0 || total_count.is_some_and(|total| fetched < total);
+                (
+                    serde_json::Value::Object(map).to_string(),
+                    total_count,
+                    truncated,
+                )
             }
             KvValueType::List => {
+                let total_count = Self::fetch_cardinality(&mut conn, "LLEN", key).await;
                 let raw = conn
                     .query_value(
                         redis::cmd("LRANGE")
@@ -1233,9 +1744,15 @@ impl KeyValueDriver for RedisDriver {
                             .arg(MAX_COLLECTION_ITEMS - 1),
                     )
                     .await?;
-                value_to_json(&raw).to_string()
+                let fetched = match &raw {
+                    Value::Array(items) => items.len() as u64,
+                    _ => 0,
+                };
+                let truncated = total_count.is_some_and(|total| fetched < total);
+                (value_to_json(&raw).to_string(), total_count, truncated)
             }
             KvValueType::Set => {
+                let total_count = Self::fetch_cardinality(&mut conn, "SCARD", key).await;
                 let raw = conn
                     .query_value(
                         redis::cmd("SSCAN")
@@ -1245,10 +1762,13 @@ impl KeyValueDriver for RedisDriver {
                             .arg(MAX_COLLECTION_ITEMS),
                     )
                     .await?;
-                let (_cur, members) = parse_scan_reply(raw)?;
-                serde_json::to_string(&members)?
+                let (next_cur, members) = parse_scan_reply(raw)?;
+                let fetched = members.len() as u64;
+                let truncated = next_cur != 0 || total_count.is_some_and(|total| fetched < total);
+                (serde_json::to_string(&members)?, total_count, truncated)
             }
             KvValueType::ZSet => {
+                let total_count = Self::fetch_cardinality(&mut conn, "ZCARD", key).await;
                 let raw = conn
                     .query_value(
                         redis::cmd("ZRANGE")
@@ -1258,9 +1778,16 @@ impl KeyValueDriver for RedisDriver {
                             .arg("WITHSCORES"),
                     )
                     .await?;
-                format_zset_value_json(&raw)?
+                let json = format_zset_value_json(&raw)?;
+                let fetched = serde_json::from_str::<serde_json::Value>(&json)
+                    .ok()
+                    .and_then(|v| v.as_array().map(|a| a.len() as u64))
+                    .unwrap_or(0);
+                let truncated = total_count.is_some_and(|total| fetched < total);
+                (json, total_count, truncated)
             }
             KvValueType::Stream => {
+                let total_count = Self::fetch_cardinality(&mut conn, "XLEN", key).await;
                 let raw = conn
                     .query_value(
                         redis::cmd("XRANGE")
@@ -1271,9 +1798,15 @@ impl KeyValueDriver for RedisDriver {
                             .arg(MAX_COLLECTION_ITEMS),
                     )
                     .await?;
-                format_stream_value_json(&raw)?
+                let json = format_stream_value_json(&raw)?;
+                let fetched = serde_json::from_str::<serde_json::Value>(&json)
+                    .ok()
+                    .and_then(|v| v.as_array().map(|a| a.len() as u64))
+                    .unwrap_or(0);
+                let truncated = total_count.is_some_and(|total| fetched < total);
+                (json, total_count, truncated)
             }
-            KvValueType::Unknown => "null".to_string(),
+            KvValueType::Unknown => ("null".to_string(), None, false),
         };
 
         Ok(KvValueEntry {
@@ -1281,6 +1814,8 @@ impl KeyValueDriver for RedisDriver {
             value_type,
             ttl_seconds,
             payload_json,
+            total_count,
+            truncated,
         })
     }
 
@@ -1361,5 +1896,152 @@ impl KeyValueDriver for RedisDriver {
 
     async fn delete_keys(&self, ctx: &ExecutionContext, keys: &[String]) -> CairnResult<u64> {
         self.delete_keys_impl(ctx, keys).await
+    }
+
+    async fn select_database(&self, ctx: &ExecutionContext, db_index: u8) -> CairnResult<()> {
+        self.select_database_impl(ctx, db_index).await
+    }
+
+    async fn list_clients(&self, ctx: &ExecutionContext) -> CairnResult<Vec<ServerProcessEntry>> {
+        self.list_clients_impl(ctx).await
+    }
+
+    async fn server_metrics(&self, ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
+        self.server_metrics_impl(ctx).await
+    }
+}
+
+/// Convert a parsed Redis / Valkey `INFO` response into a structured `ServerMetricsSnapshot`.
+pub fn build_redis_metrics_snapshot(
+    engine: EngineId,
+    topology: KvTopology,
+    selected_db: u8,
+    info: &ParsedRedisInfo,
+) -> ServerMetricsSnapshot {
+    let mut metrics = Vec::new();
+    let get = |k: &str| info.fields.get(k).cloned();
+
+    if let Some(mem) = get("used_memory_human") {
+        metrics.push(ServerMetricItem {
+            key: "used_memory_human".to_string(),
+            label: "Used Memory".to_string(),
+            value: mem,
+            unit: None,
+            category: "memory".to_string(),
+        });
+    } else if let Some(mem_bytes) = get("used_memory").and_then(|s| s.parse::<u64>().ok()) {
+        metrics.push(ServerMetricItem {
+            key: "used_memory_mb".to_string(),
+            label: "Used Memory".to_string(),
+            value: format!("{:.2}", (mem_bytes as f64) / (1024.0 * 1024.0)),
+            unit: Some("MiB".to_string()),
+            category: "memory".to_string(),
+        });
+    }
+    if let Some(peak) = get("used_memory_peak_human") {
+        metrics.push(ServerMetricItem {
+            key: "used_memory_peak_human".to_string(),
+            label: "Peak Memory".to_string(),
+            value: peak,
+            unit: None,
+            category: "memory".to_string(),
+        });
+    }
+    if let Some(frag) = get("mem_fragmentation_ratio") {
+        metrics.push(ServerMetricItem {
+            key: "mem_fragmentation_ratio".to_string(),
+            label: "Fragmentation Ratio".to_string(),
+            value: frag,
+            unit: Some("x".to_string()),
+            category: "memory".to_string(),
+        });
+    }
+    if let Some(ops) = get("instantaneous_ops_per_sec") {
+        metrics.push(ServerMetricItem {
+            key: "instantaneous_ops_per_sec".to_string(),
+            label: "Ops / Sec".to_string(),
+            value: ops,
+            unit: Some("ops/s".to_string()),
+            category: "throughput".to_string(),
+        });
+    }
+    if let Some(total_cmds) = get("total_commands_processed") {
+        metrics.push(ServerMetricItem {
+            key: "total_commands_processed".to_string(),
+            label: "Commands Processed".to_string(),
+            value: total_cmds,
+            unit: None,
+            category: "throughput".to_string(),
+        });
+    }
+    if let (Some(hits), Some(misses)) = (
+        get("keyspace_hits").and_then(|s| s.parse::<u64>().ok()),
+        get("keyspace_misses").and_then(|s| s.parse::<u64>().ok()),
+    ) {
+        let total = hits.saturating_add(misses);
+        let pct = if total > 0 {
+            (hits as f64 / total as f64) * 100.0
+        } else {
+            100.0
+        };
+        metrics.push(ServerMetricItem {
+            key: "cache_hit_ratio".to_string(),
+            label: "Cache Hit Ratio".to_string(),
+            value: format!("{pct:.2}"),
+            unit: Some("%".to_string()),
+            category: "cache".to_string(),
+        });
+    }
+    if let Some(clients) = get("connected_clients") {
+        metrics.push(ServerMetricItem {
+            key: "connected_clients".to_string(),
+            label: "Connected Clients".to_string(),
+            value: clients,
+            unit: None,
+            category: "connections".to_string(),
+        });
+    }
+    if let Some(uptime) = get("uptime_in_seconds") {
+        metrics.push(ServerMetricItem {
+            key: "uptime_in_seconds".to_string(),
+            label: "Uptime".to_string(),
+            value: uptime,
+            unit: Some("s".to_string()),
+            category: "server".to_string(),
+        });
+    }
+    if let Some(role) = get("role") {
+        metrics.push(ServerMetricItem {
+            key: "role".to_string(),
+            label: "Role".to_string(),
+            value: role,
+            unit: None,
+            category: "replication".to_string(),
+        });
+    }
+
+    let mut total_keys = 0u64;
+    for (db_name, &(keys, expires)) in &info.keyspace_dbs {
+        total_keys = total_keys.saturating_add(keys);
+        metrics.push(ServerMetricItem {
+            key: format!("keyspace_{db_name}"),
+            label: format!("Keyspace {db_name}"),
+            value: format!("{keys} keys ({expires} expiring)"),
+            unit: None,
+            category: "keyspace".to_string(),
+        });
+    }
+
+    let version = get("valkey_version")
+        .or_else(|| get("redis_version"))
+        .unwrap_or_else(|| "unknown".to_string());
+    let summary =
+        format!("{engine:?} {version} ({topology:?}, db{selected_db}, {total_keys} keys)");
+
+    ServerMetricsSnapshot {
+        engine,
+        summary,
+        metrics,
+        collected_at_ms: now_epoch_ms(),
     }
 }

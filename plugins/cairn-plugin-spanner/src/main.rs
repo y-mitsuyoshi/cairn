@@ -14,9 +14,9 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex as StdMutex, Once};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex as StdMutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use arrow_array::builder::{
@@ -29,14 +29,14 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use cairn_core::{
     split_statements, ColumnMeta, ColumnSummary, ForeignKeyMeta, HealthStatus, IndexMeta,
-    RelationalSchema, SchemaNamespace, SqlDialect, StatementKind, TableMeta,
+    RelationalSchema, SchemaNamespace, SecretString, SqlDialect, StatementKind, TableMeta,
 };
 use cairn_plugin_host::{
     encode_arrow_frame_payload, read_frame, write_frame, FrameType, JsonRpcRequest, JsonRpcResponse,
 };
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{stdin, stdout, Stdout};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -44,9 +44,9 @@ use uuid::Uuid;
 
 const STREAM_BATCH_ROWS: usize = 4_096;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(60);
-const EMULATOR_PROBE_TIMEOUT: Duration = Duration::from_millis(450);
 
 static RUSTLS_PROVIDER_INIT: Once = Once::new();
+static TLS_CLIENT_CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
 
 fn ensure_rustls_ring_provider() {
     RUSTLS_PROVIDER_INIT.call_once(|| {
@@ -55,6 +55,14 @@ fn ensure_rustls_ring_provider() {
             let _ = rustls::crypto::ring::default_provider().install_default();
         }
     });
+}
+
+fn deserialize_opt_secret<'de, D>(deserializer: D) -> Result<Option<SecretString>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.map(SecretString::new))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -97,8 +105,14 @@ struct SpannerConnectParams {
     read_timestamp_rfc3339: Option<String>,
     #[serde(default)]
     emulator_host: Option<String>,
-    #[serde(default, alias = "cloudCredential")]
-    access_token: Option<String>,
+    #[serde(
+        default,
+        alias = "cloudCredential",
+        deserialize_with = "deserialize_opt_secret"
+    )]
+    access_token: Option<SecretString>,
+    #[serde(default)]
+    allow_mock_fallback: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -106,6 +120,18 @@ struct SpannerConnectParams {
 struct ExecuteParams {
     request_id: String,
     sql: String,
+    #[serde(default)]
+    read_only: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExplainParams {
+    #[serde(default)]
+    request_id: String,
+    sql: String,
+    #[serde(default)]
+    analyze: bool,
     #[serde(default)]
     read_only: bool,
 }
@@ -136,11 +162,11 @@ struct RestEndpoint {
     host: String,
     port: u16,
     base_path: String,
-    access_token: Option<String>,
+    access_token: Option<SecretString>,
 }
 
 impl RestEndpoint {
-    fn parse(raw: &str, access_token: Option<String>) -> Result<Self, String> {
+    fn parse(raw: &str, access_token: Option<SecretString>) -> Result<Self, String> {
         let trimmed = raw.trim().trim_end_matches('/');
         let (https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
             (true, r)
@@ -202,32 +228,39 @@ struct HttpJsonError {
     message: String,
 }
 
-fn build_tls_client_config() -> Result<Arc<ClientConfig>, HttpJsonError> {
-    ensure_rustls_ring_provider();
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut root_store = RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for cert in rustls_native_certs::load_native_certs().certs {
-        let _ = root_store.add(cert);
-    }
-    let cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| HttpJsonError {
+fn cached_tls_client_config() -> Result<Arc<ClientConfig>, HttpJsonError> {
+    let init = TLS_CLIENT_CONFIG.get_or_init(|| {
+        ensure_rustls_ring_provider();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for cert in rustls_native_certs::load_native_certs().certs {
+            let _ = root_store.add(cert);
+        }
+        let cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS init failed: {e}"))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Ok(Arc::new(cfg))
+    });
+    match init {
+        Ok(cfg) => Ok(Arc::clone(cfg)),
+        Err(msg) => Err(HttpJsonError {
             rpc_code: -32000,
-            message: format!("TLS init failed: {e}"),
-        })?
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    Ok(Arc::new(cfg))
+            message: msg.clone(),
+        }),
+    }
 }
 
 fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut pos = 0usize;
+    let mut seen_terminator = false;
     while pos < raw.len() {
         let Some(crlf_rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
+            return Err("truncated HTTP chunked response (missing chunk size CRLF)".to_string());
         };
         let size_line = std::str::from_utf8(&raw[pos..pos + crlf_rel])
             .map_err(|e| format!("invalid chunked size header: {e}"))?;
@@ -236,64 +269,101 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("invalid hex chunk size `{hex_part}`: {e}"))?;
         pos += crlf_rel + 2;
         if chunk_len == 0 {
-            break;
+            // Require terminating CRLF (or trailers followed by CRLF CRLF).
+            let rem = &raw[pos..];
+            if rem.starts_with(b"\r\n") || rem.windows(4).any(|w| w == b"\r\n\r\n") {
+                seen_terminator = true;
+                break;
+            }
+            return Err(
+                "truncated HTTP chunked response (missing 0-chunk trailer CRLF)".to_string(),
+            );
         }
         let end = pos
             .checked_add(chunk_len)
             .ok_or_else(|| "chunked response length overflow".to_string())?;
-        if end > raw.len() {
+        if end + 2 > raw.len() {
             return Err("truncated HTTP chunked response body".to_string());
         }
         out.extend_from_slice(&raw[pos..end]);
-        pos = end;
-        if raw.get(pos..pos + 2) == Some(b"\r\n") {
-            pos += 2;
+        if &raw[end..end + 2] != b"\r\n" {
+            return Err("malformed HTTP chunked body (missing chunk CRLF delimiter)".to_string());
         }
+        pos = end + 2;
+    }
+    if !seen_terminator {
+        return Err("truncated HTTP chunked response (missing 0-length terminator)".to_string());
     }
     Ok(out)
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), HttpJsonError> {
-    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err(HttpJsonError {
+    let mut slice = raw;
+    let (status_code, header_str, body_raw) = loop {
+        let Some(header_end) = slice.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Err(HttpJsonError {
+                rpc_code: -32000,
+                message:
+                    "malformed HTTP response from Spanner endpoint (missing header terminator)"
+                        .to_string(),
+            });
+        };
+        let header_str = std::str::from_utf8(&slice[..header_end]).map_err(|e| HttpJsonError {
             rpc_code: -32000,
-            message: "malformed HTTP response from Spanner endpoint (missing header terminator)"
-                .to_string(),
-        });
-    };
-    let header_str = std::str::from_utf8(&raw[..header_end]).map_err(|e| HttpJsonError {
-        rpc_code: -32000,
-        message: format!("invalid UTF-8 in Spanner HTTP headers: {e}"),
-    })?;
-    let mut lines = header_str.lines();
-    let status_line = lines.next().unwrap_or("");
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| HttpJsonError {
-            rpc_code: -32000,
-            message: format!("invalid HTTP status line from Spanner: `{status_line}`"),
+            message: format!("invalid UTF-8 in Spanner HTTP headers: {e}"),
         })?;
+        let status_line = header_str.lines().next().unwrap_or("");
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| HttpJsonError {
+                rpc_code: -32000,
+                message: format!("invalid HTTP status line from Spanner: `{status_line}`"),
+            })?;
+        let rest = &slice[header_end + 4..];
+        // Skip interim 1xx responses (e.g. `100 Continue`) and parse the final response block.
+        if (100..200).contains(&status_code) {
+            slice = rest;
+            continue;
+        }
+        break (status_code, header_str, rest);
+    };
 
     let mut is_chunked = false;
-    for line in lines {
+    let mut content_length: Option<usize> = None;
+    for line in header_str.lines().skip(1) {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
-        if name.trim().eq_ignore_ascii_case("transfer-encoding")
+        let trimmed_name = name.trim();
+        if trimmed_name.eq_ignore_ascii_case("transfer-encoding")
             && value.to_ascii_lowercase().contains("chunked")
         {
             is_chunked = true;
+        } else if trimmed_name.eq_ignore_ascii_case("content-length") {
+            if let Ok(len) = value.trim().parse::<usize>() {
+                content_length = Some(len);
+            }
         }
     }
 
-    let body_raw = &raw[header_end + 4..];
     let body = if is_chunked {
         decode_chunked_body(body_raw).map_err(|msg| HttpJsonError {
             rpc_code: -32000,
             message: msg,
         })?
+    } else if let Some(expected) = content_length {
+        if body_raw.len() < expected {
+            return Err(HttpJsonError {
+                rpc_code: -32000,
+                message: format!(
+                    "truncated HTTP response body: expected {expected} bytes, got {}",
+                    body_raw.len()
+                ),
+            });
+        }
+        body_raw[..expected].to_vec()
     } else {
         body_raw.to_vec()
     };
@@ -301,14 +371,59 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), HttpJsonError> {
     Ok((status_code, body))
 }
 
+fn read_http_response_bytes<R: Read>(
+    reader: &mut R,
+    response_bytes: &mut Vec<u8>,
+) -> Result<(), HttpJsonError> {
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => response_bytes.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                // Some TLS servers close TCP cleanly without sending TLS close_notify after
+                // delivering the full HTTP response; only accept if HTTP response is complete.
+                if !response_bytes.is_empty() && parse_http_response(response_bytes).is_ok() {
+                    return Ok(());
+                }
+                return Err(HttpJsonError {
+                    rpc_code: -32000,
+                    message: format!("unexpected EOF reading Spanner HTTP response: {e}"),
+                });
+            }
+            Err(e) => {
+                return Err(HttpJsonError {
+                    rpc_code: -32000,
+                    message: format!("I/O error reading Spanner HTTP response: {e}"),
+                });
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HttpTimeouts {
+    connect: Duration,
+    io: Duration,
+}
+
 fn http_json_request_blocking(
     endpoint: &RestEndpoint,
     method: &str,
     path: &str,
     body_json: Option<&serde_json::Value>,
-    connect_timeout: Duration,
-    io_timeout: Duration,
+    timeouts: HttpTimeouts,
+    active_socket: &Arc<StdMutex<Option<TcpStream>>>,
+    cancel: &CancellationToken,
 ) -> Result<serde_json::Value, HttpJsonError> {
+    if cancel.is_cancelled() {
+        return Err(HttpJsonError {
+            rpc_code: -32002,
+            message: "Spanner query cancelled".to_string(),
+        });
+    }
+
     let addr_str = format!("{}:{}", endpoint.host, endpoint.port);
     let sock_addr = addr_str
         .to_socket_addrs()
@@ -323,12 +438,29 @@ fn http_json_request_blocking(
         })?;
 
     let stream =
-        TcpStream::connect_timeout(&sock_addr, connect_timeout).map_err(|e| HttpJsonError {
+        TcpStream::connect_timeout(&sock_addr, timeouts.connect).map_err(|e| HttpJsonError {
             rpc_code: -32000,
             message: format!("failed connecting to Spanner endpoint `{addr_str}`: {e}"),
         })?;
-    let _ = stream.set_read_timeout(Some(io_timeout));
-    let _ = stream.set_write_timeout(Some(io_timeout));
+    let _ = stream.set_read_timeout(Some(timeouts.io));
+    let _ = stream.set_write_timeout(Some(timeouts.io));
+
+    // Register cloned socket handle so `driver.cancel` can call `shutdown(Both)` immediately.
+    if let Ok(cloned) = stream.try_clone() {
+        if let Ok(mut guard) = active_socket.lock() {
+            *guard = Some(cloned);
+        }
+    }
+    if cancel.is_cancelled() {
+        let _ = stream.shutdown(Shutdown::Both);
+        if let Ok(mut guard) = active_socket.lock() {
+            guard.take();
+        }
+        return Err(HttpJsonError {
+            rpc_code: -32002,
+            message: "Spanner query cancelled".to_string(),
+        });
+    }
 
     let payload_bytes = match body_json {
         Some(v) => serde_json::to_vec(v).map_err(|e| HttpJsonError {
@@ -340,10 +472,15 @@ fn http_json_request_blocking(
 
     let full_path = format!("{}{}", endpoint.base_path, path);
     let mut req_head = format!(
-        "{method} {full_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
+        "{method} {full_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         endpoint.host_header()
     );
-    if let Some(token) = endpoint.access_token.as_deref().filter(|t| !t.is_empty()) {
+    if let Some(token) = endpoint
+        .access_token
+        .as_ref()
+        .map(SecretString::expose)
+        .filter(|t| !t.trim().is_empty())
+    {
         let _ = write!(&mut req_head, "Authorization: Bearer {token}\r\n");
     }
     if body_json.is_some() {
@@ -360,8 +497,8 @@ fn http_json_request_blocking(
     req_bytes.extend_from_slice(&payload_bytes);
 
     let mut response_bytes = Vec::new();
-    if endpoint.https {
-        let tls_cfg = build_tls_client_config()?;
+    let io_res = if endpoint.https {
+        let tls_cfg = cached_tls_client_config()?;
         let server_name =
             ServerName::try_from(endpoint.host.clone()).map_err(|e| HttpJsonError {
                 rpc_code: -32000,
@@ -379,7 +516,7 @@ fn http_json_request_blocking(
                 rpc_code: -32000,
                 message: format!("TLS write to Spanner failed: {e}"),
             })?;
-        let _ = tls_stream.read_to_end(&mut response_bytes);
+        read_http_response_bytes(&mut tls_stream, &mut response_bytes)
     } else {
         let mut plain_stream = stream;
         plain_stream
@@ -389,8 +526,20 @@ fn http_json_request_blocking(
                 rpc_code: -32000,
                 message: format!("HTTP write to Spanner failed: {e}"),
             })?;
-        let _ = plain_stream.read_to_end(&mut response_bytes);
+        read_http_response_bytes(&mut plain_stream, &mut response_bytes)
+    };
+
+    if let Ok(mut guard) = active_socket.lock() {
+        guard.take();
     }
+
+    if cancel.is_cancelled() {
+        return Err(HttpJsonError {
+            rpc_code: -32002,
+            message: "Spanner query cancelled".to_string(),
+        });
+    }
+    io_res?;
 
     let (status, body) = parse_http_response(&response_bytes)?;
     if status >= 400 {
@@ -440,19 +589,33 @@ async fn http_json_request(
             message: "Spanner query cancelled".to_string(),
         });
     }
+    let active_socket: Arc<StdMutex<Option<TcpStream>>> = Arc::new(StdMutex::new(None));
+    let sock_for_worker = Arc::clone(&active_socket);
+    let cancel_for_worker = cancel.clone();
+    let timeouts = HttpTimeouts {
+        connect: connect_timeout,
+        io: io_timeout,
+    };
     let handle = tokio::task::spawn_blocking(move || {
         http_json_request_blocking(
             &endpoint,
             method,
             &path,
             body_json.as_ref(),
-            connect_timeout,
-            io_timeout,
+            timeouts,
+            &sock_for_worker,
+            &cancel_for_worker,
         )
     });
 
     tokio::select! {
         () = cancel.cancelled() => {
+            // Immediately close the underlying TCP socket so the blocking worker exits cleanly.
+            if let Ok(mut guard) = active_socket.lock() {
+                if let Some(sock) = guard.take() {
+                    let _ = sock.shutdown(Shutdown::Both);
+                }
+            }
             Err(HttpJsonError {
                 rpc_code: -32002,
                 message: "Spanner query cancelled".to_string(),
@@ -468,6 +631,13 @@ async fn http_json_request(
             }
         }
     }
+}
+
+#[derive(Debug, Clone)]
+enum RestExecKind {
+    Read,
+    Write,
+    Ddl(Vec<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -520,34 +690,24 @@ impl SpannerSession {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let (endpoint_opt, strict_rest) = match emu_raw {
-            Some(h) if h.starts_with("mock://") => (None, false),
-            Some(h) if h.starts_with("http://") || h.starts_with("https://") => {
-                let ep = RestEndpoint::parse(h, config.access_token.clone()).map_err(|msg| {
-                    HttpJsonError {
-                        rpc_code: -32602,
-                        message: msg,
-                    }
-                })?;
-                (Some(ep), true)
-            }
+        let has_token = config
+            .access_token
+            .as_ref()
+            .is_some_and(|t| !t.expose().trim().is_empty());
+
+        let endpoint_opt = match emu_raw {
+            Some(h) if h.starts_with("mock://") => None,
             Some(h) => {
-                // Bare host:port: probe REST v1 emulator, falling back to deterministic mock when
-                // no live HTTP emulator is listening (preserves offline test compatibility).
                 let ep = RestEndpoint::parse(h, config.access_token.clone()).map_err(|msg| {
                     HttpJsonError {
                         rpc_code: -32602,
                         message: msg,
                     }
                 })?;
-                (Some(ep), false)
+                Some(ep)
             }
             None => {
-                if config
-                    .access_token
-                    .as_deref()
-                    .is_some_and(|t| !t.trim().is_empty())
-                {
+                if has_token {
                     let ep = RestEndpoint::parse(
                         "https://spanner.googleapis.com",
                         config.access_token.clone(),
@@ -556,9 +716,14 @@ impl SpannerSession {
                         rpc_code: -32602,
                         message: msg,
                     })?;
-                    (Some(ep), true)
+                    Some(ep)
+                } else if config.allow_mock_fallback {
+                    None
                 } else {
-                    (None, false)
+                    return Err(HttpJsonError {
+                        rpc_code: -32003,
+                        message: "Cloud Spanner requires an OAuth2 access token (`accessToken` / Cloud Credential), or set `emulatorHost` (e.g. `http://127.0.0.1:9020` or `mock://local`)".to_string(),
+                    });
                 }
             }
         };
@@ -571,11 +736,6 @@ impl SpannerSession {
             "/v1/projects/{}/instances/{}/databases/{}/sessions",
             config.project_id, config.instance_id, config.database_id
         );
-        let connect_timeout = if strict_rest {
-            Duration::from_secs(10)
-        } else {
-            EMULATOR_PROBE_TIMEOUT
-        };
         let cancel = CancellationToken::new();
 
         match http_json_request(
@@ -583,12 +743,8 @@ impl SpannerSession {
             "POST",
             create_path,
             Some(serde_json::json!({})),
-            connect_timeout,
-            if strict_rest {
-                HTTP_IO_TIMEOUT
-            } else {
-                Duration::from_secs(2)
-            },
+            Duration::from_secs(10),
+            HTTP_IO_TIMEOUT,
             &cancel,
         )
         .await
@@ -610,8 +766,8 @@ impl SpannerSession {
                     }),
                 })
             }
-            Err(err) if strict_rest => Err(err),
-            Err(_) => Ok(Self::new_mock(config)),
+            Err(_) if config.allow_mock_fallback => Ok(Self::new_mock(config)),
+            Err(err) => Err(err),
         }
     }
 
@@ -748,6 +904,7 @@ impl SpannerSession {
                 unique: true,
             }],
             foreign_keys: Vec::new(),
+            parent_table: None,
         };
 
         let albums_table = TableMeta {
@@ -787,6 +944,7 @@ impl SpannerSession {
                 referenced_table: "Singers".to_string(),
                 referenced_columns: vec!["SingerId".to_string()],
             }],
+            parent_table: Some("Singers".to_string()),
         };
 
         RelationalSchema {
@@ -926,7 +1084,7 @@ impl SpannerSession {
             let ttype = json_cell_str(r.get(1)).unwrap_or_else(|| "BASE TABLE".to_string());
             let parent = json_cell_str(r.get(2)).filter(|p| !p.trim().is_empty());
 
-            let kind = if let Some(parent_name) = parent {
+            let kind = if let Some(ref parent_name) = parent {
                 format!("interleaved_table(parent={parent_name})")
             } else if ttype.to_ascii_uppercase().contains("VIEW") {
                 "view".to_string()
@@ -950,10 +1108,7 @@ impl SpannerSession {
             indexes.sort_by(|a, b| a.name.cmp(&b.name));
 
             let mut foreign_keys = Vec::new();
-            if let Some(parent_name) = kind
-                .strip_prefix("interleaved_table(parent=")
-                .and_then(|r| r.strip_suffix(')'))
-            {
+            if let Some(ref parent_name) = parent {
                 let shared_pks: Vec<String> = columns
                     .iter()
                     .filter(|c| c.is_primary_key)
@@ -964,7 +1119,7 @@ impl SpannerSession {
                     foreign_keys.push(ForeignKeyMeta {
                         name: format!("INTERLEAVE_{parent_name}"),
                         columns: shared_pks.clone(),
-                        referenced_table: parent_name.to_string(),
+                        referenced_table: parent_name.clone(),
                         referenced_columns: shared_pks,
                     });
                 }
@@ -976,6 +1131,7 @@ impl SpannerSession {
                 columns,
                 indexes,
                 foreign_keys,
+                parent_table: parent,
             });
         }
 
@@ -1031,11 +1187,11 @@ impl SpannerSession {
             col_lines.join(",\n"),
             pks.join(", ")
         );
-        if let Some(parent) = tbl
-            .kind
-            .strip_prefix("interleaved_table(parent=")
-            .and_then(|r| r.strip_suffix(')'))
-        {
+        if let Some(parent) = tbl.parent_table.as_deref().or_else(|| {
+            tbl.kind
+                .strip_prefix("interleaved_table(parent=")
+                .and_then(|r| r.strip_suffix(')'))
+        }) {
             let _ = write!(
                 &mut ddl,
                 ",\n  INTERLEAVE IN PARENT `{}` ON DELETE CASCADE",
@@ -1050,12 +1206,35 @@ impl SpannerSession {
         &self,
         rest: &RestSessionState,
         sql: &str,
-        is_write: bool,
+        exec_kind: RestExecKind,
         req_uuid: Uuid,
         writer: &Arc<AsyncMutex<Stdout>>,
         cancel: &CancellationToken,
     ) -> Result<serde_json::Value, HttpJsonError> {
-        if is_write {
+        if let RestExecKind::Ddl(ddl_statements) = exec_kind {
+            let ddl_path = format!(
+                "/v1/projects/{}/instances/{}/databases/{}/ddl",
+                self.config.project_id, self.config.instance_id, self.config.database_id
+            );
+            let _ = http_json_request(
+                rest.endpoint.clone(),
+                "PATCH",
+                ddl_path,
+                Some(serde_json::json!({ "statements": ddl_statements })),
+                Duration::from_secs(10),
+                HTTP_IO_TIMEOUT,
+                cancel,
+            )
+            .await?;
+
+            return Ok(serde_json::json!({
+                "is_result_set": false,
+                "rows_affected": 0,
+                "columns": []
+            }));
+        }
+
+        if matches!(exec_kind, RestExecKind::Write) {
             let begin_path = format!("/v1/{}:beginTransaction", rest.session_name);
             let begin_resp = http_json_request(
                 rest.endpoint.clone(),
@@ -1298,6 +1477,97 @@ impl SpannerSession {
         writer.finish().map_err(|e| e.to_string())?;
         drop(writer);
         Ok((Some(bytes), columns))
+    }
+
+    async fn explain(
+        &self,
+        sql: &str,
+        analyze: bool,
+        cancel: &CancellationToken,
+    ) -> Result<serde_json::Value, HttpJsonError> {
+        let cleaned = sql.trim();
+        let query_mode = if analyze { "PROFILE" } else { "PLAN" };
+        match &self.backend {
+            SessionBackend::Rest(rest) => {
+                let path = format!("/v1/{}:executeSql", rest.session_name);
+                let resp = http_json_request(
+                    rest.endpoint.clone(),
+                    "POST",
+                    path,
+                    Some(serde_json::json!({
+                        "sql": cleaned,
+                        "queryMode": query_mode,
+                        "transaction": self.read_only_transaction_options(),
+                    })),
+                    Duration::from_secs(10),
+                    HTTP_IO_TIMEOUT,
+                    cancel,
+                )
+                .await?;
+                // Cloud Spanner REST v1 returns `stats.queryPlan` & `stats.queryStats`; normalize
+                // to top-level `queryPlan` & `queryStats` expected by `parse_spanner_explain_json`.
+                if let Some(stats) = resp.get("stats").and_then(serde_json::Value::as_object) {
+                    if let Some(qp) = stats.get("queryPlan") {
+                        let mut normalized = serde_json::Map::new();
+                        normalized.insert("queryPlan".to_string(), qp.clone());
+                        if let Some(qs) = stats.get("queryStats") {
+                            normalized.insert("queryStats".to_string(), qs.clone());
+                        }
+                        return Ok(serde_json::Value::Object(normalized));
+                    }
+                }
+                Ok(resp)
+            }
+            SessionBackend::Mock { singers, albums } => {
+                let is_albums = cleaned.to_ascii_lowercase().contains("albums");
+                let table_name = if is_albums { "Albums" } else { "Singers" };
+                let row_count = if is_albums {
+                    albums.len()
+                } else {
+                    singers.len()
+                };
+                let stats_obj = if analyze {
+                    serde_json::json!({
+                        "rows": { "total": row_count.to_string() },
+                        "latency": { "total": "1.2", "unit": "msecs" }
+                    })
+                } else {
+                    serde_json::Value::Null
+                };
+                Ok(serde_json::json!({
+                    "queryPlan": {
+                        "planNodes": [
+                            {
+                                "index": 0,
+                                "kind": "RELATIONAL",
+                                "displayName": "Distributed Union",
+                                "childLinks": [{ "childIndex": 1 }],
+                                "executionStats": stats_obj
+                            },
+                            {
+                                "index": 1,
+                                "kind": "RELATIONAL",
+                                "displayName": "Table Scan",
+                                "metadata": {
+                                    "scan_target": table_name,
+                                    "scan_type": "TableScan"
+                                },
+                                "childLinks": [],
+                                "executionStats": stats_obj
+                            }
+                        ]
+                    },
+                    "queryStats": if analyze {
+                        serde_json::json!({
+                            "elapsed_time": "1.2 msecs",
+                            "rows_returned": row_count.to_string()
+                        })
+                    } else {
+                        serde_json::json!({})
+                    }
+                }))
+            }
+        }
     }
 
     async fn disconnect(&self) {
@@ -1718,6 +1988,60 @@ async fn run_loop() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 };
                 send_rpc_response(&writer, &resp).await?;
             }
+            "relational.explain" => {
+                let sess_opt = session.lock().await.clone();
+                match (
+                    sess_opt,
+                    serde_json::from_value::<ExplainParams>(req.params),
+                ) {
+                    (Some(s), Ok(exp)) => {
+                        let req_uuid =
+                            Uuid::parse_str(&exp.request_id).unwrap_or_else(|_| Uuid::new_v4());
+                        let cancel_token = CancellationToken::new();
+                        if let Ok(mut map) = active_cancels.lock() {
+                            map.insert(req_uuid, cancel_token.clone());
+                        }
+                        let writer_clone = Arc::clone(&writer);
+                        let cancels_clone = Arc::clone(&active_cancels);
+                        tokio::spawn(async move {
+                            let effective_ro = s.config.read_only || exp.read_only;
+                            let stmts =
+                                split_statements(&exp.sql, s.config.dialect.to_core_dialect());
+                            let is_write = stmts.iter().any(|st| st.kind != StatementKind::Read);
+
+                            let resp = if effective_ro && exp.analyze && is_write {
+                                JsonRpcResponse::err(
+                                    id,
+                                    -32001,
+                                    "Cloud Spanner PROFILE/ANALYZE on non-read SQL is blocked in read-only mode",
+                                )
+                            } else {
+                                match s.explain(&exp.sql, exp.analyze, &cancel_token).await {
+                                    Ok(plan_val) => JsonRpcResponse::ok(id, plan_val),
+                                    Err(err) => JsonRpcResponse::err(id, err.rpc_code, err.message),
+                                }
+                            };
+                            if let Ok(mut map) = cancels_clone.lock() {
+                                map.remove(&req_uuid);
+                            }
+                            let _ = send_rpc_response(&writer_clone, &resp).await;
+                        });
+                    }
+                    (None, _) => {
+                        let resp =
+                            JsonRpcResponse::err(id, -32003, "spanner session not connected");
+                        send_rpc_response(&writer, &resp).await?;
+                    }
+                    (_, Err(e)) => {
+                        let resp = JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            format!("invalid explain params: {e}"),
+                        );
+                        send_rpc_response(&writer, &resp).await?;
+                    }
+                }
+            }
             "relational.execute" => {
                 let sess_opt = session.lock().await.clone();
                 match (
@@ -1739,7 +2063,15 @@ async fn run_loop() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             let effective_ro = s.config.read_only || exec.read_only;
                             let stmts =
                                 split_statements(&exec.sql, s.config.dialect.to_core_dialect());
+                            let is_ddl = stmts.iter().any(|st| st.kind == StatementKind::Ddl);
                             let is_write = stmts.iter().any(|st| st.kind != StatementKind::Read);
+                            let ddl_statements: Vec<String> = stmts
+                                .iter()
+                                .map(|st| {
+                                    st.raw_slice.trim().trim_end_matches(';').trim().to_string()
+                                })
+                                .filter(|st| !st.is_empty())
+                                .collect();
 
                             let resp = if effective_ro && is_write {
                                 JsonRpcResponse::err(
@@ -1750,11 +2082,18 @@ async fn run_loop() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             } else {
                                 match &s.backend {
                                     SessionBackend::Rest(rest) => {
+                                        let exec_kind = if is_ddl {
+                                            RestExecKind::Ddl(ddl_statements)
+                                        } else if is_write {
+                                            RestExecKind::Write
+                                        } else {
+                                            RestExecKind::Read
+                                        };
                                         match s
                                             .execute_rest(
                                                 rest,
                                                 &exec.sql,
-                                                is_write,
+                                                exec_kind,
                                                 req_uuid,
                                                 &writer_clone,
                                                 &cancel_token,
@@ -1875,4 +2214,98 @@ async fn run_loop() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_decoder_requires_zero_terminator_and_parses_extensions() {
+        let valid = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(valid).unwrap(), b"hello world");
+
+        let with_trailer = b"4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        assert_eq!(decode_chunked_body(with_trailer).unwrap(), b"{\"a\":1}");
+
+        // Missing 0\r\n\r\n terminator MUST fail (never silently return truncated JSON)
+        let missing_zero = b"5\r\nhello\r\n";
+        assert!(decode_chunked_body(missing_zero).is_err());
+
+        // 0\r\n without trailing CRLF MUST fail
+        let missing_trailer_crlf = b"5\r\nhello\r\n0\r\n";
+        assert!(decode_chunked_body(missing_trailer_crlf).is_err());
+    }
+
+    #[test]
+    fn http_response_parser_handles_100_continue_and_validates_content_length() {
+        let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{\"ok\":123}";
+        let (status, body) = parse_http_response(raw).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"{\"ok\":123}");
+
+        // Truncated Content-Length body MUST error
+        let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"short\":1}";
+        assert!(parse_http_response(truncated).is_err());
+    }
+
+    #[test]
+    fn spanner_access_token_is_redacted_in_debug_output() {
+        let params: SpannerConnectParams = serde_json::from_value(serde_json::json!({
+            "projectId": "proj",
+            "instanceId": "inst",
+            "databaseId": "db",
+            "accessToken": "ya29.SUPER_SECRET_OAUTH_TOKEN_9999"
+        }))
+        .unwrap();
+        let params_dbg = format!("{params:?}");
+        assert!(params_dbg.contains("[REDACTED]"));
+        assert!(!params_dbg.contains("SUPER_SECRET_OAUTH_TOKEN_9999"));
+
+        let ep = RestEndpoint::parse(
+            "https://spanner.googleapis.com",
+            params.access_token.clone(),
+        )
+        .unwrap();
+        let ep_dbg = format!("{ep:?}");
+        assert!(ep_dbg.contains("[REDACTED]"));
+        assert!(!ep_dbg.contains("SUPER_SECRET_OAUTH_TOKEN_9999"));
+    }
+
+    #[tokio::test]
+    async fn spanner_connect_rejects_missing_auth_and_unreachable_emulator_without_mock_flag() {
+        // 1. Missing token and no emulatorHost -> explicit -32003 error (no silent mock)
+        let no_auth: SpannerConnectParams = serde_json::from_value(serde_json::json!({
+            "projectId": "proj",
+            "instanceId": "inst",
+            "databaseId": "db"
+        }))
+        .unwrap();
+        let err = SpannerSession::connect(no_auth).await.unwrap_err();
+        assert_eq!(err.rpc_code, -32003);
+
+        // 2. Unreachable bare host:port without allowMockFallback -> fails loudly
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let dead_emu: SpannerConnectParams = serde_json::from_value(serde_json::json!({
+            "projectId": "proj",
+            "instanceId": "inst",
+            "databaseId": "db",
+            "emulatorHost": format!("127.0.0.1:{dead_port}")
+        }))
+        .unwrap();
+        assert!(SpannerSession::connect(dead_emu).await.is_err());
+
+        // 3. Explicit mock:// enters mock mode cleanly
+        let mock_params: SpannerConnectParams = serde_json::from_value(serde_json::json!({
+            "projectId": "proj",
+            "instanceId": "inst",
+            "databaseId": "db",
+            "emulatorHost": "mock://local"
+        }))
+        .unwrap();
+        let sess = SpannerSession::connect(mock_params).await.unwrap();
+        assert!(matches!(sess.backend, SessionBackend::Mock { .. }));
+    }
 }

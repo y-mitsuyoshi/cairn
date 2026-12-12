@@ -1,10 +1,14 @@
+use std::collections::HashMap;
+
 use cairn_core::{
     now_epoch_ms, AuditOutcome, AuditSink, ColumnMeta, ConnectionConfig, CredentialKind, EngineId,
-    EnvironmentTag, ExecutionContext, ForeignKeyMeta, RedactedAuditEvent, RelationalSchema,
-    SchemaNamespace, TableMeta,
+    EnvironmentTag, ExecutionContext, ForeignKeyMeta, Paradigm, RedactedAuditEvent,
+    RelationalSchema, SchemaNamespace, SecretString, TableMeta,
 };
 use cairn_store::{
-    AppSettings, HostKeyCheckResult, KeyringCredentialProvider, Store, StoreAuditSink,
+    chunk_account_key, delete_secret_chunked, resolve_secret_chunked, split_secret_utf8_chunks,
+    store_secret_chunked, AppSettings, HostKeyCheckResult, KeyringCredentialProvider,
+    KeyringSlotStore, SavedQuery, Store, StoreAuditSink, WINDOWS_KEYRING_CHUNK_BYTES,
 };
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -225,6 +229,7 @@ fn schema_cache_respects_ttl_and_invalidation() {
                     referenced_table: "users".to_string(),
                     referenced_columns: vec!["id".to_string()],
                 }],
+                parent_table: None,
             }],
         }],
     };
@@ -344,4 +349,278 @@ async fn store_audit_sink_and_keyring_account_key_separation() {
     assert_eq!(recent.len(), 1);
     assert!(!recent[0].redacted_sql.contains("super_secret_token"));
     assert!(recent[0].redacted_sql.contains("[REDACTED]"));
+}
+
+#[test]
+fn migration_v4_saved_queries_repo_crud_filtering_and_reopen_idempotency() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("saved_queries.sqlite");
+    let store = Store::open(&db_path).unwrap();
+    let repo = store.saved_queries();
+
+    let p1 = Uuid::new_v4();
+    let p2 = Uuid::new_v4();
+
+    let q1 = SavedQuery {
+        id: Uuid::new_v4(),
+        title: "  Active Orders  ".to_string(),
+        description: Some("Lists recent orders".to_string()),
+        folder: Some("  Analytics  ".to_string()),
+        engine: Some(EngineId::Postgres),
+        profile_id: Some(p1),
+        paradigm: Paradigm::Relational,
+        query_text: "SELECT * FROM orders WHERE status = :status".to_string(),
+        tags: vec![
+            "sql".to_string(),
+            " SQL ".to_string(),
+            "orders".to_string(),
+            "".to_string(),
+        ],
+        params_schema_json: Some(r#"[{"name":"status","kind":"string"}]"#.to_string()),
+        pinned: false,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+    let saved1 = repo.upsert(&q1).unwrap();
+    assert_eq!(saved1.title, "Active Orders");
+    assert_eq!(saved1.folder.as_deref(), Some("Analytics"));
+    assert_eq!(saved1.tags, vec!["sql", "orders"]);
+    assert!(saved1.created_at_ms > 0);
+    assert!(saved1.updated_at_ms >= saved1.created_at_ms);
+
+    let q2 = SavedQuery {
+        id: Uuid::new_v4(),
+        title: "Pinned Mongo Diagnostics".to_string(),
+        description: Some("Checks 100%_healthy status".to_string()),
+        folder: Some("Ops".to_string()),
+        engine: Some(EngineId::MongoDb),
+        profile_id: Some(p2),
+        paradigm: Paradigm::Document,
+        query_text: r#"{"status":"open"}"#.to_string(),
+        tags: vec!["postgresql".to_string(), "ops".to_string()],
+        params_schema_json: None,
+        pinned: true,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+    let saved2 = repo.upsert(&q2).unwrap();
+
+    // Pinned query floats to top
+    let all = repo.list_filtered(None, None, None, None, 20).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].id, saved2.id);
+    assert_eq!(all[1].id, saved1.id);
+
+    // Exact case-insensitive tag match must NOT match substring `"sql"` inside `"postgresql"`
+    let sql_tagged = repo
+        .list_filtered(None, Some("SQL"), None, None, 20)
+        .unwrap();
+    assert_eq!(sql_tagged.len(), 1);
+    assert_eq!(sql_tagged[0].id, saved1.id);
+
+    // Folder filter + profile filter + escaped LIKE search
+    let ops = repo
+        .list_filtered(Some("Ops"), None, None, None, 20)
+        .unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].id, saved2.id);
+
+    let p1_only = repo.list_filtered(None, None, Some(p1), None, 20).unwrap();
+    assert_eq!(p1_only.len(), 1);
+    assert_eq!(p1_only[0].id, saved1.id);
+
+    let like_lit = repo
+        .list_filtered(None, None, None, Some("100%_healthy"), 20)
+        .unwrap();
+    assert_eq!(like_lit.len(), 1);
+    assert_eq!(like_lit[0].id, saved2.id);
+    assert!(repo
+        .list_filtered(None, None, None, Some("100X_healthy"), 20)
+        .unwrap()
+        .is_empty());
+
+    assert_eq!(repo.list_folders().unwrap(), vec!["Analytics", "Ops"]);
+
+    // Update preserves original `created_at_ms`
+    let mut updated_q1 = saved1.clone();
+    updated_q1.title = "Active Orders v2".to_string();
+    let resaved1 = repo.upsert(&updated_q1).unwrap();
+    assert_eq!(resaved1.created_at_ms, saved1.created_at_ms);
+    assert_eq!(resaved1.title, "Active Orders v2");
+
+    // Validation rejects empty title or empty query_text
+    let mut bad = saved1.clone();
+    bad.title = "   ".to_string();
+    assert_eq!(repo.upsert(&bad).unwrap_err().code(), "INVALID_INPUT");
+
+    // Re-open DB to verify atomic Migration v4 idempotency and durability
+    drop(store);
+    let reopened = Store::open(&db_path).unwrap();
+    let fetched = reopened.saved_queries().get(saved1.id).unwrap().unwrap();
+    assert_eq!(fetched.title, "Active Orders v2");
+    assert!(reopened.saved_queries().delete(saved1.id).unwrap());
+    assert!(!reopened.saved_queries().delete(saved1.id).unwrap());
+    assert!(reopened.saved_queries().get(saved1.id).unwrap().is_none());
+}
+
+#[test]
+fn store_open_succeeds_in_shared_temp_dir_without_failing_parent_acl() {
+    let unique = format!("cairn-shared-tmp-test-{}.sqlite", Uuid::new_v4());
+    let db_path = std::env::temp_dir().join(unique);
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            for suffix in ["-wal", "-shm"] {
+                let mut os = self.0.as_os_str().to_os_string();
+                os.push(suffix);
+                let _ = std::fs::remove_file(std::path::PathBuf::from(os));
+            }
+        }
+    }
+    let _cleanup = Cleanup(db_path.clone());
+
+    let store = Store::open(&db_path).unwrap();
+    assert!(store.saved_queries().list_folders().unwrap().is_empty());
+}
+
+#[derive(Default)]
+struct InMemorySlotStore {
+    slots: HashMap<String, String>,
+}
+
+impl KeyringSlotStore for InMemorySlotStore {
+    fn get_slot(&self, account: &str) -> cairn_core::CairnResult<Option<String>> {
+        Ok(self.slots.get(account).cloned())
+    }
+
+    fn set_slot(&mut self, account: &str, value: &str) -> cairn_core::CairnResult<()> {
+        self.slots.insert(account.to_string(), value.to_string());
+        Ok(())
+    }
+
+    fn delete_slot(&mut self, account: &str) -> cairn_core::CairnResult<bool> {
+        Ok(self.slots.remove(account).is_some())
+    }
+}
+
+#[test]
+fn keyring_chunking_splits_large_secrets_utf8_safely_and_cleans_all_chunks() {
+    // 1. Multi-byte UTF-8 boundary splitting (Japanese + 4-byte emoji) never panics
+    let utf8_secret = "秘密🔑".repeat(400);
+    let chunks = split_secret_utf8_chunks(&utf8_secret, 100);
+    assert!(chunks.len() > 10);
+    for c in &chunks {
+        assert!(c.len() <= 100);
+    }
+    assert_eq!(chunks.concat(), utf8_secret);
+
+    // 2. Full store/resolve/shrink/delete lifecycle with Windows chunk limit
+    let mut backend = InMemorySlotStore::default();
+    let account =
+        KeyringCredentialProvider::account_key(Uuid::new_v4(), CredentialKind::SshPrivateKey);
+
+    // Short secret stores directly in primary slot
+    store_secret_chunked(
+        &mut backend,
+        &account,
+        &SecretString::new("short-pw"),
+        Some(WINDOWS_KEYRING_CHUNK_BYTES),
+    )
+    .unwrap();
+    assert_eq!(backend.slots.len(), 1);
+    assert_eq!(
+        resolve_secret_chunked(&backend, &account)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some("short-pw")
+    );
+
+    // Large 4096-byte SSH key / GCP SA JSON splits cleanly across `<account>:chunk:0..N`
+    let large_pem = format!(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
+        "AbCdEf0123456789".repeat(256)
+    );
+    assert!(large_pem.len() > 4_000);
+    store_secret_chunked(
+        &mut backend,
+        &account,
+        &SecretString::new(large_pem.clone()),
+        Some(WINDOWS_KEYRING_CHUNK_BYTES),
+    )
+    .unwrap();
+    assert!(backend.slots.len() >= 6); // 1 manifest + 5 chunks
+    for (k, v) in &backend.slots {
+        assert!(
+            v.len() <= WINDOWS_KEYRING_CHUNK_BYTES,
+            "slot `{k}` exceeded safe Windows chunk size: {}",
+            v.len()
+        );
+    }
+    assert_eq!(
+        resolve_secret_chunked(&backend, &account)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some(large_pem.as_str())
+    );
+
+    // Overwriting with a smaller chunked secret removes stale trailing chunks
+    let medium = "M".repeat(2_200);
+    store_secret_chunked(
+        &mut backend,
+        &account,
+        &SecretString::new(medium.clone()),
+        Some(WINDOWS_KEYRING_CHUNK_BYTES),
+    )
+    .unwrap();
+    assert_eq!(backend.slots.len(), 4); // 1 manifest + 3 chunks
+    assert!(!backend.slots.contains_key(&chunk_account_key(&account, 3)));
+    assert!(!backend.slots.contains_key(&chunk_account_key(&account, 4)));
+    assert_eq!(
+        resolve_secret_chunked(&backend, &account)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some(medium.as_str())
+    );
+
+    // Missing chunk surfaces clear storage error
+    backend.slots.remove(&chunk_account_key(&account, 1));
+    assert_eq!(
+        resolve_secret_chunked(&backend, &account)
+            .unwrap_err()
+            .code(),
+        "STORAGE"
+    );
+
+    // Delete removes primary and ALL remaining/orphaned chunks
+    backend
+        .slots
+        .insert(chunk_account_key(&account, 1), "x".to_string());
+    backend
+        .slots
+        .insert(chunk_account_key(&account, 3), "orphan".to_string());
+    delete_secret_chunked(&mut backend, &account).unwrap();
+    assert!(backend.slots.is_empty());
+
+    // Literal value colliding with manifest prefix still roundtrips losslessly
+    let tricky = "__cairn_chunked_v1__:99";
+    store_secret_chunked(
+        &mut backend,
+        &account,
+        &SecretString::new(tricky),
+        Some(WINDOWS_KEYRING_CHUNK_BYTES),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_secret_chunked(&backend, &account)
+            .unwrap()
+            .as_ref()
+            .map(SecretString::expose),
+        Some(tricky)
+    );
+    delete_secret_chunked(&mut backend, &account).unwrap();
+    assert!(backend.slots.is_empty());
 }

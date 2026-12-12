@@ -13,12 +13,15 @@ use cairn_core::{
 use cairn_drivers_nosql::mongo::KillOpGuard;
 use cairn_drivers_nosql::{
     build_current_op_command, build_kill_op_command, build_kill_op_command_bson,
-    build_operation_comment, build_prefix_tree, contains_write_aggregation_stage,
-    decode_cluster_cursor, document_to_extended_json, encode_cluster_cursor, extract_op_id,
-    format_stream_value_json, format_zset_value_json, pack_cluster_cursor_u64,
-    parse_extended_json_array, parse_extended_json_document, unpack_cluster_cursor_u64,
-    MongoConnectOptions, RedisConnectOptions, RedisDriver, RedisTopologyConfig,
+    build_mongo_client_options, build_operation_comment, build_prefix_tree,
+    build_redis_metrics_snapshot, contains_write_aggregation_stage, decode_cluster_cursor,
+    document_to_extended_json, encode_cluster_cursor, extract_op_id, format_stream_value_json,
+    format_zset_value_json, pack_cluster_cursor_u64, parse_extended_json_array,
+    parse_extended_json_document, parse_mongo_kill_op_id, parse_redis_client_list,
+    parse_redis_info, unpack_cluster_cursor_u64, validate_kv_write_payload, MongoConnectOptions,
+    RedisConnectOptions, RedisDriver, RedisTopologyConfig,
 };
+use mongodb::options::Tls as MongoTls;
 use redis::Value as RedisValue;
 use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -284,6 +287,7 @@ fn mongodb_kill_op_drop_guard_sharded_opid_pipeline_and_redacted_debug() {
         default_database: "app".to_string(),
         read_only: true,
         prefer_secondary_read: false,
+        tls_enabled: true,
         default_max_time_ms: None,
         spill_dir: None,
     };
@@ -417,11 +421,16 @@ async fn redis_driver_crud_ttl_delete_and_all_six_value_types() {
                         .map(|s| s.to_ascii_uppercase())
                         .unwrap_or_default();
                     let resp = match cmd.as_str() {
-                        "CLIENT" | "SET" | "HSET" | "RPUSH" | "SADD" | "ZADD" => "+OK\r\n",
+                        "CLIENT" | "SET" | "HSET" | "RPUSH" | "SADD" | "ZADD" | "MULTI" => {
+                            "+OK\r\n"
+                        }
+                        "EXEC" => "*3\r\n:1\r\n+OK\r\n:1\r\n",
                         "PING" => "+PONG\r\n",
                         "EXPIRE" | "PERSIST" => ":1\r\n",
                         "DEL" => ":2\r\n",
                         "TTL" => ":60\r\n",
+                        "ZCARD" => ":2\r\n",
+                        "XLEN" => ":1\r\n",
                         "SCAN" => "*2\r\n$1\r\n0\r\n*1\r\n$6\r\nk:zset\r\n",
                         "TYPE" => match args.get(1).map(String::as_str) {
                             Some("k:zset") => "+zset\r\n",
@@ -496,4 +505,281 @@ async fn redis_driver_crud_ttl_delete_and_all_six_value_types() {
             .unwrap_err(),
         CairnError::ReadOnlyViolation(_)
     ));
+}
+
+#[tokio::test]
+async fn mongodb_tls_enabled_enforces_rustls_tls_and_parses_kill_op_ids() {
+    let tls_on = MongoConnectOptions {
+        connection_uri: "mongodb://127.0.0.1:27017/app".to_string(),
+        default_database: "app".to_string(),
+        read_only: false,
+        prefer_secondary_read: false,
+        tls_enabled: true,
+        default_max_time_ms: None,
+        spill_dir: None,
+    };
+    let parsed_on = build_mongo_client_options(&tls_on).await.unwrap();
+    assert!(matches!(parsed_on.tls, Some(MongoTls::Enabled(_))));
+
+    let tls_off = MongoConnectOptions {
+        tls_enabled: false,
+        ..tls_on
+    };
+    let parsed_off = build_mongo_client_options(&tls_off).await.unwrap();
+    assert!(parsed_off.tls.is_none());
+
+    assert_eq!(parse_mongo_kill_op_id("12345").unwrap(), Bson::Int64(12345));
+    assert_eq!(
+        parse_mongo_kill_op_id("shard01:99").unwrap(),
+        Bson::String("shard01:99".to_string())
+    );
+    assert!(matches!(
+        parse_mongo_kill_op_id("   "),
+        Err(CairnError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn redis_validation_info_parser_and_client_list_redaction() {
+    // Reject non-numeric and non-finite ZSet scores BEFORE touching Redis
+    assert!(matches!(
+        validate_kv_write_payload(
+            KvValueType::ZSet,
+            r#"[{"member":"alice","score":"not-a-float"}]"#,
+        ),
+        Err(CairnError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        validate_kv_write_payload(KvValueType::ZSet, r#"[{"member":"alice","score":"NaN"}]"#),
+        Err(CairnError::InvalidInput(_))
+    ));
+    assert!(validate_kv_write_payload(
+        KvValueType::ZSet,
+        r#"[{"member":"alice","score":42.5},{"member":"bob","score":"10"}]"#,
+    )
+    .is_ok());
+
+    // INFO parser extracts memory, hit ratio, ops/sec, clients, and keyspace DB counts
+    let sample_info = "# Server\r\nvalkey_version:8.0.1\r\nuptime_in_seconds:3600\r\n\
+        # Clients\r\nconnected_clients:14\r\n\
+        # Memory\r\nused_memory:1048576\r\nused_memory_human:1.00M\r\nmem_fragmentation_ratio:1.12\r\n\
+        # Stats\r\ninstantaneous_ops_per_sec:250\r\nkeyspace_hits:900\r\nkeyspace_misses:100\r\n\
+        # Keyspace\r\ndb0:keys=120,expires=5,avg_ttl=60000\r\ndb1:keys=4,expires=0,avg_ttl=0\r\n";
+    let parsed = parse_redis_info(sample_info);
+    assert_eq!(parsed.keyspace_dbs.get("db0"), Some(&(120, 5)));
+    assert_eq!(parsed.keyspace_dbs.get("db1"), Some(&(4, 0)));
+
+    let snap = build_redis_metrics_snapshot(EngineId::Valkey, KvTopology::Standalone, 0, &parsed);
+    assert!(snap.summary.contains("8.0.1"));
+    assert!(snap.summary.contains("124 keys"));
+    assert_eq!(
+        snap.metrics
+            .iter()
+            .find(|m| m.key == "cache_hit_ratio")
+            .map(|m| m.value.as_str()),
+        Some("90.00")
+    );
+
+    // CLIENT LIST parser extracts fields and redacts sensitive tokens
+    let clients = parse_redis_client_list(
+        "id=7 addr=127.0.0.1:51234 user=default db=2 age=45 flags=N cmd=scan\n",
+    );
+    assert_eq!(clients.len(), 1);
+    assert_eq!(clients[0].id, "7");
+    assert_eq!(clients[0].db.as_deref(), Some("db2"));
+    assert_eq!(clients[0].age_secs, Some(45));
+}
+
+#[tokio::test]
+async fn redis_atomic_writes_truncation_token_scan_ttl_guard_select_and_metrics() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let recorded = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let recorded_srv = Arc::clone(&recorded);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let log = Arc::clone(&recorded_srv);
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut in_multi = false;
+                let mut queued_count = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if !trimmed.starts_with('*') {
+                        continue;
+                    }
+                    let argc: usize = trimmed[1..].parse().unwrap_or(0);
+                    let mut args = Vec::with_capacity(argc);
+                    for _ in 0..argc {
+                        let mut len_line = String::new();
+                        if reader.read_line(&mut len_line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut data_line = String::new();
+                        if reader.read_line(&mut data_line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        args.push(data_line.trim_end_matches(&['\r', '\n'][..]).to_string());
+                    }
+                    if let Ok(mut guard) = log.lock() {
+                        guard.push(args.clone());
+                    }
+                    let cmd = args
+                        .first()
+                        .map(|s| s.to_ascii_uppercase())
+                        .unwrap_or_default();
+
+                    let resp = if cmd == "MULTI" {
+                        in_multi = true;
+                        queued_count = 0;
+                        "+OK\r\n".to_string()
+                    } else if cmd == "EXEC" {
+                        in_multi = false;
+                        let mut out = format!("*{queued_count}\r\n");
+                        for _ in 0..queued_count {
+                            out.push_str("+OK\r\n");
+                        }
+                        out
+                    } else if in_multi {
+                        queued_count += 1;
+                        "+QUEUED\r\n".to_string()
+                    } else {
+                        match cmd.as_str() {
+                            "PING" => "+PONG\r\n".to_string(),
+                            "SELECT" => "+OK\r\n".to_string(),
+                            "SCAN" => {
+                                let cur = args.get(1).map(String::as_str).unwrap_or("0");
+                                if cur == "0" {
+                                    "*2\r\n$2\r\n42\r\n*1\r\n$8\r\nbig:hash\r\n".to_string()
+                                } else {
+                                    "*2\r\n$1\r\n0\r\n*0\r\n".to_string()
+                                }
+                            }
+                            "TYPE" => "+hash\r\n".to_string(),
+                            "TTL" => ":90\r\n".to_string(),
+                            "HLEN" => ":500\r\n".to_string(),
+                            "HSCAN" => "*2\r\n$2\r\n17\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n".to_string(),
+                            "INFO" => {
+                                let body = "valkey_version:8.0.0\r\nconnected_clients:3\r\nused_memory_human:2.0M\r\ndb0:keys=50,expires=2,avg_ttl=0\r\n";
+                                format!("${}\r\n{body}\r\n", body.len())
+                            }
+                            "CLIENT"
+                                if args.get(1).is_some_and(|a| a.eq_ignore_ascii_case("LIST")) =>
+                            {
+                                let body = "id=11 addr=127.0.0.1:40000 user=default db=1 age=9 flags=N cmd=client\n";
+                                format!("${}\r\n{body}\r\n", body.len())
+                            }
+                            _ => "+OK\r\n".to_string(),
+                        }
+                    };
+                    if write_half.write_all(resp.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let driver = RedisDriver::connect(RedisConnectOptions {
+        engine: EngineId::Valkey,
+        topology: RedisTopologyConfig::Standalone {
+            url: format!("redis://127.0.0.1:{port}/"),
+        },
+        read_only: false,
+    })
+    .await
+    .unwrap();
+    let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+    let kv = driver.key_value().unwrap();
+
+    // 1. scan_keys_with_token returns lossless string next_cursor_token
+    let page1 = kv
+        .scan_keys_with_token(&ctx, None, None, 10, ":")
+        .await
+        .unwrap();
+    assert_eq!(page1.next_cursor, 42);
+    assert_eq!(page1.next_cursor_token.as_deref(), Some("42"));
+    let page2 = kv
+        .scan_keys_with_token(&ctx, page1.next_cursor_token.as_deref(), None, 10, ":")
+        .await
+        .unwrap();
+    assert_eq!(page2.next_cursor, 0);
+    assert!(page2.next_cursor_token.is_none());
+
+    // 2. get_value fetches HLEN and flags truncation accurately
+    let entry = kv.get_value(&ctx, "big:hash").await.unwrap();
+    assert_eq!(entry.total_count, Some(500));
+    assert!(entry.truncated);
+
+    // 3. Invalid ZSet score MUST fail BEFORE sending DEL over the wire
+    let cmds_before = recorded.lock().unwrap().len();
+    let bad_zset = kv
+        .set_value(
+            &ctx,
+            "k:zset",
+            KvValueType::ZSet,
+            r#"[{"member":"alice","score":"oops"}]"#,
+            Some(60),
+        )
+        .await;
+    assert!(matches!(bad_zset, Err(CairnError::InvalidInput(_))));
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        cmds_before,
+        "invalid ZSet write must NEVER send DEL or any Redis command"
+    );
+
+    // 4. update_ttl rejects <= 0 without touching the wire (prevents accidental key deletion)
+    assert!(matches!(
+        kv.update_ttl(&ctx, "big:hash", Some(0)).await,
+        Err(CairnError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        kv.update_ttl(&ctx, "big:hash", Some(-5)).await,
+        Err(CairnError::InvalidInput(_))
+    ));
+    assert_eq!(recorded.lock().unwrap().len(), cmds_before);
+
+    // 5. Valid Hash write executes atomically inside MULTI/EXEC
+    kv.set_value(
+        &ctx,
+        "k:hash",
+        KvValueType::Hash,
+        r#"{"f1":"v1"}"#,
+        Some(60),
+    )
+    .await
+    .unwrap();
+    {
+        let cmds = recorded.lock().unwrap();
+        let multi_pos = cmds
+            .iter()
+            .position(|c| c.first().map(String::as_str) == Some("MULTI"))
+            .expect("expected MULTI");
+        let exec_pos = cmds
+            .iter()
+            .position(|c| c.first().map(String::as_str) == Some("EXEC"))
+            .expect("expected EXEC");
+        assert!(exec_pos > multi_pos);
+    }
+
+    // 6. select_database, server_metrics, and list_clients
+    kv.select_database(&ctx, 2).await.unwrap();
+    assert_eq!(driver.selected_db(), 2);
+
+    let metrics = kv.server_metrics(&ctx).await.unwrap();
+    assert_eq!(metrics.engine, EngineId::Valkey);
+    assert!(metrics.summary.contains("db2"));
+    assert!(metrics.metrics.iter().any(|m| m.key == "connected_clients"));
+
+    let clients = kv.list_clients(&ctx).await.unwrap();
+    assert_eq!(clients.len(), 1);
+    assert_eq!(clients[0].id, "11");
+    assert_eq!(clients[0].database.as_deref(), Some("db1"));
 }

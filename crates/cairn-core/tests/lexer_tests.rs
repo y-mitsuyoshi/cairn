@@ -290,3 +290,153 @@ fn formats_sql_preserving_comments_literals_and_dollar_quotes() {
     assert!(fmt_pg.contains("a::text"));
     assert!(fmt_pg.contains("x != 1"));
 }
+
+#[test]
+fn preserves_mysql_conditional_comment_closing_delimiters_on_split() {
+    let s1 = split_statements("SELECT /*!50000 1 */", SqlDialect::Mysql);
+    assert_eq!(s1.len(), 1);
+    assert_eq!(s1[0].kind, StatementKind::Read);
+    assert_eq!(s1[0].raw_slice, "SELECT /*!50000 1 */");
+
+    let ddl = "CREATE TABLE t (id INT) /*!40100 DEFAULT CHARSET=utf8mb4 */; SELECT 2;";
+    let s2 = split_statements(ddl, SqlDialect::Mysql);
+    assert_eq!(s2.len(), 2);
+    assert_eq!(s2[0].kind, StatementKind::Ddl);
+    assert_eq!(
+        s2[0].raw_slice,
+        "CREATE TABLE t (id INT) /*!40100 DEFAULT CHARSET=utf8mb4 */"
+    );
+    assert_eq!(s2[1].raw_slice, "SELECT 2");
+
+    let wrapped = split_statements("/*!50000 DROP TABLE users */", SqlDialect::Mysql);
+    assert_eq!(wrapped.len(), 1);
+    assert_eq!(wrapped[0].raw_slice, "/*!50000 DROP TABLE users */");
+    assert_eq!(wrapped[0].kind, StatementKind::Ddl);
+    assert!(wrapped[0].is_destructive_ddl);
+
+    let leading_cond = split_statements("/*!50000 SELECT 1 */ FROM t", SqlDialect::Mysql);
+    assert_eq!(leading_cond.len(), 1);
+    assert_eq!(leading_cond[0].kind, StatementKind::Read);
+    assert_eq!(leading_cond[0].raw_slice, "/*!50000 SELECT 1 */ FROM t");
+
+    // Cross-semicolon split inside conditional comment must not leave a stray unmatched `*/`.
+    let piggy = split_statements("SELECT 1 /*! ; DELETE FROM orders */", SqlDialect::Mysql);
+    assert_eq!(piggy.len(), 2);
+    assert_eq!(piggy[0].raw_slice, "SELECT 1");
+    assert_eq!(piggy[1].raw_slice, "DELETE FROM orders");
+    assert_eq!(piggy[1].kind, StatementKind::Write);
+}
+
+#[test]
+fn blocks_round2_policy_bypasses_in_explain_nested_cte_spanner_raw_and_select_into() {
+    // 1. EXPLAIN ANALYZE with unrecognized or non-read inner verbs fails closed (never Read)
+    let pg_exec = split_statements(
+        "EXPLAIN ANALYZE EXECUTE my_write_plan",
+        SqlDialect::Postgres,
+    );
+    assert_eq!(pg_exec.len(), 1);
+    assert_eq!(pg_exec[0].kind, StatementKind::Unknown);
+
+    let pg_opts_exec = split_statements(
+        "EXPLAIN (ANALYZE, BUFFERS) EXECUTE my_write_plan",
+        SqlDialect::Postgres,
+    );
+    assert_eq!(pg_opts_exec.len(), 1);
+    assert_eq!(pg_opts_exec[0].kind, StatementKind::Unknown);
+
+    let mysql_replace = split_statements(
+        "EXPLAIN ANALYZE REPLACE INTO users VALUES (1, 'a')",
+        SqlDialect::Mysql,
+    );
+    assert_eq!(mysql_replace.len(), 1);
+    assert_eq!(mysql_replace[0].kind, StatementKind::Write);
+
+    let explain_call = split_statements("EXPLAIN ANALYZE CALL wipe_data()", SqlDialect::Mysql);
+    assert_eq!(explain_call.len(), 1);
+    assert_eq!(explain_call[0].kind, StatementKind::Write);
+
+    // 2. Deeply nested data-modifying CTEs cannot bypass Read-Only or missing-WHERE guards
+    let nested_del =
+        "WITH a AS (WITH b AS (DELETE FROM t RETURNING *) SELECT * FROM b) SELECT * FROM a";
+    let stmts_del = split_statements(nested_del, SqlDialect::Postgres);
+    assert_eq!(stmts_del.len(), 1);
+    assert_eq!(stmts_del[0].kind, StatementKind::Write);
+    assert_eq!(stmts_del[0].first_keyword.as_deref(), Some("DELETE"));
+    assert!(!stmts_del[0].has_where_clause);
+
+    let nested_upd =
+        "WITH a AS (WITH b AS (SELECT 1) UPDATE t SET v = 2 WHERE id = 9 RETURNING *) SELECT * FROM a";
+    let stmts_upd = split_statements(nested_upd, SqlDialect::Postgres);
+    assert_eq!(stmts_upd.len(), 1);
+    assert_eq!(stmts_upd[0].kind, StatementKind::Write);
+    assert_eq!(stmts_upd[0].first_keyword.as_deref(), Some("UPDATE"));
+    assert!(stmts_upd[0].has_where_clause);
+
+    // 3. Spanner GoogleSQL raw strings do NOT escape closing quote via trailing backslash
+    for raw_sql in [
+        r"SELECT r'C:\'; DROP TABLE t;",
+        r#"SELECT R"C:\"; DROP TABLE t;"#,
+        r"SELECT r'''C:\'''; DROP TABLE t;",
+        r#"SELECT rb'C:\', br"D:\"; DROP TABLE t;"#,
+    ] {
+        let stmts = split_statements(raw_sql, SqlDialect::SpannerGoogleSql);
+        assert_eq!(
+            stmts.len(),
+            2,
+            "Spanner raw string must not swallow `; DROP TABLE t;` in `{raw_sql}`"
+        );
+        assert_eq!(stmts[0].kind, StatementKind::Read);
+        assert_eq!(stmts[1].kind, StatementKind::Ddl);
+        assert!(stmts[1].is_destructive_ddl);
+    }
+
+    // 4. PostgreSQL `SELECT ... INTO <tbl> FROM ...` classifies as Write
+    let sel_into = split_statements(
+        "SELECT * INTO new_tbl FROM src WHERE active = true",
+        SqlDialect::Postgres,
+    );
+    assert_eq!(sel_into.len(), 1);
+    assert_eq!(sel_into[0].kind, StatementKind::Write);
+
+    let normal_sel = split_statements("SELECT id, 'into' AS label FROM src", SqlDialect::Postgres);
+    assert_eq!(normal_sel.len(), 1);
+    assert_eq!(normal_sel[0].kind, StatementKind::Read);
+}
+
+#[test]
+fn format_sql_preserves_params_numbers_prefixed_literals_table_star_and_left_right_funcs() {
+    let param_sql = "select :id, :id::int, a::text, @v := 1 from users where id = :user_id";
+    let fmt_param = format_sql(param_sql, SqlDialect::Postgres);
+    assert!(
+        fmt_param.contains("SELECT :id, :id::int, a::text"),
+        "{fmt_param}"
+    );
+    assert!(fmt_param.contains(":= 1"), "{fmt_param}");
+    assert!(fmt_param.contains("WHERE id = :user_id"), "{fmt_param}");
+
+    let num_sql = "select 0x1A, 0b1010, 1.5e-3, 1e-5, .25 from metrics";
+    let fmt_num = format_sql(num_sql, SqlDialect::Mysql);
+    assert!(
+        fmt_num.contains("SELECT 0x1A, 0b1010, 1.5e-3, 1e-5, .25"),
+        "{fmt_num}"
+    );
+
+    let lit_sql = "select X'1A', B'01', N'txt', E'a\\'b', r'raw', U&'uni' from dual";
+    let fmt_lit = format_sql(lit_sql, SqlDialect::Postgres);
+    assert!(fmt_lit.contains("X'1A'"), "{fmt_lit}");
+    assert!(fmt_lit.contains("B'01'"), "{fmt_lit}");
+    assert!(fmt_lit.contains("N'txt'"), "{fmt_lit}");
+    assert!(fmt_lit.contains(r"E'a\'b'"), "{fmt_lit}");
+    assert!(fmt_lit.contains("r'raw'"), "{fmt_lit}");
+    assert!(fmt_lit.contains("U&'uni'"), "{fmt_lit}");
+
+    let star_and_fn =
+        "select t.*, left(a, 2), right(b, 3) from t left join u on t.id = u.id right outer join v on u.id = v.id";
+    let fmt_sf = format_sql(star_and_fn, SqlDialect::Postgres);
+    assert!(
+        fmt_sf.contains("SELECT t.*, LEFT(a, 2), RIGHT(b, 3)"),
+        "{fmt_sf}"
+    );
+    assert!(fmt_sf.contains("\nLEFT JOIN u"), "{fmt_sf}");
+    assert!(fmt_sf.contains("\nRIGHT OUTER JOIN v"), "{fmt_sf}");
+}

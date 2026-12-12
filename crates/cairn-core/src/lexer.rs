@@ -1,6 +1,7 @@
 //! State-machine SQL lexer supporting quotes, comments, dialect-gated nested block comments,
 //! MySQL conditional comments, dollar-quoted strings (`$$...$$` / `$tag$...$tag$`),
-//! statement splitting, statement safety classification, identifier quoting, literal escaping,
+//! Spanner raw strings, atomic numeric and prefixed string literals, statement splitting,
+//! statement safety classification, identifier quoting, literal escaping,
 //! and token-based SQL formatting.
 
 use serde::{Deserialize, Serialize};
@@ -11,12 +12,15 @@ use crate::driver::SqlDialect;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SqlTokenKind {
     Word,
+    Number,
     SingleQuotedString,
     DoubleQuotedIdent,
     BacktickIdent,
     DollarQuotedString,
     LineComment,
     BlockComment,
+    ConditionalCommentOpen,
+    ConditionalCommentClose,
     Semicolon,
     LParen,
     RParen,
@@ -84,7 +88,7 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
     let mysql_conditional_comment = matches!(dialect, SqlDialect::Mysql);
     let dollar_quotes_enabled = matches!(dialect, SqlDialect::Postgres | SqlDialect::Ansi);
     let postgres_escape_strings = matches!(dialect, SqlDialect::Postgres);
-    let spanner_triple_quotes = matches!(dialect, SqlDialect::SpannerGoogleSql);
+    let spanner_google_sql = matches!(dialect, SqlDialect::SpannerGoogleSql);
 
     let mut in_mysql_cond_comment = false;
 
@@ -110,7 +114,7 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             i += 2;
             in_mysql_cond_comment = false;
             tokens.push(SqlToken {
-                kind: SqlTokenKind::BlockComment,
+                kind: SqlTokenKind::ConditionalCommentClose,
                 start,
                 end: i,
             });
@@ -153,14 +157,14 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
                 && bytes[i + 2] == b'!'
             {
                 // MySQL conditional execution comment `/*!` or `/*!50000`: emit opening marker
-                // as trivia and lex inner contents as real executable SQL tokens.
+                // and lex inner contents as real executable SQL tokens.
                 i += 3;
                 while i < len && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
                 in_mysql_cond_comment = true;
                 tokens.push(SqlToken {
-                    kind: SqlTokenKind::BlockComment,
+                    kind: SqlTokenKind::ConditionalCommentOpen,
                     start,
                     end: i,
                 });
@@ -189,28 +193,31 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             continue;
         }
 
-        // 6. PostgreSQL escape string literal `E'...'` / `e'...'`
-        if postgres_escape_strings
-            && (b == b'e' || b == b'E')
-            && i + 1 < len
-            && bytes[i + 1] == b'\''
-        {
-            i += 2;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'\'' {
-                    if i + 1 < len && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
+        // 6. Spanner GoogleSQL raw & bytes-prefixed string literals (`r'...'`, `R"..."`,
+        //    `r'''...'''`, `r"""..."""`, `rb'...'`, `br'...'`, `b'...'`, `B"..."`).
+        //    Raw strings do NOT treat `\` as a quote escape so `r'C:\'; DROP TABLE t;` splits safely.
+        if spanner_google_sql {
+            if let Some((prefix_len, is_raw)) = match_spanner_string_prefix(bytes, i) {
+                let q_pos = i + prefix_len;
+                let quote = bytes[q_pos];
+                let allow_backslash = !is_raw;
+                i = consume_quoted_string(bytes, q_pos, quote, allow_backslash, true);
+                tokens.push(SqlToken {
+                    kind: SqlTokenKind::SingleQuotedString,
+                    start,
+                    end: i,
+                });
+                continue;
             }
+        }
+
+        // 7. PostgreSQL / ANSI / MySQL / SQLite prefixed string literals (`E'...'`, `X'...'`,
+        //    `B'...'`, `N'...'`, `U&'...'`) lexed as atomic tokens for lossless formatting.
+        if let Some((prefix_len, allow_bs)) =
+            match_standard_prefixed_string(bytes, i, postgres_escape_strings, backslash_escape)
+        {
+            let q_pos = i + prefix_len;
+            i = consume_quoted_string(bytes, q_pos, b'\'', allow_bs, false);
             tokens.push(SqlToken {
                 kind: SqlTokenKind::SingleQuotedString,
                 start,
@@ -219,30 +226,14 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             continue;
         }
 
-        // 7. Spanner GoogleSQL triple-quoted strings `'''...'''` and `"""..."""`
-        if spanner_triple_quotes
+        // 8. Spanner GoogleSQL triple-quoted strings `'''...'''` and `"""..."""`
+        if spanner_google_sql
             && (b == b'\'' || b == b'"')
             && i + 2 < len
             && bytes[i + 1] == b
             && bytes[i + 2] == b
         {
-            let quote = b;
-            i += 3;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote
-                    && i + 2 < len
-                    && bytes[i + 1] == quote
-                    && bytes[i + 2] == quote
-                {
-                    i += 3;
-                    break;
-                }
-                i += 1;
-            }
+            i = consume_quoted_string(bytes, i, b, true, true);
             tokens.push(SqlToken {
                 kind: SqlTokenKind::SingleQuotedString,
                 start,
@@ -251,24 +242,9 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             continue;
         }
 
-        // 8. Single-quoted string literal `'...'`
+        // 9. Single-quoted string literal `'...'`
         if b == b'\'' {
-            i += 1;
-            while i < len {
-                if backslash_escape && bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'\'' {
-                    if i + 1 < len && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+            i = consume_quoted_string(bytes, i, b'\'', backslash_escape, false);
             tokens.push(SqlToken {
                 kind: SqlTokenKind::SingleQuotedString,
                 start,
@@ -277,24 +253,9 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             continue;
         }
 
-        // 9. Double-quoted identifier / string `"..."`
+        // 10. Double-quoted identifier / string `"..."`
         if b == b'"' {
-            i += 1;
-            while i < len {
-                if backslash_escape && bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    if i + 1 < len && bytes[i + 1] == b'"' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+            i = consume_quoted_string(bytes, i, b'"', backslash_escape, false);
             tokens.push(SqlToken {
                 kind: SqlTokenKind::DoubleQuotedIdent,
                 start,
@@ -303,7 +264,7 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             continue;
         }
 
-        // 10. Backtick-quoted identifier `` `...` ``
+        // 11. Backtick-quoted identifier `` `...` ``
         if b == b'`' {
             i += 1;
             while i < len {
@@ -325,7 +286,7 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             continue;
         }
 
-        // 11. PostgreSQL dollar-quoted string `$$...$$` or `$tag$...$tag$`
+        // 12. PostgreSQL dollar-quoted string `$$...$$` or `$tag$...$tag$`
         if dollar_quotes_enabled && b == b'$' {
             if let Some(tag_end) = parse_dollar_tag_end(bytes, i) {
                 let tag = &sql[i..=tag_end];
@@ -345,7 +306,7 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             }
         }
 
-        // 12. Structural delimiters
+        // 13. Structural delimiters
         if b == b';' {
             i += 1;
             tokens.push(SqlToken {
@@ -374,7 +335,7 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             continue;
         }
 
-        // 13. Operators (`=`, `!=`, `<>`, etc.)
+        // 14. Operators (`=`, `!=`, `<>`, etc.)
         if matches!(b, b'=' | b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/') {
             i += 1;
             tokens.push(SqlToken {
@@ -385,7 +346,18 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             continue;
         }
 
-        // 14. Word / keyword / unquoted identifier
+        // 15. Numeric literals (`0x1A`, `0b101`, `42`, `1.5e-3`, `.5`)
+        if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
+            i = consume_number_literal(bytes, i);
+            tokens.push(SqlToken {
+                kind: SqlTokenKind::Number,
+                start,
+                end: i,
+            });
+            continue;
+        }
+
+        // 16. Word / keyword / unquoted identifier
         if b.is_ascii_alphabetic() || b == b'_' {
             i += 1;
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -399,7 +371,7 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             continue;
         }
 
-        // 15. Any other character (advance by UTF-8 char length)
+        // 17. Any other character (advance by UTF-8 char length)
         let ch_len = sql[i..].chars().next().map(char::len_utf8).unwrap_or(1);
         i += ch_len;
         tokens.push(SqlToken {
@@ -410,6 +382,144 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
     }
 
     tokens
+}
+
+fn match_spanner_string_prefix(bytes: &[u8], pos: usize) -> Option<(usize, bool)> {
+    let len = bytes.len();
+    let b0 = bytes.get(pos)?.to_ascii_lowercase();
+    if pos + 2 < len {
+        let b1 = bytes[pos + 1].to_ascii_lowercase();
+        let b2 = bytes[pos + 2];
+        if ((b0 == b'r' && b1 == b'b') || (b0 == b'b' && b1 == b'r')) && (b2 == b'\'' || b2 == b'"')
+        {
+            return Some((2, true));
+        }
+    }
+    if pos + 1 < len {
+        let b1 = bytes[pos + 1];
+        if b1 == b'\'' || b1 == b'"' {
+            if b0 == b'r' {
+                return Some((1, true));
+            }
+            if b0 == b'b' {
+                return Some((1, false));
+            }
+        }
+    }
+    None
+}
+
+fn match_standard_prefixed_string(
+    bytes: &[u8],
+    pos: usize,
+    postgres_escape_strings: bool,
+    dialect_backslash_escape: bool,
+) -> Option<(usize, bool)> {
+    let len = bytes.len();
+    let b0 = bytes.get(pos)?.to_ascii_lowercase();
+    if b0 == b'u' && pos + 2 < len && bytes[pos + 1] == b'&' && bytes[pos + 2] == b'\'' {
+        return Some((2, dialect_backslash_escape));
+    }
+    if pos + 1 < len && bytes[pos + 1] == b'\'' {
+        match b0 {
+            b'e' => return Some((1, postgres_escape_strings || dialect_backslash_escape)),
+            b'x' | b'b' | b'n' | b'r' => return Some((1, false)),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn consume_quoted_string(
+    bytes: &[u8],
+    quote_pos: usize,
+    quote: u8,
+    allow_backslash: bool,
+    allow_triple: bool,
+) -> usize {
+    let len = bytes.len();
+    if allow_triple
+        && quote_pos + 2 < len
+        && bytes[quote_pos + 1] == quote
+        && bytes[quote_pos + 2] == quote
+    {
+        let mut i = quote_pos + 3;
+        while i < len {
+            if allow_backslash && bytes[i] == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == quote && i + 2 < len && bytes[i + 1] == quote && bytes[i + 2] == quote {
+                return i + 3;
+            }
+            i += 1;
+        }
+        return len;
+    }
+
+    let mut i = quote_pos + 1;
+    while i < len {
+        if allow_backslash && bytes[i] == b'\\' && i + 1 < len {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            if i + 1 < len && bytes[i + 1] == quote {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    len
+}
+
+fn consume_number_literal(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start;
+
+    // Hex (`0x1A`) or binary (`0b1010`) integer literal
+    if bytes[i] == b'0' && i + 2 < len {
+        let prefix = bytes[i + 1];
+        if (prefix == b'x' || prefix == b'X') && bytes[i + 2].is_ascii_hexdigit() {
+            i += 2;
+            while i < len && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                i += 1;
+            }
+            return i;
+        }
+        if (prefix == b'b' || prefix == b'B') && matches!(bytes[i + 2], b'0' | b'1') {
+            i += 2;
+            while i < len && matches!(bytes[i], b'0' | b'1' | b'_') {
+                i += 1;
+            }
+            return i;
+        }
+    }
+
+    while i < len && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < len && bytes[i] == b'.' && (i + 1 < len && bytes[i + 1].is_ascii_digit()) {
+        i += 1;
+        while i < len && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut exp_pos = i + 1;
+        if exp_pos < len && (bytes[exp_pos] == b'+' || bytes[exp_pos] == b'-') {
+            exp_pos += 1;
+        }
+        if exp_pos < len && bytes[exp_pos].is_ascii_digit() {
+            i = exp_pos;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+    }
+    i
 }
 
 /// Checks if `bytes[pos..]` starts a valid PostgreSQL dollar-quote tag (`$$` or `$tag$`),
@@ -466,7 +576,11 @@ pub fn split_statements(sql: &str, dialect: SqlDialect) -> Vec<SqlStatement> {
 fn is_trivia(kind: SqlTokenKind) -> bool {
     matches!(
         kind,
-        SqlTokenKind::Whitespace | SqlTokenKind::LineComment | SqlTokenKind::BlockComment
+        SqlTokenKind::Whitespace
+            | SqlTokenKind::LineComment
+            | SqlTokenKind::BlockComment
+            | SqlTokenKind::ConditionalCommentOpen
+            | SqlTokenKind::ConditionalCommentClose
     )
 }
 
@@ -474,8 +588,51 @@ fn build_statement(sql: &str, slice: &[SqlToken]) -> Option<SqlStatement> {
     let first_non_trivia = slice.iter().position(|t| !is_trivia(t.kind))?;
     let last_non_trivia = slice.iter().rposition(|t| !is_trivia(t.kind))?;
 
-    let start_byte = slice[first_non_trivia].start;
-    let end_byte = slice[last_non_trivia].end;
+    let mut start_tok = first_non_trivia;
+    let mut end_tok = last_non_trivia;
+
+    // Preserve paired MySQL conditional comment wrappers `/*!40100 ... */` around/at end of statements
+    // without letting an unmatched open/close across a semicolon split corrupt SQL syntax.
+    let leading_open = slice[..first_non_trivia]
+        .iter()
+        .rposition(|t| t.kind == SqlTokenKind::ConditionalCommentOpen);
+    let trailing_close = slice[last_non_trivia + 1..]
+        .iter()
+        .position(|t| t.kind == SqlTokenKind::ConditionalCommentClose)
+        .map(|rel| last_non_trivia + 1 + rel);
+
+    let mut open_balance = 0isize;
+    let mut min_balance = 0isize;
+    for tok in &slice[first_non_trivia..=last_non_trivia] {
+        match tok.kind {
+            SqlTokenKind::ConditionalCommentOpen => open_balance += 1,
+            SqlTokenKind::ConditionalCommentClose => {
+                open_balance -= 1;
+                if open_balance < min_balance {
+                    min_balance = open_balance;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut included_leading_open = false;
+    if let Some(open_idx) = leading_open {
+        if min_balance < 0 || (open_balance == 0 && trailing_close.is_some()) {
+            start_tok = open_idx;
+            included_leading_open = true;
+        }
+    }
+
+    let effective_balance = open_balance + if included_leading_open { 1 } else { 0 };
+    if let Some(close_idx) = trailing_close {
+        if effective_balance > 0 {
+            end_tok = close_idx;
+        }
+    }
+
+    let start_byte = slice[start_tok].start;
+    let end_byte = slice[end_tok].end;
     let raw_slice = sql[start_byte..end_byte].to_string();
 
     let significant: Vec<&SqlToken> = slice[first_non_trivia..=last_non_trivia]
@@ -529,7 +686,16 @@ fn classify_statement(
     let effective_slice = &tail[effective_start..effective_end.min(tail.len())];
 
     let kind = match effective_kw.as_str() {
-        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "VALUES" | "TABLE" => StatementKind::Read,
+        "SELECT" => {
+            // PostgreSQL `SELECT * INTO new_tbl FROM src` and MySQL `SELECT ... INTO OUTFILE`
+            // mutate database or server filesystem state and must NOT pass as Read.
+            if has_top_level_keyword(sql, effective_slice, "INTO") {
+                StatementKind::Write
+            } else {
+                StatementKind::Read
+            }
+        }
+        "SHOW" | "DESCRIBE" | "DESC" | "VALUES" | "TABLE" => StatementKind::Read,
         "EXPLAIN" => StatementKind::Read,
         "PRAGMA" => classify_pragma(sql, effective_slice),
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" | "UPSERT" | "CALL" | "DO" => {
@@ -561,9 +727,9 @@ fn is_dml_write_verb(word: &str) -> bool {
 /// For `WITH [RECURSIVE] cte [(cols)] AS [NOT] [MATERIALIZED] (...) [, ...] <main_verb>`,
 /// locates the effective verb and its token range `(start, end, verb)`.
 ///
-/// If any CTE body contains a PostgreSQL data-modifying statement (`INSERT`/`UPDATE`/`DELETE`/`MERGE`)
-/// while the outer query is `SELECT`/`VALUES`/`TABLE`, the statement is classified by the
-/// data-modifying CTE verb so Read-Only and Production safety guards cannot be bypassed.
+/// Scans at ANY nesting depth inside CTE bodies so nested PostgreSQL data-modifying CTEs
+/// (`WITH a AS (WITH b AS (DELETE FROM t RETURNING *) SELECT * FROM b) SELECT * FROM a`)
+/// are classified by the write verb and cannot bypass Read-Only or Production guards.
 fn find_cte_main_verb(sql: &str, tokens: &[&SqlToken]) -> Option<(usize, usize, String)> {
     let mut depth = 0usize;
     let mut expect_cte_body = false;
@@ -571,7 +737,7 @@ fn find_cte_main_verb(sql: &str, tokens: &[&SqlToken]) -> Option<(usize, usize, 
     let mut saw_cte_body = false;
 
     let mut mutating_cte: Option<(usize, usize, String)> = None;
-    let mut current_cte_write: Option<(usize, String)> = None;
+    let mut active_write: Option<(usize, usize, String)> = None; // (idx, start_depth, verb)
 
     for (idx, tok) in tokens.iter().enumerate().skip(1) {
         match tok.kind {
@@ -579,16 +745,22 @@ fn find_cte_main_verb(sql: &str, tokens: &[&SqlToken]) -> Option<(usize, usize, 
                 if depth == 0 && expect_cte_body {
                     in_cte_body = true;
                     expect_cte_body = false;
-                    current_cte_write = None;
+                    active_write = None;
                 }
                 depth += 1;
             }
             SqlTokenKind::RParen => {
+                if let Some((write_idx, write_depth, write_verb)) = active_write.as_ref() {
+                    if depth == *write_depth && mutating_cte.is_none() {
+                        mutating_cte = Some((*write_idx, idx, write_verb.clone()));
+                        active_write = None;
+                    }
+                }
                 depth = depth.saturating_sub(1);
                 if depth == 0 && in_cte_body {
                     in_cte_body = false;
                     saw_cte_body = true;
-                    if let Some((write_idx, write_verb)) = current_cte_write.take() {
+                    if let Some((write_idx, _write_depth, write_verb)) = active_write.take() {
                         if mutating_cte.is_none() {
                             mutating_cte = Some((write_idx, idx, write_verb));
                         }
@@ -628,11 +800,17 @@ fn find_cte_main_verb(sql: &str, tokens: &[&SqlToken]) -> Option<(usize, usize, 
                         return Some((idx, tokens.len(), word));
                     }
                 } else if in_cte_body
-                    && depth == 1
-                    && current_cte_write.is_none()
+                    && active_write.is_none()
+                    && mutating_cte.is_none()
                     && is_dml_write_verb(&word)
                 {
-                    current_cte_write = Some((idx, word));
+                    let prev_kind = tokens.get(idx.saturating_sub(1)).map(|t| t.kind);
+                    let starts_after_paren = prev_kind == Some(SqlTokenKind::LParen);
+                    let starts_after_nested_cte = prev_kind == Some(SqlTokenKind::RParen)
+                        && is_dml_continuation(sql, tokens, idx, &word);
+                    if starts_after_paren || starts_after_nested_cte {
+                        active_write = Some((idx, depth, word));
+                    }
                 }
             }
             _ => {}
@@ -642,55 +820,104 @@ fn find_cte_main_verb(sql: &str, tokens: &[&SqlToken]) -> Option<(usize, usize, 
     mutating_cte
 }
 
+fn is_dml_continuation(sql: &str, tokens: &[&SqlToken], idx: usize, verb: &str) -> bool {
+    let Some(next) = tokens.get(idx + 1) else {
+        return false;
+    };
+    match verb {
+        "DELETE" => {
+            next.kind == SqlTokenKind::Word
+                && sql[next.start..next.end].eq_ignore_ascii_case("FROM")
+        }
+        "INSERT" | "MERGE" => {
+            next.kind == SqlTokenKind::Word
+                && sql[next.start..next.end].eq_ignore_ascii_case("INTO")
+        }
+        "UPDATE" => matches!(
+            next.kind,
+            SqlTokenKind::Word | SqlTokenKind::DoubleQuotedIdent | SqlTokenKind::BacktickIdent
+        ),
+        _ => false,
+    }
+}
+
+/// Top-level option keywords allowed between `EXPLAIN` and the inner SQL statement.
+const EXPLAIN_OPTION_WORDS: &[&str] = &[
+    "ANALYZE",
+    "ANALYSE",
+    "VERBOSE",
+    "QUERY",
+    "PLAN",
+    "FORMAT",
+    "EXTENDED",
+    "PARTITIONS",
+    "JSON",
+    "TEXT",
+    "XML",
+    "YAML",
+    "TREE",
+    "TRADITIONAL",
+];
+
 /// Classifies `EXPLAIN [QUERY PLAN | ANALYZE | (...)] <stmt>`.
-/// `EXPLAIN ANALYZE` actually executes the inner statement, so we classify by its inner verb!
+///
+/// `EXPLAIN ANALYZE` actually executes the inner statement, so we classify by its inner verb
+/// and fail closed (`Unknown`) if `ANALYZE` wraps an unrecognized inner statement (such as
+/// PostgreSQL `EXPLAIN ANALYZE EXECUTE ...` or `CALL ...`).
 fn classify_explain(sql: &str, tokens: &[&SqlToken]) -> (usize, usize, String) {
     let mut depth = 0usize;
     let mut is_analyze = false;
+    let mut skip_next_format_value = false;
 
     for (idx, tok) in tokens.iter().enumerate().skip(1) {
         match tok.kind {
             SqlTokenKind::LParen => depth += 1,
             SqlTokenKind::RParen => depth = depth.saturating_sub(1),
+            SqlTokenKind::Operator if depth == 0 && &sql[tok.start..tok.end] == "=" => {}
             SqlTokenKind::Word => {
                 let word = sql[tok.start..tok.end].to_ascii_uppercase();
-                if word == "ANALYZE" {
+                if matches!(word.as_str(), "ANALYZE" | "ANALYSE") {
                     is_analyze = true;
                     continue;
                 }
-                if depth == 0
-                    && matches!(
-                        word.as_str(),
-                        "SELECT"
-                            | "INSERT"
-                            | "UPDATE"
-                            | "DELETE"
-                            | "MERGE"
-                            | "CREATE"
-                            | "DROP"
-                            | "ALTER"
-                            | "TRUNCATE"
-                            | "WITH"
-                    )
-                {
-                    if is_analyze {
-                        if word == "WITH" {
-                            if let Some((rel_start, rel_end, verb)) =
-                                find_cte_main_verb(sql, &tokens[idx..])
-                            {
-                                return (idx + rel_start, idx + rel_end, verb);
-                            }
-                        }
-                        return (idx, tokens.len(), word);
-                    }
-                    return (0, tokens.len(), "EXPLAIN".to_string());
+                if depth > 0 {
+                    continue;
                 }
+                if skip_next_format_value {
+                    skip_next_format_value = false;
+                    continue;
+                }
+                if word == "FORMAT" {
+                    skip_next_format_value = true;
+                    continue;
+                }
+                if EXPLAIN_OPTION_WORDS.contains(&word.as_str()) {
+                    continue;
+                }
+
+                // First non-option word at depth 0 is the inner SQL statement verb.
+                if is_analyze {
+                    if word == "WITH" {
+                        if let Some((rel_start, rel_end, verb)) =
+                            find_cte_main_verb(sql, &tokens[idx..])
+                        {
+                            return (idx + rel_start, idx + rel_end, verb);
+                        }
+                        return (idx, tokens.len(), "UNKNOWN".to_string());
+                    }
+                    return (idx, tokens.len(), word);
+                }
+                return (0, tokens.len(), "EXPLAIN".to_string());
             }
             _ => {}
         }
     }
 
-    (0, tokens.len(), "EXPLAIN".to_string())
+    if is_analyze {
+        (0, tokens.len(), "UNKNOWN".to_string())
+    } else {
+        (0, tokens.len(), "EXPLAIN".to_string())
+    }
 }
 
 /// SQLite PRAGMA classification using an explicit read-only allowlist.
@@ -895,10 +1122,51 @@ const FORMAT_UPPERCASE_KEYWORDS: &[&str] = &[
     "WINDOW",
 ];
 
+const SPACE_BEFORE_LPAREN_KEYWORDS: &[&str] = &[
+    "IN",
+    "AS",
+    "VALUES",
+    "AND",
+    "OR",
+    "NOT",
+    "WHERE",
+    "ON",
+    "HAVING",
+    "SELECT",
+    "FROM",
+    "SET",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "USING",
+    "OVER",
+    "BY",
+    "INTO",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+];
+
+fn next_significant_word_upper(sql: &str, tokens: &[SqlToken], start: usize) -> Option<String> {
+    for tok in &tokens[start..] {
+        if is_trivia(tok.kind) {
+            continue;
+        }
+        if tok.kind == SqlTokenKind::Word {
+            return Some(sql[tok.start..tok.end].to_ascii_uppercase());
+        }
+        return None;
+    }
+    None
+}
+
 /// Token-based dialect-aware SQL formatter.
 ///
-/// Preserves string literals, dollar-quoted strings, quoted identifiers, and comments verbatim
-/// while uppercasing major SQL keywords and placing top-level clauses on readable lines.
+/// Preserves string literals, prefixed literals (`X'..'`, `B'..'`, `N'..'`, `E'..'`, `r'..'`,
+/// `U&'..'`), numeric literals (`0x1A`, `1.5e-3`), dollar-quoted strings, quoted identifiers,
+/// `:param` placeholders, `::` casts, `t.*`, and comments verbatim while uppercasing major SQL
+/// keywords and placing top-level clauses on readable lines.
 pub fn format_sql(sql: &str, dialect: SqlDialect) -> String {
     let tokens = lex_sql(sql, dialect);
     let mut out = String::with_capacity(sql.len() + 32);
@@ -908,7 +1176,7 @@ pub fn format_sql(sql: &str, dialect: SqlDialect) -> String {
     let mut prev_word_upper = String::new();
     let mut prev_other = String::new();
 
-    for tok in &tokens {
+    for (idx, tok) in tokens.iter().enumerate() {
         if tok.kind == SqlTokenKind::Whitespace {
             continue;
         }
@@ -925,7 +1193,9 @@ pub fn format_sql(sql: &str, dialect: SqlDialect) -> String {
                 prev_end = tok.end;
                 continue;
             }
-            SqlTokenKind::BlockComment => {
+            SqlTokenKind::BlockComment
+            | SqlTokenKind::ConditionalCommentOpen
+            | SqlTokenKind::ConditionalCommentClose => {
                 if !out.is_empty() && !out.ends_with('\n') && !out.ends_with('(') {
                     out.push(' ');
                 }
@@ -950,9 +1220,9 @@ pub fn format_sql(sql: &str, dialect: SqlDialect) -> String {
                     | Some(
                         SqlTokenKind::LParen | SqlTokenKind::Semicolon | SqlTokenKind::LineComment,
                     ) => false,
-                    // Keep function calls like `COUNT(` compact; add space after SQL keywords.
+                    // Keep function calls like `COUNT(`, `LEFT(`, `RIGHT(` compact; add space after clause keywords.
                     Some(SqlTokenKind::Word) => {
-                        FORMAT_UPPERCASE_KEYWORDS.contains(&prev_word_upper.as_str())
+                        SPACE_BEFORE_LPAREN_KEYWORDS.contains(&prev_word_upper.as_str())
                     }
                     Some(SqlTokenKind::Other) if prev_other == "." => false,
                     _ => true,
@@ -978,8 +1248,17 @@ pub fn format_sql(sql: &str, dialect: SqlDialect) -> String {
                 continue;
             }
             SqlTokenKind::Operator => {
-                let glued = prev_kind == Some(SqlTokenKind::Operator) && tok.start == prev_end;
-                if !glued
+                let glued_operator =
+                    prev_kind == Some(SqlTokenKind::Operator) && tok.start == prev_end;
+                let glued_assign = raw == "="
+                    && prev_kind == Some(SqlTokenKind::Other)
+                    && prev_other == ":"
+                    && tok.start == prev_end;
+                let glued_dot_star =
+                    raw == "*" && prev_kind == Some(SqlTokenKind::Other) && prev_other == ".";
+                if !glued_operator
+                    && !glued_assign
+                    && !glued_dot_star
                     && !out.is_empty()
                     && !out.ends_with('\n')
                     && !out.ends_with(' ')
@@ -1011,7 +1290,10 @@ pub fn format_sql(sql: &str, dialect: SqlDialect) -> String {
                                 && prev_word_upper != "UNION"
                                 && prev_word_upper != "ALL"
                         }
-                        "INNER" | "LEFT" | "RIGHT" | "FULL" | "CROSS" => true,
+                        "INNER" | "LEFT" | "RIGHT" | "FULL" | "CROSS" => matches!(
+                            next_significant_word_upper(sql, &tokens, idx + 1).as_deref(),
+                            Some("JOIN" | "OUTER")
+                        ),
                         "JOIN" => !matches!(
                             prev_word_upper.as_str(),
                             "INNER" | "LEFT" | "RIGHT" | "FULL" | "OUTER" | "CROSS"
@@ -1024,6 +1306,11 @@ pub fn format_sql(sql: &str, dialect: SqlDialect) -> String {
                     && !out.ends_with('\n')
                     && matches!(upper.as_str(), "AND" | "OR");
 
+                let glued_after_punct = prev_kind == Some(SqlTokenKind::Other)
+                    && (prev_other == "."
+                        || (prev_other == ":" && tok.start == prev_end)
+                        || (prev_other == "{" && tok.start == prev_end));
+
                 if is_clause_newline {
                     out.push('\n');
                 } else if is_indented_logic {
@@ -1032,8 +1319,7 @@ pub fn format_sql(sql: &str, dialect: SqlDialect) -> String {
                     && !out.ends_with('\n')
                     && !out.ends_with(' ')
                     && !out.ends_with('(')
-                    && !(prev_kind == Some(SqlTokenKind::Other)
-                        && matches!(prev_other.as_str(), "." | ":"))
+                    && !glued_after_punct
                 {
                     out.push(' ');
                 }
@@ -1051,12 +1337,17 @@ pub fn format_sql(sql: &str, dialect: SqlDialect) -> String {
                 } else if raw == "." {
                     out.push('.');
                 } else if raw == ":" {
-                    let glued = prev_kind == Some(SqlTokenKind::Other)
+                    let prev_is_adj_colon = prev_kind == Some(SqlTokenKind::Other)
                         && prev_other == ":"
                         && tok.start == prev_end;
-                    if !glued
-                        && prev_kind != Some(SqlTokenKind::Word)
-                        && prev_kind != Some(SqlTokenKind::RParen)
+                    let next_is_adj_colon = tokens.get(idx + 1).is_some_and(|next| {
+                        next.kind == SqlTokenKind::Other
+                            && &sql[next.start..next.end] == ":"
+                            && next.start == tok.end
+                    });
+                    // Glue PostgreSQL `::` cast without leading space; space single `:param` / `:=`.
+                    let is_cast_colon = prev_is_adj_colon || next_is_adj_colon;
+                    if !is_cast_colon
                         && !out.is_empty()
                         && !out.ends_with('\n')
                         && !out.ends_with(' ')
@@ -1065,6 +1356,8 @@ pub fn format_sql(sql: &str, dialect: SqlDialect) -> String {
                         out.push(' ');
                     }
                     out.push(':');
+                } else if raw == "}" {
+                    out.push('}');
                 } else {
                     let glued = prev_kind == Some(SqlTokenKind::Other)
                         && prev_other != ","
@@ -1075,7 +1368,7 @@ pub fn format_sql(sql: &str, dialect: SqlDialect) -> String {
                         && !out.ends_with(' ')
                         && !out.ends_with('(')
                         && !(prev_kind == Some(SqlTokenKind::Other)
-                            && matches!(prev_other.as_str(), "." | ":"))
+                            && matches!(prev_other.as_str(), "." | ":" | "{"))
                     {
                         out.push(' ');
                     }
@@ -1087,15 +1380,19 @@ pub fn format_sql(sql: &str, dialect: SqlDialect) -> String {
                 prev_other = raw.to_string();
                 continue;
             }
-            SqlTokenKind::SingleQuotedString
+            SqlTokenKind::Number
+            | SqlTokenKind::SingleQuotedString
             | SqlTokenKind::DoubleQuotedIdent
             | SqlTokenKind::BacktickIdent
             | SqlTokenKind::DollarQuotedString => {
+                let glued_after_punct = prev_kind == Some(SqlTokenKind::Other)
+                    && matches!(prev_other.as_str(), "." | ":")
+                    && (prev_other == "." || tok.start == prev_end);
                 if !out.is_empty()
                     && !out.ends_with('\n')
                     && !out.ends_with(' ')
                     && !out.ends_with('(')
-                    && !(prev_kind == Some(SqlTokenKind::Other) && prev_other == ".")
+                    && !glued_after_punct
                 {
                     out.push(' ');
                 }

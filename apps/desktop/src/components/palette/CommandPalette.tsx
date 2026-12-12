@@ -83,7 +83,7 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
       role="dialog"
       aria-modal="true"
       aria-label="Command Palette"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/75 pt-20 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/40 pt-20 backdrop-blur-xs dark:bg-slate-950/75"
       onClick={onClose}
       onKeyDown={(e) => {
         if (e.key === "Escape") {

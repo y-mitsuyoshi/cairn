@@ -13,8 +13,8 @@ import {
   sql as sqlLang,
 } from "@codemirror/lang-sql";
 import {
+  HighlightStyle,
   bracketMatching,
-  defaultHighlightStyle,
   indentOnInput,
   syntaxHighlighting,
 } from "@codemirror/language";
@@ -28,6 +28,7 @@ import {
   lineNumbers,
   placeholder,
 } from "@codemirror/view";
+import { tags } from "@lezer/highlight";
 import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react";
 
 import type { EngineId, RelationalSchema } from "../ipc/tauriClient";
@@ -41,6 +42,7 @@ export interface SqlEditorHandle {
 
 export interface SqlEditorProps {
   editorRef?: Ref<SqlEditorHandle> | undefined;
+  tabId?: string | undefined;
   value: string;
   engine?: EngineId | undefined;
   spannerDialect?: SpannerDialectKind | undefined;
@@ -50,6 +52,7 @@ export interface SqlEditorProps {
   heightPx?: number | undefined;
   onChange: (nextValue: string) => void;
   onExecute: (selectedSql?: string) => void;
+  onSaveSnippet?: (() => void) | undefined;
 }
 
 export function buildSqlSchemaMap(
@@ -86,6 +89,32 @@ export function selectSqlDialect(
       return SQLite;
   }
 }
+
+/** WCAG-AA+ syntax highlighting for Dark Mode (#020617 surface). */
+export const darkHighlightStyle = HighlightStyle.define([
+  { tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword], color: "#38bdf8", fontWeight: "600" },
+  { tag: [tags.string, tags.special(tags.string)], color: "#6ee7b7" },
+  { tag: [tags.number, tags.integer, tags.float], color: "#fbbf24" },
+  { tag: [tags.bool, tags.null, tags.atom], color: "#c4b5fd", fontWeight: "600" },
+  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: "#94a3b8", fontStyle: "italic" },
+  { tag: [tags.typeName, tags.standard(tags.name)], color: "#a78bfa" },
+  { tag: [tags.operator, tags.punctuation, tags.bracket], color: "#cbd5e1" },
+  { tag: [tags.variableName, tags.propertyName, tags.name], color: "#f1f5f9" },
+  { tag: [tags.invalid], color: "#fca5a5", textDecoration: "underline" },
+]);
+
+/** WCAG-AA+ syntax highlighting for Light Mode (#ffffff surface). */
+export const lightHighlightStyle = HighlightStyle.define([
+  { tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword], color: "#0369a1", fontWeight: "600" },
+  { tag: [tags.string, tags.special(tags.string)], color: "#047857" },
+  { tag: [tags.number, tags.integer, tags.float], color: "#b45309" },
+  { tag: [tags.bool, tags.null, tags.atom], color: "#6d28d9", fontWeight: "600" },
+  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: "#64748b", fontStyle: "italic" },
+  { tag: [tags.typeName, tags.standard(tags.name)], color: "#7c3aed" },
+  { tag: [tags.operator, tags.punctuation, tags.bracket], color: "#334155" },
+  { tag: [tags.variableName, tags.propertyName, tags.name], color: "#0f172a" },
+  { tag: [tags.invalid], color: "#dc2626", textDecoration: "underline" },
+]);
 
 const darkEditorTheme = EditorView.theme(
   {
@@ -159,6 +188,7 @@ const lightEditorTheme = EditorView.theme(
 
 export function SqlEditor({
   editorRef,
+  tabId = "default",
   value,
   engine,
   spannerDialect,
@@ -168,13 +198,18 @@ export function SqlEditor({
   heightPx = 176,
   onChange,
   onExecute,
+  onSaveSnippet,
 }: SqlEditorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const tabStatesRef = useRef<Map<string, EditorState>>(new Map());
+  const activeTabIdRef = useRef<string>(tabId);
   const langCompartmentRef = useRef(new Compartment());
   const themeCompartmentRef = useRef(new Compartment());
+  const highlightCompartmentRef = useRef(new Compartment());
   const onChangeRef = useRef(onChange);
   const onExecuteRef = useRef(onExecute);
+  const onSaveSnippetRef = useRef(onSaveSnippet);
 
   const [findOpen, setFindOpen] = useState(false);
   const [findText, setFindText] = useState("");
@@ -183,9 +218,76 @@ export function SqlEditor({
 
   onChangeRef.current = onChange;
   onExecuteRef.current = onExecute;
+  onSaveSnippetRef.current = onSaveSnippet;
 
   const schemaMap = useMemo(() => buildSqlSchemaMap(schema), [schema]);
   const isLight = theme === "light";
+
+  const createTabEditorState = (docText: string) =>
+    EditorState.create({
+      doc: docText,
+      extensions: [
+        lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightActiveLine(),
+        drawSelection(),
+        history(),
+        indentOnInput(),
+        bracketMatching(),
+        closeBrackets(),
+        autocompletion({ activateOnTyping: true, maxRenderedOptions: 30 }),
+        langCompartmentRef.current.of(
+          sqlLang({
+            dialect: selectSqlDialect(engine, spannerDialect),
+            schema: schemaMap,
+            upperCaseKeywords: true,
+          }),
+        ),
+        highlightCompartmentRef.current.of(
+          syntaxHighlighting(isLight ? lightHighlightStyle : darkHighlightStyle, { fallback: true }),
+        ),
+        themeCompartmentRef.current.of(isLight ? lightEditorTheme : darkEditorTheme),
+        placeholder("-- Enter SQL query (Cmd/Ctrl+Enter runs selection or full script)"),
+        keymap.of([
+          {
+            key: "Mod-Enter",
+            run: (view) => {
+              const sel = view.state.selection.main;
+              const selected = sel.empty ? "" : view.state.sliceDoc(sel.from, sel.to);
+              onExecuteRef.current(selected.trim() ? selected : undefined);
+              return true;
+            },
+          },
+          {
+            key: "Mod-f",
+            run: () => {
+              setFindOpen(true);
+              requestAnimationFrame(() => findInputRef.current?.focus());
+              return true;
+            },
+          },
+          {
+            key: "Mod-s",
+            run: () => {
+              if (onSaveSnippetRef.current) {
+                onSaveSnippetRef.current();
+                return true;
+              }
+              return false;
+            },
+          },
+          ...closeBracketsKeymap,
+          ...completionKeymap,
+          ...defaultKeymap,
+          ...historyKeymap,
+        ]),
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged) {
+            onChangeRef.current(update.state.doc.toString());
+          }
+        }),
+      ],
+    });
 
   useImperativeHandle(editorRef, () => ({
     getSelectedSql() {
@@ -210,69 +312,57 @@ export function SqlEditor({
       return;
     }
 
-    const state = EditorState.create({
-      doc: value,
-      extensions: [
-        lineNumbers(),
-        highlightActiveLineGutter(),
-        highlightActiveLine(),
-        drawSelection(),
-        history(),
-        indentOnInput(),
-        bracketMatching(),
-        closeBrackets(),
-        autocompletion({ activateOnTyping: true, maxRenderedOptions: 30 }),
-        langCompartmentRef.current.of(
+    const initialState = createTabEditorState(value);
+    tabStatesRef.current.set(tabId, initialState);
+    activeTabIdRef.current = tabId;
+
+    const view = new EditorView({ state: initialState, parent });
+    viewRef.current = view;
+
+    return () => {
+      view.destroy();
+      viewRef.current = null;
+      tabStatesRef.current.clear();
+    };
+    // Initialize CodeMirror instance once; tab switches & config updates use state/compartment dispatches below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // P0 #5: Preserve per-tab CodeMirror EditorState (isolated Undo/Redo history & cursor per tab!)
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || activeTabIdRef.current === tabId) {
+      return;
+    }
+    tabStatesRef.current.set(activeTabIdRef.current, view.state);
+    activeTabIdRef.current = tabId;
+
+    const saved = tabStatesRef.current.get(tabId);
+    if (saved) {
+      view.setState(saved);
+    } else {
+      const fresh = createTabEditorState(value);
+      tabStatesRef.current.set(tabId, fresh);
+      view.setState(fresh);
+    }
+    // Re-sync dialect, highlight style & theme compartments on the restored tab state
+    view.dispatch({
+      effects: [
+        langCompartmentRef.current.reconfigure(
           sqlLang({
             dialect: selectSqlDialect(engine, spannerDialect),
             schema: schemaMap,
             upperCaseKeywords: true,
           }),
         ),
-        syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
-        themeCompartmentRef.current.of(isLight ? lightEditorTheme : darkEditorTheme),
-        placeholder("-- Enter SQL query (Cmd/Ctrl+Enter runs selection or full script)"),
-        keymap.of([
-          {
-            key: "Mod-Enter",
-            run: (view) => {
-              const sel = view.state.selection.main;
-              const selected = sel.empty ? "" : view.state.sliceDoc(sel.from, sel.to);
-              onExecuteRef.current(selected.trim() ? selected : undefined);
-              return true;
-            },
-          },
-          {
-            key: "Mod-f",
-            run: () => {
-              setFindOpen(true);
-              requestAnimationFrame(() => findInputRef.current?.focus());
-              return true;
-            },
-          },
-          ...closeBracketsKeymap,
-          ...completionKeymap,
-          ...defaultKeymap,
-          ...historyKeymap,
-        ]),
-        EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
-            onChangeRef.current(update.state.doc.toString());
-          }
-        }),
+        highlightCompartmentRef.current.reconfigure(
+          syntaxHighlighting(isLight ? lightHighlightStyle : darkHighlightStyle, { fallback: true }),
+        ),
+        themeCompartmentRef.current.reconfigure(isLight ? lightEditorTheme : darkEditorTheme),
       ],
     });
-
-    const view = new EditorView({ state, parent });
-    viewRef.current = view;
-
-    return () => {
-      view.destroy();
-      viewRef.current = null;
-    };
-    // Initialize CodeMirror instance once; text, schema, dialect & theme updates use dispatches below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [tabId]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -296,9 +386,12 @@ export function SqlEditor({
       return;
     }
     view.dispatch({
-      effects: themeCompartmentRef.current.reconfigure(
-        isLight ? lightEditorTheme : darkEditorTheme,
-      ),
+      effects: [
+        highlightCompartmentRef.current.reconfigure(
+          syntaxHighlighting(isLight ? lightHighlightStyle : darkHighlightStyle, { fallback: true }),
+        ),
+        themeCompartmentRef.current.reconfigure(isLight ? lightEditorTheme : darkEditorTheme),
+      ],
     });
   }, [isLight]);
 
@@ -327,11 +420,11 @@ export function SqlEditor({
       idx = lowerDoc.indexOf(needle, 0);
     }
     if (idx !== -1) {
+      // P1 #12 fix: scroll & highlight match without stealing focus away from the Find input!
       view.dispatch({
         selection: { anchor: idx, head: idx + findText.length },
         scrollIntoView: true,
       });
-      view.focus();
     }
   };
 
@@ -352,6 +445,7 @@ export function SqlEditor({
   return (
     <div
       style={{ height: `${heightPx}px` }}
+      data-theme={isLight ? "light" : "dark"}
       className={`relative flex w-full shrink-0 flex-col border-b ${
         isProduction
           ? "border-red-500/70 ring-1 ring-inset ring-red-500/50"
@@ -376,7 +470,7 @@ export function SqlEditor({
               }
             }}
             placeholder="Find..."
-            className="w-40 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            className="w-40 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-xs text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
           />
           <input
             type="text"
@@ -384,25 +478,28 @@ export function SqlEditor({
             value={replaceText}
             onChange={(e) => setReplaceText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Escape") {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                replaceNextMatch();
+              } else if (e.key === "Escape") {
                 setFindOpen(false);
                 viewRef.current?.focus();
               }
             }}
             placeholder="Replace..."
-            className="w-40 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            className="w-40 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-xs text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
           />
           <button
             type="button"
             onClick={findNextMatch}
-            className="rounded border border-slate-300 px-2 py-0.5 text-[11px] hover:bg-slate-200 dark:border-slate-700 dark:hover:bg-slate-800"
+            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
           >
             Next
           </button>
           <button
             type="button"
             onClick={replaceNextMatch}
-            className="rounded border border-slate-300 px-2 py-0.5 text-[11px] hover:bg-slate-200 dark:border-slate-700 dark:hover:bg-slate-800"
+            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
           >
             Replace
           </button>
@@ -413,7 +510,7 @@ export function SqlEditor({
               setFindOpen(false);
               viewRef.current?.focus();
             }}
-            className="ml-auto rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
+            className="ml-auto rounded px-1.5 py-0.5 text-[11px] text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
           >
             ✕
           </button>

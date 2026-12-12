@@ -383,3 +383,57 @@ async fn sqlite_foreign_keys_table_ddl_and_dynamic_read_only_toggle() {
         .unwrap_err();
     assert!(matches!(escalate_err, CairnError::ReadOnlyViolation(_)));
 }
+
+#[tokio::test]
+async fn sqlite_list_databases_server_metrics_and_structured_explain() {
+    let dir = tempdir().unwrap();
+    let driver = SqliteDriver::open_in_memory(false, Some(dir.path().to_path_buf())).unwrap();
+    let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+    let rel = driver.relational().unwrap();
+
+    rel.execute_query(
+        &ctx,
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer TEXT, total REAL)",
+    )
+    .await
+    .unwrap();
+    rel.execute_query(&ctx, "CREATE INDEX idx_orders_customer ON orders(customer)")
+        .await
+        .unwrap();
+
+    let dbs = rel.list_databases(&ctx).await.unwrap();
+    assert!(dbs.iter().any(|d| d == "main"));
+
+    let metrics = rel.server_metrics(&ctx).await.unwrap();
+    assert_eq!(metrics.engine, EngineId::Sqlite);
+    assert!(metrics.metrics.iter().any(|m| m.key == "page_count"));
+    assert!(metrics.metrics.iter().any(|m| m.key == "page_size"));
+    assert!(metrics.metrics.iter().any(|m| m.key == "journal_mode"));
+
+    // Unindexed query triggers FULL_TABLE_SCAN warning
+    let scan_plan = rel
+        .explain_structured(&ctx, "SELECT * FROM orders WHERE total > 10", false)
+        .await
+        .unwrap();
+    assert_eq!(scan_plan.engine, EngineId::Sqlite);
+    assert!(!scan_plan.root_nodes.is_empty());
+    assert!(scan_plan
+        .warnings
+        .iter()
+        .any(|w| w.code == "FULL_TABLE_SCAN"));
+
+    // Already-prefixed EXPLAIN QUERY PLAN does not double-prefix
+    let idx_plan = rel
+        .explain_structured(
+            &ctx,
+            "EXPLAIN QUERY PLAN SELECT * FROM orders WHERE customer = 'Alice'",
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!idx_plan.root_nodes.is_empty());
+    assert_eq!(
+        idx_plan.root_nodes[0].index_name.as_deref(),
+        Some("idx_orders_customer")
+    );
+}

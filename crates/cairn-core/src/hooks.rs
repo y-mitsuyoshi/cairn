@@ -211,6 +211,8 @@ const KV_READ_ONLY_COMMANDS: &[&str] = &[
     "INFO",
     "DBSIZE",
     "TIME",
+    "SELECT",
+    "ROLE",
 ];
 
 const KV_CLUSTER_READ_ONLY_SUBCOMMANDS: &[&str] = &[
@@ -236,6 +238,15 @@ const KV_SENTINEL_READ_ONLY_SUBCOMMANDS: &[&str] = &[
     "CKQUORUM",
     "MYID",
 ];
+
+const KV_MEMORY_READ_ONLY_SUBCOMMANDS: &[&str] = &["USAGE", "STATS", "DOCTOR", "MALLOC-STATS"];
+
+const KV_CLIENT_READ_ONLY_SUBCOMMANDS: &[&str] = &["LIST", "INFO", "ID", "GETNAME", "GETREDIR"];
+
+const KV_SLOWLOG_READ_ONLY_SUBCOMMANDS: &[&str] = &["GET", "LEN"];
+
+const KV_OBJECT_READ_ONLY_SUBCOMMANDS: &[&str] =
+    &["ENCODING", "FREQ", "IDLETIME", "REFCOUNT", "HELP"];
 
 const KV_DANGEROUS_COMMANDS: &[&str] = &[
     "FLUSHALL",
@@ -412,11 +423,40 @@ impl DefaultSafetyPolicy {
                     .is_some_and(|s| KV_SENTINEL_READ_ONLY_SUBCOMMANDS.contains(&s));
                 (ro, !ro)
             }
+            "MEMORY" => {
+                let ro = subcmd
+                    .as_deref()
+                    .is_some_and(|s| KV_MEMORY_READ_ONLY_SUBCOMMANDS.contains(&s));
+                (ro, !ro)
+            }
+            "CLIENT" => {
+                let ro = subcmd
+                    .as_deref()
+                    .is_some_and(|s| KV_CLIENT_READ_ONLY_SUBCOMMANDS.contains(&s));
+                let dangerous = matches!(subcmd.as_deref(), Some("KILL" | "PAUSE"));
+                (ro, dangerous)
+            }
+            "SLOWLOG" => {
+                let ro = subcmd
+                    .as_deref()
+                    .is_some_and(|s| KV_SLOWLOG_READ_ONLY_SUBCOMMANDS.contains(&s));
+                (ro, !ro)
+            }
+            "OBJECT" => {
+                let ro = subcmd
+                    .as_deref()
+                    .is_some_and(|s| KV_OBJECT_READ_ONLY_SUBCOMMANDS.contains(&s));
+                (ro, false)
+            }
             _ => (KV_READ_ONLY_COMMANDS.contains(&cmd.as_str()), false),
         };
 
         let display_cmd = match (cmd.as_str(), subcmd.as_deref()) {
-            ("CLUSTER" | "SENTINEL", Some(sub)) if !sub.is_empty() => format!("{cmd} {sub}"),
+            ("CLUSTER" | "SENTINEL" | "MEMORY" | "CLIENT" | "SLOWLOG" | "OBJECT", Some(sub))
+                if !sub.is_empty() =>
+            {
+                format!("{cmd} {sub}")
+            }
             _ => cmd.clone(),
         };
 

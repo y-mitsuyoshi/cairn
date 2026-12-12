@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::context::{EnvironmentTag, ExecutionContext};
 use crate::error::{CairnError, CairnResult};
+use crate::explain::ExplainPlanResult;
 use crate::pager::{ArrowPageHandle, NdjsonPageHandle};
 
 /// Supported database engines across Relational, Document, and Key-Value paradigms.
@@ -123,6 +124,8 @@ pub struct TableMeta {
     pub indexes: Vec<IndexMeta>,
     #[serde(default)]
     pub foreign_keys: Vec<ForeignKeyMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_table: Option<String>,
 }
 
 /// Namespace (database / schema) containing tables and views.
@@ -233,10 +236,12 @@ pub struct KvKeySummary {
     pub ttl_seconds: Option<i64>,
 }
 
-/// Cursor-based page returned by `KeyValueDriver::scan_keys`.
+/// Cursor-based page returned by `KeyValueDriver::scan_keys` / `scan_keys_with_token`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvScanPage {
     pub next_cursor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor_token: Option<String>,
     pub keys: Vec<KvKeySummary>,
 }
 
@@ -247,6 +252,10 @@ pub struct KvValueEntry {
     pub value_type: KvValueType,
     pub ttl_seconds: Option<i64>,
     pub payload_json: String,
+    #[serde(default)]
+    pub total_count: Option<u64>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Outcome of an interactive Key-Value command.
@@ -254,6 +263,41 @@ pub struct KvValueEntry {
 pub struct KvCommandOutcome {
     pub reply_text: String,
     pub elapsed_ms: u64,
+}
+
+/// Running backend query, session, or client entry returned by live server process inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProcessEntry {
+    pub id: String,
+    pub user: Option<String>,
+    pub host: Option<String>,
+    pub database: Option<String>,
+    pub command: Option<String>,
+    pub state: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub info: Option<String>,
+}
+
+/// Single key-value diagnostic metric displayed in the Live Server Monitor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerMetricItem {
+    pub key: String,
+    pub label: String,
+    pub value: String,
+    pub unit: Option<String>,
+    pub category: String,
+}
+
+/// Point-in-time server health and performance snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerMetricsSnapshot {
+    pub engine: EngineId,
+    pub summary: String,
+    pub metrics: Vec<ServerMetricItem>,
+    pub collected_at_ms: u64,
 }
 
 /// Common lifecycle trait implemented by every built-in and Sidecar database driver.
@@ -307,6 +351,50 @@ pub trait RelationalDriver: Send + Sync {
     async fn set_read_only(&self, _read_only: bool) -> CairnResult<()> {
         Err(CairnError::unsupported(
             "runtime read-only toggle is not supported by this driver",
+        ))
+    }
+
+    async fn list_databases(&self, _ctx: &ExecutionContext) -> CairnResult<Vec<String>> {
+        Err(CairnError::unsupported(
+            "database listing is not supported by this driver",
+        ))
+    }
+
+    async fn switch_database(&self, _database: &str) -> CairnResult<()> {
+        Err(CairnError::unsupported(
+            "database switching is not supported by this driver",
+        ))
+    }
+
+    async fn list_processes(
+        &self,
+        _ctx: &ExecutionContext,
+    ) -> CairnResult<Vec<ServerProcessEntry>> {
+        Err(CairnError::unsupported(
+            "server process listing is not supported by this driver",
+        ))
+    }
+
+    async fn kill_process(&self, _ctx: &ExecutionContext, _process_id: &str) -> CairnResult<bool> {
+        Err(CairnError::unsupported(
+            "server process termination is not supported by this driver",
+        ))
+    }
+
+    async fn server_metrics(&self, _ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
+        Err(CairnError::unsupported(
+            "server metrics collection is not supported by this driver",
+        ))
+    }
+
+    async fn explain_structured(
+        &self,
+        _ctx: &ExecutionContext,
+        _sql: &str,
+        _analyze: bool,
+    ) -> CairnResult<ExplainPlanResult> {
+        Err(CairnError::unsupported(
+            "structured query plan inspection is not supported by this driver",
         ))
     }
 }
@@ -379,6 +467,53 @@ pub trait DocumentDriver: Send + Sync {
             "document deletion is not supported by this driver",
         ))
     }
+
+    async fn list_collections_in_database(
+        &self,
+        ctx: &ExecutionContext,
+        _database: Option<&str>,
+    ) -> CairnResult<Vec<CollectionMeta>> {
+        self.list_collections(ctx).await
+    }
+
+    async fn switch_database(&self, _database: &str) -> CairnResult<()> {
+        Err(CairnError::unsupported(
+            "database switching is not supported by this driver",
+        ))
+    }
+
+    async fn insert_documents_batch(
+        &self,
+        _ctx: &ExecutionContext,
+        _database: &str,
+        _collection: &str,
+        _documents_json: &[String],
+    ) -> CairnResult<u64> {
+        Err(CairnError::unsupported(
+            "batch document insertion is not supported by this driver",
+        ))
+    }
+
+    async fn list_processes(
+        &self,
+        _ctx: &ExecutionContext,
+    ) -> CairnResult<Vec<ServerProcessEntry>> {
+        Err(CairnError::unsupported(
+            "server process listing is not supported by this driver",
+        ))
+    }
+
+    async fn kill_process(&self, _ctx: &ExecutionContext, _process_id: &str) -> CairnResult<bool> {
+        Err(CairnError::unsupported(
+            "server process termination is not supported by this driver",
+        ))
+    }
+
+    async fn server_metrics(&self, _ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
+        Err(CairnError::unsupported(
+            "server metrics collection is not supported by this driver",
+        ))
+    }
 }
 
 /// Paradigm 3: Key-Value capability trait (implemented by Redis/Valkey in Milestone 3).
@@ -432,6 +567,45 @@ pub trait KeyValueDriver: Send + Sync {
     async fn delete_keys(&self, _ctx: &ExecutionContext, _keys: &[String]) -> CairnResult<u64> {
         Err(CairnError::unsupported(
             "key deletion is not supported by this driver",
+        ))
+    }
+
+    async fn scan_keys_with_token(
+        &self,
+        ctx: &ExecutionContext,
+        cursor_token: Option<&str>,
+        pattern: Option<&str>,
+        count: u32,
+        _delimiter: &str,
+    ) -> CairnResult<KvScanPage> {
+        let cursor = match cursor_token.map(str::trim).filter(|t| !t.is_empty()) {
+            None => 0u64,
+            Some(tok) => tok.parse::<u64>().map_err(|_| {
+                CairnError::invalid_input(format!("invalid key-value scan cursor token `{tok}`"))
+            })?,
+        };
+        let mut page = self.scan_keys(ctx, cursor, pattern, count).await?;
+        if page.next_cursor_token.is_none() && page.next_cursor != 0 {
+            page.next_cursor_token = Some(page.next_cursor.to_string());
+        }
+        Ok(page)
+    }
+
+    async fn select_database(&self, _ctx: &ExecutionContext, _db_index: u8) -> CairnResult<()> {
+        Err(CairnError::unsupported(
+            "key-value database selection is not supported by this driver",
+        ))
+    }
+
+    async fn list_clients(&self, _ctx: &ExecutionContext) -> CairnResult<Vec<ServerProcessEntry>> {
+        Err(CairnError::unsupported(
+            "client listing is not supported by this driver",
+        ))
+    }
+
+    async fn server_metrics(&self, _ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
+        Err(CairnError::unsupported(
+            "server metrics collection is not supported by this driver",
         ))
     }
 }

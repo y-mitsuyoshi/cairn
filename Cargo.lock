@@ -699,6 +699,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
+ "arrow-schema",
  "async-trait",
  "base64 0.23.1",
  "cairn-core",

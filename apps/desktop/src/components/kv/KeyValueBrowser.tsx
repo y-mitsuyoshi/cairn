@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type {
   EnvironmentTag,
@@ -18,6 +18,7 @@ export interface KeyValueBrowserProps {
   tree: KvTreeNode[];
   keyMetadata?: Record<string, KvKeySummary> | undefined;
   nextCursor: number;
+  nextCursorToken?: string | null | undefined;
   scanComplete?: boolean | undefined;
   scanAppend?: boolean | undefined;
   pattern?: string | undefined;
@@ -33,7 +34,7 @@ export interface KeyValueBrowserProps {
   onPatternChange?: ((pattern: string) => void) | undefined;
   onDelimiterChange: (delimiter: string) => void;
   onScanAppendChange?: ((append: boolean) => void) | undefined;
-  onScanNext: (cursor: number) => void;
+  onScanNext: (cursor: number, cursorToken?: string | null) => void;
   onSelectKey: (key: string) => void;
   onRunCommand: (parts: string[]) => void;
   onClearCliOutput?: (() => void) | undefined;
@@ -49,7 +50,11 @@ export interface KeyValueBrowserProps {
       ) => Promise<boolean> | void)
     | undefined;
   onUpdateTtl?:
-    | ((key: string, ttlSeconds: number | null, confirmedDangerous?: boolean) => Promise<boolean> | void)
+    | ((
+        key: string,
+        ttlSeconds: number | null,
+        confirmedDangerous?: boolean,
+      ) => Promise<boolean> | void)
     | undefined;
   onDeleteKeys?:
     | ((keys: string[], confirmedDangerous?: boolean) => Promise<boolean> | void)
@@ -208,6 +213,7 @@ export function KeyValueBrowser({
   tree,
   keyMetadata = {},
   nextCursor,
+  nextCursorToken = null,
   scanComplete = false,
   scanAppend = false,
   pattern = "",
@@ -244,7 +250,10 @@ export function KeyValueBrowser({
   const [hashRows, setHashRows] = useState<HashRow[]>([]);
   const [listItems, setListItems] = useState<string[]>([]);
   const [zsetRows, setZsetRows] = useState<ZSetRow[]>([]);
+  const [zsetError, setZsetError] = useState<string | null>(null);
+  const [ackTruncatedOverwrite, setAckTruncatedOverwrite] = useState(false);
   const [ttlDraft, setTtlDraft] = useState("");
+  const [ttlDirty, setTtlDirty] = useState(false);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState(false);
 
   // New key creation state
@@ -254,12 +263,16 @@ export function KeyValueBrowser({
   const [newKeyValue, setNewKeyValue] = useState("");
   const [newKeyTtl, setNewKeyTtl] = useState("");
 
+  const newKeyDialogRef = useRef<HTMLDivElement | null>(null);
   const isProd = environment === "production";
   const cliHints = useMemo(() => matchKvCommandHints(cliInput), [cliInput]);
 
   useEffect(() => {
     setEditing(false);
     setConfirmDeleteKey(false);
+    setZsetError(null);
+    setAckTruncatedOverwrite(false);
+    setTtlDirty(false);
     if (!selectedValue) {
       setTtlDraft("");
       return;
@@ -300,6 +313,11 @@ export function KeyValueBrowser({
 
   const saveEditedValue = async () => {
     if (!selectedValue || !onSetValue) return;
+    if (selectedValue.truncated && !ackTruncatedOverwrite) {
+      setZsetError("Acknowledge partial overwrite before saving a truncated collection.");
+      return;
+    }
+    setZsetError(null);
     let payload = stringDraft;
     if (selectedValue.value_type === "hash") {
       const obj: Record<string, string> = {};
@@ -312,21 +330,35 @@ export function KeyValueBrowser({
     } else if (selectedValue.value_type === "list" || selectedValue.value_type === "set") {
       payload = JSON.stringify(listItems);
     } else if (selectedValue.value_type === "z_set") {
-      payload = JSON.stringify(
-        zsetRows
-          .filter((r) => r.member.length > 0)
-          .map((r) => ({ member: r.member, score: Number(r.score) || 0 })),
-      );
+      const parsedMembers: Array<{ member: string; score: number }> = [];
+      for (const row of zsetRows) {
+        if (row.member.length === 0) continue;
+        const trimmedScore = row.score.trim();
+        const scoreNum = Number(trimmedScore);
+        if (trimmedScore === "" || !Number.isFinite(scoreNum)) {
+          setZsetError(`Invalid ZSet score "${row.score}" for member "${row.member}".`);
+          return;
+        }
+        parsedMembers.push({ member: row.member, score: scoreNum });
+      }
+      payload = JSON.stringify(parsedMembers);
     }
-    const parsedTtl = ttlDraft.trim() ? Number.parseInt(ttlDraft.trim(), 10) : null;
-    const ttlValue =
-      parsedTtl !== null && Number.isFinite(parsedTtl) && parsedTtl > 0 ? parsedTtl : null;
+
+    // Preserve existing TTL unless user explicitly modified the TTL draft
+    let ttlValue: number | null = selectedValue.ttl_seconds;
+    if (ttlDirty) {
+      const parsedTtl = ttlDraft.trim() ? Number.parseInt(ttlDraft.trim(), 10) : null;
+      ttlValue =
+        parsedTtl !== null && Number.isFinite(parsedTtl) && parsedTtl > 0 ? parsedTtl : null;
+    }
+
+    // P0 fix: always pass confirmedDangerous = false initially so PreExecutionPolicy runs.
     const ok = await onSetValue(
       selectedValue.key,
       selectedValue.value_type,
       payload,
       ttlValue,
-      isProd,
+      false,
     );
     if (ok !== false) {
       setEditing(false);
@@ -340,12 +372,12 @@ export function KeyValueBrowser({
       parsedTtl !== null && Number.isFinite(parsedTtl) && parsedTtl > 0 ? parsedTtl : null;
     let valueJson = newKeyValue;
     if (newKeyType === "string") {
-      // Pass raw string or valid JSON string
       valueJson = newKeyValue;
     } else if (!newKeyValue.trim()) {
       valueJson = newKeyType === "hash" ? "{}" : "[]";
     }
-    const ok = await onSetValue(newKeyName.trim(), newKeyType, valueJson, ttlValue, isProd);
+    // P0 fix: always pass confirmedDangerous = false initially so PreExecutionPolicy runs.
+    const ok = await onSetValue(newKeyName.trim(), newKeyType, valueJson, ttlValue, false);
     if (ok !== false) {
       setNewKeyOpen(false);
       setNewKeyName("");
@@ -353,6 +385,17 @@ export function KeyValueBrowser({
       setNewKeyTtl("");
     }
   };
+
+  const scanCursorLabel = nextCursorToken ? nextCursorToken : String(nextCursor);
+  const displayedItemCount = useMemo(() => {
+    if (!selectedValue) return 0;
+    if (selectedValue.value_type === "hash") return hashRows.length;
+    if (selectedValue.value_type === "list" || selectedValue.value_type === "set") {
+      return listItems.length;
+    }
+    if (selectedValue.value_type === "z_set") return zsetRows.length;
+    return 0;
+  }, [selectedValue, hashRows.length, listItems.length, zsetRows.length]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -371,7 +414,7 @@ export function KeyValueBrowser({
               onChange={(e) => onPatternChange?.(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && connected && !isLoading) {
-                  onScanNext(0);
+                  onScanNext(0, null);
                 }
               }}
               placeholder="*"
@@ -387,7 +430,7 @@ export function KeyValueBrowser({
               onChange={(e) => onDelimiterChange(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && connected && !isLoading) {
-                  onScanNext(0);
+                  onScanNext(0, null);
                 }
               }}
               className="w-10 rounded border border-slate-300 bg-white px-1.5 py-0.5 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
@@ -425,7 +468,7 @@ export function KeyValueBrowser({
           <button
             type="button"
             disabled={!connected || isLoading}
-            onClick={() => onScanNext(0)}
+            onClick={() => onScanNext(0, null)}
             className="rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             Reset
@@ -433,10 +476,10 @@ export function KeyValueBrowser({
           <button
             type="button"
             disabled={!connected || isLoading}
-            onClick={() => onScanNext(nextCursor)}
+            onClick={() => onScanNext(nextCursor, nextCursorToken)}
             className="rounded border border-emerald-600/60 bg-emerald-50 px-2.5 py-0.5 font-mono text-emerald-800 hover:bg-emerald-100 disabled:opacity-40 dark:bg-emerald-950/60 dark:text-emerald-200 dark:hover:bg-emerald-900/60"
           >
-            {isLoading ? "Scanning..." : `SCAN cursor=${nextCursor}`}
+            {isLoading ? "Scanning..." : `SCAN cursor=${scanCursorLabel}`}
           </button>
         </div>
       </div>
@@ -527,13 +570,19 @@ export function KeyValueBrowser({
                         ? "persistent"
                         : `${selectedValue.ttl_seconds}s`}
                     </span>
+                    {selectedValue.truncated ? (
+                      <span className="rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                        Truncated ({displayedItemCount} of{" "}
+                        {selectedValue.total_count?.toLocaleString() ?? "?"} items)
+                      </span>
+                    ) : null}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => copyText(selectedValue.key, "key name")}
-                      className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] hover:bg-slate-200 dark:border-slate-700 dark:hover:bg-slate-800"
+                      className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                     >
                       Copy Key
                     </button>
@@ -542,7 +591,7 @@ export function KeyValueBrowser({
                       onClick={() =>
                         copyText(formatPayloadDisplay(selectedValue.payload_json), "key value")
                       }
-                      className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] hover:bg-slate-200 dark:border-slate-700 dark:hover:bg-slate-800"
+                      className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                     >
                       Copy Value
                     </button>
@@ -562,7 +611,8 @@ export function KeyValueBrowser({
                             type="button"
                             onClick={() => {
                               setConfirmDeleteKey(false);
-                              void onDeleteKeys([selectedValue.key], isProd);
+                              // P0 fix: pass confirmedDangerous = false initially so PreExecutionPolicy runs.
+                              void onDeleteKeys([selectedValue.key], false);
                             }}
                             className="rounded bg-red-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-red-500"
                           >
@@ -571,7 +621,7 @@ export function KeyValueBrowser({
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteKey(false)}
-                            className="rounded px-1.5 py-0.5 text-[10px] text-slate-500"
+                            className="rounded px-1.5 py-0.5 text-[10px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
                           >
                             Cancel
                           </button>
@@ -598,7 +648,10 @@ export function KeyValueBrowser({
                       aria-label="Key TTL seconds"
                       min={1}
                       value={ttlDraft}
-                      onChange={(e) => setTtlDraft(e.target.value)}
+                      onChange={(e) => {
+                        setTtlDraft(e.target.value);
+                        setTtlDirty(true);
+                      }}
                       placeholder="persistent"
                       className="w-28 rounded border border-slate-300 bg-white px-2 py-0.5 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     />
@@ -608,7 +661,7 @@ export function KeyValueBrowser({
                       onClick={() => {
                         const secs = Number.parseInt(ttlDraft.trim(), 10);
                         if (Number.isFinite(secs) && secs > 0) {
-                          void onUpdateTtl(selectedValue.key, secs, isProd);
+                          void onUpdateTtl(selectedValue.key, secs, false);
                         }
                       }}
                       className="rounded border border-emerald-600/50 px-2 py-0.5 text-emerald-700 hover:bg-emerald-500/15 disabled:opacity-40 dark:text-emerald-300"
@@ -617,7 +670,7 @@ export function KeyValueBrowser({
                     </button>
                     <button
                       type="button"
-                      onClick={() => void onUpdateTtl(selectedValue.key, null, isProd)}
+                      onClick={() => void onUpdateTtl(selectedValue.key, null, false)}
                       className="rounded border border-slate-300 px-2 py-0.5 text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                     >
                       Persist
@@ -628,6 +681,25 @@ export function KeyValueBrowser({
                 {/* Structured Editor vs Read-Only Display */}
                 {editing ? (
                   <div className="space-y-2 rounded border border-amber-500/40 bg-amber-50/40 p-3 dark:bg-slate-900/70">
+                    {selectedValue.truncated ? (
+                      <div className="rounded border border-amber-500/50 bg-amber-100/70 p-2 text-[11px] text-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
+                        <p className="font-semibold">
+                          Warning: This collection is truncated ({displayedItemCount} of{" "}
+                          {selectedValue.total_count?.toLocaleString() ?? "many"} items loaded).
+                          Saving here overwrites the entire key with only the loaded items.
+                        </p>
+                        <label className="mt-1 flex cursor-pointer items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={ackTruncatedOverwrite}
+                            onChange={(e) => setAckTruncatedOverwrite(e.target.checked)}
+                            className="h-3.5 w-3.5 accent-amber-600"
+                          />
+                          <span>I understand and want to overwrite this truncated key</span>
+                        </label>
+                      </div>
+                    ) : null}
+
                     {selectedValue.value_type === "hash" ? (
                       <div className="space-y-1.5">
                         {hashRows.map((row, idx) => (
@@ -643,7 +715,7 @@ export function KeyValueBrowser({
                                   ),
                                 )
                               }
-                              className="w-40 rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                              className="w-40 rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                             />
                             <input
                               type="text"
@@ -656,7 +728,7 @@ export function KeyValueBrowser({
                                   ),
                                 )
                               }
-                              className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                              className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                             />
                             <button
                               type="button"
@@ -674,7 +746,7 @@ export function KeyValueBrowser({
                           onClick={() =>
                             setHashRows((prev) => [...prev, { field: "", value: "" }])
                           }
-                          className="rounded border border-slate-300 px-2 py-0.5 text-[11px] dark:border-slate-700"
+                          className="rounded border border-slate-300 px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                         >
                           + Add Field
                         </button>
@@ -692,7 +764,7 @@ export function KeyValueBrowser({
                                   prev.map((v, i) => (i === idx ? e.target.value : v)),
                                 )
                               }
-                              className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                              className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                             />
                             <button
                               type="button"
@@ -708,7 +780,7 @@ export function KeyValueBrowser({
                         <button
                           type="button"
                           onClick={() => setListItems((prev) => [...prev, ""])}
-                          className="rounded border border-slate-300 px-2 py-0.5 text-[11px] dark:border-slate-700"
+                          className="rounded border border-slate-300 px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                         >
                           + Add {selectedValue.value_type === "list" ? "Element" : "Member"}
                         </button>
@@ -719,6 +791,7 @@ export function KeyValueBrowser({
                           <div key={idx} className="flex gap-1.5">
                             <input
                               type="text"
+                              aria-label={`ZSet member ${idx + 1}`}
                               value={row.member}
                               placeholder="member"
                               onChange={(e) =>
@@ -728,21 +801,22 @@ export function KeyValueBrowser({
                                   ),
                                 )
                               }
-                              className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                              className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                             />
                             <input
-                              type="number"
-                              step="any"
+                              type="text"
+                              aria-label={`ZSet score ${idx + 1}`}
                               value={row.score}
                               placeholder="score"
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                setZsetError(null);
                                 setZsetRows((prev) =>
                                   prev.map((r, i) =>
                                     i === idx ? { ...r, score: e.target.value } : r,
                                   ),
-                                )
-                              }
-                              className="w-28 rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                                );
+                              }}
+                              className="w-28 rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                             />
                             <button
                               type="button"
@@ -760,7 +834,7 @@ export function KeyValueBrowser({
                           onClick={() =>
                             setZsetRows((prev) => [...prev, { member: "", score: "0" }])
                           }
-                          className="rounded border border-slate-300 px-2 py-0.5 text-[11px] dark:border-slate-700"
+                          className="rounded border border-slate-300 px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                         >
                           + Add Scored Member
                         </button>
@@ -774,20 +848,31 @@ export function KeyValueBrowser({
                         className="w-full rounded border border-slate-300 bg-white p-2 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                       />
                     )}
+
+                    {zsetError ? (
+                      <p className="font-mono text-[11px] text-red-600 dark:text-red-400">
+                        {zsetError}
+                      </p>
+                    ) : null}
+
                     <div className="flex justify-end gap-2">
                       <button
                         type="button"
-                        onClick={() => setEditing(false)}
-                        className="rounded border border-slate-300 px-2.5 py-1 dark:border-slate-700"
+                        onClick={() => {
+                          setEditing(false);
+                          setZsetError(null);
+                        }}
+                        className="rounded border border-slate-300 px-2.5 py-1 text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                       >
                         Cancel
                       </button>
                       <button
                         type="button"
+                        disabled={Boolean(selectedValue.truncated && !ackTruncatedOverwrite)}
                         onClick={() => void saveEditedValue()}
-                        className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500"
+                        className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
                       >
-                        {isProd ? "Confirm & Save" : "Save Value"}
+                        Save Value
                       </button>
                     </div>
                   </div>
@@ -810,7 +895,7 @@ export function KeyValueBrowser({
                 <button
                   type="button"
                   onClick={onClearCliOutput}
-                  className="rounded px-1.5 py-0.5 hover:bg-slate-200 dark:hover:bg-slate-800"
+                  className="rounded px-1.5 py-0.5 text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
                 >
                   Clear
                 </button>
@@ -885,10 +970,32 @@ export function KeyValueBrowser({
           role="dialog"
           aria-modal="true"
           aria-label="Create New Redis Key"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-6 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-6 backdrop-blur-xs dark:bg-slate-950/75"
           onClick={() => setNewKeyOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setNewKeyOpen(false);
+            } else if (e.key === "Tab" && newKeyDialogRef.current) {
+              const focusables = newKeyDialogRef.current.querySelectorAll<HTMLElement>(
+                'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])',
+              );
+              if (focusables.length > 0) {
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                if (e.shiftKey && document.activeElement === first) {
+                  e.preventDefault();
+                  last?.focus();
+                } else if (!e.shiftKey && document.activeElement === last) {
+                  e.preventDefault();
+                  first?.focus();
+                }
+              }
+            }
+          }}
         >
           <div
+            ref={newKeyDialogRef}
             className="flex w-full max-w-lg flex-col overflow-hidden rounded-lg border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
             onClick={(e) => e.stopPropagation()}
           >
@@ -899,7 +1006,7 @@ export function KeyValueBrowser({
               <button
                 type="button"
                 onClick={() => setNewKeyOpen(false)}
-                className="rounded border border-slate-300 px-2 py-0.5 text-xs dark:border-slate-700"
+                className="rounded border border-slate-300 px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
               >
                 Close
               </button>
@@ -907,23 +1014,23 @@ export function KeyValueBrowser({
             <div className="space-y-3 p-4 text-xs">
               <div className="grid gap-2 sm:grid-cols-3">
                 <label className="space-y-1 sm:col-span-2">
-                  <span className="text-slate-500">Key Name</span>
+                  <span className="text-slate-600 dark:text-slate-400">Key Name</span>
                   <input
                     type="text"
                     aria-label="New key name"
                     value={newKeyName}
                     onChange={(e) => setNewKeyName(e.target.value)}
                     placeholder="app:feature:flag"
-                    className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
+                    className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-slate-500">Type</span>
+                  <span className="text-slate-600 dark:text-slate-400">Type</span>
                   <select
                     aria-label="New key type"
                     value={newKeyType}
                     onChange={(e) => setNewKeyType(e.target.value as KvValueType)}
-                    className="w-full rounded border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-950"
+                    className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   >
                     <option value="string">String</option>
                     <option value="hash">Hash (JSON object)</option>
@@ -934,7 +1041,7 @@ export function KeyValueBrowser({
                 </label>
               </div>
               <label className="block space-y-1">
-                <span className="text-slate-500">
+                <span className="text-slate-600 dark:text-slate-400">
                   Value{" "}
                   {newKeyType === "hash"
                     ? '(e.g. {"field":"val"})'
@@ -949,11 +1056,13 @@ export function KeyValueBrowser({
                   rows={5}
                   value={newKeyValue}
                   onChange={(e) => setNewKeyValue(e.target.value)}
-                  className="w-full rounded border border-slate-300 bg-white p-2 font-mono dark:border-slate-700 dark:bg-slate-950"
+                  className="w-full rounded border border-slate-300 bg-white p-2 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </label>
               <label className="block space-y-1">
-                <span className="text-slate-500">TTL Seconds (optional, blank = persistent)</span>
+                <span className="text-slate-600 dark:text-slate-400">
+                  TTL Seconds (optional, blank = persistent)
+                </span>
                 <input
                   type="number"
                   aria-label="New key TTL"
@@ -961,7 +1070,7 @@ export function KeyValueBrowser({
                   value={newKeyTtl}
                   onChange={(e) => setNewKeyTtl(e.target.value)}
                   placeholder="e.g. 300"
-                  className="w-36 rounded border border-slate-300 bg-white px-2 py-1 font-mono dark:border-slate-700 dark:bg-slate-950"
+                  className="w-36 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </label>
             </div>
@@ -969,7 +1078,7 @@ export function KeyValueBrowser({
               <button
                 type="button"
                 onClick={() => setNewKeyOpen(false)}
-                className="rounded border border-slate-300 px-3 py-1 dark:border-slate-700"
+                className="rounded border border-slate-300 px-3 py-1 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
               >
                 Cancel
               </button>
@@ -979,7 +1088,7 @@ export function KeyValueBrowser({
                 onClick={() => void submitNewKey()}
                 className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
               >
-                {isProd ? "Confirm & Create" : "Create Key"}
+                Create Key
               </button>
             </div>
           </div>

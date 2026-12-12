@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use arrow_array::builder::{
@@ -25,10 +25,12 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use cairn_core::{
-    default_spill_dir, ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnMeta,
-    ColumnSummary, DataSourceDriver, EngineId, ExecutionContext, ForeignKeyMeta, HealthStatus,
+    default_spill_dir, now_epoch_ms, parse_mysql_explain_json, parse_mysql_explain_tree,
+    ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnMeta, ColumnSummary,
+    DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult, ForeignKeyMeta, HealthStatus,
     IndexMeta, Paradigm, RelationalDriver, RelationalExecutionOutcome, RelationalSchema,
-    SchemaNamespace, SecretString, SqlDialect, TableMeta,
+    SchemaNamespace, SecretString, ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry,
+    SqlDialect, TableMeta,
 };
 use futures_util::TryStreamExt;
 use mysql_async::consts::{ColumnFlags, ColumnType};
@@ -58,6 +60,16 @@ type MysqlColRow = (
 );
 type MysqlFkRow = (String, String, String, String, String, String, String);
 type FkGroupMap = HashMap<TableKey, BTreeMap<String, (String, Vec<String>, Vec<String>)>>;
+type MysqlProcessRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<u64>,
+    Option<String>,
+    Option<String>,
+);
 
 /// SQL statement applied on MySQL/MariaDB/TiDB session init when Read-Only mode is enabled.
 pub const MYSQL_READ_ONLY_SQL: &str = "SET SESSION TRANSACTION READ ONLY";
@@ -115,6 +127,80 @@ fn quote_mysql_ident(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
 }
 
+/// Returns `true` when a `mysql_async::Error` indicates the underlying connection is dead
+/// or wire-desynchronized and must be discarded from the pinned `session_conn` slot.
+pub fn is_mysql_conn_broken(err: &mysql_async::Error) -> bool {
+    match err {
+        mysql_async::Error::Io(_) | mysql_async::Error::Driver(_) => true,
+        mysql_async::Error::Server(srv) => matches!(
+            srv.code,
+            // 1053 = ER_SERVER_SHUTDOWN, 1927 = ER_CONNECTION_KILLED,
+            // 2006 = CR_SERVER_GONE_ERROR, 2013 = CR_SERVER_LOST,
+            // 4031 = ER_CLIENT_INTERACTION_TIMEOUT
+            1053 | 1927 | 2006 | 2013 | 4031
+        ),
+        mysql_async::Error::Url(_) | mysql_async::Error::Other(_) => false,
+    }
+}
+
+/// Extract the target database name from a MySQL `USE <db>` statement (if any) so
+/// `MysqlDriver` keeps `active_database` synchronized with user-executed `USE` statements.
+pub fn extract_mysql_use_database(sql: &str) -> Option<String> {
+    let mut s = sql.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest
+                .split_once('\n')
+                .map(|(_, tail)| tail)
+                .unwrap_or("")
+                .trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('#') {
+            s = rest
+                .split_once('\n')
+                .map(|(_, tail)| tail)
+                .unwrap_or("")
+                .trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("/*") {
+            if let Some((_, tail)) = rest.split_once("*/") {
+                s = tail.trim_start();
+                continue;
+            }
+            return None;
+        }
+        break;
+    }
+
+    if s.len() < 4 || !s[..3].eq_ignore_ascii_case("USE") {
+        return None;
+    }
+    let after_use = &s[3..];
+    if !after_use.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let rest = after_use.trim().trim_end_matches(';').trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(inner) = rest.strip_prefix('`').and_then(|r| r.strip_suffix('`')) {
+        let unescaped = inner.replace("``", "`");
+        return (!unescaped.trim().is_empty()).then_some(unescaped);
+    }
+    if let Some(inner) = rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        let unescaped = inner.replace("\"\"", "\"");
+        return (!unescaped.trim().is_empty()).then_some(unescaped);
+    }
+    let ident = rest.split_whitespace().next().unwrap_or("").trim();
+    if ident.is_empty() {
+        None
+    } else {
+        Some(ident.to_string())
+    }
+}
+
 /// Build validated `mysql_async::SslOpts` from `TlsConfig`, preserving CA chain verification
 /// when connecting over an authenticated SSH loopback tunnel.
 pub fn build_mysql_ssl_opts(tls: &TlsConfig, via_ssh_tunnel: bool) -> CairnResult<SslOpts> {
@@ -155,7 +241,7 @@ pub struct MysqlDriver {
     engine: EngineId,
     pool: Pool,
     session_conn: AsyncMutex<Option<Conn>>,
-    default_database: Option<String>,
+    active_database: RwLock<Option<String>>,
     active_conn_ids: Arc<Mutex<HashMap<Uuid, u64>>>,
     tunnel: AsyncMutex<Option<SshTunnelHandle>>,
     spill_dir: PathBuf,
@@ -208,7 +294,7 @@ impl MysqlDriver {
             engine: detected_engine,
             pool,
             session_conn: AsyncMutex::new(Some(conn)),
-            default_database: opts.database.filter(|d| !d.trim().is_empty()),
+            active_database: RwLock::new(opts.database.filter(|d| !d.trim().is_empty())),
             active_conn_ids: Arc::new(Mutex::new(HashMap::new())),
             tunnel: AsyncMutex::new(tunnel),
             spill_dir: opts.spill_dir.unwrap_or_else(default_spill_dir),
@@ -220,6 +306,19 @@ impl MysqlDriver {
         self.read_only.load(Ordering::SeqCst)
     }
 
+    pub fn active_database(&self) -> Option<String> {
+        self.active_database
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn set_active_database(&self, db: Option<String>) {
+        if let Ok(mut guard) = self.active_database.write() {
+            *guard = db.filter(|d| !d.trim().is_empty());
+        }
+    }
+
     pub fn tidb_capabilities(&self) -> Option<TidbCapabilities> {
         TidbCapabilities::for_engine(self.engine)
     }
@@ -228,8 +327,18 @@ impl MysqlDriver {
         &self,
         slot: &'a mut Option<Conn>,
     ) -> CairnResult<&'a mut Conn> {
+        if let Some(conn) = slot.as_mut() {
+            if conn.ping().await.is_err() {
+                // Idle timeout or broken pipe on pinned session conn -> discard and reconnect once.
+                *slot = None;
+            }
+        }
         if slot.is_none() {
             let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+            if let Some(db) = self.active_database() {
+                let use_sql = format!("USE {}", quote_mysql_ident(&db));
+                conn.query_drop(use_sql).await.map_err(map_mysql_error)?;
+            }
             if self.is_read_only() {
                 conn.query_drop(MYSQL_READ_ONLY_SQL)
                     .await
@@ -250,9 +359,183 @@ impl MysqlDriver {
         } else {
             MYSQL_READ_WRITE_SQL
         };
-        conn.query_drop(sql).await.map_err(map_mysql_error)?;
+        if let Err(err) = conn.query_drop(sql).await {
+            if is_mysql_conn_broken(&err) {
+                let _ = slot.take();
+            }
+            return Err(map_mysql_error(err));
+        }
         self.read_only.store(read_only, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// List databases visible to the connected MySQL/MariaDB/TiDB user (`SHOW DATABASES`).
+    pub async fn list_databases_impl(&self, ctx: &ExecutionContext) -> CairnResult<Vec<String>> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let mut dbs: Vec<String> = conn
+            .query("SHOW DATABASES")
+            .await
+            .map_err(map_mysql_error)?;
+        dbs.sort();
+        Ok(dbs)
+    }
+
+    /// Switch the active database on the pinned session connection via `USE \`db\``.
+    pub async fn switch_database_impl(&self, database: &str) -> CairnResult<()> {
+        let trimmed = database.trim();
+        if trimmed.is_empty() {
+            return Err(CairnError::invalid_input(
+                "MySQL database name cannot be empty",
+            ));
+        }
+        let mut slot = self.session_conn.lock().await;
+        let conn = self.ensure_session_conn(&mut slot).await?;
+        let use_sql = format!("USE {}", quote_mysql_ident(trimmed));
+        if let Err(err) = conn.query_drop(use_sql).await {
+            if is_mysql_conn_broken(&err) {
+                let _ = slot.take();
+            }
+            return Err(map_mysql_error(err));
+        }
+        self.set_active_database(Some(trimmed.to_string()));
+        Ok(())
+    }
+
+    /// Query `SHOW FULL PROCESSLIST` returning raw process tuples:
+    /// `(id, user, host, database, command, duration_ms, state, redacted_info)`.
+    pub async fn fetch_processes_raw(
+        &self,
+        ctx: &ExecutionContext,
+    ) -> CairnResult<Vec<MysqlProcessRow>> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let rows: Vec<Row> = conn
+            .query("SHOW FULL PROCESSLIST")
+            .await
+            .map_err(map_mysql_error)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let cell_opt = |idx: usize| -> Option<String> {
+                match row.as_ref(idx) {
+                    None | Some(Value::NULL) => None,
+                    Some(v) => {
+                        let s = format_mysql_value(v);
+                        (!s.is_empty()).then_some(s)
+                    }
+                }
+            };
+            let id = cell_opt(0).unwrap_or_default();
+            let user = cell_opt(1);
+            let host = cell_opt(2);
+            let db = cell_opt(3);
+            let command = cell_opt(4);
+            let duration_ms = cell_opt(5)
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|secs| secs.saturating_mul(1_000));
+            let state = cell_opt(6);
+            let info = cell_opt(7).map(|q| cairn_core::Redactor::redact(&q));
+            out.push((id, user, host, db, command, duration_ms, state, info));
+        }
+        Ok(out)
+    }
+
+    /// Cancel an active MySQL/MariaDB/TiDB query on a server process via `KILL QUERY <id>`.
+    pub async fn kill_process_impl(
+        &self,
+        ctx: &ExecutionContext,
+        process_id: &str,
+    ) -> CairnResult<bool> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        if self.is_read_only() || ctx.read_only {
+            return Err(CairnError::read_only_violation(
+                "MySQL KILL QUERY is blocked in read-only mode",
+            ));
+        }
+        let cid = process_id.trim().parse::<u64>().map_err(|_| {
+            CairnError::invalid_input(format!("invalid MySQL process id `{process_id}`"))
+        })?;
+        let mut ctrl = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        ctrl.query_drop(format!("KILL QUERY {cid}"))
+            .await
+            .map_err(map_mysql_error)?;
+        Ok(true)
+    }
+
+    /// Fetch `SHOW GLOBAL STATUS` metrics map for live diagnostics.
+    pub async fn fetch_global_status_map(
+        &self,
+        ctx: &ExecutionContext,
+    ) -> CairnResult<HashMap<String, String>> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let rows: Vec<Row> = conn
+            .query("SHOW GLOBAL STATUS")
+            .await
+            .map_err(map_mysql_error)?;
+        let mut map = HashMap::with_capacity(rows.len());
+        for row in rows {
+            if let (Some(k), Some(v)) = (row.as_ref(0), row.as_ref(1)) {
+                map.insert(format_mysql_value(k), format_mysql_value(v));
+            }
+        }
+        Ok(map)
+    }
+
+    /// Execute `EXPLAIN FORMAT=JSON` (or `ANALYZE FORMAT=JSON` on MariaDB / `EXPLAIN ANALYZE`
+    /// on MySQL 8 & TiDB) on the pinned session connection and return the raw plan payload.
+    pub async fn fetch_explain_raw(
+        &self,
+        ctx: &ExecutionContext,
+        sql: &str,
+        analyze: bool,
+    ) -> CairnResult<String> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let cleaned = crate::strip_leading_explain_prefix(sql);
+        let explain_sql = if analyze {
+            match self.engine {
+                EngineId::MariaDb => format!("ANALYZE FORMAT=JSON {cleaned}"),
+                _ => format!("EXPLAIN ANALYZE {cleaned}"),
+            }
+        } else {
+            format!("EXPLAIN FORMAT=JSON {cleaned}")
+        };
+
+        let mut slot = self.session_conn.lock().await;
+        let conn = self.ensure_session_conn(&mut slot).await?;
+        let rows: Vec<Row> = match conn.query(&explain_sql).await {
+            Ok(r) => r,
+            Err(err) => {
+                if is_mysql_conn_broken(&err) {
+                    let _ = slot.take();
+                }
+                return Err(map_mysql_error(err));
+            }
+        };
+        let mut lines = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.len() == 1 {
+                if let Some(val) = row.as_ref(0) {
+                    lines.push(format_mysql_value(val));
+                }
+            } else {
+                let cols: Vec<String> = (0..row.len())
+                    .map(|i| row.as_ref(i).map(format_mysql_value).unwrap_or_default())
+                    .collect();
+                lines.push(cols.join("\t"));
+            }
+        }
+        Ok(lines.join("\n"))
     }
 
     /// Fetch `SHOW CREATE TABLE` DDL for a table or view.
@@ -262,10 +545,11 @@ impl MysqlDriver {
         table: &str,
     ) -> CairnResult<String> {
         let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let active_db = self.active_database();
         let target = match namespace
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or(self.default_database.as_deref())
+            .or(active_db.as_deref())
         {
             Some(db) => format!("{}.{}", quote_mysql_ident(db), quote_mysql_ident(table)),
             None => quote_mysql_ident(table),
@@ -522,19 +806,26 @@ fn format_mysql_value(val: &Value) -> String {
 }
 
 pub fn map_mysql_error(err: mysql_async::Error) -> CairnError {
-    if let mysql_async::Error::Server(ref srv) = err {
-        // 1317 = ER_QUERY_INTERRUPTED
-        if srv.code == 1317 {
-            return CairnError::Cancelled;
+    match &err {
+        mysql_async::Error::Io(io_err) => return CairnError::network(io_err.to_string()),
+        mysql_async::Error::Server(srv) => {
+            // 1317 = ER_QUERY_INTERRUPTED
+            if srv.code == 1317 {
+                return CairnError::Cancelled;
+            }
+            // 1792 = ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION
+            if srv.code == 1792 || srv.code == 1290 {
+                return CairnError::read_only_violation(&srv.message);
+            }
+            // 1045 = ER_ACCESS_DENIED_ERROR
+            if srv.code == 1045 {
+                return CairnError::auth_failed(&srv.message);
+            }
+            if matches!(srv.code, 1053 | 1927 | 2006 | 2013 | 4031) {
+                return CairnError::network(&srv.message);
+            }
         }
-        // 1792 = ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION
-        if srv.code == 1792 || srv.code == 1290 {
-            return CairnError::read_only_violation(&srv.message);
-        }
-        // 1045 = ER_ACCESS_DENIED_ERROR
-        if srv.code == 1045 {
-            return CairnError::auth_failed(&srv.message);
-        }
+        _ => {}
     }
     CairnError::protocol(err.to_string())
 }
@@ -610,14 +901,16 @@ impl RelationalDriver for MysqlDriver {
 
         let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
 
-        let active_db: Option<String> = conn
-            .query_first::<Option<String>, _>("SELECT DATABASE()")
-            .await
-            .ok()
-            .flatten()
-            .flatten()
-            .or_else(|| self.default_database.clone())
-            .filter(|s| !s.trim().is_empty());
+        let active_db: Option<String> = match self.active_database() {
+            Some(db) => Some(db),
+            None => conn
+                .query_first::<Option<String>, _>("SELECT DATABASE()")
+                .await
+                .ok()
+                .flatten()
+                .flatten()
+                .filter(|s| !s.trim().is_empty()),
+        };
 
         let (table_rows, col_rows, idx_rows, fk_rows) = if let Some(ref db_name) = active_db {
             let table_rows: Vec<(String, String, String)> = conn
@@ -802,6 +1095,7 @@ impl RelationalDriver for MysqlDriver {
                 columns,
                 indexes,
                 foreign_keys,
+                parent_table: None,
             });
         }
 
@@ -855,12 +1149,25 @@ impl RelationalDriver for MysqlDriver {
         let mut drop_session_conn = false;
 
         let exec_res: CairnResult<RelationalExecutionOutcome> = async {
-            let mut result_set = conn.query_iter(sql).await.map_err(map_mysql_error)?;
+            let mut result_set = match conn.query_iter(sql).await {
+                Ok(rs) => rs,
+                Err(err) => {
+                    if is_mysql_conn_broken(&err) {
+                        drop_session_conn = true;
+                    }
+                    return Err(map_mysql_error(err));
+                }
+            };
             let cols = result_set.columns_ref().to_vec();
 
             if cols.is_empty() {
                 let affected = result_set.affected_rows();
-                result_set.drop_result().await.map_err(map_mysql_error)?;
+                if let Err(err) = result_set.drop_result().await {
+                    if is_mysql_conn_broken(&err) {
+                        drop_session_conn = true;
+                    }
+                    return Err(map_mysql_error(err));
+                }
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 return Ok(RelationalExecutionOutcome::Affected {
                     rows_affected: affected,
@@ -902,13 +1209,37 @@ impl RelationalDriver for MysqlDriver {
                 .collect();
 
             let schema = Arc::new(Schema::new(fields));
-            let mut writer = ArrowPageWriter::create(&self.spill_dir, Arc::clone(&schema))?;
+            let mut writer = match ArrowPageWriter::create(&self.spill_dir, Arc::clone(&schema)) {
+                Ok(w) => w,
+                Err(e) => {
+                    drop_session_conn = true;
+                    return Err(e);
+                }
+            };
 
             let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(STREAM_BATCH_ROWS.min(256));
 
-            if let Some(stream) = result_set.stream::<Row>().await.map_err(map_mysql_error)? {
+            let maybe_stream = match result_set.stream::<Row>().await {
+                Ok(s) => s,
+                Err(err) => {
+                    drop_session_conn = true;
+                    return Err(map_mysql_error(err));
+                }
+            };
+
+            if let Some(stream) = maybe_stream {
                 futures_util::pin_mut!(stream);
-                while let Some(row) = stream.try_next().await.map_err(map_mysql_error)? {
+                loop {
+                    let next_row = match stream.try_next().await {
+                        Ok(r) => r,
+                        Err(err) => {
+                            drop_session_conn = true;
+                            return Err(map_mysql_error(err));
+                        }
+                    };
+                    let Some(row) = next_row else {
+                        break;
+                    };
                     if ctx.cancel.is_cancelled() {
                         drop_session_conn = true;
                         return Err(CairnError::Cancelled);
@@ -935,8 +1266,17 @@ impl RelationalDriver for MysqlDriver {
             }
 
             if !chunk.is_empty() {
-                let batch = build_mysql_batch_from_values(&schema, &kinds, &chunk)?;
-                writer.write_batch(&batch)?;
+                let batch = match build_mysql_batch_from_values(&schema, &kinds, &chunk) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        drop_session_conn = true;
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = writer.write_batch(&batch) {
+                    drop_session_conn = true;
+                    return Err(e);
+                }
             }
 
             let handle: ArrowPageHandle = writer.finish()?;
@@ -956,8 +1296,12 @@ impl RelationalDriver for MysqlDriver {
         }
 
         if drop_session_conn || matches!(exec_res, Err(CairnError::Cancelled)) {
-            // Discard potentially desynchronized wire connection; next call acquires a fresh one.
+            // Discard potentially desynchronized or broken wire connection; next call acquires a fresh one.
             let _ = conn_slot.take();
+        } else if exec_res.is_ok() {
+            if let Some(new_db) = extract_mysql_use_database(sql) {
+                self.set_active_database(Some(new_db));
+            }
         }
 
         exec_res
@@ -991,5 +1335,117 @@ impl RelationalDriver for MysqlDriver {
 
     async fn set_read_only(&self, read_only: bool) -> CairnResult<()> {
         self.apply_read_only(read_only).await
+    }
+
+    async fn list_databases(&self, ctx: &ExecutionContext) -> CairnResult<Vec<String>> {
+        self.list_databases_impl(ctx).await
+    }
+
+    async fn switch_database(&self, database: &str) -> CairnResult<()> {
+        self.switch_database_impl(database).await
+    }
+
+    async fn list_processes(&self, ctx: &ExecutionContext) -> CairnResult<Vec<ServerProcessEntry>> {
+        let rows = self.fetch_processes_raw(ctx).await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, user, host, database, command, duration_ms, state, info)| {
+                    ServerProcessEntry {
+                        id,
+                        user,
+                        host,
+                        database,
+                        command,
+                        state,
+                        duration_ms,
+                        info,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    async fn kill_process(&self, ctx: &ExecutionContext, process_id: &str) -> CairnResult<bool> {
+        self.kill_process_impl(ctx, process_id).await
+    }
+
+    async fn server_metrics(&self, ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
+        let status = self.fetch_global_status_map(ctx).await?;
+        let mut metrics = Vec::new();
+
+        for (key, label, unit, category) in [
+            (
+                "Threads_connected",
+                "Connected Threads",
+                None,
+                "connections",
+            ),
+            ("Threads_running", "Running Threads", None, "connections"),
+            ("Queries", "Total Queries", None, "throughput"),
+            ("Questions", "Client Questions", None, "throughput"),
+            ("Slow_queries", "Slow Queries", None, "performance"),
+            ("Uptime", "Uptime", Some("s"), "server"),
+            ("Bytes_received", "Bytes Received", Some("bytes"), "network"),
+            ("Bytes_sent", "Bytes Sent", Some("bytes"), "network"),
+        ] {
+            if let Some(val) = status.get(key) {
+                metrics.push(ServerMetricItem {
+                    key: key.to_ascii_lowercase(),
+                    label: label.to_string(),
+                    value: val.clone(),
+                    unit: unit.map(str::to_string),
+                    category: category.to_string(),
+                });
+            }
+        }
+
+        if let (Some(reqs), Some(reads)) = (
+            status
+                .get("Innodb_buffer_pool_read_requests")
+                .and_then(|s| s.parse::<u64>().ok()),
+            status
+                .get("Innodb_buffer_pool_reads")
+                .and_then(|s| s.parse::<u64>().ok()),
+        ) {
+            let hit_pct = if reqs > 0 {
+                let hits = reqs.saturating_sub(reads);
+                (hits as f64 / reqs as f64) * 100.0
+            } else {
+                100.0
+            };
+            metrics.push(ServerMetricItem {
+                key: "innodb_buffer_hit_ratio".to_string(),
+                label: "InnoDB Buffer Hit Ratio".to_string(),
+                value: format!("{hit_pct:.2}"),
+                unit: Some("%".to_string()),
+                category: "cache".to_string(),
+            });
+        }
+
+        let db_label = self
+            .active_database()
+            .unwrap_or_else(|| "default".to_string());
+        Ok(ServerMetricsSnapshot {
+            engine: self.engine,
+            summary: format!("{:?} (database `{db_label}`)", self.engine),
+            metrics,
+            collected_at_ms: now_epoch_ms(),
+        })
+    }
+
+    async fn explain_structured(
+        &self,
+        ctx: &ExecutionContext,
+        sql: &str,
+        analyze: bool,
+    ) -> CairnResult<ExplainPlanResult> {
+        let raw = self.fetch_explain_raw(ctx, sql, analyze).await?;
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            parse_mysql_explain_json(&raw, self.engine, analyze)
+        } else {
+            Ok(parse_mysql_explain_tree(&raw, self.engine, analyze))
+        }
     }
 }

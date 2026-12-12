@@ -65,7 +65,7 @@ impl From<&str> for SecretString {
 /// statements, and private-key PEM blocks.
 pub struct Redactor;
 
-/// Normalized secret key names (`-` folded to `_` during lookup).
+/// Normalized secret key names (camelCase split + `-` folded to `_` during lookup).
 const SECRET_KEYS_NORMALIZED: &[&str] = &[
     "password",
     "passwd",
@@ -83,7 +83,67 @@ const SECRET_KEYS_NORMALIZED: &[&str] = &[
     "authorization",
     "aws_secret_access_key",
     "aws_session_token",
+    "database_password",
+    "api_token",
+    "ssh_password",
+    "ssh_private_key",
+    "ssh_passphrase",
+    "cloud_credential",
+    "client_key_pem",
+    "private_key_pem",
 ];
+
+const SECRET_KEY_SUFFIXES: &[&str] = &[
+    "_password",
+    "_passwd",
+    "_secret",
+    "_token",
+    "_api_key",
+    "_apikey",
+    "_passphrase",
+    "_private_key",
+    "_credential",
+    "_key_pem",
+];
+
+fn normalize_secret_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len() + 4);
+    let bytes = key.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'-' {
+            out.push('_');
+        } else if b.is_ascii_uppercase() {
+            let prev_lower_or_digit =
+                idx > 0 && (bytes[idx - 1].is_ascii_lowercase() || bytes[idx - 1].is_ascii_digit());
+            let acronym_word_start = idx > 0
+                && bytes[idx - 1].is_ascii_uppercase()
+                && idx + 1 < bytes.len()
+                && bytes[idx + 1].is_ascii_lowercase();
+            if prev_lower_or_digit || acronym_word_start {
+                out.push('_');
+            }
+            out.push(b.to_ascii_lowercase() as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+fn is_secret_key_normalized(norm: &str) -> bool {
+    SECRET_KEYS_NORMALIZED.contains(&norm)
+        || SECRET_KEY_SUFFIXES
+            .iter()
+            .any(|suffix| norm.ends_with(suffix))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedisLineContext {
+    None,
+    AclSetUser,
+    Hello,
+    Migrate,
+}
 
 impl Redactor {
     /// Redact known secret patterns from an arbitrary log, error, URI, SQL, or KV command string.
@@ -142,9 +202,6 @@ impl Redactor {
         while let Some(rel) = input[cursor..].find("://") {
             let sep_idx = cursor + rel;
             let auth_start = sep_idx + 3;
-            // Scan candidate authority up to whitespace or URI path/query/fragment delimiters,
-            // intentionally NOT stopping early on `'`/`"`/`)` so passwords containing those
-            // characters before `@` are still captured and redacted.
             let mut scan_end = auth_start;
             while scan_end < bytes.len() {
                 let b = bytes[scan_end];
@@ -155,8 +212,6 @@ impl Redactor {
             }
             let candidate = &input[auth_start..scan_end];
 
-            // Find the `@` separating userinfo from host, allowing trailing closing quotes/parens
-            // after the host name to remain intact.
             let mut matched_at = None;
             for (idx, ch) in candidate.char_indices().rev() {
                 if ch == '@' {
@@ -218,7 +273,6 @@ impl Redactor {
                 break;
             };
 
-            // Verify word boundary before Bearer/Basic and at least one whitespace char after it.
             let prev_ok =
                 pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
             let after_kw = pos + kw_len;
@@ -250,24 +304,25 @@ impl Redactor {
         out
     }
 
-    /// Redact SQL whitespace-separated secret clauses (`PASSWORD '...'`, `IDENTIFIED BY '...'`,
-    /// `SECRET '...'`) and Redis CLI secret commands (`AUTH ...`, `CONFIG SET requirepass ...`,
+    /// Redact SQL whitespace-separated secret clauses (`PASSWORD '...'`, `PASSWORD $$...$$`,
+    /// `IDENTIFIED BY '...'`, `SECRET '...'`) and Redis CLI secret commands (`AUTH ...`,
+    /// `HELLO ... AUTH`, `MIGRATE ... AUTH/AUTH2`, `CONFIG SET requirepass ...`,
     /// `ACL SETUSER ... ><pass>`).
     fn redact_sql_and_redis_secrets(input: &str) -> String {
         let mut out = String::with_capacity(input.len());
         let bytes = input.as_bytes();
         let len = bytes.len();
         let mut i = 0usize;
-        let mut in_acl_setuser_line = false;
+        let mut redis_ctx = RedisLineContext::None;
 
         while i < len {
             let b = bytes[i];
             if b == b'\n' || b == b';' {
-                in_acl_setuser_line = false;
+                redis_ctx = RedisLineContext::None;
             }
 
             // Redact Redis `ACL SETUSER ... ><password>` / `<<password>` tokens.
-            if in_acl_setuser_line && (b == b'>' || b == b'<') {
+            if redis_ctx == RedisLineContext::AclSetUser && (b == b'>' || b == b'<') {
                 let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
                 if prev_ws && i + 1 < len && !bytes[i + 1].is_ascii_whitespace() {
                     out.push(b as char);
@@ -292,7 +347,7 @@ impl Redactor {
                 let word = &input[word_start..i];
                 let upper = word.to_ascii_uppercase();
 
-                // 1. SQL `PASSWORD '...'` / `SECRET '...'`
+                // 1. SQL `PASSWORD '...'` / `PASSWORD $$...$$` / `SECRET '...'` / `SECRET $$...$$`
                 if matches!(upper.as_str(), "PASSWORD" | "SECRET") {
                     if let Some((quote_start, quote_end, quote_char)) =
                         match_ws_quoted_literal(bytes, i)
@@ -304,26 +359,68 @@ impl Redactor {
                         i = quote_end;
                         continue;
                     }
-                }
-
-                // 2. SQL `IDENTIFIED [WITH <plugin>] BY '...'`
-                if upper == "IDENTIFIED" {
-                    if let Some((prefix_end, quote_end, quote_char)) =
-                        match_identified_by_literal(input, bytes, i)
+                    if let Some((tag_start, tag_end, literal_end)) =
+                        match_ws_dollar_quoted_literal(input, bytes, i)
                     {
-                        out.push_str(&input[word_start..prefix_end]);
-                        out.push(quote_char as char);
+                        let tag = &input[tag_start..=tag_end];
+                        out.push_str(&input[word_start..tag_start]);
+                        out.push_str(tag);
                         out.push_str(REDACTED_MARKER);
-                        out.push(quote_char as char);
-                        i = quote_end;
+                        out.push_str(tag);
+                        i = literal_end;
                         continue;
                     }
                 }
 
-                // 3. Redis `AUTH <pass>` or `AUTH <user> <pass>` (only at start of line or after `;` / `:`)
-                if upper == "AUTH" && is_command_start_boundary(bytes, word_start) {
+                // 2. SQL `IDENTIFIED [WITH <plugin>] BY '...'` (or `$$...$$`)
+                if upper == "IDENTIFIED" {
                     if let Some((new_i, replacement)) =
-                        redact_redis_auth_args(input, bytes, word_start, i)
+                        redact_identified_by_literal(input, bytes, word_start, i)
+                    {
+                        out.push_str(&replacement);
+                        i = new_i;
+                        continue;
+                    }
+                }
+
+                // 3. Redis `HELLO ... AUTH <user> <pass>` and `MIGRATE ... AUTH <pass>` / `AUTH2 <user> <pass>`
+                if upper == "HELLO" && is_command_start_boundary(bytes, word_start) {
+                    redis_ctx = RedisLineContext::Hello;
+                } else if upper == "MIGRATE" && is_command_start_boundary(bytes, word_start) {
+                    redis_ctx = RedisLineContext::Migrate;
+                }
+
+                if upper == "AUTH" {
+                    if redis_ctx == RedisLineContext::Hello {
+                        if let Some((new_i, replacement)) =
+                            redact_redis_two_arg_auth(input, bytes, word_start, i)
+                        {
+                            out.push_str(&replacement);
+                            i = new_i;
+                            continue;
+                        }
+                    } else if redis_ctx == RedisLineContext::Migrate {
+                        if let Some((new_i, replacement)) =
+                            redact_redis_one_arg_auth(input, bytes, word_start, i)
+                        {
+                            out.push_str(&replacement);
+                            i = new_i;
+                            continue;
+                        }
+                    } else if is_command_start_boundary(bytes, word_start) {
+                        if let Some((new_i, replacement)) =
+                            redact_redis_auth_args(input, bytes, word_start, i)
+                        {
+                            out.push_str(&replacement);
+                            i = new_i;
+                            continue;
+                        }
+                    }
+                }
+
+                if upper == "AUTH2" && redis_ctx == RedisLineContext::Migrate {
+                    if let Some((new_i, replacement)) =
+                        redact_redis_two_arg_auth(input, bytes, word_start, i)
                     {
                         out.push_str(&replacement);
                         i = new_i;
@@ -355,7 +452,7 @@ impl Redactor {
                         scan += 1;
                     }
                     if input[sub_start..scan].eq_ignore_ascii_case("SETUSER") {
-                        in_acl_setuser_line = true;
+                        redis_ctx = RedisLineContext::AclSetUser;
                     }
                 }
 
@@ -384,11 +481,10 @@ impl Redactor {
                     i += 1;
                 }
                 let key = &input[key_start..i];
-                let key_norm = key.to_ascii_lowercase().replace('-', "_");
+                let key_norm = normalize_secret_key(key);
 
-                if SECRET_KEYS_NORMALIZED.contains(&key_norm.as_str()) {
+                if is_secret_key_normalized(&key_norm) {
                     let mut scan = i;
-                    // Allow optional closing quote if JSON-like `"password": "..."`
                     if scan < bytes.len() && (bytes[scan] == b'"' || bytes[scan] == b'\'') {
                         scan += 1;
                     }
@@ -508,12 +604,52 @@ fn match_ws_quoted_literal(bytes: &[u8], pos: usize) -> Option<(usize, usize, u8
     Some((scan, end, q))
 }
 
-/// Match `IDENTIFIED [WITH <plugin>] BY '...'` following `IDENTIFIED`.
-fn match_identified_by_literal(
+/// Match one or more ASCII whitespace characters followed by a PostgreSQL dollar-quoted literal
+/// (`$$...$$` or `$tag$...$tag$`), returning `(tag_start, opening_tag_end, full_literal_end)`.
+fn match_ws_dollar_quoted_literal(
     input: &str,
     bytes: &[u8],
     pos: usize,
-) -> Option<(usize, usize, u8)> {
+) -> Option<(usize, usize, usize)> {
+    let mut scan = pos;
+    while scan < bytes.len() && bytes[scan].is_ascii_whitespace() {
+        scan += 1;
+    }
+    if scan == pos || bytes.get(scan) != Some(&b'$') {
+        return None;
+    }
+    let next = *bytes.get(scan + 1)?;
+    let tag_end = if next == b'$' {
+        scan + 1
+    } else if next.is_ascii_alphabetic() || next == b'_' {
+        let mut t = scan + 2;
+        while t < bytes.len() && (bytes[t].is_ascii_alphanumeric() || bytes[t] == b'_') {
+            t += 1;
+        }
+        if bytes.get(t) != Some(&b'$') {
+            return None;
+        }
+        t
+    } else {
+        return None;
+    };
+
+    let tag = &input[scan..=tag_end];
+    let content_start = tag_end + 1;
+    let literal_end = match input[content_start..].find(tag) {
+        Some(rel) => content_start + rel + tag.len(),
+        None => input.len(),
+    };
+    Some((scan, tag_end, literal_end))
+}
+
+/// Match and redact `IDENTIFIED [WITH <plugin>] BY '...'` or `BY $$...$$`.
+fn redact_identified_by_literal(
+    input: &str,
+    bytes: &[u8],
+    word_start: usize,
+    pos: usize,
+) -> Option<(usize, String)> {
     let mut scan = pos;
     let skip_ws = |idx: &mut usize| -> bool {
         let before = *idx;
@@ -532,12 +668,9 @@ fn match_identified_by_literal(
     }
     let w1 = &input[w1_start..scan];
 
-    if w1.eq_ignore_ascii_case("BY") {
-        return match_ws_quoted_literal(bytes, scan);
-    }
-
-    if w1.eq_ignore_ascii_case("WITH") {
-        // Consume auth plugin name, then expect `BY '...'`
+    let after_by = if w1.eq_ignore_ascii_case("BY") {
+        scan
+    } else if w1.eq_ignore_ascii_case("WITH") {
         if !skip_ws(&mut scan) {
             return None;
         }
@@ -551,11 +684,33 @@ fn match_identified_by_literal(
         while scan < bytes.len() && (bytes[scan].is_ascii_alphanumeric() || bytes[scan] == b'_') {
             scan += 1;
         }
-        if input[by_start..scan].eq_ignore_ascii_case("BY") {
-            return match_ws_quoted_literal(bytes, scan);
+        if !input[by_start..scan].eq_ignore_ascii_case("BY") {
+            return None;
         }
-    }
+        scan
+    } else {
+        return None;
+    };
 
+    if let Some((quote_start, quote_end, quote_char)) = match_ws_quoted_literal(bytes, after_by) {
+        let mut s = String::new();
+        s.push_str(&input[word_start..quote_start]);
+        s.push(quote_char as char);
+        s.push_str(REDACTED_MARKER);
+        s.push(quote_char as char);
+        return Some((quote_end, s));
+    }
+    if let Some((tag_start, tag_end, literal_end)) =
+        match_ws_dollar_quoted_literal(input, bytes, after_by)
+    {
+        let tag = &input[tag_start..=tag_end];
+        let mut s = String::new();
+        s.push_str(&input[word_start..tag_start]);
+        s.push_str(tag);
+        s.push_str(REDACTED_MARKER);
+        s.push_str(tag);
+        return Some((literal_end, s));
+    }
     None
 }
 
@@ -598,6 +753,35 @@ fn redact_redis_auth_args(
     s.push_str(&input[word_start..tok1_start]);
     s.push_str(REDACTED_MARKER);
     Some((tok1_end, s))
+}
+
+fn redact_redis_one_arg_auth(
+    input: &str,
+    bytes: &[u8],
+    word_start: usize,
+    after_auth: usize,
+) -> Option<(usize, String)> {
+    let (tok1_start, tok1_end) = next_cli_token(bytes, after_auth)?;
+    let mut s = String::new();
+    s.push_str(&input[word_start..tok1_start]);
+    s.push_str(REDACTED_MARKER);
+    Some((tok1_end, s))
+}
+
+fn redact_redis_two_arg_auth(
+    input: &str,
+    bytes: &[u8],
+    word_start: usize,
+    after_auth: usize,
+) -> Option<(usize, String)> {
+    let (_tok1_start, tok1_end) = next_cli_token(bytes, after_auth)?;
+    if let Some((tok2_start, tok2_end)) = next_cli_token(bytes, tok1_end) {
+        let mut s = String::new();
+        s.push_str(&input[word_start..tok2_start]);
+        s.push_str(REDACTED_MARKER);
+        return Some((tok2_end, s));
+    }
+    redact_redis_one_arg_auth(input, bytes, word_start, after_auth)
 }
 
 /// Match Redis `CONFIG SET (requirepass|masterauth) <secret>`.

@@ -1,0 +1,504 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+
+import type { EngineId, SaveQuerySnippetInput, SavedQuery } from "../../ipc/tauriClient";
+import type { ActiveParadigm } from "../../store/sessionStore";
+
+export interface SavedQueriesDrawerProps {
+  open: boolean;
+  queries: SavedQuery[];
+  folders: string[];
+  currentSql: string;
+  activeEngine: EngineId;
+  activeParadigm: ActiveParadigm;
+  onClose: () => void;
+  onRefresh: (opts?: { folder?: string; search?: string; tag?: string }) => void;
+  onSaveSnippet: (input: SaveQuerySnippetInput) => Promise<SavedQuery | null>;
+  onDeleteSnippet: (id: string) => Promise<boolean>;
+  onLoadIntoCurrentTab: (sql: string) => void;
+  onOpenInNewTab: (sql: string, title: string) => void;
+}
+
+interface BuiltinSnippet {
+  id: string;
+  name: string;
+  folder: string;
+  engine: EngineId;
+  tags: string[];
+  query_text: string;
+  description: string;
+}
+
+const BUILTIN_SNIPPETS: BuiltinSnippet[] = [
+  {
+    id: "builtin-pg-activity",
+    name: "PostgreSQL Active Queries",
+    folder: "Built-in Diagnostics",
+    engine: "postgres",
+    tags: ["diagnostics", "postgres"],
+    query_text:
+      "SELECT pid, usename, state, now() - query_start AS duration, left(query, 200) AS query\nFROM pg_stat_activity\nWHERE state <> 'idle'\nORDER BY duration DESC;",
+    description: "Inspect active non-idle PostgreSQL sessions and durations.",
+  },
+  {
+    id: "builtin-pg-sizes",
+    name: "PostgreSQL Top Table Sizes",
+    folder: "Built-in Diagnostics",
+    engine: "postgres",
+    tags: ["storage", "postgres"],
+    query_text:
+      "SELECT relname AS table_name, pg_size_pretty(pg_total_relation_size(relid)) AS total_size\nFROM pg_catalog.pg_statio_user_tables\nORDER BY pg_total_relation_size(relid) DESC\nLIMIT 25;",
+    description: "Top 25 user tables by total disk footprint.",
+  },
+  {
+    id: "builtin-mysql-processlist",
+    name: "MySQL / TiDB Processlist",
+    folder: "Built-in Diagnostics",
+    engine: "mysql",
+    tags: ["diagnostics", "mysql"],
+    query_text: "SHOW FULL PROCESSLIST;",
+    description: "Inspect running threads on MySQL, MariaDB, or TiDB.",
+  },
+  {
+    id: "builtin-sqlite-tables",
+    name: "SQLite Schema Overview",
+    folder: "Built-in Diagnostics",
+    engine: "sqlite",
+    tags: ["schema", "sqlite"],
+    query_text:
+      "SELECT type, name, tbl_name, sql\nFROM sqlite_master\nWHERE type IN ('table', 'index', 'view')\nORDER BY type, name;",
+    description: "List tables, views, and indexes in SQLite.",
+  },
+  {
+    id: "builtin-spanner-tables",
+    name: "Cloud Spanner Interleaved Hierarchy",
+    folder: "Built-in Diagnostics",
+    engine: "cloud_spanner",
+    tags: ["schema", "spanner"],
+    query_text:
+      "SELECT table_name, parent_table_name, on_delete_action\nFROM information_schema.tables\nWHERE table_schema = ''\nORDER BY parent_table_name, table_name;",
+    description: "Inspect Cloud Spanner GoogleSQL tables and interleaved parents.",
+  },
+];
+
+export function SavedQueriesDrawer({
+  open,
+  queries,
+  folders,
+  currentSql,
+  activeEngine,
+  activeParadigm,
+  onClose,
+  onRefresh,
+  onSaveSnippet,
+  onDeleteSnippet,
+  onLoadIntoCurrentTab,
+  onOpenInNewTab,
+}: SavedQueriesDrawerProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+
+  const [search, setSearch] = useState("");
+  const [selectedFolder, setSelectedFolder] = useState<string>("all");
+  const [selectedTag, setSelectedTag] = useState<string>("");
+  const [showSaveForm, setShowSaveForm] = useState(false);
+  const [draftName, setDraftName] = useState("");
+  const [draftFolder, setDraftFolder] = useState("General");
+  const [draftTags, setDraftTags] = useState("");
+  const [draftDesc, setDraftDesc] = useState("");
+  const [draftSql, setDraftSql] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      previouslyFocusedRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setDraftSql(currentSql);
+      onRefresh();
+    } else if (previouslyFocusedRef.current) {
+      previouslyFocusedRef.current.focus();
+      previouslyFocusedRef.current = null;
+    }
+  }, [open, currentSql, onRefresh]);
+
+  const allFolders = useMemo(() => {
+    const set = new Set<string>(folders);
+    for (const q of queries) {
+      if (q.folder) set.add(q.folder);
+    }
+    return ["all", ...Array.from(set).sort(), "Built-in Diagnostics"];
+  }, [folders, queries]);
+
+  const allTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const q of queries) {
+      for (const t of q.tags) set.add(t);
+    }
+    for (const b of BUILTIN_SNIPPETS) {
+      for (const t of b.tags) set.add(t);
+    }
+    return Array.from(set).sort();
+  }, [queries]);
+
+  const filteredSaved = useMemo(() => {
+    if (selectedFolder === "Built-in Diagnostics") return [];
+    const q = search.trim().toLowerCase();
+    return queries.filter((item) => {
+      if (selectedFolder !== "all" && item.folder !== selectedFolder) return false;
+      if (selectedTag && !item.tags.includes(selectedTag)) return false;
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.queryText.toLowerCase().includes(q) ||
+        (item.description ?? "").toLowerCase().includes(q) ||
+        item.tags.some((t) => t.toLowerCase().includes(q))
+      );
+    });
+  }, [queries, selectedFolder, selectedTag, search]);
+
+  const filteredBuiltins = useMemo(() => {
+    if (selectedFolder !== "all" && selectedFolder !== "Built-in Diagnostics") return [];
+    const q = search.trim().toLowerCase();
+    return BUILTIN_SNIPPETS.filter((item) => {
+      if (selectedTag && !item.tags.includes(selectedTag)) return false;
+      if (!q) return true;
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.query_text.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q)
+      );
+    });
+  }, [selectedFolder, selectedTag, search]);
+
+  if (!open) {
+    return null;
+  }
+
+  const handleSave = async () => {
+    if (!draftName.trim() || !draftSql.trim()) return;
+    const tags = draftTags
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const saved = await onSaveSnippet({
+      title: draftName.trim(),
+      folder: draftFolder.trim() || "General",
+      paradigm: activeParadigm,
+      engine: activeEngine,
+      queryText: draftSql,
+      ...(draftDesc.trim() ? { description: draftDesc.trim() } : {}),
+      tags,
+    });
+    if (saved) {
+      setShowSaveForm(false);
+      setDraftName("");
+      setDraftTags("");
+      setDraftDesc("");
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Saved Queries Library"
+      className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-xs dark:bg-slate-950/70"
+      onClick={onClose}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          onClose();
+        } else if (e.key === "Tab" && dialogRef.current) {
+          const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
+            'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])',
+          );
+          if (focusables.length > 0) {
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            if (e.shiftKey && document.activeElement === first) {
+              e.preventDefault();
+              last?.focus();
+            } else if (!e.shiftKey && document.activeElement === last) {
+              e.preventDefault();
+              first?.focus();
+            }
+          }
+        }
+      }}
+    >
+      <div
+        ref={dialogRef}
+        className="flex h-full w-full max-w-xl flex-col border-l border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Saved Queries &amp; Snippets
+          </h2>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setDraftSql(currentSql);
+                setShowSaveForm((prev) => !prev);
+              }}
+              className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-500"
+            >
+              {showSaveForm ? "Cancel Save" : "+ Save Current"}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded border border-slate-300 px-2 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              Close
+            </button>
+          </div>
+        </div>
+
+        {/* Inline Save Current Query Form */}
+        {showSaveForm ? (
+          <div className="space-y-2 border-b border-emerald-500/30 bg-emerald-50/50 p-3 text-xs dark:bg-emerald-950/20">
+            <div className="grid gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                aria-label="Snippet name"
+                value={draftName}
+                onChange={(e) => setDraftName(e.target.value)}
+                placeholder="Query name (e.g. Monthly Revenue)"
+                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+              <input
+                type="text"
+                aria-label="Snippet folder"
+                value={draftFolder}
+                onChange={(e) => setDraftFolder(e.target.value)}
+                placeholder="Folder (e.g. Analytics)"
+                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <input
+                type="text"
+                aria-label="Snippet tags"
+                value={draftTags}
+                onChange={(e) => setDraftTags(e.target.value)}
+                placeholder="Tags (comma-separated)"
+                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+              <input
+                type="text"
+                aria-label="Snippet description"
+                value={draftDesc}
+                onChange={(e) => setDraftDesc(e.target.value)}
+                placeholder="Short description (optional)"
+                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <textarea
+              aria-label="Snippet SQL text"
+              rows={4}
+              value={draftSql}
+              onChange={(e) => setDraftSql(e.target.value)}
+              className="w-full rounded border border-slate-300 bg-white p-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={!draftName.trim() || !draftSql.trim()}
+                onClick={() => void handleSave()}
+                className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+              >
+                Save Snippet
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Search & Folder / Tag Filters */}
+        <div className="space-y-2 border-b border-slate-200 p-3 text-xs dark:border-slate-800">
+          <div className="flex gap-2">
+            <input
+              type="text"
+              aria-label="Search saved queries"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search snippets by name, SQL, or tag..."
+              className="flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+            {allTags.length > 0 ? (
+              <select
+                aria-label="Filter by tag"
+                value={selectedTag}
+                onChange={(e) => setSelectedTag(e.target.value)}
+                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+              >
+                <option value="">All Tags</option>
+                {allTags.map((t) => (
+                  <option key={t} value={t}>
+                    #{t}
+                  </option>
+                ))}
+              </select>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {allFolders.map((folder) => (
+              <button
+                key={folder}
+                type="button"
+                onClick={() => setSelectedFolder(folder)}
+                className={`rounded px-2 py-0.5 text-[11px] ${
+                  selectedFolder === folder
+                    ? "bg-emerald-600 text-white"
+                    : "border border-slate-300 bg-slate-50 text-slate-600 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+                }`}
+              >
+                {folder === "all" ? "All Folders" : folder}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Snippet List */}
+        <div className="min-h-0 flex-1 overflow-auto p-3 text-xs">
+          {filteredSaved.length === 0 && filteredBuiltins.length === 0 ? (
+            <p className="py-8 text-center text-slate-500">
+              No saved queries match your filter. Click &quot;+ Save Current&quot; to bookmark a query.
+            </p>
+          ) : (
+            <div className="space-y-2.5">
+              {filteredSaved.map((q) => (
+                <div
+                  key={q.id}
+                  className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/70"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {q.title}
+                      </span>
+                      {q.folder ? (
+                        <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                          {q.folder}
+                        </span>
+                      ) : null}
+                      {q.engine ? (
+                        <span className="rounded bg-sky-500/15 px-1 text-[10px] uppercase text-sky-700 dark:text-sky-300">
+                          {q.engine}
+                        </span>
+                      ) : null}
+                      {q.tags.map((t) => (
+                        <span
+                          key={t}
+                          className="rounded bg-emerald-500/15 px-1 text-[10px] text-emerald-700 dark:text-emerald-300"
+                        >
+                          #{t}
+                        </span>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onLoadIntoCurrentTab(q.queryText);
+                          onClose();
+                        }}
+                        className="rounded border border-emerald-600/50 px-1.5 py-0.5 text-[10px] text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                      >
+                        Open
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenInNewTab(q.queryText, q.title);
+                          onClose();
+                        }}
+                        className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        New Tab
+                      </button>
+                      {confirmDeleteId === q.id ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmDeleteId(null);
+                            void onDeleteSnippet(q.id);
+                          }}
+                          className="rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white"
+                        >
+                          Confirm
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          aria-label={`Delete snippet ${q.title}`}
+                          onClick={() => setConfirmDeleteId(q.id)}
+                          className="rounded px-1.5 py-0.5 text-[10px] text-red-600 hover:bg-red-500/15 dark:text-red-400"
+                        >
+                          Del
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {q.description ? (
+                    <p className="mt-1 text-[11px] text-slate-500">{q.description}</p>
+                  ) : null}
+                  <pre className="mt-1.5 max-h-24 overflow-auto whitespace-pre-wrap rounded border border-slate-200 bg-white p-1.5 font-mono text-[11px] text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">
+                    {q.queryText}
+                  </pre>
+                </div>
+              ))}
+
+              {filteredBuiltins.map((b) => (
+                <div
+                  key={b.id}
+                  className="rounded border border-slate-200 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/50"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {b.name}
+                      </span>
+                      <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-700 dark:text-violet-300">
+                        Built-in
+                      </span>
+                      <span className="rounded bg-sky-500/15 px-1 text-[10px] uppercase text-sky-700 dark:text-sky-300">
+                        {b.engine}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onLoadIntoCurrentTab(b.query_text);
+                          onClose();
+                        }}
+                        className="rounded border border-emerald-600/50 px-1.5 py-0.5 text-[10px] text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                      >
+                        Open
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenInNewTab(b.query_text, b.name);
+                          onClose();
+                        }}
+                        className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        New Tab
+                      </button>
+                    </div>
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-500">{b.description}</p>
+                  <pre className="mt-1.5 max-h-24 overflow-auto whitespace-pre-wrap rounded border border-slate-200 bg-white p-1.5 font-mono text-[11px] text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">
+                    {b.query_text}
+                  </pre>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

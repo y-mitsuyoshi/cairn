@@ -21,9 +21,10 @@ use arrow_ipc::reader::StreamReader;
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use cairn_core::{
-    default_spill_dir, ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnSummary,
-    DataSourceDriver, EngineId, ExecutionContext, HealthStatus, Paradigm, Redactor,
-    RelationalDriver, RelationalExecutionOutcome, RelationalSchema, SqlDialect,
+    default_spill_dir, parse_spanner_explain_json, ArrowPageHandle, ArrowPageWriter, CairnError,
+    CairnResult, ColumnSummary, DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult,
+    HealthStatus, Paradigm, Redactor, RelationalDriver, RelationalExecutionOutcome,
+    RelationalSchema, SqlDialect,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -98,6 +99,66 @@ fn format_stderr_tail(ring: &StderrRing) -> String {
     }
     let joined = guard.iter().cloned().collect::<Vec<_>>().join(" | ");
     format!(" (stderr: {joined})")
+}
+
+/// RAII guard ensuring `arrow_streams` entries and the concurrent `spill_task` are
+/// deterministically cleaned up even if `SidecarDriver::execute_query`'s Future is dropped early.
+struct SidecarStreamGuard {
+    request_id: Uuid,
+    arrow_streams: StreamMap,
+    spill_abort: tokio::task::AbortHandle,
+    stream_removed: bool,
+    task_finished: bool,
+}
+
+impl SidecarStreamGuard {
+    fn new(
+        request_id: Uuid,
+        arrow_streams: StreamMap,
+        spill_abort: tokio::task::AbortHandle,
+    ) -> Self {
+        Self {
+            request_id,
+            arrow_streams,
+            spill_abort,
+            stream_removed: false,
+            task_finished: false,
+        }
+    }
+
+    fn mark_stream_removed(&mut self) {
+        self.stream_removed = true;
+    }
+
+    fn mark_task_finished(&mut self) {
+        self.task_finished = true;
+    }
+}
+
+impl Drop for SidecarStreamGuard {
+    fn drop(&mut self) {
+        if !self.task_finished {
+            self.spill_abort.abort();
+        }
+        if !self.stream_removed {
+            let streams = Arc::clone(&self.arrow_streams);
+            let req_id = self.request_id;
+            let removed = if let Ok(mut map) = streams.try_lock() {
+                map.remove(&req_id);
+                true
+            } else {
+                false
+            };
+            if !removed {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let mut map = streams.lock().await;
+                        map.remove(&req_id);
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Crash-isolated Sidecar plugin driver communicating via `CRNP` JSON-RPC 2.0 + Arrow IPC over stdio.
@@ -319,6 +380,31 @@ impl SidecarDriver {
             )
             .await?;
         Ok(())
+    }
+
+    /// Execute structured EXPLAIN (`PLAN` or `PROFILE`) via sidecar `relational.explain` RPC.
+    pub async fn fetch_explain_plan_json(
+        &self,
+        ctx: &ExecutionContext,
+        sql: &str,
+        analyze: bool,
+    ) -> CairnResult<serde_json::Value> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        self.rpc_call_with_options(
+            "relational.explain",
+            serde_json::json!({
+                "requestId": ctx.request_id.to_string(),
+                "sql": sql,
+                "analyze": analyze,
+                "readOnly": ctx.read_only,
+            }),
+            QUERY_RPC_TIMEOUT,
+            Some(&ctx.cancel),
+            Some(ctx.request_id),
+        )
+        .await
     }
 
     async fn rpc_call(
@@ -581,10 +667,25 @@ impl RelationalDriver for SidecarDriver {
                     writer_opt = Some(updated_writer);
                 }
                 match writer_opt {
-                    Some(w) => Ok(Some(w.finish()?)),
+                    Some(w) => {
+                        let finished = tokio::task::spawn_blocking(move || w.finish())
+                            .await
+                            .map_err(|e| {
+                                CairnError::internal(format!(
+                                    "sidecar arrow finish task panicked: {e}"
+                                ))
+                            })??;
+                        Ok(Some(finished))
+                    }
                     None => Ok(None),
                 }
             });
+
+        let mut stream_guard = SidecarStreamGuard::new(
+            request_id,
+            Arc::clone(&self.arrow_streams),
+            spill_task.abort_handle(),
+        );
 
         let started = Instant::now();
         let rpc_res = self
@@ -606,12 +707,14 @@ impl RelationalDriver for SidecarDriver {
             let mut streams = self.arrow_streams.lock().await;
             streams.remove(&request_id);
         }
+        stream_guard.mark_stream_removed();
 
         let result_val = match rpc_res {
             Ok(v) => v,
             Err(err) => {
                 spill_task.abort();
                 let _ = spill_task.await;
+                stream_guard.mark_task_finished();
                 return Err(err);
             }
         };
@@ -621,6 +724,7 @@ impl RelationalDriver for SidecarDriver {
             Err(e) => {
                 spill_task.abort();
                 let _ = spill_task.await;
+                stream_guard.mark_task_finished();
                 return Err(e.into());
             }
         };
@@ -629,6 +733,7 @@ impl RelationalDriver for SidecarDriver {
 
         if !parsed.is_result_set {
             let _ = spill_task.await;
+            stream_guard.mark_task_finished();
             return Ok(RelationalExecutionOutcome::Affected {
                 rows_affected: parsed.rows_affected,
                 elapsed_ms,
@@ -638,13 +743,21 @@ impl RelationalDriver for SidecarDriver {
         let maybe_handle = spill_task
             .await
             .map_err(|e| CairnError::internal(format!("sidecar spill task failed: {e}")))??;
+        stream_guard.mark_task_finished();
 
         let handle: ArrowPageHandle = match maybe_handle {
             Some(h) => h,
             None => {
                 // Preserve column schema even when 0 rows were returned by the sidecar.
                 let empty_schema = schema_from_column_summaries(&parsed.columns);
-                ArrowPageWriter::create(&self.spill_dir, empty_schema)?.finish()?
+                let spill_dir_empty = self.spill_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    ArrowPageWriter::create(&spill_dir_empty, empty_schema)?.finish()
+                })
+                .await
+                .map_err(|e| {
+                    CairnError::internal(format!("sidecar empty arrow spill task panicked: {e}"))
+                })??
             }
         };
 
@@ -677,5 +790,16 @@ impl RelationalDriver for SidecarDriver {
 
     async fn set_read_only(&self, read_only: bool) -> CairnResult<()> {
         self.apply_read_only(read_only).await
+    }
+
+    async fn explain_structured(
+        &self,
+        ctx: &ExecutionContext,
+        sql: &str,
+        analyze: bool,
+    ) -> CairnResult<ExplainPlanResult> {
+        let plan_val = self.fetch_explain_plan_json(ctx, sql, analyze).await?;
+        let raw_json = serde_json::to_string(&plan_val)?;
+        parse_spanner_explain_json(&raw_json, self.dialect, analyze)
     }
 }

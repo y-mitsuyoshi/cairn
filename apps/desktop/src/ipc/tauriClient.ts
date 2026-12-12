@@ -85,6 +85,8 @@ export interface ConnectSpannerSidecarRequest {
   environment?: EnvironmentTag;
   readOnly?: boolean;
   staleReadSecs?: number;
+  readTimestampRfc3339?: string;
+  accessToken?: string;
   emulatorHost?: string;
 }
 
@@ -146,6 +148,7 @@ export interface SaveProfileRequest {
   profile: ConnectionConfig;
   password?: string;
   secrets?: Partial<Record<CredentialKindKey, string>>;
+  clearSecrets?: CredentialKindKey[];
 }
 
 export interface AppSettings {
@@ -237,11 +240,26 @@ export interface StatementResultMeta {
   isResultSet: boolean;
 }
 
+export type ParamBindValue =
+  | { kind: "null" }
+  | { kind: "bool"; value: boolean }
+  | { kind: "int"; value: number }
+  | { kind: "float"; value: number }
+  | { kind: "string"; value: string }
+  | { kind: "identifier"; value: string };
+
+export interface QueryParamSpec {
+  name: string;
+  style: "colon" | "mustache" | string;
+  occurrences: number;
+}
+
 export interface ExecuteSqlRequest {
   connectionId: string;
   sql: string;
   confirmedDangerous?: boolean;
   requestId?: string;
+  params?: Record<string, ParamBindValue>;
 }
 
 export interface ExecuteSqlResponse {
@@ -267,6 +285,184 @@ export interface ExplainSqlRequest {
   requestId?: string;
 }
 
+export interface ExplainWarning {
+  severity: "info" | "warning" | "critical" | string;
+  code: string;
+  message: string;
+  nodeId?: string | null;
+}
+
+export interface ExplainPlanNode {
+  id: string;
+  nodeType: string;
+  relation?: string | null;
+  indexName?: string | null;
+  filter?: string | null;
+  startupCost?: number | null;
+  totalCost?: number | null;
+  planRows?: number | null;
+  actualRows?: number | null;
+  actualTimeMs?: number | null;
+  loops?: number | null;
+  buffersSharedHit?: number | null;
+  buffersSharedRead?: number | null;
+  warnings: ExplainWarning[];
+  children: ExplainPlanNode[];
+  extra?: Record<string, string> | null;
+}
+
+export interface ExplainPlanResult {
+  engine: EngineId | string;
+  dialect?: string | null;
+  analyzed: boolean;
+  planningTimeMs?: number | null;
+  executionTimeMs?: number | null;
+  rootNodes: ExplainPlanNode[];
+  warnings: ExplainWarning[];
+  rawPlan: string;
+}
+
+export interface TopValueBucket {
+  value: string;
+  count: number;
+}
+
+export interface ColumnStats {
+  columnIndex: number;
+  columnName: string;
+  dataType: string;
+  totalRows: number;
+  nonNullCount: number;
+  nullCount: number;
+  distinctCount: number;
+  distinctIsExact: boolean;
+  minValue?: string | null;
+  maxValue?: string | null;
+  numericSum?: number | null;
+  numericMean?: number | null;
+  numericStddev?: number | null;
+  stringMinLen?: number | null;
+  stringMaxLen?: number | null;
+  stringAvgLen?: number | null;
+  trueCount?: number | null;
+  falseCount?: number | null;
+  topValues: TopValueBucket[];
+}
+
+export interface SavedQuery {
+  id: string;
+  title: string;
+  description?: string | null;
+  folder?: string | null;
+  engine?: EngineId | null;
+  profileId?: string | null;
+  paradigm: "relational" | "document" | "key_value" | string;
+  queryText: string;
+  tags: string[];
+  paramsSchemaJson?: string | null;
+  pinned?: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface ListSavedQueriesRequest {
+  folder?: string | null;
+  tag?: string | null;
+  profileId?: string | null;
+  search?: string | null;
+  limit?: number;
+}
+
+export interface SaveQuerySnippetInput {
+  id?: string;
+  title: string;
+  description?: string | null;
+  folder?: string | null;
+  engine?: EngineId | null;
+  profileId?: string | null;
+  paradigm: "relational" | "document" | "key_value" | string;
+  queryText: string;
+  tags?: string[];
+  paramsSchemaJson?: string | null;
+  pinned?: boolean;
+}
+
+export interface ImportColumnInfo {
+  name: string;
+  inferredType: string;
+  sampleValues?: (string | null)[];
+}
+
+export interface ImportPreview {
+  detectedFormat: "csv" | "json" | "ndjson" | string;
+  delimiter?: string | null;
+  columns: ImportColumnInfo[];
+  sampleRows: (string | null)[][];
+  estimatedRows: number;
+  byteSize?: number;
+}
+
+export interface ImportDataToTableRequest {
+  connectionId: string;
+  namespace?: string | null;
+  table: string;
+  content: string;
+  format?: "csv" | "tsv" | "json" | "ndjson";
+  columnMapping: Record<string, string>;
+  batchSize?: number;
+  confirmedDangerous?: boolean;
+  requestId?: string;
+}
+
+export interface ImportDocumentsRequest {
+  connectionId: string;
+  database: string;
+  collection: string;
+  content: string;
+  format?: "json" | "ndjson" | "csv";
+  batchSize?: number;
+  confirmedDangerous?: boolean;
+  requestId?: string;
+}
+
+export interface ImportOutcome {
+  rowsImported: number;
+  batchesExecuted: number;
+  elapsedMs: number;
+}
+
+export interface ExportToFileResponse {
+  path: string;
+  rowsExported: number;
+  bytesWritten: number;
+}
+
+export interface ServerProcessEntry {
+  id: string;
+  user?: string | null;
+  host?: string | null;
+  database?: string | null;
+  command?: string | null;
+  state?: string | null;
+  durationMs?: number | null;
+  info?: string | null;
+}
+
+export interface ServerMetricItem {
+  key: string;
+  label: string;
+  value: string;
+  unit?: string | null;
+  category: string;
+}
+
+export interface ServerMetricsSnapshot {
+  engine: EngineId | string;
+  summary: string;
+  metrics: ServerMetricItem[];
+  collectedAtMs: number;
+}
+
 export interface GetTableDdlRequest {
   connectionId: string;
   namespace?: string | null;
@@ -289,9 +485,22 @@ export interface ExportResultSessionRequest {
   csvFormulaGuard?: boolean;
 }
 
+export interface ExportResultToFileRequest extends ExportResultSessionRequest {
+  fileName: string;
+  requestId?: string;
+}
+
 export interface ExportNdjsonSessionRequest {
   resultId: string;
   format: "csv" | "json" | "ndjson" | "sql";
+  tableName?: string;
+  dialect?: string;
+  csvFormulaGuard?: boolean;
+}
+
+export interface ExportNdjsonToFileRequest extends ExportNdjsonSessionRequest {
+  fileName: string;
+  requestId?: string;
 }
 
 export interface ExportSessionResponse {
@@ -437,6 +646,8 @@ export interface KvValueEntry {
   value_type: KvValueType;
   ttl_seconds: number | null;
   payload_json: string;
+  total_count?: number | null;
+  truncated?: boolean;
 }
 
 export interface ExecuteKvCommandRequest {
@@ -551,14 +762,34 @@ export interface CairnIpcClient {
   updateAppSettings?(settings: AppSettings): Promise<void>;
   getEffectiveSecurityPolicy?(): Promise<EffectiveSecurityPolicy>;
   executeSql(req: ExecuteSqlRequest): Promise<ExecuteSqlResponse>;
+  extractSqlParams?(sql: string, dialect?: string): Promise<QueryParamSpec[]>;
   formatSql?(req: FormatSqlRequest): Promise<FormatSqlResponse>;
   explainSql?(req: ExplainSqlRequest): Promise<ExecuteSqlResponse>;
+  explainSqlStructured?(req: ExplainSqlRequest): Promise<ExplainPlanResult>;
+  computeColumnStats?(resultId: string, columnIndex: number, topK?: number): Promise<ColumnStats>;
   fetchArrowPage(sessionId: string, offset: number, limit: number): Promise<Uint8Array>;
   exportResultSession?(req: ExportResultSessionRequest): Promise<ExportSessionResponse>;
+  exportResultToFile?(req: ExportResultToFileRequest): Promise<ExportToFileResponse>;
   cancelQuery(requestId: string): Promise<void>;
   closeResultSession(sessionId: string): Promise<void>;
   listQueryHistory?(req?: ListQueryHistoryRequest): Promise<QueryHistoryEntry[]>;
   clearQueryHistory?(profileId?: string): Promise<void>;
+  listSavedQueries?(req?: ListSavedQueriesRequest): Promise<SavedQuery[]>;
+  saveQuerySnippet?(snippet: SaveQuerySnippetInput): Promise<SavedQuery>;
+  deleteQuerySnippet?(id: string): Promise<boolean>;
+  listSavedQueryFolders?(): Promise<string[]>;
+  previewImportContent?(content: string, format?: string, sampleRows?: number): Promise<ImportPreview>;
+  importDataToTable?(req: ImportDataToTableRequest): Promise<ImportOutcome>;
+  importDocuments?(req: ImportDocumentsRequest): Promise<ImportOutcome>;
+  listDatabases?(connectionId: string): Promise<string[]>;
+  switchDatabase?(connectionId: string, database: string): Promise<{ database: string }>;
+  listServerProcesses?(connectionId: string): Promise<ServerProcessEntry[]>;
+  killServerProcess?(
+    connectionId: string,
+    processId: string,
+    confirmedDangerous?: boolean,
+  ): Promise<{ killed: boolean }>;
+  getServerMetrics?(connectionId: string): Promise<ServerMetricsSnapshot>;
   listKnownHosts?(): Promise<KnownHostEntry[]>;
   trustKnownHost?(
     host: string,
@@ -567,7 +798,7 @@ export interface CairnIpcClient {
   ): Promise<KnownHostEntry>;
   removeKnownHost?(host: string, port?: number): Promise<boolean>;
   listDocumentDatabases?(connectionId: string): Promise<string[]>;
-  listCollections?(connectionId: string): Promise<CollectionMeta[]>;
+  listCollections?(connectionId: string, database?: string | null): Promise<CollectionMeta[]>;
   executeDocumentFind?(req: ExecuteDocumentFindRequest): Promise<DocumentResultMeta>;
   executeDocumentAggregate?(req: ExecuteDocumentAggregateRequest): Promise<DocumentResultMeta>;
   insertDocument?(req: InsertDocumentRequest): Promise<InsertDocumentResponse>;
@@ -579,6 +810,7 @@ export interface CairnIpcClient {
     limit: number,
   ): Promise<Record<string, unknown>[]>;
   exportNdjsonSession?(req: ExportNdjsonSessionRequest): Promise<ExportSessionResponse>;
+  exportNdjsonToFile?(req: ExportNdjsonToFileRequest): Promise<ExportToFileResponse>;
   closeNdjsonSession?(sessionId: string): Promise<void>;
   scanKvKeys?(
     connectionId: string,
@@ -586,6 +818,7 @@ export interface CairnIpcClient {
     pattern: string | null,
     count: number,
     delimiter: string | null,
+    cursorToken?: string | null,
   ): Promise<KvScanResponse>;
   getKvValue?(connectionId: string, key: string): Promise<KvValueEntry>;
   executeKvCommand?(req: ExecuteKvCommandRequest): Promise<KvCommandOutcome>;
@@ -663,6 +896,12 @@ export const tauriIpcClient: CairnIpcClient = {
   executeSql(req) {
     return invoke<ExecuteSqlResponse>("execute_sql", { req });
   },
+  extractSqlParams(sql, dialect) {
+    return invoke<QueryParamSpec[]>("extract_sql_params", {
+      sql,
+      ...(dialect !== undefined ? { dialect } : {}),
+    });
+  },
   formatSql(req) {
     return invoke<FormatSqlResponse>("format_sql_command", {
       sql: req.sql,
@@ -678,6 +917,24 @@ export const tauriIpcClient: CairnIpcClient = {
         ? { confirmedDangerous: req.confirmedDangerous }
         : {}),
       ...(req.requestId !== undefined ? { requestId: req.requestId } : {}),
+    });
+  },
+  explainSqlStructured(req) {
+    return invoke<ExplainPlanResult>("explain_sql_structured", {
+      connectionId: req.connectionId,
+      sql: req.sql,
+      ...(req.analyze !== undefined ? { analyze: req.analyze } : {}),
+      ...(req.confirmedDangerous !== undefined
+        ? { confirmedDangerous: req.confirmedDangerous }
+        : {}),
+      ...(req.requestId !== undefined ? { requestId: req.requestId } : {}),
+    });
+  },
+  computeColumnStats(resultId, columnIndex, topK) {
+    return invoke<ColumnStats>("compute_column_stats", {
+      resultId,
+      columnIndex,
+      ...(topK !== undefined ? { topK } : {}),
     });
   },
   async fetchArrowPage(sessionId, offset, limit) {
@@ -700,6 +957,17 @@ export const tauriIpcClient: CairnIpcClient = {
       ...(req.csvFormulaGuard !== undefined ? { csvFormulaGuard: req.csvFormulaGuard } : {}),
     });
   },
+  exportResultToFile(req) {
+    return invoke<ExportToFileResponse>("export_result_to_file", {
+      resultId: req.resultId,
+      format: req.format,
+      fileName: req.fileName,
+      ...(req.tableName !== undefined ? { tableName: req.tableName } : {}),
+      ...(req.dialect !== undefined ? { dialect: req.dialect } : {}),
+      ...(req.csvFormulaGuard !== undefined ? { csvFormulaGuard: req.csvFormulaGuard } : {}),
+      ...(req.requestId !== undefined ? { requestId: req.requestId } : {}),
+    });
+  },
   cancelQuery(requestId) {
     return invoke<void>("cancel_query", { requestId });
   },
@@ -715,6 +983,79 @@ export const tauriIpcClient: CairnIpcClient = {
   },
   clearQueryHistory(profileId) {
     return invoke<void>("clear_query_history", { profileId: profileId ?? null });
+  },
+  listSavedQueries(req = {}) {
+    return invoke<SavedQuery[]>("list_saved_queries", {
+      folder: req.folder ?? null,
+      tag: req.tag ?? null,
+      profileId: req.profileId ?? null,
+      search: req.search ?? null,
+      ...(req.limit !== undefined ? { limit: req.limit } : {}),
+    });
+  },
+  saveQuerySnippet(snippet) {
+    return invoke<SavedQuery>("save_query_snippet", { snippet });
+  },
+  deleteQuerySnippet(id) {
+    return invoke<boolean>("delete_query_snippet", { id });
+  },
+  listSavedQueryFolders() {
+    return invoke<string[]>("list_saved_query_folders");
+  },
+  previewImportContent(content, format, sampleRows) {
+    return invoke<ImportPreview>("preview_import_content", {
+      content,
+      ...(format !== undefined ? { format } : {}),
+      ...(sampleRows !== undefined ? { sampleRows } : {}),
+    });
+  },
+  importDataToTable(req) {
+    return invoke<ImportOutcome>("import_data_to_table", {
+      connectionId: req.connectionId,
+      namespace: req.namespace ?? null,
+      table: req.table,
+      content: req.content,
+      ...(req.format !== undefined ? { format: req.format } : {}),
+      columnMapping: req.columnMapping,
+      ...(req.batchSize !== undefined ? { batchSize: req.batchSize } : {}),
+      ...(req.confirmedDangerous !== undefined
+        ? { confirmedDangerous: req.confirmedDangerous }
+        : {}),
+      ...(req.requestId !== undefined ? { requestId: req.requestId } : {}),
+    });
+  },
+  importDocuments(req) {
+    return invoke<ImportOutcome>("import_documents", {
+      connectionId: req.connectionId,
+      database: req.database,
+      collection: req.collection,
+      content: req.content,
+      ...(req.format !== undefined ? { format: req.format } : {}),
+      ...(req.batchSize !== undefined ? { batchSize: req.batchSize } : {}),
+      ...(req.confirmedDangerous !== undefined
+        ? { confirmedDangerous: req.confirmedDangerous }
+        : {}),
+      ...(req.requestId !== undefined ? { requestId: req.requestId } : {}),
+    });
+  },
+  listDatabases(connectionId) {
+    return invoke<string[]>("list_databases", { connectionId });
+  },
+  switchDatabase(connectionId, database) {
+    return invoke<{ database: string }>("switch_database", { connectionId, database });
+  },
+  listServerProcesses(connectionId) {
+    return invoke<ServerProcessEntry[]>("list_server_processes", { connectionId });
+  },
+  killServerProcess(connectionId, processId, confirmedDangerous) {
+    return invoke<{ killed: boolean }>("kill_server_process", {
+      connectionId,
+      processId,
+      ...(confirmedDangerous !== undefined ? { confirmedDangerous } : {}),
+    });
+  },
+  getServerMetrics(connectionId) {
+    return invoke<ServerMetricsSnapshot>("get_server_metrics", { connectionId });
   },
   listKnownHosts() {
     return invoke<KnownHostEntry[]>("list_known_hosts");
@@ -736,8 +1077,11 @@ export const tauriIpcClient: CairnIpcClient = {
   listDocumentDatabases(connectionId) {
     return invoke<string[]>("list_document_databases", { connectionId });
   },
-  listCollections(connectionId) {
-    return invoke<CollectionMeta[]>("list_collections", { connectionId });
+  listCollections(connectionId, database) {
+    return invoke<CollectionMeta[]>("list_collections", {
+      connectionId,
+      ...(database !== undefined ? { database } : {}),
+    });
   },
   executeDocumentFind(req) {
     return invoke<DocumentResultMeta>("execute_document_find", { req });
@@ -803,18 +1147,40 @@ export const tauriIpcClient: CairnIpcClient = {
     return invoke<ExportSessionResponse>("export_ndjson_session", {
       resultId: req.resultId,
       format: req.format,
+      ...(req.tableName !== undefined ? { tableName: req.tableName } : {}),
+      ...(req.dialect !== undefined ? { dialect: req.dialect } : {}),
+      ...(req.csvFormulaGuard !== undefined ? { csvFormulaGuard: req.csvFormulaGuard } : {}),
+    });
+  },
+  exportNdjsonToFile(req) {
+    return invoke<ExportToFileResponse>("export_ndjson_to_file", {
+      resultId: req.resultId,
+      format: req.format,
+      fileName: req.fileName,
+      ...(req.tableName !== undefined ? { tableName: req.tableName } : {}),
+      ...(req.dialect !== undefined ? { dialect: req.dialect } : {}),
+      ...(req.csvFormulaGuard !== undefined ? { csvFormulaGuard: req.csvFormulaGuard } : {}),
+      ...(req.requestId !== undefined ? { requestId: req.requestId } : {}),
     });
   },
   closeNdjsonSession(sessionId) {
     return invoke<void>("close_ndjson_session", { sessionId });
   },
-  scanKvKeys(connectionId, cursor = 0, pattern = null, count = 200, delimiter = null) {
+  scanKvKeys(
+    connectionId,
+    cursor = 0,
+    pattern = null,
+    count = 200,
+    delimiter = null,
+    cursorToken = null,
+  ) {
     return invoke<KvScanResponse>("scan_kv_keys", {
       connectionId,
       cursor,
       pattern,
       count,
       delimiter,
+      ...(cursorToken !== null ? { cursorToken } : {}),
     });
   },
   getKvValue(connectionId, key) {

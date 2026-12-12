@@ -13,8 +13,9 @@ pub mod ssh;
 pub mod tls;
 
 pub use mysql::{
-    build_mysql_ssl_opts, classify_mysql_engine_from_version, MysqlConnectOptions, MysqlDriver,
-    TidbCapabilities, MYSQL_READ_ONLY_SQL, MYSQL_READ_WRITE_SQL,
+    build_mysql_ssl_opts, classify_mysql_engine_from_version, extract_mysql_use_database,
+    is_mysql_conn_broken, MysqlConnectOptions, MysqlDriver, TidbCapabilities, MYSQL_READ_ONLY_SQL,
+    MYSQL_READ_WRITE_SQL,
 };
 pub use postgres::{
     decode_pg_binary_to_string, PostgresConnectOptions, PostgresDriver, POSTGRES_READ_ONLY_SQL,
@@ -23,3 +24,74 @@ pub use postgres::{
 pub use sqlite::SqliteDriver;
 pub use ssh::{HostKeyVerifier, SshAuth, SshTunnelConfig, SshTunnelHandle};
 pub use tls::{build_rustls_config, ensure_rustls_ring_provider, TlsConfig};
+
+/// Strip any leading `EXPLAIN ...` (including `EXPLAIN QUERY PLAN`, `EXPLAIN (FORMAT JSON)`,
+/// `EXPLAIN FORMAT=JSON`, `EXPLAIN ANALYZE`) prefix from a SQL statement so drivers never
+/// double-prefix `EXPLAIN EXPLAIN ...`.
+pub fn strip_leading_explain_prefix(sql: &str) -> &str {
+    let mut rest = sql.trim();
+    let Some(after_explain) = strip_keyword_ci(rest, "EXPLAIN") else {
+        return rest;
+    };
+    rest = after_explain.trim_start();
+
+    loop {
+        if rest.starts_with('(') {
+            if let Some(close_idx) = rest.find(')') {
+                rest = rest[close_idx + 1..].trim_start();
+                continue;
+            }
+            break;
+        }
+        if let Some(after_qp) =
+            strip_keyword_ci(rest, "QUERY").and_then(|s| strip_keyword_ci(s.trim_start(), "PLAN"))
+        {
+            rest = after_qp.trim_start();
+            continue;
+        }
+        if let Some(after_fmt) = strip_keyword_ci(rest, "FORMAT") {
+            let trimmed_fmt = after_fmt.trim_start();
+            let after_eq = trimmed_fmt
+                .strip_prefix('=')
+                .map(str::trim_start)
+                .unwrap_or(trimmed_fmt);
+            let next_ws = after_eq
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(after_eq.len());
+            rest = after_eq[next_ws..].trim_start();
+            continue;
+        }
+        let mut matched_opt = false;
+        for kw in ["ANALYZE", "ANALYSE", "VERBOSE", "EXTENDED", "PARTITIONS"] {
+            if let Some(after_kw) = strip_keyword_ci(rest, kw) {
+                rest = after_kw.trim_start();
+                matched_opt = true;
+                break;
+            }
+        }
+        if !matched_opt {
+            break;
+        }
+    }
+
+    if rest.is_empty() {
+        sql.trim()
+    } else {
+        rest
+    }
+}
+
+fn strip_keyword_ci<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
+    if input.len() < kw.len() {
+        return None;
+    }
+    let (head, tail) = input.split_at(kw.len());
+    if !head.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    match tail.chars().next() {
+        None => Some(tail),
+        Some(c) if c.is_ascii_whitespace() || c == '(' || c == '=' => Some(tail),
+        _ => None,
+    }
+}

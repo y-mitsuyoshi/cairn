@@ -2,7 +2,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 
 import type { CollectionMeta, EnvironmentTag } from "../../ipc/tauriClient";
-import type { DocumentQueryMode } from "../../store/sessionStore";
+import type { DocumentQueryMode, PendingDocConfirmation } from "../../store/sessionStore";
 import { useToastStore } from "../../store/toastStore";
 import {
   type FlattenedDocumentTable,
@@ -36,6 +36,7 @@ export interface DocumentViewerProps {
   environment?: EnvironmentTag | undefined;
   isLoading?: boolean | undefined;
   errorMessage?: string | null | undefined;
+  pendingConfirmation?: PendingDocConfirmation | null | undefined;
   onModeChange?: ((mode: DocumentQueryMode) => void) | undefined;
   onDatabaseChange?: ((db: string) => void) | undefined;
   onCollectionChange?: ((col: string) => void) | undefined;
@@ -45,20 +46,59 @@ export interface DocumentViewerProps {
   onSortChange?: ((sortJson: string) => void) | undefined;
   onPipelineChange?: ((pipelineJson: string) => void) | undefined;
   onLimitChange?: ((limit: number) => void) | undefined;
-  onRefreshCollections?: (() => void) | undefined;
+  onRefreshCollections?: ((databaseOverride?: string) => void) | undefined;
   onRunFind?: (() => void) | undefined;
   onRunAggregate?: ((confirmedDangerous?: boolean) => void) | undefined;
   onCancel?: (() => void) | undefined;
-  onInsertDocument?: ((documentJson: string, confirmedDangerous?: boolean) => Promise<boolean> | void) | undefined;
-  onReplaceDocument?: ((filterJson: string, replacementJson: string, confirmedDangerous?: boolean) => Promise<boolean> | void) | undefined;
-  onDeleteDocument?: ((filterJson: string, confirmedDangerous?: boolean) => Promise<boolean> | void) | undefined;
+  onInsertDocument?:
+    | ((documentJson: string, confirmedDangerous?: boolean) => Promise<boolean> | void)
+    | undefined;
+  onReplaceDocument?:
+    | ((
+        filterJson: string,
+        replacementJson: string,
+        confirmedDangerous?: boolean,
+      ) => Promise<boolean> | void)
+    | undefined;
+  onDeleteDocument?:
+    | ((filterJson: string, confirmedDangerous?: boolean) => Promise<boolean> | void)
+    | undefined;
+  onConfirmPendingAction?: (() => void) | undefined;
+  onDismissConfirmation?: (() => void) | undefined;
   onPageChange?: ((offset: number) => void) | undefined;
-  onExport?: ((format: "json" | "ndjson" | "csv", scope: "page" | "all") => void) | undefined;
+  onExport?:
+    | ((
+        format: "json" | "ndjson" | "csv",
+        scope: "page" | "all",
+        csvFormulaGuard?: boolean,
+      ) => void)
+    | undefined;
+  onExportToFile?:
+    | ((format: "json" | "ndjson" | "csv", fileName: string, csvFormulaGuard?: boolean) => void)
+    | undefined;
+  onOpenImport?: (() => void) | undefined;
   onClearError?: (() => void) | undefined;
 }
 
 const EMPTY_FLAT: FlattenedDocumentTable = { columns: [], rows: [] };
 const FLAT_COL_WIDTH_PX = 192;
+
+function trapModalTab(e: React.KeyboardEvent<HTMLDivElement>, container: HTMLElement | null): void {
+  if (e.key !== "Tab" || !container) return;
+  const focusables = container.querySelectorAll<HTMLElement>(
+    'input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  );
+  if (focusables.length === 0) return;
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last?.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first?.focus();
+  }
+}
 
 const JsonTreeBranch = memo(function JsonTreeBranch({
   label,
@@ -206,6 +246,7 @@ export function DocumentViewer({
   environment = "development",
   isLoading = false,
   errorMessage = null,
+  pendingConfirmation = null,
   onModeChange,
   onDatabaseChange,
   onCollectionChange,
@@ -222,12 +263,17 @@ export function DocumentViewer({
   onInsertDocument,
   onReplaceDocument,
   onDeleteDocument,
+  onConfirmPendingAction,
+  onDismissConfirmation,
   onPageChange,
   onExport,
+  onExportToFile,
+  onOpenImport,
   onClearError,
 }: DocumentViewerProps) {
   const [viewMode, setViewMode] = useState<"tree" | "table">("tree");
   const [exportScope, setExportScope] = useState<"page" | "all">("page");
+  const [csvFormulaGuard, setCsvFormulaGuard] = useState(false);
   const [insertOpen, setInsertOpen] = useState(false);
   const [insertDraft, setInsertDraft] = useState('{\n  "name": ""\n}');
   const [editingDoc, setEditingDoc] = useState<{
@@ -236,17 +282,19 @@ export function DocumentViewer({
     draftText: string;
   } | null>(null);
   const [deletingFilter, setDeletingFilter] = useState<string | null>(null);
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const insertDialogRef = useRef<HTMLDivElement | null>(null);
+  const editDialogRef = useRef<HTMLDivElement | null>(null);
 
   const isProd = environment === "production";
 
-  // Perf fix: only flatten documents when Flatten Table view is active.
+  // Perf: only flatten documents when Flatten Table view is active.
   const flatTable = useMemo(
     () => (viewMode === "table" ? flattenDocuments(documents) : EMPTY_FLAT),
     [viewMode, documents],
   );
 
-  // Perf fix: memoize pretty-printed JSON per document for copy & quick access.
   const formattedDocs = useMemo(
     () => documents.map((d) => JSON.stringify(d, null, 2)),
     [documents],
@@ -261,12 +309,10 @@ export function DocumentViewer({
     overscan: 6,
   });
 
-  // P0 fix: re-measure virtualized row heights when switching between JSON Tree and Flatten Table.
   useEffect(() => {
     rowVirtualizer.measure();
   }, [viewMode, documents, rowVirtualizer]);
 
-  // Reset scroll position to top when paging.
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = 0;
@@ -369,7 +415,7 @@ export function DocumentViewer({
             <button
               type="button"
               disabled={!connected || isLoading}
-              onClick={onRefreshCollections}
+              onClick={() => onRefreshCollections(database || undefined)}
               className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
             >
               Refresh
@@ -458,7 +504,13 @@ export function DocumentViewer({
               aria-label="Document database"
               list="cairn-mongo-databases"
               value={database}
-              onChange={(e) => onDatabaseChange?.(e.target.value)}
+              onChange={(e) => {
+                const nextDb = e.target.value;
+                onDatabaseChange?.(nextDb);
+                if (connected && databases.includes(nextDb) && onRefreshCollections) {
+                  onRefreshCollections(nextDb);
+                }
+              }}
               placeholder="Database"
               className="w-28 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
@@ -484,9 +536,14 @@ export function DocumentViewer({
                   value={filterJson}
                   onChange={(e) => onFilterChange?.(e.target.value)}
                   onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey || e.key === "Enter") && e.key === "Enter") {
+                    if (e.key === "Enter") {
                       e.preventDefault();
-                      if (connected && !isLoading && collection.trim()) {
+                      if (
+                        connected &&
+                        !isLoading &&
+                        collection.trim() &&
+                        filterValidation.valid
+                      ) {
                         onRunFind?.();
                       }
                     }
@@ -551,22 +608,34 @@ export function DocumentViewer({
               <button
                 type="button"
                 onClick={onCancel}
-                className="rounded border border-red-500/60 bg-red-950/60 px-2.5 py-1 font-medium text-red-200 hover:bg-red-900/60"
+                className="rounded border border-red-500/60 bg-red-100 px-2.5 py-1 font-medium text-red-800 hover:bg-red-200 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/60"
               >
                 Cancel
               </button>
             ) : null}
 
-            {!readOnly && onInsertDocument ? (
-              <button
-                type="button"
-                disabled={!connected || !collection.trim()}
-                onClick={() => setInsertOpen(true)}
-                className="ml-auto rounded border border-emerald-600/50 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-40 dark:bg-emerald-950/50 dark:text-emerald-200"
-              >
-                + Insert Doc
-              </button>
-            ) : null}
+            <div className="ml-auto flex items-center gap-1.5">
+              {!readOnly && onOpenImport ? (
+                <button
+                  type="button"
+                  disabled={!connected || !collection.trim()}
+                  onClick={onOpenImport}
+                  className="rounded border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Import
+                </button>
+              ) : null}
+              {!readOnly && onInsertDocument ? (
+                <button
+                  type="button"
+                  disabled={!connected || !collection.trim()}
+                  onClick={() => setInsertOpen(true)}
+                  className="rounded border border-emerald-600/50 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-40 dark:bg-emerald-950/50 dark:text-emerald-200"
+                >
+                  + Insert Doc
+                </button>
+              ) : null}
+            </div>
           </div>
 
           {mode === "aggregate" ? (
@@ -610,7 +679,7 @@ export function DocumentViewer({
             MongoDB Extended JSON — {totalItems.toLocaleString()} documents
             {elapsedMs !== null ? ` (${elapsedMs} ms)` : ""}
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {onExport && documents.length > 0 ? (
               <div className="flex items-center gap-1 border-r border-slate-300 pr-2 dark:border-slate-800">
                 <select
@@ -626,12 +695,37 @@ export function DocumentViewer({
                   <button
                     key={fmt}
                     type="button"
-                    onClick={() => onExport(fmt, exportScope)}
+                    onClick={() => onExport(fmt, exportScope, csvFormulaGuard)}
                     className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] uppercase text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                   >
                     {fmt}
                   </button>
                 ))}
+                {onExportToFile ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onExportToFile(
+                        "ndjson",
+                        `${collection || "documents"}.ndjson`,
+                        csvFormulaGuard,
+                      )
+                    }
+                    className="rounded border border-emerald-600/50 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-200"
+                  >
+                    Save File
+                  </button>
+                ) : null}
+                <label className="ml-1 flex cursor-pointer items-center gap-1 text-[10px] text-slate-500">
+                  <input
+                    type="checkbox"
+                    aria-label="Document CSV Formula Guard"
+                    checked={csvFormulaGuard}
+                    onChange={(e) => setCsvFormulaGuard(e.target.checked)}
+                    className="h-3 w-3 accent-emerald-500"
+                  />
+                  <span>Safe CSV</span>
+                </label>
               </div>
             ) : null}
 
@@ -657,6 +751,31 @@ export function DocumentViewer({
             </div>
           </div>
         </div>
+
+        {/* Backend Policy Confirmation Banner (P0 guardrail — never auto-bypassed) */}
+        {pendingConfirmation ? (
+          <div className="flex items-center justify-between gap-3 border-b border-amber-500/50 bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+            <span className="truncate font-mono">
+              {pendingConfirmation.reason} ({pendingConfirmation.kind})
+            </span>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onDismissConfirmation?.()}
+                className="rounded border border-slate-400 px-2.5 py-1 text-slate-700 hover:bg-slate-200 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => onConfirmPendingAction?.()}
+                className="rounded bg-amber-600 px-2.5 py-1 font-semibold text-white hover:bg-amber-500"
+              >
+                Confirm &amp; Execute
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {errorMessage ? (
           <div className="flex items-center justify-between gap-2 border-b border-red-500/40 bg-red-50 px-4 py-2 font-mono text-xs text-red-800 dark:bg-red-950/40 dark:text-red-200">
@@ -684,7 +803,7 @@ export function DocumentViewer({
               <button
                 type="button"
                 onClick={() => setDeletingFilter(null)}
-                className="rounded border border-slate-400 px-2.5 py-1 dark:border-slate-600"
+                className="rounded border border-slate-400 px-2.5 py-1 text-slate-700 hover:bg-slate-200 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-800"
               >
                 Cancel
               </button>
@@ -693,7 +812,8 @@ export function DocumentViewer({
                 onClick={() => {
                   const target = deletingFilter;
                   setDeletingFilter(null);
-                  void onDeleteDocument?.(target, isProd);
+                  // P0 fix: always pass confirmedDangerous = false initially so PreExecutionPolicy runs cleanly.
+                  void onDeleteDocument?.(target, false);
                 }}
                 className="rounded bg-red-600 px-2.5 py-1 font-semibold text-white hover:bg-red-500"
               >
@@ -815,7 +935,11 @@ export function DocumentViewer({
               })}
             </div>
           ) : (
-            <div>{documents.slice(0, 50).map((doc, idx) => <div key={idx}>{renderDocCard(doc, idx)}</div>)}</div>
+            <div>
+              {documents.slice(0, 50).map((doc, idx) => (
+                <div key={idx}>{renderDocCard(doc, idx)}</div>
+              ))}
+            </div>
           )}
         </div>
 
@@ -856,10 +980,19 @@ export function DocumentViewer({
           role="dialog"
           aria-modal="true"
           aria-label="Insert MongoDB Document"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-6 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-6 backdrop-blur-xs dark:bg-slate-950/75"
           onClick={() => setInsertOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setInsertOpen(false);
+            } else {
+              trapModalTab(e, insertDialogRef.current);
+            }
+          }}
         >
           <div
+            ref={insertDialogRef}
             className="flex w-full max-w-xl flex-col overflow-hidden rounded-lg border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
             onClick={(e) => e.stopPropagation()}
           >
@@ -870,7 +1003,7 @@ export function DocumentViewer({
               <button
                 type="button"
                 onClick={() => setInsertOpen(false)}
-                className="rounded border border-slate-300 px-2 py-0.5 text-xs dark:border-slate-700"
+                className="rounded border border-slate-300 px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
               >
                 Close
               </button>
@@ -892,7 +1025,7 @@ export function DocumentViewer({
             <div className="flex items-center justify-between border-t border-slate-200 px-4 py-3 text-xs dark:border-slate-800">
               {isProd ? (
                 <span className="font-semibold text-red-600 dark:text-red-300">
-                  Production write confirmation active
+                  Production write policy active (confirmation required)
                 </span>
               ) : (
                 <span />
@@ -901,7 +1034,8 @@ export function DocumentViewer({
                 type="button"
                 disabled={!insertValidation?.valid}
                 onClick={() => {
-                  void Promise.resolve(onInsertDocument?.(insertDraft, isProd)).then((ok) => {
+                  // P0 fix: always pass confirmedDangerous = false initially so PreExecutionPolicy runs.
+                  void Promise.resolve(onInsertDocument?.(insertDraft, false)).then((ok) => {
                     if (ok !== false) {
                       setInsertOpen(false);
                     }
@@ -909,7 +1043,7 @@ export function DocumentViewer({
                 }}
                 className="rounded bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
               >
-                {isProd ? "Confirm & Insert" : "Insert Document"}
+                Insert Document
               </button>
             </div>
           </div>
@@ -922,10 +1056,19 @@ export function DocumentViewer({
           role="dialog"
           aria-modal="true"
           aria-label="Edit Document with JSON Diff"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-6 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-6 backdrop-blur-xs dark:bg-slate-950/75"
           onClick={() => setEditingDoc(null)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setEditingDoc(null);
+            } else {
+              trapModalTab(e, editDialogRef.current);
+            }
+          }}
         >
           <div
+            ref={editDialogRef}
             className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
             onClick={(e) => e.stopPropagation()}
           >
@@ -936,7 +1079,7 @@ export function DocumentViewer({
               <button
                 type="button"
                 onClick={() => setEditingDoc(null)}
-                className="rounded border border-slate-300 px-2 py-0.5 text-xs dark:border-slate-700"
+                className="rounded border border-slate-300 px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
               >
                 Close
               </button>
@@ -967,16 +1110,16 @@ export function DocumentViewer({
                 <span className="text-[11px] font-semibold uppercase text-slate-500">
                   JSON Diff Preview
                 </span>
-                <pre className="max-h-80 flex-1 overflow-auto rounded border border-slate-300 bg-slate-950 p-2 font-mono text-[11px] dark:border-slate-700">
+                <pre className="max-h-80 flex-1 overflow-auto rounded border border-slate-300 bg-slate-100 p-2 font-mono text-[11px] text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200">
                   {editDiffLines.map((line, i) => (
                     <div
                       key={i}
                       className={
                         line.kind === "add"
-                          ? "bg-emerald-500/20 text-emerald-300"
+                          ? "bg-emerald-500/15 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300"
                           : line.kind === "remove"
-                            ? "bg-red-500/20 text-red-300"
-                            : "text-slate-400"
+                            ? "bg-red-500/15 text-red-800 dark:bg-red-500/20 dark:text-red-300"
+                            : "text-slate-600 dark:text-slate-400"
                       }
                     >
                       {line.kind === "add" ? "+ " : line.kind === "remove" ? "- " : "  "}
@@ -989,7 +1132,7 @@ export function DocumentViewer({
             <div className="flex items-center justify-between border-t border-slate-200 px-4 py-3 text-xs dark:border-slate-800">
               {isProd ? (
                 <span className="font-semibold text-red-600 dark:text-red-300">
-                  Production replace confirmation active
+                  Production write policy active (confirmation required)
                 </span>
               ) : (
                 <span />
@@ -999,8 +1142,9 @@ export function DocumentViewer({
                 disabled={!editValidation?.valid}
                 onClick={() => {
                   const target = editingDoc;
+                  // P0 fix: always pass confirmedDangerous = false initially so PreExecutionPolicy runs.
                   void Promise.resolve(
-                    onReplaceDocument?.(target.filterJson, target.draftText, isProd),
+                    onReplaceDocument?.(target.filterJson, target.draftText, false),
                   ).then((ok) => {
                     if (ok !== false) {
                       setEditingDoc(null);
@@ -1009,7 +1153,7 @@ export function DocumentViewer({
                 }}
                 className="rounded bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-500 disabled:opacity-40"
               >
-                {isProd ? "Confirm & Save Replace" : "Save Document"}
+                Save Document
               </button>
             </div>
           </div>

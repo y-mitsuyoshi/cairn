@@ -6,13 +6,13 @@ use std::time::Duration;
 use arrow_array::{Array, BinaryArray, Float64Array, Int64Array, StringArray, UInt64Array};
 use arrow_schema::{Field, Schema};
 use cairn_core::{CairnError, CairnResult, EngineId, SecretString};
-use cairn_drivers_sql::mysql::{build_mysql_batch_from_values, MysqlArrowKind};
+use cairn_drivers_sql::mysql::{build_mysql_batch_from_values, map_mysql_error, MysqlArrowKind};
 use cairn_drivers_sql::postgres::PgArrowKind;
 use cairn_drivers_sql::{
     build_mysql_ssl_opts, build_rustls_config, classify_mysql_engine_from_version,
-    decode_pg_binary_to_string, ensure_rustls_ring_provider, HostKeyVerifier, SshAuth,
-    SshTunnelConfig, SshTunnelHandle, TidbCapabilities, TlsConfig, MYSQL_READ_ONLY_SQL,
-    POSTGRES_READ_ONLY_SQL,
+    decode_pg_binary_to_string, ensure_rustls_ring_provider, extract_mysql_use_database,
+    is_mysql_conn_broken, strip_leading_explain_prefix, HostKeyVerifier, SshAuth, SshTunnelConfig,
+    SshTunnelHandle, TidbCapabilities, TlsConfig, MYSQL_READ_ONLY_SQL, POSTGRES_READ_ONLY_SQL,
 };
 use mysql_async::consts::ColumnType;
 use mysql_async::Value;
@@ -568,4 +568,156 @@ fn mysql_binary_flag_maps_varbinary_to_binary_and_rejects_corrupt_ints() {
         &[vec![Value::Bytes(b"not-a-number".to_vec())]],
     );
     assert!(matches!(bad, Err(CairnError::Protocol(_))));
+}
+
+#[test]
+fn postgres_binary_wire_decoder_handles_timetz_interval_money_macaddr_bit_and_ranges() {
+    // TIMETZ: 14:30:05.5 UTC+02:00 (PG stores seconds WEST of UTC => -7200)
+    let mut timetz_east = Vec::new();
+    let us_day: i64 = (14 * 3600 + 30 * 60 + 5) * 1_000_000 + 500_000;
+    timetz_east.extend_from_slice(&us_day.to_be_bytes());
+    timetz_east.extend_from_slice(&(-7200i32).to_be_bytes());
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::TIMETZ, &timetz_east).unwrap(),
+        "14:30:05.5+02:00"
+    );
+
+    // TIMETZ: 08:00:00 UTC-05:30 (zone_west = +19800)
+    let mut timetz_west = Vec::new();
+    timetz_west.extend_from_slice(&(8 * 3600 * 1_000_000i64).to_be_bytes());
+    timetz_west.extend_from_slice(&(19_800i32).to_be_bytes());
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::TIMETZ, &timetz_west).unwrap(),
+        "08:00:00-05:30"
+    );
+
+    // INTERVAL: 1 year 2 mons 3 days 04:05:06.25
+    let mut iv = Vec::new();
+    let iv_us: i64 = (4 * 3600 + 5 * 60 + 6) * 1_000_000 + 250_000;
+    iv.extend_from_slice(&iv_us.to_be_bytes());
+    iv.extend_from_slice(&3i32.to_be_bytes());
+    iv.extend_from_slice(&14i32.to_be_bytes());
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::INTERVAL, &iv).unwrap(),
+        "1 year 2 mons 3 days 04:05:06.25"
+    );
+
+    // INTERVAL: zero
+    let iv_zero = [0u8; 16];
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::INTERVAL, &iv_zero).unwrap(),
+        "00:00:00"
+    );
+
+    // MONEY: positive, negative, and i64::MIN overflow-safe
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::MONEY, &123_456i64.to_be_bytes()).unwrap(),
+        "1234.56"
+    );
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::MONEY, &(-5i64).to_be_bytes()).unwrap(),
+        "-0.05"
+    );
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::MONEY, &i64::MIN.to_be_bytes()).unwrap(),
+        "-92233720368547758.08"
+    );
+
+    // MACADDR & MACADDR8
+    let mac6 = [0x08, 0x00, 0x2b, 0x01, 0x02, 0x03];
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::MACADDR, &mac6).unwrap(),
+        "08:00:2b:01:02:03"
+    );
+    let mac8 = [0x08, 0x00, 0x2b, 0xff, 0xfe, 0x01, 0x02, 0x03];
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::MACADDR8, &mac8).unwrap(),
+        "08:00:2b:ff:fe:01:02:03"
+    );
+
+    // BIT / VARBIT: 5 bits "10110" -> byte 0b10110_000 = 0xB0
+    let mut bits = Vec::new();
+    bits.extend_from_slice(&5i32.to_be_bytes());
+    bits.push(0b1011_0000);
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::BIT, &bits).unwrap(),
+        "10110"
+    );
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::VARBIT, &bits).unwrap(),
+        "10110"
+    );
+
+    // INT4_RANGE: [10,20)
+    let mut int_range = vec![0x02u8]; // RANGE_LB_INC
+    int_range.extend_from_slice(&4i32.to_be_bytes());
+    int_range.extend_from_slice(&10i32.to_be_bytes());
+    int_range.extend_from_slice(&4i32.to_be_bytes());
+    int_range.extend_from_slice(&20i32.to_be_bytes());
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::INT4_RANGE, &int_range).unwrap(),
+        "[10,20)"
+    );
+
+    // DATE_RANGE: (,2000-01-01] (unbounded lower, inclusive upper)
+    let mut date_range = vec![0x08u8 | 0x04u8]; // RANGE_LB_INF | RANGE_UB_INC
+    date_range.extend_from_slice(&4i32.to_be_bytes());
+    date_range.extend_from_slice(&0i32.to_be_bytes());
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::DATE_RANGE, &date_range).unwrap(),
+        "(,2000-01-01]"
+    );
+
+    // Empty range
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::INT4_RANGE, &[0x01u8]).unwrap(),
+        "empty"
+    );
+
+    // Truncated payloads MUST error
+    assert!(decode_pg_binary_to_string(&Type::TIMETZ, &[0; 8]).is_err());
+    assert!(decode_pg_binary_to_string(&Type::INTERVAL, &[0; 12]).is_err());
+    assert!(decode_pg_binary_to_string(&Type::MACADDR, &[0; 5]).is_err());
+    assert!(decode_pg_binary_to_string(&Type::VARBIT, &[0, 0, 0, 16, 0xFF]).is_err());
+}
+
+#[test]
+fn mysql_use_parser_broken_conn_classifier_and_explain_prefix_stripper() {
+    assert_eq!(
+        extract_mysql_use_database("USE analytics;"),
+        Some("analytics".to_string())
+    );
+    assert_eq!(
+        extract_mysql_use_database("/* switch */ use `my``db` ;"),
+        Some("my`db".to_string())
+    );
+    assert_eq!(
+        extract_mysql_use_database("-- note\nUSE \"shop_prod\""),
+        Some("shop_prod".to_string())
+    );
+    assert_eq!(extract_mysql_use_database("SELECT * FROM users"), None);
+
+    let io_err = mysql_async::Error::from(std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "broken pipe",
+    ));
+    assert!(is_mysql_conn_broken(&io_err));
+    assert!(matches!(map_mysql_error(io_err), CairnError::Network(_)));
+
+    assert_eq!(
+        strip_leading_explain_prefix("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1"),
+        "SELECT 1"
+    );
+    assert_eq!(
+        strip_leading_explain_prefix("EXPLAIN QUERY PLAN SELECT * FROM ledger"),
+        "SELECT * FROM ledger"
+    );
+    assert_eq!(
+        strip_leading_explain_prefix("EXPLAIN FORMAT=JSON SELECT * FROM orders"),
+        "SELECT * FROM orders"
+    );
+    assert_eq!(
+        strip_leading_explain_prefix("SELECT * FROM orders"),
+        "SELECT * FROM orders"
+    );
 }

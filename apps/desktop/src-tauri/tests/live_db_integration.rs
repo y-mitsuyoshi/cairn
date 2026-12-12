@@ -10,12 +10,13 @@ use arrow_array::{BinaryArray, BooleanArray, Int64Array, StringArray};
 use arrow_ipc::reader::StreamReader;
 use cairn_core::{CairnError, EngineId, EnvironmentTag, ExportFormat, KvValueType};
 use cairn_desktop_lib::commands::{
-    cancel_query_impl, connect_postgres_impl, connect_redis_impl, delete_kv_keys_impl,
-    disconnect_source_impl, execute_kv_command_impl, execute_sql_impl, explain_sql_impl,
-    export_result_session_impl, fetch_arrow_page_impl, get_kv_value_impl, get_table_ddl_impl,
-    introspect_schema_impl, scan_kv_keys_impl, set_connection_read_only_impl, set_kv_value_impl,
-    update_kv_ttl_impl, ConnectPostgresRequest, ConnectRedisRequest, ExecuteKvCommandRequest,
-    ExecuteSqlRequest,
+    cancel_query_impl, compute_column_stats_impl, connect_postgres_impl, connect_redis_impl,
+    delete_kv_keys_impl, disconnect_source_impl, execute_kv_command_impl, execute_sql_impl,
+    explain_sql_impl, explain_sql_structured_impl, export_result_session_impl,
+    fetch_arrow_page_impl, get_kv_value_impl, get_server_metrics_impl, get_table_ddl_impl,
+    introspect_schema_impl, list_databases_impl, list_server_processes_impl, scan_kv_keys_impl,
+    set_connection_read_only_impl, set_kv_value_impl, switch_database_impl, update_kv_ttl_impl,
+    ConnectPostgresRequest, ConnectRedisRequest, ExecuteKvCommandRequest, ExecuteSqlRequest,
 };
 use cairn_desktop_lib::state::AppState;
 use cairn_drivers_nosql::RedisTopologyConfig;
@@ -104,6 +105,7 @@ async fn live_postgres_e2e_binary_types_introspection_ro_cancel_and_arrow_spill(
             ),
             confirmed_dangerous: Some(true),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -120,6 +122,7 @@ async fn live_postgres_e2e_binary_types_introspection_ro_cancel_and_arrow_spill(
             ),
             confirmed_dangerous: Some(false),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -205,6 +208,69 @@ async fn live_postgres_e2e_binary_types_introspection_ro_cancel_and_arrow_spill(
         .value(0);
     assert!(active_val);
 
+    // 2b. Verify Round-2 PG binary-wire decoders (TIMETZ, INTERVAL, MONEY, MACADDR, INT4RANGE)
+    let ext_sel = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "SELECT \
+                    TIMETZ '14:30:00+02:00' AS ttz, \
+                    INTERVAL '1 year 2 mons 3 days 04:05:06' AS iv, \
+                    1234.56::money AS cash, \
+                    MACADDR '08:00:2b:01:02:03' AS mac, \
+                    int4range(10, 20) AS rng"
+                .to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ext_sid = ext_sel.result.session_id.unwrap();
+    let ext_bytes = fetch_arrow_page_impl(&state, ext_sid, 0, 10).await.unwrap();
+    let mut ext_reader = StreamReader::try_new(Cursor::new(ext_bytes), None).unwrap();
+    let ext_batch = ext_reader.next().unwrap().unwrap();
+    assert_eq!(ext_batch.num_rows(), 1);
+    let ttz_val = ext_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+        .value(0);
+    assert_eq!(ttz_val, "14:30:00+02:00");
+    let iv_val = ext_batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+        .value(0);
+    assert!(
+        iv_val.contains("1 year") && iv_val.contains("2 mons") && iv_val.contains("3 days"),
+        "unexpected INTERVAL decoding: {iv_val}"
+    );
+    let money_val = ext_batch
+        .column(2)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+        .value(0);
+    assert_eq!(money_val, "1234.56");
+    let mac_val = ext_batch
+        .column(3)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+        .value(0);
+    assert_eq!(mac_val, "08:00:2b:01:02:03");
+    let rng_val = ext_batch
+        .column(4)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap()
+        .value(0);
+    assert_eq!(rng_val, "[10,20)");
+
     // 3. Introspection verifies composite index column order & foreign keys + DDL + EXPLAIN
     let schema = introspect_schema_impl(&state, conn.connection_id)
         .await
@@ -255,7 +321,40 @@ async fn live_postgres_e2e_binary_types_introspection_ro_cancel_and_arrow_spill(
     .unwrap();
     assert!(explain.result.is_result_set);
 
-    // 4. 5,000-row streaming Arrow spill (>4,096 batch boundary) + full streaming CSV export
+    // 3b. Round-2 Structured EXPLAIN (FORMAT JSON), pg_stat_activity, list_databases & metrics
+    let structured_plan = explain_sql_structured_impl(
+        &state,
+        conn.connection_id,
+        format!("SELECT * FROM {parent_tbl}"),
+        Some(true),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(structured_plan.engine, EngineId::Postgres);
+    assert!(structured_plan.analyzed);
+    assert!(!structured_plan.root_nodes.is_empty());
+    assert!(structured_plan.planning_time_ms.is_some());
+    assert!(structured_plan.raw_plan.contains("Plan"));
+
+    let pg_dbs = list_databases_impl(&state, conn.connection_id)
+        .await
+        .unwrap();
+    assert!(pg_dbs.contains(&database));
+
+    let pg_procs = list_server_processes_impl(&state, conn.connection_id)
+        .await
+        .unwrap();
+    assert!(!pg_procs.is_empty());
+
+    let pg_metrics = get_server_metrics_impl(&state, conn.connection_id)
+        .await
+        .unwrap();
+    assert_eq!(pg_metrics.engine, EngineId::Postgres);
+    assert!(!pg_metrics.metrics.is_empty());
+
+    // 4. 5,000-row streaming Arrow spill (>4,096 batch boundary) + column stats + streaming CSV export
     let large = execute_sql_impl(
         &state,
         ExecuteSqlRequest {
@@ -264,12 +363,26 @@ async fn live_postgres_e2e_binary_types_introspection_ro_cancel_and_arrow_spill(
                 .to_string(),
             confirmed_dangerous: Some(false),
             request_id: None,
+            params: None,
         },
     )
     .await
     .unwrap();
     assert_eq!(large.result.total_rows, 5000);
     let large_sid = large.result.session_id.unwrap();
+    let col_stats = compute_column_stats_impl(&state, large_sid, 0, Some(5))
+        .await
+        .unwrap();
+    assert_eq!(col_stats.column_name, "n");
+    assert_eq!(col_stats.total_rows, 5000);
+    assert_eq!(col_stats.null_count, 0);
+    assert_eq!(col_stats.distinct_count, 5000);
+    assert!(col_stats.distinct_is_exact);
+    assert_eq!(col_stats.min_value.as_deref(), Some("1"));
+    assert_eq!(col_stats.max_value.as_deref(), Some("5000"));
+    assert!(col_stats
+        .numeric_mean
+        .is_some_and(|m| (m - 2500.5).abs() < 0.01));
     let spill_path = {
         let sessions = state.result_sessions.read().await;
         sessions.get(&large_sid).unwrap().file_path.clone()
@@ -299,6 +412,7 @@ async fn live_postgres_e2e_binary_types_introspection_ro_cancel_and_arrow_spill(
                 sql: "SELECT pg_sleep(10)".to_string(),
                 confirmed_dangerous: Some(false),
                 request_id: Some(cancel_req_id),
+                params: None,
             },
         )
         .await
@@ -322,6 +436,7 @@ async fn live_postgres_e2e_binary_types_introspection_ro_cancel_and_arrow_spill(
             sql: format!("INSERT INTO {child_tbl} VALUES (1, 9007199254740995)"),
             confirmed_dangerous: Some(true),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -339,6 +454,7 @@ async fn live_postgres_e2e_binary_types_introspection_ro_cancel_and_arrow_spill(
             sql: format!("DROP TABLE {child_tbl}; DROP TABLE {parent_tbl};"),
             confirmed_dangerous: Some(true),
             request_id: None,
+            params: None,
         },
     )
     .await
@@ -471,6 +587,8 @@ async fn live_valkey_redis_e2e_scan_all_types_crud_and_guardrails() {
         .unwrap();
     assert_eq!(v_hash.value_type, KvValueType::Hash);
     assert!(v_hash.payload_json.contains("admin"));
+    assert_eq!(v_hash.total_count, Some(2));
+    assert!(!v_hash.truncated);
 
     let v_list = get_kv_value_impl(&state, rw_conn.connection_id, list_key.clone())
         .await
@@ -498,8 +616,9 @@ async fn live_valkey_redis_e2e_scan_all_types_crud_and_guardrails() {
     let parsed_stream: serde_json::Value = serde_json::from_str(&v_stream.payload_json).unwrap();
     assert!(parsed_stream.as_array().is_some_and(|arr| !arr.is_empty()));
 
-    // 3. Multi-cursor SCAN discovers all 6 keys under prefix
+    // 3. Multi-cursor SCAN discovers all 6 keys under prefix (using lossless cursor_token)
     let mut cursor = 0u64;
+    let mut cursor_token: Option<String> = None;
     let mut found = Vec::new();
     loop {
         let scan = scan_kv_keys_impl(
@@ -509,6 +628,7 @@ async fn live_valkey_redis_e2e_scan_all_types_crud_and_guardrails() {
             Some(format!("{prefix}:*")),
             2,
             Some(":".to_string()),
+            cursor_token.clone(),
         )
         .await
         .unwrap();
@@ -516,14 +636,15 @@ async fn live_valkey_redis_e2e_scan_all_types_crud_and_guardrails() {
             found.push(item.key);
         }
         cursor = scan.page.next_cursor;
-        if cursor == 0 {
+        cursor_token = scan.page.next_cursor_token;
+        if cursor == 0 && cursor_token.is_none() {
             break;
         }
     }
     assert!(found.contains(&str_key));
     assert!(found.contains(&stream_key));
 
-    // 4. Update TTL & PERSIST
+    // 4. Update TTL, PERSIST, and reject EXPIRE <= 0 without deleting key
     let ttl_upd = update_kv_ttl_impl(
         &state,
         rw_conn.connection_id,
@@ -535,6 +656,24 @@ async fn live_valkey_redis_e2e_scan_all_types_crud_and_guardrails() {
     .unwrap();
     assert!(ttl_upd.applied);
 
+    for bad_ttl in [0_i64, -5_i64] {
+        let bad_ttl_err = update_kv_ttl_impl(
+            &state,
+            rw_conn.connection_id,
+            str_key.clone(),
+            Some(bad_ttl),
+            Some(false),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(bad_ttl_err, CairnError::InvalidInput(_)));
+    }
+    // Verify str_key was NOT deleted by EXPIRE <= 0 rejection
+    let still_exists = get_kv_value_impl(&state, rw_conn.connection_id, str_key.clone())
+        .await
+        .unwrap();
+    assert!(still_exists.payload_json.contains("hello-valkey"));
+
     let persist_upd = update_kv_ttl_impl(
         &state,
         rw_conn.connection_id,
@@ -545,6 +684,95 @@ async fn live_valkey_redis_e2e_scan_all_types_crud_and_guardrails() {
     .await
     .unwrap();
     assert!(persist_upd.applied);
+
+    // 4b. Atomic ZSet upfront validation preserves existing key on invalid input
+    let bad_zset_err = set_kv_value_impl(
+        &state,
+        rw_conn.connection_id,
+        zset_key.clone(),
+        KvValueType::ZSet,
+        r#"[{"member":"broken","score":"not-a-number"}]"#.to_string(),
+        Some(120),
+        Some(false),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(bad_zset_err, CairnError::InvalidInput(_)));
+    let intact_zset = get_kv_value_impl(&state, rw_conn.connection_id, zset_key.clone())
+        .await
+        .unwrap();
+    assert_eq!(intact_zset.total_count, Some(2));
+    assert!(intact_zset.payload_json.contains("alice"));
+
+    // 4c. Large Hash (>512 listpack threshold) reports accurate total_count & truncated = true
+    let big_hash_key = format!("{prefix}:bighash");
+    let mut big_map = serde_json::Map::new();
+    for i in 0..600 {
+        big_map.insert(
+            format!("f_{i}"),
+            serde_json::Value::String(format!("v_{i}")),
+        );
+    }
+    set_kv_value_impl(
+        &state,
+        rw_conn.connection_id,
+        big_hash_key.clone(),
+        KvValueType::Hash,
+        serde_json::Value::Object(big_map).to_string(),
+        Some(120),
+        Some(false),
+    )
+    .await
+    .unwrap();
+    let v_big_hash = get_kv_value_impl(&state, rw_conn.connection_id, big_hash_key.clone())
+        .await
+        .unwrap();
+    assert_eq!(v_big_hash.total_count, Some(600));
+    assert!(v_big_hash.truncated);
+
+    // 4d. Round-2 Valkey INFO metrics, CLIENT LIST, and SELECT 1 database isolation
+    let kv_metrics = get_server_metrics_impl(&state, rw_conn.connection_id)
+        .await
+        .unwrap();
+    assert_eq!(kv_metrics.engine, EngineId::Valkey);
+    assert!(!kv_metrics.metrics.is_empty());
+
+    let kv_clients = list_server_processes_impl(&state, rw_conn.connection_id)
+        .await
+        .unwrap();
+    assert!(!kv_clients.is_empty());
+
+    let kv_dbs = list_databases_impl(&state, rw_conn.connection_id)
+        .await
+        .unwrap();
+    assert_eq!(kv_dbs.len(), 16);
+    let sw1 = switch_database_impl(&state, rw_conn.connection_id, "1".to_string())
+        .await
+        .unwrap();
+    assert_eq!(sw1.database, "1");
+    let db1_key = format!("{prefix}:db1only");
+    set_kv_value_impl(
+        &state,
+        rw_conn.connection_id,
+        db1_key.clone(),
+        KvValueType::String,
+        r#""in-db-1""#.to_string(),
+        Some(60),
+        Some(false),
+    )
+    .await
+    .unwrap();
+    let db1_val = get_kv_value_impl(&state, rw_conn.connection_id, db1_key.clone())
+        .await
+        .unwrap();
+    assert!(db1_val.payload_json.contains("in-db-1"));
+    delete_kv_keys_impl(&state, rw_conn.connection_id, vec![db1_key], Some(false))
+        .await
+        .unwrap();
+    let sw0 = switch_database_impl(&state, rw_conn.connection_id, "0".to_string())
+        .await
+        .unwrap();
+    assert_eq!(sw0.database, "0");
 
     // 5. Read-Only connection blocks SET, KEYS *, CLUSTER RESET, SENTINEL FAILOVER
     let ro_conn = connect_redis_impl(
@@ -583,12 +811,20 @@ async fn live_valkey_redis_e2e_scan_all_types_crud_and_guardrails() {
     let del = delete_kv_keys_impl(
         &state,
         rw_conn.connection_id,
-        vec![str_key, hash_key, list_key, set_key, zset_key, stream_key],
+        vec![
+            str_key,
+            hash_key,
+            list_key,
+            set_key,
+            zset_key,
+            stream_key,
+            big_hash_key,
+        ],
         Some(false),
     )
     .await
     .unwrap();
-    assert_eq!(del.deleted_count, 6);
+    assert_eq!(del.deleted_count, 7);
 
     disconnect_source_impl(&state, ro_conn.connection_id)
         .await

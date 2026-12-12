@@ -120,9 +120,50 @@ fn apply_migration_v3(conn: &Connection) -> CairnResult<()> {
     record_version_if_missing(conn, 3)
 }
 
+const MIGRATION_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS saved_queries (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT,
+    folder TEXT,
+    engine TEXT,
+    profile_id TEXT,
+    paradigm TEXT NOT NULL DEFAULT 'relational',
+    query_text TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    params_schema_json TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_saved_queries_folder_updated
+    ON saved_queries(folder, updated_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_saved_queries_profile_updated
+    ON saved_queries(profile_id, updated_at_ms DESC);
+"#;
+
 pub fn run_migrations(conn: &Connection) -> CairnResult<()> {
-    apply_version(conn, 1, MIGRATION_V1)?;
-    apply_version(conn, 2, MIGRATION_V2)?;
-    apply_migration_v3(conn)?;
-    Ok(())
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(map_store_err)?;
+
+    let res = (|| {
+        apply_version(conn, 1, MIGRATION_V1)?;
+        apply_version(conn, 2, MIGRATION_V2)?;
+        apply_migration_v3(conn)?;
+        apply_version(conn, 4, MIGRATION_V4)?;
+        Ok(())
+    })();
+
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT").map_err(map_store_err)?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }

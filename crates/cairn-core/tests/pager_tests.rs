@@ -2,12 +2,12 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::{BinaryArray, BooleanArray, Int64Array, RecordBatch, StringArray};
+use arrow_array::{BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::{DataType, Field, Schema};
 use cairn_core::{
-    pid_spill_dir, sweep_orphan_spill_files, ArrowPageWriter, CairnError, ExportFormat,
-    ExportOptions, NdjsonPageWriter, SqlDialect,
+    parse_windows_whoami_sid, pid_spill_dir, sweep_orphan_spill_files, ArrowPageWriter, CairnError,
+    ExportFormat, ExportOptions, NdjsonPageWriter, SqlDialect,
 };
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
@@ -357,7 +357,12 @@ fn ndjson_streaming_export_supports_ndjson_json_csv_sql_and_cancel() {
 
     let mut json_buf = Vec::new();
     let json_sum = handle
-        .export_to_writer(ExportFormat::Json, &mut json_buf, &cancel)
+        .export_to_writer(
+            ExportFormat::Json,
+            &ExportOptions::default(),
+            &mut json_buf,
+            &cancel,
+        )
         .unwrap();
     assert_eq!(json_sum.rows_exported, 2);
     let parsed: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
@@ -365,7 +370,12 @@ fn ndjson_streaming_export_supports_ndjson_json_csv_sql_and_cancel() {
 
     let mut csv_buf = Vec::new();
     let csv_sum = handle
-        .export_to_writer(ExportFormat::Csv, &mut csv_buf, &cancel)
+        .export_to_writer(
+            ExportFormat::Csv,
+            &ExportOptions::default(),
+            &mut csv_buf,
+            &cancel,
+        )
         .unwrap();
     assert_eq!(csv_sum.rows_exported, 2);
     let csv_text = String::from_utf8(csv_buf).unwrap();
@@ -374,7 +384,12 @@ fn ndjson_streaming_export_supports_ndjson_json_csv_sql_and_cancel() {
 
     let mut ndjson_buf = Vec::new();
     let nd_sum = handle
-        .export_to_writer(ExportFormat::Ndjson, &mut ndjson_buf, &cancel)
+        .export_to_writer(
+            ExportFormat::Ndjson,
+            &ExportOptions::default(),
+            &mut ndjson_buf,
+            &cancel,
+        )
         .unwrap();
     assert_eq!(nd_sum.rows_exported, 2);
 
@@ -382,7 +397,191 @@ fn ndjson_streaming_export_supports_ndjson_json_csv_sql_and_cancel() {
     cancelled.cancel();
     let mut out = Vec::new();
     let err = handle
-        .export_to_writer(ExportFormat::Ndjson, &mut out, &cancelled)
+        .export_to_writer(
+            ExportFormat::Ndjson,
+            &ExportOptions::default(),
+            &mut out,
+            &cancelled,
+        )
         .unwrap_err();
     assert!(matches!(err, CairnError::Cancelled));
+}
+
+#[test]
+fn ndjson_export_honors_csv_formula_guard_table_name_and_dialect() {
+    let dir = tempdir().unwrap();
+    let mut writer = NdjsonPageWriter::create(dir.path()).unwrap();
+    writer
+        .push_json_line(r#"{"_id":"1","note":"=CMD|' /C calc'!A0","path":"C:\\tmp"}"#)
+        .unwrap();
+    let handle = writer.finish().unwrap();
+    let cancel = CancellationToken::new();
+
+    let mut csv_buf = Vec::new();
+    handle
+        .export_to_writer(
+            ExportFormat::Csv,
+            &ExportOptions {
+                csv_formula_guard: true,
+                ..ExportOptions::default()
+            },
+            &mut csv_buf,
+            &cancel,
+        )
+        .unwrap();
+    let csv_text = String::from_utf8(csv_buf).unwrap();
+    assert!(
+        csv_text.contains("'=CMD|' /C calc'!A0"),
+        "CSV formula guard must prefix leading `=` in NDJSON export: {csv_text}"
+    );
+
+    let mut sql_buf = Vec::new();
+    handle
+        .export_to_writer(
+            ExportFormat::Sql,
+            &ExportOptions {
+                table_name: Some("analytics.events".to_string()),
+                dialect: Some(SqlDialect::Mysql),
+                csv_formula_guard: false,
+            },
+            &mut sql_buf,
+            &cancel,
+        )
+        .unwrap();
+    let sql_text = String::from_utf8(sql_buf).unwrap();
+    assert!(
+        sql_text.starts_with("INSERT INTO `analytics`.`events` (`document`) VALUES ("),
+        "{sql_text}"
+    );
+    assert!(
+        sql_text.contains(r"\\"),
+        "MySQL SQL export must escape backslashes: {sql_text}"
+    );
+}
+
+#[test]
+fn parses_windows_whoami_sid_safely() {
+    assert_eq!(
+        parse_windows_whoami_sid("\"DESKTOP-DEV\\yuma\",\"S-1-5-21-100-200-300-1001\"\r\n"),
+        Some("*S-1-5-21-100-200-300-1001".to_string())
+    );
+    assert_eq!(parse_windows_whoami_sid("not-a-sid"), None);
+    assert_eq!(parse_windows_whoami_sid("\"u\",\"S-1-5-21;evil\""), None);
+}
+
+#[test]
+fn compute_column_stats_computes_exact_metrics_and_handles_100k_high_cardinality_rows() {
+    let dir = tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("score", DataType::Float64, true),
+        Field::new("label", DataType::Utf8, true),
+        Field::new("flag", DataType::Boolean, true),
+    ]));
+
+    let mut writer = ArrowPageWriter::create(dir.path(), Arc::clone(&schema)).unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Float64Array::from(vec![
+                Some(10.0),
+                Some(20.0),
+                Some(30.0),
+                None,
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("alpha"),
+                Some("alpha"),
+                Some("beta-123"),
+                None,
+            ])),
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                Some(true),
+                Some(false),
+                None,
+            ])),
+        ],
+    )
+    .unwrap();
+    writer.write_batch(&batch).unwrap();
+    let handle = writer.finish().unwrap();
+    let cancel = CancellationToken::new();
+
+    // Numeric column
+    let num_stats = handle.compute_column_stats(0, 5, &cancel).unwrap();
+    assert_eq!(num_stats.column_name, "score");
+    assert_eq!(num_stats.total_rows, 4);
+    assert_eq!(num_stats.non_null_count, 3);
+    assert_eq!(num_stats.null_count, 1);
+    assert_eq!(num_stats.distinct_count, 3);
+    assert!(num_stats.distinct_is_exact);
+    assert_eq!(num_stats.min_value.as_deref(), Some("10"));
+    assert_eq!(num_stats.max_value.as_deref(), Some("30"));
+    assert!((num_stats.numeric_sum.unwrap() - 60.0).abs() < 1e-9);
+    assert!((num_stats.numeric_mean.unwrap() - 20.0).abs() < 1e-9);
+    assert!((num_stats.numeric_stddev.unwrap() - (200.0_f64 / 3.0).sqrt()).abs() < 1e-9);
+
+    // String column
+    let str_stats = handle.compute_column_stats(1, 5, &cancel).unwrap();
+    assert_eq!(str_stats.distinct_count, 2);
+    assert!(str_stats.distinct_is_exact);
+    assert_eq!(str_stats.string_min_len, Some(5));
+    assert_eq!(str_stats.string_max_len, Some(8));
+    assert!((str_stats.string_avg_len.unwrap() - 6.0).abs() < 1e-9);
+    assert_eq!(str_stats.top_values[0].value, "alpha");
+    assert_eq!(str_stats.top_values[0].count, 2);
+
+    // Boolean column
+    let bool_stats = handle.compute_column_stats(2, 5, &cancel).unwrap();
+    assert_eq!(bool_stats.true_count, Some(2));
+    assert_eq!(bool_stats.false_count, Some(1));
+
+    // Out-of-bounds & cancellation
+    assert_eq!(
+        handle
+            .compute_column_stats(99, 5, &cancel)
+            .unwrap_err()
+            .code(),
+        "INVALID_INPUT"
+    );
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        handle.compute_column_stats(0, 5, &cancelled),
+        Err(CairnError::Cancelled)
+    ));
+
+    // 110,000-row high-cardinality spill (>100k unique strings + heavy hitter) stays bounded
+    let hi_schema = Arc::new(Schema::new(vec![Field::new(
+        "token",
+        DataType::Utf8,
+        false,
+    )]));
+    let mut hi_writer = ArrowPageWriter::create(dir.path(), Arc::clone(&hi_schema)).unwrap();
+    let batch_size = 5_000usize;
+    for chunk in 0..22 {
+        let mut vals = Vec::with_capacity(batch_size);
+        for i in 0..batch_size {
+            let global = chunk * batch_size + i;
+            if global % 50 == 0 {
+                vals.push("hot-value".to_string());
+            } else {
+                vals.push(format!("uid-{global:07}"));
+            }
+        }
+        let b = RecordBatch::try_new(
+            Arc::clone(&hi_schema),
+            vec![Arc::new(StringArray::from(vals))],
+        )
+        .unwrap();
+        hi_writer.write_batch(&b).unwrap();
+    }
+    let hi_handle = hi_writer.finish().unwrap();
+    let hi_stats = hi_handle.compute_column_stats(0, 5, &cancel).unwrap();
+    assert_eq!(hi_stats.total_rows, 110_000);
+    assert_eq!(hi_stats.non_null_count, 110_000);
+    assert!(!hi_stats.distinct_is_exact);
+    assert!(hi_stats.distinct_count <= hi_stats.non_null_count);
+    assert_eq!(hi_stats.top_values[0].value, "hot-value");
+    assert_eq!(hi_stats.top_values[0].count, 2_200);
 }

@@ -31,11 +31,15 @@ const ENGINE_OPTIONS: ReadonlyArray<{ id: EngineId; label: string }> = [
 export interface ConnectionBarProps {
   store?: typeof useSessionStore | undefined;
   onOpenKnownHosts?: (() => void) | undefined;
+  onOpenServerMonitor?: (() => void) | undefined;
+  onOpenSecurityUpdates?: (() => void) | undefined;
 }
 
 export function ConnectionBar({
   store = useSessionStore,
   onOpenKnownHosts,
+  onOpenServerMonitor,
+  onOpenSecurityUpdates,
 }: ConnectionBarProps) {
   const engine = store((s) => s.engine);
   const filePath = store((s) => s.filePath);
@@ -64,6 +68,8 @@ export function ConnectionBar({
   const spannerDatabaseId = store((s) => s.spannerDatabaseId);
   const spannerDialect = store((s) => s.spannerDialect);
   const spannerStaleReadSecs = store((s) => s.spannerStaleReadSecs);
+  const spannerReadTimestamp = store((s) => s.spannerReadTimestamp);
+  const spannerAccessToken = store((s) => s.spannerAccessToken);
   const spannerEmulatorHost = store((s) => s.spannerEmulatorHost);
   const spannerBinaryPath = store((s) => s.spannerBinaryPath);
   const mongoUri = store((s) => s.mongoUri);
@@ -86,6 +92,9 @@ export function ConnectionBar({
   const securityPolicy = store((s) => s.securityPolicy);
 
   const connection = store((s) => s.connection);
+  const connectedMeta = store((s) => s.connectedMeta);
+  const databases = store((s) => s.databases);
+  const activeDatabase = store((s) => s.activeDatabase);
   const isConnecting = store((s) => s.isConnecting);
 
   const setEngine = store((s) => s.setEngine);
@@ -97,6 +106,7 @@ export function ConnectionBar({
   const connect = store((s) => s.connect);
   const disconnect = store((s) => s.disconnect);
   const pingActiveConnection = store((s) => s.pingActiveConnection);
+  const switchDatabase = store((s) => s.switchDatabase);
   const saveCurrentProfile = store((s) => s.saveCurrentProfile);
   const duplicateProfile = store((s) => s.duplicateProfile);
   const selectProfile = store((s) => s.selectProfile);
@@ -142,16 +152,14 @@ export function ConnectionBar({
   })();
 
   const engineLabel = ENGINE_OPTIONS.find((opt) => opt.id === engine)?.label ?? engine;
-  const activeTls =
-    (isSqlNetwork && tlsEnabled) ||
-    (engine === "mongo_db" && mongoTlsEnabled) ||
-    (isKvEngine && redisTlsEnabled);
-  const activeSsh = isSqlNetwork && sshEnabled;
+  // P1 #9 fix: Derive active TLS/SSH badges strictly from connectedMeta, never live unsaved form toggles!
+  const activeTls = Boolean(connectedMeta?.tls);
+  const activeSsh = Boolean(connectedMeta?.ssh);
 
   return (
-    <div className="border-b border-slate-200 dark:border-slate-800">
+    <div className="relative border-b border-slate-200 dark:border-slate-800">
       <header
-        className={`flex flex-wrap items-center gap-2 px-3 py-1.5 text-sm ${
+        className={`flex flex-wrap items-center gap-1.5 px-3 py-1.5 text-sm ${
           isProd
             ? "border-b border-red-500/60 bg-red-100/80 dark:bg-red-950/30"
             : "bg-slate-100/90 dark:bg-slate-900/90"
@@ -167,7 +175,7 @@ export function ConnectionBar({
         </div>
 
         <span
-          className={`rounded border px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide ${ENV_BADGE_STYLES[activeEnv]}`}
+          className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${ENV_BADGE_STYLES[activeEnv]}`}
         >
           {activeEnv}
         </span>
@@ -185,9 +193,11 @@ export function ConnectionBar({
               }
             }}
             title={
-              connection ? "Disconnect to switch saved profile" : "Load a saved connection profile"
+              connection
+                ? "Disconnect or open a new tab (+ Tab) to switch saved profile"
+                : "Load a saved connection profile"
             }
-            className="max-w-36 truncate rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            className="max-w-32 truncate rounded border border-slate-300 bg-white px-1.5 py-1 text-xs text-slate-800 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
           >
             <option value="">Profiles ({profiles.length})</option>
             {profiles.map((p) => (
@@ -201,7 +211,7 @@ export function ConnectionBar({
         <select
           aria-label="Database engine"
           disabled={Boolean(connection)}
-          value={engine}
+          value={connection?.engine ?? engine}
           onChange={(e) => {
             const next = e.target.value as EngineId;
             setEngine(next);
@@ -209,7 +219,7 @@ export function ConnectionBar({
               setPanelOpen(true);
             }
           }}
-          title={connection ? "Disconnect first to change engine" : "Select database engine"}
+          title={connection ? "Disconnect or open a new tab to change engine" : "Select database engine"}
           className="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-900 focus:border-emerald-500 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
         >
           {ENGINE_OPTIONS.map((opt) => (
@@ -219,12 +229,11 @@ export function ConnectionBar({
           ))}
         </select>
 
-        {engine === "sqlite" ? (
+        {engine === "sqlite" && !connection ? (
           <input
             type="text"
             aria-label="SQLite path"
             value={filePath}
-            disabled={Boolean(connection)}
             onChange={(e) => setFilePath(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !connection) {
@@ -232,18 +241,44 @@ export function ConnectionBar({
               }
             }}
             placeholder=":memory: or /path/to/database.db"
-            className="min-w-40 flex-1 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
+            className="min-w-36 flex-1 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
           />
         ) : (
           <button
             type="button"
             onClick={() => setPanelOpen((prev) => !prev)}
-            className="min-w-40 flex-1 truncate rounded border border-slate-300 bg-white px-2 py-1 text-left font-mono text-xs text-slate-700 hover:border-emerald-500/70 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300"
+            className="min-w-36 flex-1 truncate rounded border border-slate-300 bg-white px-2 py-1 text-left font-mono text-xs text-slate-700 hover:border-emerald-500/70 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300"
             title={targetSummary}
           >
             {targetSummary}
           </button>
         )}
+
+        {/* Quick Database Switcher when connected */}
+        {connection && databases.length > 0 ? (
+          <select
+            aria-label="Active database switcher"
+            value={activeDatabase ?? ""}
+            onChange={(e) => {
+              if (e.target.value) {
+                void switchDatabase(e.target.value);
+              }
+            }}
+            title="Switch active database / Redis DB index"
+            className="max-w-32 truncate rounded border border-emerald-500/50 bg-white px-1.5 py-1 font-mono text-xs text-emerald-800 dark:bg-slate-950 dark:text-emerald-200"
+          >
+            <option value="" disabled>
+              DB...
+            </option>
+            {databases.map((db) => (
+              <option key={db} value={db}>
+                {connection.engine === "redis" || connection.engine === "valkey"
+                  ? `db${db}`
+                  : db}
+              </option>
+            ))}
+          </select>
+        ) : null}
 
         <select
           aria-label="Environment tag"
@@ -251,7 +286,7 @@ export function ConnectionBar({
           value={activeEnv}
           onChange={(e) => setEnvironment(e.target.value as EnvironmentTag)}
           title={connection ? "Disconnect first to change environment tag" : "Environment tag"}
-          className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 focus:border-emerald-500 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+          className="rounded border border-slate-300 bg-white px-1.5 py-1 text-xs text-slate-800 focus:border-emerald-500 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
         >
           <option value="development">Development</option>
           <option value="staging">Staging</option>
@@ -319,7 +354,7 @@ export function ConnectionBar({
         </button>
 
         {connection ? (
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1">
             <button
               type="button"
               onClick={() => void pingActiveConnection()}
@@ -328,6 +363,16 @@ export function ConnectionBar({
             >
               Ping
             </button>
+            {onOpenServerMonitor ? (
+              <button
+                type="button"
+                onClick={onOpenServerMonitor}
+                title="Live Server Monitor & Metrics"
+                className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                Monitor
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => void disconnect()}
@@ -346,6 +391,18 @@ export function ConnectionBar({
             {isConnecting ? "Connecting..." : `Connect ${engineLabel}`}
           </button>
         )}
+
+        {onOpenSecurityUpdates ? (
+          <button
+            type="button"
+            aria-label="Security posture and updates"
+            onClick={onOpenSecurityUpdates}
+            title="Security Posture & Signed Updates"
+            className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            🛡
+          </button>
+        ) : null}
 
         <button
           type="button"
@@ -386,10 +443,11 @@ export function ConnectionBar({
         ) : null}
       </header>
 
+      {/* P1 #9: Scrollable constrained drawer (never pushes editor/grid off-screen on 600px windows) */}
       {panelOpen ? (
         <section
           aria-label="Connection and profile configuration"
-          className="grid gap-4 border-t border-slate-200 bg-white px-4 py-3 text-xs lg:grid-cols-[290px_1fr] dark:border-slate-800 dark:bg-slate-950/95"
+          className="grid max-h-[75vh] gap-4 overflow-y-auto border-t border-slate-200 bg-white px-4 py-3 text-xs shadow-lg lg:grid-cols-[290px_1fr] dark:border-slate-800 dark:bg-slate-950/95"
         >
           {/* Saved Profiles CRUD Panel */}
           <div className="space-y-2 border-b border-slate-200 pb-3 lg:border-r lg:border-b-0 lg:pr-4 lg:pb-0 dark:border-slate-800">
@@ -407,6 +465,13 @@ export function ConnectionBar({
                 </button>
               ) : null}
             </div>
+
+            {connection ? (
+              <p className="rounded border border-amber-500/30 bg-amber-50 px-2 py-1 text-[10px] text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                Active tab is connected. Disconnect or open a new tab (+ Tab) to load a different
+                profile.
+              </p>
+            ) : null}
 
             <div className="flex gap-1.5">
               <input
@@ -444,8 +509,9 @@ export function ConnectionBar({
                     <div className="flex items-center justify-between gap-1">
                       <button
                         type="button"
+                        disabled={Boolean(connection)}
                         onClick={() => selectProfile(p)}
-                        className="min-w-0 flex-1 text-left"
+                        className="min-w-0 flex-1 text-left disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <div className="truncate font-medium text-slate-900 dark:text-slate-200">
                           {p.name}
@@ -528,7 +594,7 @@ export function ConnectionBar({
             </div>
           </div>
 
-          {/* Engine-specific Connection Form (Enter submits connect) */}
+          {/* Engine-specific Connection Form */}
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -672,7 +738,7 @@ export function ConnectionBar({
                             onChange={(e) =>
                               updateConnectionForm({ tlsClientKeyPem: e.target.value })
                             }
-                            placeholder="Optional mTLS Client Key PEM"
+                            placeholder="Optional mTLS Client Key PEM (session-only)"
                             className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
                           />
                         </div>
@@ -849,7 +915,7 @@ export function ConnectionBar({
                   />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-slate-600 dark:text-slate-400">Emulator Host (optional)</span>
+                  <span className="text-slate-600 dark:text-slate-400">Emulator / Mock Host</span>
                   <input
                     type="text"
                     aria-label="Emulator Host"
@@ -857,7 +923,33 @@ export function ConnectionBar({
                     onChange={(e) =>
                       updateConnectionForm({ spannerEmulatorHost: e.target.value })
                     }
-                    placeholder="127.0.0.1:9010"
+                    placeholder="127.0.0.1:9020 or mock://local"
+                    className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                </label>
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="text-slate-600 dark:text-slate-400">
+                    OAuth2 Access Token (Keychain isolated; optional for emulator)
+                  </span>
+                  <input
+                    type="password"
+                    aria-label="Spanner Access Token"
+                    value={spannerAccessToken}
+                    onChange={(e) => updateConnectionForm({ spannerAccessToken: e.target.value })}
+                    placeholder="ya29...."
+                    className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">Read Timestamp (RFC 3339)</span>
+                  <input
+                    type="text"
+                    aria-label="Spanner Read Timestamp"
+                    value={spannerReadTimestamp}
+                    onChange={(e) =>
+                      updateConnectionForm({ spannerReadTimestamp: e.target.value })
+                    }
+                    placeholder="2026-01-01T00:00:00Z"
                     className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                   />
                 </label>
@@ -1072,7 +1164,6 @@ export function ConnectionBar({
               </div>
             ) : null}
 
-            {/* Hidden submit button enables pressing Enter in any form input to connect */}
             <button type="submit" className="hidden" tabIndex={-1} aria-hidden="true">
               Submit
             </button>
