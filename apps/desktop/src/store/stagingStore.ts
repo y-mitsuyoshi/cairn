@@ -1,12 +1,19 @@
 import { create } from "zustand";
 
-import type { EngineId } from "../ipc/client";
-import { formatSqlLiteral, quoteSqlIdentifier } from "../utils/exportData";
+import type { EngineId } from "../ipc/tauriClient";
+import {
+  formatSqlLiteral,
+  quoteQualifiedTableName,
+  quoteSqlIdentifier,
+} from "../utils/exportData";
+import type { SpannerDialectKind } from "../utils/sqlUtils";
 
 export interface StagedCellUpdate {
   rowKey: string;
   pkColumn: string;
   pkValue: string;
+  /** Optional composite primary key map; takes precedence over single pkColumn/pkValue when populated. */
+  pkValues?: Record<string, string | null>;
   column: string;
   originalValue: string | null;
   nextValue: string | null;
@@ -21,6 +28,15 @@ export interface StagedRowDelete {
   rowKey: string;
   pkColumn: string;
   pkValue: string;
+  /** Optional composite primary key map; takes precedence over single pkColumn/pkValue when populated. */
+  pkValues?: Record<string, string | null>;
+}
+
+export interface StagingSnapshot {
+  tableName: string;
+  updates: Record<string, StagedCellUpdate>;
+  inserts: StagedRowInsert[];
+  deletes: Record<string, StagedRowDelete>;
 }
 
 export interface StagingState {
@@ -31,11 +47,39 @@ export interface StagingState {
 
   setTableName(name: string): void;
   stageCellEdit(edit: StagedCellUpdate): void;
+  revertCellEdit(rowKey: string, column: string): void;
   stageRowInsert(values: Record<string, string | null>): void;
+  updateRowInsertCell(tempId: string, column: string, value: string | null): void;
+  removeRowInsert(tempId: string): void;
   toggleRowDelete(del: StagedRowDelete): void;
   clearAll(): void;
   pendingCount(): number;
-  buildTransactionSql(engine: EngineId): string;
+  buildTransactionSql(engine: EngineId, spannerDialect?: SpannerDialectKind): string;
+  exportSnapshot(): StagingSnapshot;
+  loadSnapshot(snapshot: StagingSnapshot): void;
+}
+
+function formatWherePredicate(
+  pkColumn: string,
+  pkValue: string,
+  pkValues: Record<string, string | null> | undefined,
+  engine: EngineId,
+  spannerDialect?: SpannerDialectKind,
+): string {
+  const entries = pkValues ? Object.entries(pkValues) : [];
+  if (entries.length > 0) {
+    return entries
+      .map(([col, val]) => {
+        const colIdent = quoteSqlIdentifier(col, engine, spannerDialect);
+        if (val === null) {
+          return `${colIdent} IS NULL`;
+        }
+        return `${colIdent} = ${formatSqlLiteral(val, engine, spannerDialect)}`;
+      })
+      .join(" AND ");
+  }
+  const pkIdent = quoteSqlIdentifier(pkColumn, engine, spannerDialect);
+  return `${pkIdent} = ${formatSqlLiteral(pkValue, engine, spannerDialect)}`;
 }
 
 /** Pure SQL Diff transaction generator for staged edits, inserts, and deletes. */
@@ -45,12 +89,13 @@ export function generateStagedTransactionSql(
   updates: StagedCellUpdate[],
   inserts: StagedRowInsert[],
   deletes: StagedRowDelete[],
+  spannerDialect?: SpannerDialectKind,
 ): string {
   if (updates.length === 0 && inserts.length === 0 && deletes.length === 0) {
     return "";
   }
 
-  const tableIdent = quoteSqlIdentifier(tableName, engine);
+  const tableIdent = quoteQualifiedTableName(tableName, engine, spannerDialect);
   const stmts: string[] = ["BEGIN;"];
 
   // Group cell updates by rowKey so each modified row produces one atomic UPDATE statement.
@@ -71,12 +116,19 @@ export function generateStagedTransactionSql(
       continue;
     }
     const assignments = rowEdits
-      .map((e) => `${quoteSqlIdentifier(e.column, engine)} = ${formatSqlLiteral(e.nextValue)}`)
+      .map(
+        (e) =>
+          `${quoteSqlIdentifier(e.column, engine, spannerDialect)} = ${formatSqlLiteral(e.nextValue, engine, spannerDialect)}`,
+      )
       .join(", ");
-    const pkIdent = quoteSqlIdentifier(first.pkColumn, engine);
-    stmts.push(
-      `UPDATE ${tableIdent} SET ${assignments} WHERE ${pkIdent} = ${formatSqlLiteral(first.pkValue)};`,
+    const whereClause = formatWherePredicate(
+      first.pkColumn,
+      first.pkValue,
+      first.pkValues,
+      engine,
+      spannerDialect,
     );
+    stmts.push(`UPDATE ${tableIdent} SET ${assignments} WHERE ${whereClause};`);
   }
 
   for (const ins of inserts) {
@@ -84,18 +136,35 @@ export function generateStagedTransactionSql(
     if (entries.length === 0) {
       continue;
     }
-    const cols = entries.map(([k]) => quoteSqlIdentifier(k, engine)).join(", ");
-    const vals = entries.map(([, v]) => formatSqlLiteral(v)).join(", ");
+    const cols = entries.map(([k]) => quoteSqlIdentifier(k, engine, spannerDialect)).join(", ");
+    const vals = entries
+      .map(([, v]) => formatSqlLiteral(v, engine, spannerDialect))
+      .join(", ");
     stmts.push(`INSERT INTO ${tableIdent} (${cols}) VALUES (${vals});`);
   }
 
   for (const del of deletes) {
-    const pkIdent = quoteSqlIdentifier(del.pkColumn, engine);
-    stmts.push(`DELETE FROM ${tableIdent} WHERE ${pkIdent} = ${formatSqlLiteral(del.pkValue)};`);
+    const whereClause = formatWherePredicate(
+      del.pkColumn,
+      del.pkValue,
+      del.pkValues,
+      engine,
+      spannerDialect,
+    );
+    stmts.push(`DELETE FROM ${tableIdent} WHERE ${whereClause};`);
   }
 
   stmts.push("COMMIT;");
   return stmts.join("\n");
+}
+
+export function createEmptyStagingSnapshot(tableName = "untitled_table"): StagingSnapshot {
+  return {
+    tableName,
+    updates: {},
+    inserts: [],
+    deletes: {},
+  };
 }
 
 export function createStagingStore() {
@@ -106,7 +175,7 @@ export function createStagingStore() {
     deletes: {},
 
     setTableName(tableName) {
-      set({ tableName });
+      set({ tableName: tableName.trim() || "untitled_table" });
     },
 
     stageCellEdit(edit) {
@@ -122,10 +191,38 @@ export function createStagingStore() {
       });
     },
 
+    revertCellEdit(rowKey, column) {
+      const cellKey = `${rowKey}::${column}`;
+      set((state) => {
+        if (!(cellKey in state.updates)) {
+          return state;
+        }
+        const next = { ...state.updates };
+        delete next[cellKey];
+        return { updates: next };
+      });
+    },
+
     stageRowInsert(values) {
       const tempId = `ins-${Date.now()}-${Math.random().toString(16).slice(2)}`;
       set((state) => ({
-        inserts: [...state.inserts, { tempId, values }],
+        inserts: [...state.inserts, { tempId, values: { ...values } }],
+      }));
+    },
+
+    updateRowInsertCell(tempId, column, value) {
+      set((state) => ({
+        inserts: state.inserts.map((ins) =>
+          ins.tempId === tempId
+            ? { ...ins, values: { ...ins.values, [column]: value } }
+            : ins,
+        ),
+      }));
+    },
+
+    removeRowInsert(tempId) {
+      set((state) => ({
+        inserts: state.inserts.filter((ins) => ins.tempId !== tempId),
       }));
     },
 
@@ -150,7 +247,7 @@ export function createStagingStore() {
       return Object.keys(updates).length + inserts.length + Object.keys(deletes).length;
     },
 
-    buildTransactionSql(engine) {
+    buildTransactionSql(engine, spannerDialect) {
       const { tableName, updates, inserts, deletes } = get();
       return generateStagedTransactionSql(
         tableName,
@@ -158,7 +255,27 @@ export function createStagingStore() {
         Object.values(updates),
         inserts,
         Object.values(deletes),
+        spannerDialect,
       );
+    },
+
+    exportSnapshot() {
+      const { tableName, updates, inserts, deletes } = get();
+      return {
+        tableName,
+        updates: { ...updates },
+        inserts: inserts.map((i) => ({ tempId: i.tempId, values: { ...i.values } })),
+        deletes: { ...deletes },
+      };
+    },
+
+    loadSnapshot(snapshot) {
+      set({
+        tableName: snapshot.tableName,
+        updates: { ...snapshot.updates },
+        inserts: snapshot.inserts.map((i) => ({ tempId: i.tempId, values: { ...i.values } })),
+        deletes: { ...snapshot.deletes },
+      });
     },
   }));
 }

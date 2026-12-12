@@ -1,52 +1,223 @@
-//! Secure temporary file spill pagers (Apache Arrow IPC & indexed NDJSON).
+//! Secure temporary file spill pagers (Apache Arrow IPC & indexed NDJSON) with
+//! per-PID directory isolation, cached viewport readers, and O(1)-RAM streaming export.
 //!
 //! Security & resource guarantees:
-//! - Spill directory created with `0700` on Unix.
-//! - Spill files created with `0600` on Unix (and user-scoped temp directory on Windows).
-//! - Deterministic RAII cleanup on `Drop`.
-//! - Startup orphan sweep removes files left behind by abnormal process termination.
+//! - Spill directory uses a per-user base path and per-PID subdirectory (`pid-<pid>`)
+//!   to avoid shared `/tmp` collisions and protect live sibling `cairn` instances from sweeps.
+//! - Unix: rejects symlinks (`symlink_metadata`), verifies directory ownership, enforces `0700`
+//!   on directories and `0600` (`create_new`) on spill files.
+//! - Windows: applies an inheritable owner-only DACL via safe `icacls` invocation on directory
+//!   creation, degrading gracefully if `icacls` is unavailable in restricted sandboxes.
+//! - Deterministic RAII cleanup on `Drop` (closing cached handles before unlink for Windows).
+//! - Startup orphan sweep removes only dead-PID subdirectories and legacy loose spill files.
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use arrow_array::RecordBatch;
+use arrow_array::{
+    Array, BinaryArray, BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array,
+    Int64Array, Int8Array, LargeBinaryArray, LargeStringArray, RecordBatch, StringArray,
+    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+};
 use arrow_ipc::reader::FileReader;
 use arrow_ipc::writer::{FileWriter, StreamWriter};
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::driver::SqlDialect;
 use crate::error::{CairnError, CairnResult};
+use crate::lexer::{format_sql_literal, quote_sql_identifier};
 
-/// Default application-scoped spill directory under the OS temporary folder.
+const WRITE_BUF_CAPACITY: usize = 64 * 1024;
+const JS_MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
+const PID_DIR_PREFIX: &str = "pid-";
+
+/// Output format for full-dataset streaming export from Arrow IPC / NDJSON spill files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    Csv,
+    Json,
+    Ndjson,
+    Sql,
+}
+
+/// Configuration for streaming result export.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportOptions {
+    pub table_name: Option<String>,
+    pub dialect: Option<SqlDialect>,
+    #[serde(default)]
+    pub csv_formula_guard: bool,
+}
+
+/// Summary returned after streaming a full spill session to a writer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSummary {
+    pub rows_exported: u64,
+    pub bytes_written: u64,
+}
+
+/// Default application- and user-scoped base spill directory under the OS temporary folder.
+///
+/// Using a user-scoped suffix on Unix avoids multi-user `/tmp/cairn-spill` pre-creation DoS.
 pub fn default_spill_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(uid) = current_unix_uid() {
+            return std::env::temp_dir().join(format!("cairn-spill-{uid}"));
+        }
+        if let Ok(user) = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")) {
+            let safe_user: String = user
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(32)
+                .collect();
+            if !safe_user.is_empty() {
+                return std::env::temp_dir().join(format!("cairn-spill-{safe_user}"));
+            }
+        }
+    }
     std::env::temp_dir().join("cairn-spill")
 }
 
-/// Ensure the spill directory exists with restrictive permissions (`0700` on Unix).
-pub fn ensure_spill_dir(dir: &Path) -> CairnResult<()> {
-    if !dir.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            builder.create(dir)?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::create_dir_all(dir)?;
-        }
+/// Return the per-process spill subdirectory `<base_dir>/pid-<pid>` (without double-nesting).
+pub fn pid_spill_dir(base_dir: &Path) -> PathBuf {
+    let expected_name = format!("{PID_DIR_PREFIX}{}", std::process::id());
+    if base_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == expected_name)
+    {
+        base_dir.to_path_buf()
+    } else {
+        base_dir.join(expected_name)
     }
+}
+
+#[cfg(unix)]
+fn current_unix_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// Apply an inheritable owner-only DACL on Windows using safe `icacls` invocation.
+///
+/// If `icacls` is unavailable in a minimal/restricted environment, this degrades gracefully
+/// without failing directory creation.
+#[cfg(windows)]
+fn apply_windows_owner_only_dir_acl(dir: &Path) {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Ok(username) = std::env::var("USERNAME") else {
+        return;
+    };
+    let trimmed = username.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let principal = match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.trim().is_empty() => format!("{}\\{trimmed}", domain.trim()),
+        _ => trimmed.to_string(),
+    };
+    let grant_spec = format!("{principal}:(OI)(CI)F");
+
+    let _ = Command::new("icacls")
+        .arg(dir)
+        .args(["/inheritance:r", "/grant:r", &grant_spec])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
+/// Ensure a directory exists with restrictive permissions (`0700` on Unix, owner-only DACL on Windows)
+/// and reject symlinked paths on Unix to prevent symlink traversal attacks.
+pub fn ensure_spill_dir(dir: &Path) -> CairnResult<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CairnError::storage(format!(
+                    "refusing to use symlinked directory `{}`",
+                    dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(CairnError::storage(format!(
+                    "spill path `{}` exists and is not a directory",
+                    dir.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let Some(my_uid) = current_unix_uid() {
+                    if meta.uid() != my_uid {
+                        return Err(CairnError::storage(format!(
+                            "spill directory `{}` is owned by another user",
+                            dir.display()
+                        )));
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(dir)?;
+            }
+            #[cfg(windows)]
+            {
+                apply_windows_owner_only_dir_acl(dir);
+            }
+        }
+        Err(err) => return Err(CairnError::io(err)),
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // Re-check symlink_metadata before chmod to guard against symlink replacement.
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() {
+            return Err(CairnError::storage(format!(
+                "refusing to chmod symlinked directory `{}`",
+                dir.display()
+            )));
+        }
         let perms = fs::Permissions::from_mode(0o700);
         fs::set_permissions(dir, perms)?;
     }
+
     Ok(())
+}
+
+/// Ensure both `base_dir` and its per-PID subdirectory `<base_dir>/pid-<pid>` exist securely.
+fn ensure_pid_spill_dir(base_dir: &Path) -> CairnResult<PathBuf> {
+    ensure_spill_dir(base_dir)?;
+    let pid_dir = pid_spill_dir(base_dir);
+    if pid_dir != base_dir {
+        ensure_spill_dir(&pid_dir)?;
+    }
+    Ok(pid_dir)
 }
 
 /// Create a brand-new spill file with `0600` permissions on Unix (`create_new` avoids symlink races).
@@ -61,40 +232,145 @@ fn create_secure_spill_file(path: &Path) -> CairnResult<File> {
     Ok(opts.open(path)?)
 }
 
+/// Check whether a process ID is currently alive using safe OS primitives.
+///
+/// Returns `true` conservatively if liveness cannot be determined.
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/proc").is_dir() {
+            return Path::new(&format!("/proc/{pid}")).exists();
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        if let Ok(output) = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "pid="])
+            .output()
+        {
+            if output.status.success() {
+                return !String::from_utf8_lossy(&output.stdout).trim().is_empty();
+            }
+            return false;
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if i32::try_from(pid).is_err() {
+            return false;
+        }
+        if let Ok(output) = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let needle = format!(",\"{pid}\",");
+                return stdout.contains(&needle);
+            }
+        }
+    }
+
+    true
+}
+
+fn is_spill_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext, "arrow" | "ndjson" | "idx"))
+}
+
+fn should_delete_by_age(meta: &fs::Metadata, now: SystemTime, max_age: Duration) -> bool {
+    if max_age.is_zero() {
+        return true;
+    }
+    meta.modified()
+        .ok()
+        .and_then(|m| now.duration_since(m).ok())
+        .is_some_and(|age| age >= max_age)
+}
+
+fn sweep_spill_files_in_dir(dir: &Path, now: SystemTime, max_age: Duration) -> CairnResult<usize> {
+    let mut removed = 0usize;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || !is_spill_extension(&path) {
+            continue;
+        }
+        if should_delete_by_age(&meta, now, max_age) && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Remove orphaned `.arrow`, `.ndjson`, and `.idx` spill files older than `max_age`.
-/// Pass `Duration::ZERO` on startup to sweep all leftover files from previous runs.
+///
+/// Cross-instance safety:
+/// - Subdirectories named `pid-<pid>` belonging to the current process or any live sibling
+///   process are NEVER swept (preventing a second `cairn` launch from deleting active sessions).
+/// - Subdirectories named `pid-<dead_pid>` whose process is no longer alive are swept and
+///   removed once empty.
+/// - Legacy loose spill files directly under `base_dir` are swept according to `max_age`.
 pub fn sweep_orphan_spill_files(dir: &Path, max_age: Duration) -> CairnResult<usize> {
-    if !dir.exists() {
+    let Ok(root_meta) = fs::symlink_metadata(dir) else {
+        return Ok(0);
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return Ok(0);
     }
+
     let now = SystemTime::now();
     let mut removed = 0usize;
 
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
-        }
-        let is_spill_ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| matches!(ext, "arrow" | "ndjson" | "idx"));
-        if !is_spill_ext {
-            continue;
-        }
-        let should_delete = if max_age.is_zero() {
-            true
-        } else if let Ok(meta) = entry.metadata() {
-            meta.modified()
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .is_some_and(|age| age >= max_age)
-        } else {
-            false
         };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
 
-        if should_delete && fs::remove_file(&path).is_ok() {
+        if meta.is_dir() {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(pid_str) = name.strip_prefix(PID_DIR_PREFIX) {
+                if let Ok(pid) = pid_str.parse::<u32>() {
+                    if is_process_alive(pid) {
+                        continue;
+                    }
+                    removed += sweep_spill_files_in_dir(&path, now, max_age)?;
+                    // Remove the dead-PID subdirectory if it is now empty.
+                    let _ = fs::remove_dir(&path);
+                }
+            }
+            continue;
+        }
+
+        if meta.is_file()
+            && is_spill_extension(&path)
+            && should_delete_by_age(&meta, now, max_age)
+            && fs::remove_file(&path).is_ok()
+        {
             removed += 1;
         }
     }
@@ -102,12 +378,12 @@ pub fn sweep_orphan_spill_files(dir: &Path, max_age: Duration) -> CairnResult<us
     Ok(removed)
 }
 
-/// Incremental writer spilling Arrow `RecordBatch` chunks into a `0600` Arrow IPC file.
+/// Incremental buffered writer spilling Arrow `RecordBatch` chunks into a `0600` Arrow IPC file.
 pub struct ArrowPageWriter {
     session_id: Uuid,
     file_path: PathBuf,
     schema: SchemaRef,
-    writer: Option<FileWriter<File>>,
+    writer: Option<FileWriter<BufWriter<File>>>,
     batch_row_counts: Vec<usize>,
     total_rows: u64,
     finished: bool,
@@ -115,11 +391,12 @@ pub struct ArrowPageWriter {
 
 impl ArrowPageWriter {
     pub fn create(spill_dir: &Path, schema: SchemaRef) -> CairnResult<Self> {
-        ensure_spill_dir(spill_dir)?;
+        let pid_dir = ensure_pid_spill_dir(spill_dir)?;
         let session_id = Uuid::new_v4();
-        let file_path = spill_dir.join(format!("cairn-{session_id}.arrow"));
+        let file_path = pid_dir.join(format!("cairn-{session_id}.arrow"));
         let file = create_secure_spill_file(&file_path)?;
-        let writer = FileWriter::try_new(file, &schema)?;
+        let buffered = BufWriter::with_capacity(WRITE_BUF_CAPACITY, file);
+        let writer = FileWriter::try_new(buffered, &schema)?;
 
         Ok(Self {
             session_id,
@@ -153,6 +430,7 @@ impl ArrowPageWriter {
             .take()
             .ok_or_else(|| CairnError::internal("arrow writer already finalized"))?;
         writer.finish()?;
+        drop(writer);
         self.finished = true;
 
         Ok(ArrowPageHandle {
@@ -161,6 +439,7 @@ impl ArrowPageWriter {
             schema: Arc::clone(&self.schema),
             batch_row_counts: std::mem::take(&mut self.batch_row_counts),
             total_rows: self.total_rows,
+            reader_cache: Mutex::new(None),
         })
     }
 }
@@ -168,26 +447,41 @@ impl ArrowPageWriter {
 impl Drop for ArrowPageWriter {
     fn drop(&mut self) {
         if !self.finished {
-            // Release file handle before removing incomplete spill file.
+            // Release file handle before removing incomplete spill file (required on Windows).
             let _ = self.writer.take();
             let _ = fs::remove_file(&self.file_path);
         }
     }
 }
 
-/// Handle to a finalized Arrow IPC spill file with viewport slicing and RAII cleanup.
-#[derive(Debug)]
+/// Handle to a finalized Arrow IPC spill file with cached viewport slicing, streaming export,
+/// and RAII cleanup.
 pub struct ArrowPageHandle {
     pub session_id: Uuid,
     pub file_path: PathBuf,
     pub schema: SchemaRef,
     batch_row_counts: Vec<usize>,
     pub total_rows: u64,
+    reader_cache: Mutex<Option<FileReader<File>>>,
+}
+
+impl fmt::Debug for ArrowPageHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ArrowPageHandle")
+            .field("session_id", &self.session_id)
+            .field("file_path", &self.file_path)
+            .field("total_rows", &self.total_rows)
+            .field("batch_count", &self.batch_row_counts.len())
+            .finish()
+    }
 }
 
 impl ArrowPageHandle {
     /// Extract `[offset .. offset + limit)` rows and serialize ONLY that viewport slice
     /// as an Arrow IPC Stream byte buffer for Tauri Binary IPC transfer.
+    ///
+    /// Reuses a cached `FileReader<File>` to avoid re-opening and re-parsing the Arrow IPC
+    /// footer on every virtual scroll page request.
     pub fn read_slice_ipc(&self, offset: u64, limit: usize) -> CairnResult<Vec<u8>> {
         let mut out_bytes = Vec::new();
         let mut stream_writer = StreamWriter::try_new(&mut out_bytes, &self.schema)?;
@@ -198,8 +492,18 @@ impl ArrowPageHandle {
             return Ok(out_bytes);
         }
 
-        let file = File::open(&self.file_path)?;
-        let mut reader = FileReader::try_new(file, None)?;
+        let mut guard = self
+            .reader_cache
+            .lock()
+            .map_err(|_| CairnError::internal("arrow reader cache mutex poisoned"))?;
+        if guard.is_none() {
+            let file = File::open(&self.file_path)?;
+            let reader = FileReader::try_new(file, None)?;
+            *guard = Some(reader);
+        }
+        let reader = guard
+            .as_mut()
+            .ok_or_else(|| CairnError::internal("arrow reader cache uninitialized"))?;
 
         let mut remaining = limit;
         let mut batch_start_row: u64 = 0;
@@ -234,14 +538,152 @@ impl ArrowPageHandle {
             batch_start_row = batch_end_row;
         }
 
+        drop(guard);
         stream_writer.finish()?;
         drop(stream_writer);
         Ok(out_bytes)
+    }
+
+    /// Stream the ENTIRE Arrow IPC spill file to `writer` in O(1) memory (batch-by-batch)
+    /// as RFC 4180 CSV, JSON, NDJSON, or dialect-quoted SQL `INSERT` statements.
+    pub fn export_to_writer<W: Write>(
+        &self,
+        format: ExportFormat,
+        opts: &ExportOptions,
+        writer: &mut W,
+        cancel: &CancellationToken,
+    ) -> CairnResult<ExportSummary> {
+        if cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+
+        let mut cw = CountingWriter::new(writer);
+        let fields = self.schema.fields();
+        let col_names: Vec<&str> = fields.iter().map(|f| f.name().as_str()).collect();
+        let mut rows_exported: u64 = 0;
+
+        let dialect = opts.dialect.unwrap_or(SqlDialect::Ansi);
+        let sql_prefix = if format == ExportFormat::Sql {
+            let table_ident = quote_sql_identifier(
+                opts.table_name.as_deref().unwrap_or("exported_table"),
+                dialect,
+            );
+            let cols_joined = col_names
+                .iter()
+                .map(|c| quote_sql_identifier(c, dialect))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!(
+                "INSERT INTO {table_ident} ({cols_joined}) VALUES ("
+            ))
+        } else {
+            None
+        };
+
+        match format {
+            ExportFormat::Csv => {
+                for (idx, name) in col_names.iter().enumerate() {
+                    if idx > 0 {
+                        cw.write_all(b",")?;
+                    }
+                    write_csv_cell(&mut cw, Some(name), opts.csv_formula_guard)?;
+                }
+                cw.write_all(b"\n")?;
+            }
+            ExportFormat::Json => {
+                cw.write_all(b"[")?;
+            }
+            ExportFormat::Ndjson | ExportFormat::Sql => {}
+        }
+
+        if !self.batch_row_counts.is_empty() && self.total_rows > 0 {
+            // Open an independent FileReader so concurrent viewport reads are not blocked.
+            let file = File::open(&self.file_path)?;
+            let reader = FileReader::try_new(file, None)?;
+
+            for batch_res in reader {
+                if cancel.is_cancelled() {
+                    return Err(CairnError::Cancelled);
+                }
+                let batch = batch_res?;
+                let num_rows = batch.num_rows();
+                let num_cols = batch.num_columns();
+
+                for row_idx in 0..num_rows {
+                    if row_idx % 512 == 0 && cancel.is_cancelled() {
+                        return Err(CairnError::Cancelled);
+                    }
+
+                    match format {
+                        ExportFormat::Csv => {
+                            for col_idx in 0..num_cols {
+                                if col_idx > 0 {
+                                    cw.write_all(b",")?;
+                                }
+                                let cell =
+                                    arrow_cell_to_text(batch.column(col_idx).as_ref(), row_idx);
+                                write_csv_cell(&mut cw, cell.as_deref(), opts.csv_formula_guard)?;
+                            }
+                            cw.write_all(b"\n")?;
+                        }
+                        ExportFormat::Json => {
+                            if rows_exported > 0 {
+                                cw.write_all(b",\n")?;
+                            } else {
+                                cw.write_all(b"\n")?;
+                            }
+                            write_arrow_row_json(&mut cw, &batch, &col_names, row_idx)?;
+                        }
+                        ExportFormat::Ndjson => {
+                            write_arrow_row_json(&mut cw, &batch, &col_names, row_idx)?;
+                            cw.write_all(b"\n")?;
+                        }
+                        ExportFormat::Sql => {
+                            if let Some(prefix) = sql_prefix.as_deref() {
+                                cw.write_all(prefix.as_bytes())?;
+                            }
+                            for col_idx in 0..num_cols {
+                                if col_idx > 0 {
+                                    cw.write_all(b", ")?;
+                                }
+                                let lit = arrow_cell_to_sql_literal(
+                                    batch.column(col_idx).as_ref(),
+                                    row_idx,
+                                    dialect,
+                                );
+                                cw.write_all(lit.as_bytes())?;
+                            }
+                            cw.write_all(b");\n")?;
+                        }
+                    }
+
+                    rows_exported = rows_exported.saturating_add(1);
+                }
+            }
+        }
+
+        if format == ExportFormat::Json {
+            if rows_exported > 0 {
+                cw.write_all(b"\n]")?;
+            } else {
+                cw.write_all(b"]")?;
+            }
+        }
+        cw.flush()?;
+
+        Ok(ExportSummary {
+            rows_exported,
+            bytes_written: cw.bytes_written,
+        })
     }
 }
 
 impl Drop for ArrowPageHandle {
     fn drop(&mut self) {
+        // Drop any cached open file handle BEFORE deleting the file (critical on Windows).
+        if let Ok(mut guard) = self.reader_cache.lock() {
+            let _ = guard.take();
+        }
         let _ = fs::remove_file(&self.file_path);
     }
 }
@@ -260,10 +702,10 @@ pub struct NdjsonPageWriter {
 
 impl NdjsonPageWriter {
     pub fn create(spill_dir: &Path) -> CairnResult<Self> {
-        ensure_spill_dir(spill_dir)?;
+        let pid_dir = ensure_pid_spill_dir(spill_dir)?;
         let session_id = Uuid::new_v4();
-        let data_path = spill_dir.join(format!("cairn-{session_id}.ndjson"));
-        let index_path = spill_dir.join(format!("cairn-{session_id}.idx"));
+        let data_path = pid_dir.join(format!("cairn-{session_id}.ndjson"));
+        let index_path = pid_dir.join(format!("cairn-{session_id}.idx"));
 
         let data_file = create_secure_spill_file(&data_path)?;
         let index_file = match create_secure_spill_file(&index_path) {
@@ -279,15 +721,15 @@ impl NdjsonPageWriter {
             session_id,
             data_path,
             index_path,
-            data_writer: Some(BufWriter::new(data_file)),
-            index_writer: Some(BufWriter::new(index_file)),
+            data_writer: Some(BufWriter::with_capacity(WRITE_BUF_CAPACITY, data_file)),
+            index_writer: Some(BufWriter::with_capacity(16 * 1024, index_file)),
             current_offset: 0,
             total_items: 0,
             finished: false,
         })
     }
 
-    /// Append a single JSON document line (newlines inside input are normalized away).
+    /// Append a single JSON document line without extra allocation when already newline-free.
     pub fn push_json_line(&mut self, json_line: &str) -> CairnResult<()> {
         let data_writer = self
             .data_writer
@@ -300,10 +742,10 @@ impl NdjsonPageWriter {
 
         index_writer.write_all(&self.current_offset.to_le_bytes())?;
 
-        let sanitized = if json_line.contains(['\n', '\r']) {
-            json_line.replace(['\n', '\r'], " ")
+        let sanitized: Cow<'_, str> = if json_line.contains(['\n', '\r']) {
+            Cow::Owned(json_line.replace(['\n', '\r'], " "))
         } else {
-            json_line.to_string()
+            Cow::Borrowed(json_line)
         };
         let bytes = sanitized.as_bytes();
         data_writer.write_all(bytes)?;
@@ -346,7 +788,8 @@ impl Drop for NdjsonPageWriter {
     }
 }
 
-/// Handle to an indexed NDJSON spill file supporting O(1) seek slicing and RAII cleanup.
+/// Handle to an indexed NDJSON spill file supporting O(1) seek slicing, streaming export,
+/// and RAII cleanup.
 #[derive(Debug)]
 pub struct NdjsonPageHandle {
     pub session_id: Uuid,
@@ -356,12 +799,7 @@ pub struct NdjsonPageHandle {
 }
 
 impl NdjsonPageHandle {
-    /// Read `[offset .. offset + limit)` JSON lines using O(1) offset index seeking.
-    pub fn read_slice(&self, offset: u64, limit: usize) -> CairnResult<Vec<String>> {
-        if limit == 0 || offset >= self.total_items {
-            return Ok(Vec::new());
-        }
-
+    fn seek_to_offset(&self, offset: u64) -> CairnResult<BufReader<File>> {
         let mut idx_file = File::open(&self.index_path)?;
         let idx_pos = offset
             .checked_mul(8)
@@ -374,8 +812,16 @@ impl NdjsonPageHandle {
 
         let mut data_file = File::open(&self.data_path)?;
         data_file.seek(SeekFrom::Start(start_byte))?;
-        let mut reader = BufReader::new(data_file);
+        Ok(BufReader::new(data_file))
+    }
 
+    /// Read `[offset .. offset + limit)` JSON lines using O(1) offset index seeking.
+    pub fn read_slice(&self, offset: u64, limit: usize) -> CairnResult<Vec<String>> {
+        if limit == 0 || offset >= self.total_items {
+            return Ok(Vec::new());
+        }
+
+        let mut reader = self.seek_to_offset(offset)?;
         let mut items = Vec::with_capacity(limit.min(1024));
         for _ in 0..limit {
             let mut line = String::new();
@@ -391,15 +837,189 @@ impl NdjsonPageHandle {
         Ok(items)
     }
 
-    /// Read `[offset .. offset + limit)` lines concatenated as UTF-8 NDJSON bytes for Binary IPC.
+    /// Read `[offset .. offset + limit)` lines directly into a single UTF-8 NDJSON byte buffer
+    /// without intermediate `Vec<String>` allocations.
     pub fn read_slice_bytes(&self, offset: u64, limit: usize) -> CairnResult<Vec<u8>> {
-        let lines = self.read_slice(offset, limit)?;
-        let mut out = Vec::new();
-        for line in lines {
-            out.extend_from_slice(line.as_bytes());
-            out.push(b'\n');
+        if limit == 0 || offset >= self.total_items {
+            return Ok(Vec::new());
+        }
+
+        let mut reader = self.seek_to_offset(offset)?;
+        let mut out = Vec::with_capacity(limit.min(1024) * 128);
+        for _ in 0..limit {
+            let n = reader.read_until(b'\n', &mut out)?;
+            if n == 0 {
+                break;
+            }
+            if !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
         }
         Ok(out)
+    }
+
+    /// Stream the ENTIRE NDJSON spill file to `writer` in O(1) memory as NDJSON, JSON array,
+    /// flattened CSV, or SQL `INSERT` statements.
+    pub fn export_to_writer<W: Write>(
+        &self,
+        format: ExportFormat,
+        writer: &mut W,
+        cancel: &CancellationToken,
+    ) -> CairnResult<ExportSummary> {
+        if cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+
+        let mut cw = CountingWriter::new(writer);
+        let mut rows_exported: u64 = 0;
+
+        match format {
+            ExportFormat::Ndjson => {
+                let mut reader = BufReader::new(File::open(&self.data_path)?);
+                let mut line = String::new();
+                while reader.read_line(&mut line)? > 0 {
+                    if rows_exported % 256 == 0 && cancel.is_cancelled() {
+                        return Err(CairnError::Cancelled);
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if !trimmed.is_empty() {
+                        cw.write_all(trimmed.as_bytes())?;
+                        cw.write_all(b"\n")?;
+                        rows_exported = rows_exported.saturating_add(1);
+                    }
+                    line.clear();
+                }
+            }
+            ExportFormat::Json => {
+                cw.write_all(b"[")?;
+                let mut reader = BufReader::new(File::open(&self.data_path)?);
+                let mut line = String::new();
+                while reader.read_line(&mut line)? > 0 {
+                    if rows_exported % 256 == 0 && cancel.is_cancelled() {
+                        return Err(CairnError::Cancelled);
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if !trimmed.is_empty() {
+                        if rows_exported > 0 {
+                            cw.write_all(b",\n")?;
+                        } else {
+                            cw.write_all(b"\n")?;
+                        }
+                        cw.write_all(trimmed.as_bytes())?;
+                        rows_exported = rows_exported.saturating_add(1);
+                    }
+                    line.clear();
+                }
+                if rows_exported > 0 {
+                    cw.write_all(b"\n]")?;
+                } else {
+                    cw.write_all(b"]")?;
+                }
+            }
+            ExportFormat::Csv => {
+                // Pass 1: discover union of top-level keys without buffering documents in RAM.
+                let mut key_set = BTreeSet::new();
+                let mut has_id = false;
+                {
+                    let mut reader = BufReader::new(File::open(&self.data_path)?);
+                    let mut line = String::new();
+                    let mut scanned: u64 = 0;
+                    while reader.read_line(&mut line)? > 0 {
+                        if scanned % 256 == 0 && cancel.is_cancelled() {
+                            return Err(CairnError::Cancelled);
+                        }
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            if let Ok(serde_json::Value::Object(map)) =
+                                serde_json::from_str::<serde_json::Value>(trimmed)
+                            {
+                                for k in map.keys() {
+                                    if k == "_id" {
+                                        has_id = true;
+                                    } else {
+                                        key_set.insert(k.clone());
+                                    }
+                                }
+                            } else {
+                                key_set.insert("document".to_string());
+                            }
+                            scanned = scanned.saturating_add(1);
+                        }
+                        line.clear();
+                    }
+                }
+
+                let mut columns = Vec::with_capacity(key_set.len() + usize::from(has_id));
+                if has_id {
+                    columns.push("_id".to_string());
+                }
+                columns.extend(key_set);
+
+                if !columns.is_empty() {
+                    for (idx, col) in columns.iter().enumerate() {
+                        if idx > 0 {
+                            cw.write_all(b",")?;
+                        }
+                        write_csv_cell(&mut cw, Some(col), false)?;
+                    }
+                    cw.write_all(b"\n")?;
+                }
+
+                // Pass 2: stream CSV rows.
+                let mut reader = BufReader::new(File::open(&self.data_path)?);
+                let mut line = String::new();
+                while reader.read_line(&mut line)? > 0 {
+                    if rows_exported % 256 == 0 && cancel.is_cancelled() {
+                        return Err(CairnError::Cancelled);
+                    }
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let parsed: serde_json::Value = serde_json::from_str(trimmed)
+                            .unwrap_or_else(|_| serde_json::Value::String(trimmed.to_string()));
+                        for (idx, col) in columns.iter().enumerate() {
+                            if idx > 0 {
+                                cw.write_all(b",")?;
+                            }
+                            let cell_opt = match &parsed {
+                                serde_json::Value::Object(map) => {
+                                    map.get(col).and_then(json_value_to_csv_cell)
+                                }
+                                other if col == "document" => json_value_to_csv_cell(other),
+                                _ => None,
+                            };
+                            write_csv_cell(&mut cw, cell_opt.as_deref(), false)?;
+                        }
+                        cw.write_all(b"\n")?;
+                        rows_exported = rows_exported.saturating_add(1);
+                    }
+                    line.clear();
+                }
+            }
+            ExportFormat::Sql => {
+                let mut reader = BufReader::new(File::open(&self.data_path)?);
+                let mut line = String::new();
+                while reader.read_line(&mut line)? > 0 {
+                    if rows_exported % 256 == 0 && cancel.is_cancelled() {
+                        return Err(CairnError::Cancelled);
+                    }
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let lit = format_sql_literal(Some(trimmed), SqlDialect::Ansi);
+                        cw.write_all(b"INSERT INTO \"documents\" (\"document\") VALUES (")?;
+                        cw.write_all(lit.as_bytes())?;
+                        cw.write_all(b");\n")?;
+                        rows_exported = rows_exported.saturating_add(1);
+                    }
+                    line.clear();
+                }
+            }
+        }
+
+        cw.flush()?;
+        Ok(ExportSummary {
+            rows_exported,
+            bytes_written: cw.bytes_written,
+        })
     }
 }
 
@@ -407,5 +1027,329 @@ impl Drop for NdjsonPageHandle {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.data_path);
         let _ = fs::remove_file(&self.index_path);
+    }
+}
+
+struct CountingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    bytes_written: u64,
+}
+
+impl<'a, W: Write> CountingWriter<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            bytes_written: 0,
+        }
+    }
+}
+
+impl<W: Write> Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes_written = self.bytes_written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn encode_hex_prefixed(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(2 + bytes.len() * 2);
+    out.push_str("0x");
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn arrow_cell_to_text(array: &dyn Array, row_idx: usize) -> Option<String> {
+    if array.is_null(row_idx) {
+        return None;
+    }
+    match array.data_type() {
+        DataType::Null => None,
+        DataType::Boolean => array
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .map(|a| a.value(row_idx).to_string()),
+        DataType::Int8 => array
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .map(|a| a.value(row_idx).to_string()),
+        DataType::Int16 => array
+            .as_any()
+            .downcast_ref::<Int16Array>()
+            .map(|a| a.value(row_idx).to_string()),
+        DataType::Int32 => array
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .map(|a| a.value(row_idx).to_string()),
+        DataType::Int64 => array
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .map(|a| a.value(row_idx).to_string()),
+        DataType::UInt8 => array
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .map(|a| a.value(row_idx).to_string()),
+        DataType::UInt16 => array
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .map(|a| a.value(row_idx).to_string()),
+        DataType::UInt32 => array
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .map(|a| a.value(row_idx).to_string()),
+        DataType::UInt64 => array
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .map(|a| a.value(row_idx).to_string()),
+        DataType::Float32 => array
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .map(|a| a.value(row_idx).to_string()),
+        DataType::Float64 => array
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .map(|a| a.value(row_idx).to_string()),
+        DataType::Utf8 => array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .map(|a| a.value(row_idx).to_string()),
+        DataType::LargeUtf8 => array
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .map(|a| a.value(row_idx).to_string()),
+        DataType::Binary => array
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .map(|a| encode_hex_prefixed(a.value(row_idx))),
+        DataType::LargeBinary => array
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .map(|a| encode_hex_prefixed(a.value(row_idx))),
+        _ => Some(format!("<{:?}>", array.data_type())),
+    }
+}
+
+fn arrow_cell_to_json_value(array: &dyn Array, row_idx: usize) -> serde_json::Value {
+    if array.is_null(row_idx) {
+        return serde_json::Value::Null;
+    }
+    match array.data_type() {
+        DataType::Null => serde_json::Value::Null,
+        DataType::Boolean => array
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .map_or(serde_json::Value::Null, |a| {
+                serde_json::Value::Bool(a.value(row_idx))
+            }),
+        DataType::Int8 => array
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .map_or(serde_json::Value::Null, |a| {
+                serde_json::Value::Number(a.value(row_idx).into())
+            }),
+        DataType::Int16 => array
+            .as_any()
+            .downcast_ref::<Int16Array>()
+            .map_or(serde_json::Value::Null, |a| {
+                serde_json::Value::Number(a.value(row_idx).into())
+            }),
+        DataType::Int32 => array
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .map_or(serde_json::Value::Null, |a| {
+                serde_json::Value::Number(a.value(row_idx).into())
+            }),
+        DataType::Int64 => {
+            array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .map_or(serde_json::Value::Null, |a| {
+                    let v = a.value(row_idx);
+                    // Preserve exact BigInt precision beyond IEEE-754 safe integer range.
+                    if v.unsigned_abs() > JS_MAX_SAFE_INTEGER {
+                        serde_json::Value::String(v.to_string())
+                    } else {
+                        serde_json::Value::Number(v.into())
+                    }
+                })
+        }
+        DataType::UInt8 => array
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .map_or(serde_json::Value::Null, |a| {
+                serde_json::Value::Number(a.value(row_idx).into())
+            }),
+        DataType::UInt16 => array
+            .as_any()
+            .downcast_ref::<UInt16Array>()
+            .map_or(serde_json::Value::Null, |a| {
+                serde_json::Value::Number(a.value(row_idx).into())
+            }),
+        DataType::UInt32 => array
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .map_or(serde_json::Value::Null, |a| {
+                serde_json::Value::Number(a.value(row_idx).into())
+            }),
+        DataType::UInt64 => {
+            array
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .map_or(serde_json::Value::Null, |a| {
+                    let v = a.value(row_idx);
+                    if v > JS_MAX_SAFE_INTEGER {
+                        serde_json::Value::String(v.to_string())
+                    } else {
+                        serde_json::Value::Number(v.into())
+                    }
+                })
+        }
+        DataType::Float32 => {
+            array
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .map_or(serde_json::Value::Null, |a| {
+                    let v = f64::from(a.value(row_idx));
+                    serde_json::Number::from_f64(v).map_or_else(
+                        || serde_json::Value::String(v.to_string()),
+                        serde_json::Value::Number,
+                    )
+                })
+        }
+        DataType::Float64 => {
+            array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .map_or(serde_json::Value::Null, |a| {
+                    let v = a.value(row_idx);
+                    serde_json::Number::from_f64(v).map_or_else(
+                        || serde_json::Value::String(v.to_string()),
+                        serde_json::Value::Number,
+                    )
+                })
+        }
+        _ => arrow_cell_to_text(array, row_idx)
+            .map_or(serde_json::Value::Null, serde_json::Value::String),
+    }
+}
+
+fn arrow_cell_to_sql_literal(array: &dyn Array, row_idx: usize, dialect: SqlDialect) -> String {
+    if array.is_null(row_idx) {
+        return "NULL".to_string();
+    }
+    match array.data_type() {
+        DataType::Null => "NULL".to_string(),
+        DataType::Boolean => array.as_any().downcast_ref::<BooleanArray>().map_or_else(
+            || "NULL".to_string(),
+            |a| {
+                if a.value(row_idx) {
+                    "TRUE".to_string()
+                } else {
+                    "FALSE".to_string()
+                }
+            },
+        ),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => {
+            arrow_cell_to_text(array, row_idx).unwrap_or_else(|| "NULL".to_string())
+        }
+        DataType::Float32 => array.as_any().downcast_ref::<Float32Array>().map_or_else(
+            || "NULL".to_string(),
+            |a| {
+                let v = a.value(row_idx);
+                if v.is_finite() {
+                    v.to_string()
+                } else {
+                    format_sql_literal(Some(&v.to_string()), dialect)
+                }
+            },
+        ),
+        DataType::Float64 => array.as_any().downcast_ref::<Float64Array>().map_or_else(
+            || "NULL".to_string(),
+            |a| {
+                let v = a.value(row_idx);
+                if v.is_finite() {
+                    v.to_string()
+                } else {
+                    format_sql_literal(Some(&v.to_string()), dialect)
+                }
+            },
+        ),
+        _ => {
+            let text = arrow_cell_to_text(array, row_idx);
+            format_sql_literal(text.as_deref(), dialect)
+        }
+    }
+}
+
+fn write_arrow_row_json<W: Write>(
+    writer: &mut W,
+    batch: &RecordBatch,
+    col_names: &[&str],
+    row_idx: usize,
+) -> CairnResult<()> {
+    let mut obj = serde_json::Map::with_capacity(col_names.len());
+    for (col_idx, &name) in col_names.iter().enumerate() {
+        let val = arrow_cell_to_json_value(batch.column(col_idx).as_ref(), row_idx);
+        obj.insert(name.to_string(), val);
+    }
+    serde_json::to_writer(writer, &serde_json::Value::Object(obj))?;
+    Ok(())
+}
+
+fn write_csv_cell<W: Write>(
+    writer: &mut W,
+    value: Option<&str>,
+    formula_guard: bool,
+) -> std::io::Result<()> {
+    let Some(raw) = value else {
+        return Ok(());
+    };
+    let guarded: Cow<'_, str> = if formula_guard
+        && raw
+            .bytes()
+            .next()
+            .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'))
+    {
+        Cow::Owned(format!("'{raw}"))
+    } else {
+        Cow::Borrowed(raw)
+    };
+
+    if guarded.contains([',', '"', '\n', '\r']) {
+        writer.write_all(b"\"")?;
+        for (idx, part) in guarded.split('"').enumerate() {
+            if idx > 0 {
+                writer.write_all(b"\"\"")?;
+            }
+            writer.write_all(part.as_bytes())?;
+        }
+        writer.write_all(b"\"")
+    } else {
+        writer.write_all(guarded.as_bytes())
+    }
+}
+
+fn json_value_to_csv_cell(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => Some(val.to_string()),
     }
 }

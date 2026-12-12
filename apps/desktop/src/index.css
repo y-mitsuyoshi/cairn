@@ -1,1 +1,71 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+  --cairn-bg: #f8fafc;
+  --cairn-surface: #ffffff;
+  --cairn-surface-alt: #f1f5f9;
+  --cairn-border: #cbd5e1;
+  --cairn-fg: #0f172a;
+  --cairn-fg-muted: #475569;
+  --cairn-accent: #059669;
+  --cairn-scrollbar-track: #f1f5f9;
+  --cairn-scrollbar-thumb: #cbd5e1;
+}
+
+.dark {
+  color-scheme: dark;
+  --cairn-bg: #020617;
+  --cairn-surface: #0f172a;
+  --cairn-surface-alt: #1e293b;
+  --cairn-border: #1e293b;
+  --cairn-fg: #f1f5f9;
+  --cairn-fg-muted: #94a3b8;
+  --cairn-accent: #10b981;
+  --cairn-scrollbar-track: #020617;
+  --cairn-scrollbar-thumb: #334155;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: var(--cairn-bg);
+  color: var(--cairn-fg);
+}
+
+/* Subtle cross-platform scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--cairn-scrollbar-thumb) var(--cairn-scrollbar-track);
+}
+
+/* CodeMirror autocomplete tooltip styling for both Dark & Light themes */
+.cm-tooltip.cm-tooltip-autocomplete {
+  border-radius: 6px;
+  border: 1px solid var(--cairn-border);
+  background-color: var(--cairn-surface);
+  color: var(--cairn-fg);
+  box-shadow: 0 10px 25px -5px rgb(0 0 0 / 0.35);
+  overflow: hidden;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}
+
+.cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected] {
+  background-color: rgb(16 185 129 / 0.2);
+  color: var(--cairn-fg);
+}
+
+.cm-tooltip-autocomplete .cm-completionDetail {
+  margin-left: 0.5rem;
+  font-style: italic;
+  color: var(--cairn-fg-muted);
+}
+
+.cm-tooltip-autocomplete .cm-completionMatchedText {
+  color: var(--cairn-accent);
+  text-decoration: none;
+  font-weight: 600;
+}

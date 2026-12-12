@@ -13,10 +13,13 @@ pub mod ssh;
 pub mod tls;
 
 pub use mysql::{
-    classify_mysql_engine_from_version, MysqlConnectOptions, MysqlDriver, TidbCapabilities,
-    MYSQL_READ_ONLY_SQL,
+    build_mysql_ssl_opts, classify_mysql_engine_from_version, MysqlConnectOptions, MysqlDriver,
+    TidbCapabilities, MYSQL_READ_ONLY_SQL, MYSQL_READ_WRITE_SQL,
 };
-pub use postgres::{PostgresConnectOptions, PostgresDriver, POSTGRES_READ_ONLY_SQL};
+pub use postgres::{
+    decode_pg_binary_to_string, PostgresConnectOptions, PostgresDriver, POSTGRES_READ_ONLY_SQL,
+    POSTGRES_READ_WRITE_SQL,
+};
 pub use sqlite::SqliteDriver;
 pub use ssh::{HostKeyVerifier, SshAuth, SshTunnelConfig, SshTunnelHandle};
-pub use tls::{build_rustls_config, TlsConfig};
+pub use tls::{build_rustls_config, ensure_rustls_ring_provider, TlsConfig};

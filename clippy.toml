@@ -1,0 +1,4 @@
+# Workspace Clippy configuration for cairn (AGENTS.md §6)
+# Production code denies unwrap_used and expect_used; tests may use them cleanly.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

@@ -6,30 +6,41 @@ pub mod updater;
 
 use std::time::Duration;
 
-use cairn_core::{default_spill_dir, sweep_orphan_spill_files};
+use cairn_core::{default_spill_dir, pid_spill_dir, sweep_orphan_spill_files};
 use cairn_store::Store;
 use tauri::Manager;
 
+pub use crate::state::ensure_rustls_crypto_provider;
 use crate::state::AppState;
 use crate::updater::{
-    default_enterprise_policy_path, load_enterprise_policy, should_initialize_updater,
+    default_enterprise_policy_path, load_enterprise_policy_fail_closed, should_initialize_updater,
     EffectiveSecurityPolicy,
 };
 
 /// Build and run the Tauri v2 desktop application.
 ///
-/// Air-Gapped & Key Guard invariants:
-/// - When user settings OR the optional read-only enterprise policy enables
-///   Air-Gapped mode (or disables updates), `tauri-plugin-updater` is intentionally
-///   never registered so zero outbound network traffic occurs.
-/// - When `plugins.updater.pubkey` is unset, empty, malformed, or a placeholder,
-///   `tauri-plugin-updater` initialization is safely skipped without panicking.
+/// Security & Startup invariants:
+/// - Installs Pure Rust `ring` as the process-level `rustls::CryptoProvider` immediately so
+///   unified workspace TLS features (`ring` + `aws_lc_rs`) never panic at runtime.
+/// - Sweeps orphaned dead-PID spill directories asynchronously after startup so cold start
+///   remains `< 1.0s` and sibling running `cairn` instances are never disturbed.
+/// - Loads optional IT-managed enterprise policy **fail-closed** (OS system path prioritized).
+/// - Registers `tauri-plugin-updater` ONLY when runtime policy allows updates AND a valid
+///   non-placeholder Ed25519 signing public key is configured.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let spill_dir = default_spill_dir();
-    let _ = sweep_orphan_spill_files(&spill_dir, Duration::ZERO);
+    ensure_rustls_crypto_provider();
+
+    let base_spill_dir = default_spill_dir();
+    let process_spill_dir = pid_spill_dir(&base_spill_dir);
 
     let builder = tauri::Builder::default()
         .setup(move |app| {
+            // Sweep dead-PID orphan spill files asynchronously so startup stays < 1.0s.
+            let sweep_root = base_spill_dir.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = sweep_orphan_spill_files(&sweep_root, Duration::ZERO);
+            });
+
             let store = match app.path().app_data_dir() {
                 Ok(dir) => {
                     Store::open(dir.join("cairn.sqlite")).or_else(|_| Store::open_in_memory())?
@@ -37,9 +48,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(_) => Store::open_in_memory()?,
             };
             let settings = store.settings().get().unwrap_or_default();
-            let enterprise = load_enterprise_policy(&default_enterprise_policy_path())
-                .ok()
-                .flatten();
+            let enterprise = load_enterprise_policy_fail_closed(&default_enterprise_policy_path());
             let effective = EffectiveSecurityPolicy::resolve(&settings, enterprise.as_ref());
 
             let updater_pubkey = app
@@ -50,12 +59,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|v| v.get("pubkey"))
                 .and_then(|v| v.as_str());
 
+            let state = AppState::default_oss(store, Some(process_spill_dir.clone()));
+
             if should_initialize_updater(&effective, updater_pubkey) {
                 app.handle()
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
+                state.set_updater_registered(true);
             }
 
-            let state = AppState::default_oss(store, Some(spill_dir.clone()));
             app.manage(state);
             Ok(())
         })
@@ -68,24 +79,46 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::introspect_schema,
             commands::introspect_sqlite,
             commands::get_cached_schema,
+            commands::invalidate_schema_cache,
+            commands::get_table_ddl,
+            commands::ping_connection,
+            commands::set_connection_read_only,
             commands::save_profile,
             commands::list_profiles,
             commands::delete_profile,
             commands::get_app_settings,
             commands::update_app_settings,
             commands::get_effective_security_policy,
+            commands::check_for_updates,
+            commands::format_sql_command,
+            commands::explain_sql,
             commands::execute_sql,
             commands::fetch_arrow_page,
+            commands::export_result_session,
             commands::cancel_query,
             commands::close_result_session,
+            commands::list_query_history,
+            commands::clear_query_history,
+            commands::list_known_hosts,
+            commands::trust_known_host,
+            commands::remove_known_host,
             commands::connect_mongodb,
+            commands::list_document_databases,
             commands::list_collections,
             commands::execute_document_find,
+            commands::execute_document_aggregate,
+            commands::insert_document,
+            commands::replace_document,
+            commands::delete_document,
             commands::fetch_ndjson_page,
+            commands::export_ndjson_session,
             commands::close_ndjson_session,
             commands::connect_redis,
             commands::scan_kv_keys,
             commands::get_kv_value,
+            commands::set_kv_value,
+            commands::update_kv_ttl,
+            commands::delete_kv_keys,
             commands::execute_kv_command,
         ]);
 

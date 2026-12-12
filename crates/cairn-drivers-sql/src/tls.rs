@@ -1,18 +1,40 @@
 //! Pure Rust TLS (`rustls` + `ring`, zero OpenSSL, zero `brotli`) builder shared across
 //! PostgreSQL and MySQL/MariaDB/TiDB drivers.
 
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, Once};
 
-use cairn_core::{CairnError, CairnResult};
+use cairn_core::{CairnError, CairnResult, SecretString};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::ring;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+static RUSTLS_PROVIDER_INIT: Once = Once::new();
+
+/// Install the pure-Rust `ring` `CryptoProvider` as process default once so crates
+/// unifying `ring` + `aws_lc_rs` features on `rustls 0.23` never panic at runtime.
+pub fn ensure_rustls_ring_provider() {
+    RUSTLS_PROVIDER_INIT.call_once(|| {
+        #[allow(deprecated)]
+        {
+            let _ = ring::default_provider().install_default();
+        }
+    });
+}
+
+fn deserialize_opt_secret<'de, D>(deserializer: D) -> Result<Option<SecretString>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt.map(SecretString::new))
+}
 
 /// TLS configuration for relational network drivers.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TlsConfig {
     pub enabled: bool,
@@ -20,16 +42,38 @@ pub struct TlsConfig {
     pub ca_cert_pem: Option<String>,
     /// Optional client certificate chain in PEM format (mTLS).
     pub client_cert_pem: Option<String>,
-    /// Optional client private key in PEM format (mTLS; never persisted in profile store).
-    #[serde(skip_serializing)]
-    pub client_key_pem: Option<String>,
+    /// Optional client private key in PEM format (mTLS; zeroized on drop, never serialized or logged).
+    #[serde(default, skip_serializing, deserialize_with = "deserialize_opt_secret")]
+    pub client_key_pem: Option<SecretString>,
     /// Strictly opt-in bypass for local self-signed dev environments only.
     #[serde(default)]
     pub accept_invalid_certs: bool,
 }
 
+impl fmt::Debug for TlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsConfig")
+            .field("enabled", &self.enabled)
+            .field(
+                "ca_cert_pem",
+                &self.ca_cert_pem.as_ref().map(|_| "<PEM_PRESENT>"),
+            )
+            .field(
+                "client_cert_pem",
+                &self.client_cert_pem.as_ref().map(|_| "<PEM_PRESENT>"),
+            )
+            .field(
+                "client_key_pem",
+                &self.client_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("accept_invalid_certs", &self.accept_invalid_certs)
+            .finish()
+    }
+}
+
 /// Build a Pure Rust `rustls::ClientConfig` backed strictly by `ring` (no OpenSSL, no `brotli`).
 pub fn build_rustls_config(cfg: &TlsConfig) -> CairnResult<ClientConfig> {
+    ensure_rustls_ring_provider();
     // Deliberately use pure-Rust `ring` crypto provider (avoiding C OpenSSL and aws-lc-sys).
     #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
@@ -73,7 +117,7 @@ pub fn build_rustls_config(cfg: &TlsConfig) -> CairnResult<ClientConfig> {
 
     match (
         cfg.client_cert_pem.as_deref(),
-        cfg.client_key_pem.as_deref(),
+        cfg.client_key_pem.as_ref().map(SecretString::expose),
     ) {
         (Some(cert_pem), Some(key_pem)) => {
             let mut certs = Vec::new();

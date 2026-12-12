@@ -4,13 +4,17 @@
 //! - Pure Rust TLS (`rustls` + `ring`, zero OpenSSL, zero `brotli`).
 //! - Shared wire protocol across MySQL, MariaDB, and TiDB with TiDB dialect awareness
 //!   (`TiDB` server detection, `AUTO_RANDOM`, distributed `EXPLAIN ANALYZE` support).
-//! - Optional `russh` SSH port-forwarding tunnel.
-//! - True Read-Only mode (`SET SESSION TRANSACTION READ ONLY`).
-//! - Safe query cancellation via server-side `KILL QUERY <connection_id>`.
-//! - Streaming row fetch spilling 4,096-row Arrow `RecordBatch` chunks to `0600` disk files.
+//! - Optional `russh` SSH port-forwarding tunnel (retains CA chain validation over loopback tunnel).
+//! - Pinned session connection (`AsyncMutex<Option<Conn>>`) preserving transaction atomicity
+//!   (`BEGIN; ...; COMMIT;`), `USE db`, and session Read-Only state, plus separate control pool
+//!   for server-side `KILL QUERY <connection_id>`.
+//! - Zero extra `SELECT CONNECTION_ID()` round-trip (uses `Conn::id()` directly).
+//! - Streaming row fetch via `ResultSet::stream` stopping immediately on cancellation or error,
+//!   spilling 4,096-row Arrow `RecordBatch` chunks to `0600` disk files.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -22,24 +26,43 @@ use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use cairn_core::{
     default_spill_dir, ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnMeta,
-    ColumnSummary, DataSourceDriver, EngineId, ExecutionContext, HealthStatus, IndexMeta, Paradigm,
-    RelationalDriver, RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, SecretString,
-    SqlDialect, TableMeta,
+    ColumnSummary, DataSourceDriver, EngineId, ExecutionContext, ForeignKeyMeta, HealthStatus,
+    IndexMeta, Paradigm, RelationalDriver, RelationalExecutionOutcome, RelationalSchema,
+    SchemaNamespace, SecretString, SqlDialect, TableMeta,
 };
-use mysql_async::consts::ColumnType;
+use futures_util::TryStreamExt;
+use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::Queryable;
-use mysql_async::{ClientIdentity, OptsBuilder, Pool, Row, SslOpts, Value};
+use mysql_async::{ClientIdentity, Conn, OptsBuilder, Pool, Row, SslOpts, Value};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::ssh::SshTunnelHandle;
-use crate::tls::TlsConfig;
+use crate::tls::{ensure_rustls_ring_provider, TlsConfig};
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
 const STREAM_BATCH_ROWS: usize = 4_096;
+/// MySQL binary character set ID (`charsetnr == 63`), distinguishing `BINARY`/`VARBINARY`/`BLOB`
+/// from UTF-8 text columns using a `*_bin` collation.
+const MYSQL_BINARY_CHARSET_ID: u16 = 63;
+
+type TableKey = (String, String);
+type MysqlColRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+);
+type MysqlFkRow = (String, String, String, String, String, String, String);
+type FkGroupMap = HashMap<TableKey, BTreeMap<String, (String, Vec<String>, Vec<String>)>>;
 
 /// SQL statement applied on MySQL/MariaDB/TiDB session init when Read-Only mode is enabled.
 pub const MYSQL_READ_ONLY_SQL: &str = "SET SESSION TRANSACTION READ ONLY";
+/// SQL statement applied when dynamically disabling Read-Only mode on a session.
+pub const MYSQL_READ_WRITE_SQL: &str = "SET SESSION TRANSACTION READ WRITE";
 
 /// Detect whether a MySQL-protocol server version string identifies TiDB or MariaDB.
 pub fn classify_mysql_engine_from_version(requested: EngineId, server_version: &str) -> EngineId {
@@ -88,14 +111,55 @@ pub struct MysqlConnectOptions {
     pub spill_dir: Option<PathBuf>,
 }
 
+fn quote_mysql_ident(ident: &str) -> String {
+    format!("`{}`", ident.replace('`', "``"))
+}
+
+/// Build validated `mysql_async::SslOpts` from `TlsConfig`, preserving CA chain verification
+/// when connecting over an authenticated SSH loopback tunnel.
+pub fn build_mysql_ssl_opts(tls: &TlsConfig, via_ssh_tunnel: bool) -> CairnResult<SslOpts> {
+    let mut ssl = SslOpts::default().with_danger_accept_invalid_certs(tls.accept_invalid_certs);
+    if via_ssh_tunnel && !tls.accept_invalid_certs {
+        // When tunneling to 127.0.0.1:<ephemeral>, keep CA chain verification active while
+        // bypassing the loopback hostname mismatch (SSH bastion host key is already verified).
+        ssl = ssl.with_danger_skip_domain_validation(true);
+    }
+    if let Some(ca_pem) = &tls.ca_cert_pem {
+        if !ca_pem.contains("BEGIN CERTIFICATE") {
+            return Err(CairnError::tls(
+                "custom MySQL CA PEM contained no CERTIFICATE blocks",
+            ));
+        }
+        ssl = ssl.with_root_certs(vec![ca_pem.as_bytes().to_vec().into()]);
+    }
+    match (&tls.client_cert_pem, &tls.client_key_pem) {
+        (Some(cert_pem), Some(key_pem)) => {
+            let identity = ClientIdentity::new(
+                cert_pem.as_bytes().to_vec().into(),
+                key_pem.expose().as_bytes().to_vec().into(),
+            );
+            ssl = ssl.with_client_identity(Some(identity));
+        }
+        (None, None) => {}
+        _ => {
+            return Err(CairnError::tls(
+                "mTLS requires both client_cert_pem and client_key_pem",
+            ));
+        }
+    }
+    Ok(ssl)
+}
+
 /// Pure-Rust async MySQL / MariaDB / TiDB driver.
 pub struct MysqlDriver {
     engine: EngineId,
     pool: Pool,
+    session_conn: AsyncMutex<Option<Conn>>,
+    default_database: Option<String>,
     active_conn_ids: Arc<Mutex<HashMap<Uuid, u64>>>,
     tunnel: AsyncMutex<Option<SshTunnelHandle>>,
     spill_dir: PathBuf,
-    read_only: bool,
+    read_only: Arc<AtomicBool>,
 }
 
 impl MysqlDriver {
@@ -104,6 +168,9 @@ impl MysqlDriver {
         opts: MysqlConnectOptions,
         tunnel: Option<SshTunnelHandle>,
     ) -> CairnResult<Self> {
+        ensure_rustls_ring_provider();
+
+        let via_ssh = tunnel.is_some();
         let (effective_host, effective_port) = match &tunnel {
             Some(t) => ("127.0.0.1".to_string(), t.local_addr().port()),
             None => (opts.host.clone(), opts.port),
@@ -117,20 +184,7 @@ impl MysqlDriver {
             .db_name(opts.database.clone());
 
         if opts.tls.enabled {
-            let mut ssl =
-                SslOpts::default().with_danger_accept_invalid_certs(opts.tls.accept_invalid_certs);
-            if let Some(ca_pem) = &opts.tls.ca_cert_pem {
-                ssl = ssl.with_root_certs(vec![ca_pem.as_bytes().to_vec().into()]);
-            }
-            if let (Some(cert_pem), Some(key_pem)) =
-                (&opts.tls.client_cert_pem, &opts.tls.client_key_pem)
-            {
-                let identity = ClientIdentity::new(
-                    cert_pem.as_bytes().to_vec().into(),
-                    key_pem.as_bytes().to_vec().into(),
-                );
-                ssl = ssl.with_client_identity(Some(identity));
-            }
+            let ssl = build_mysql_ssl_opts(&opts.tls, via_ssh)?;
             builder = builder.ssl_opts(ssl);
         }
 
@@ -147,22 +201,89 @@ impl MysqlDriver {
                 .await
                 .map_err(map_mysql_error)?;
         }
-        drop(conn);
 
         let detected_engine = classify_mysql_engine_from_version(opts.engine, &version);
 
         Ok(Self {
             engine: detected_engine,
             pool,
+            session_conn: AsyncMutex::new(Some(conn)),
+            default_database: opts.database.filter(|d| !d.trim().is_empty()),
             active_conn_ids: Arc::new(Mutex::new(HashMap::new())),
             tunnel: AsyncMutex::new(tunnel),
             spill_dir: opts.spill_dir.unwrap_or_else(default_spill_dir),
-            read_only: opts.read_only,
+            read_only: Arc::new(AtomicBool::new(opts.read_only)),
         })
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::SeqCst)
     }
 
     pub fn tidb_capabilities(&self) -> Option<TidbCapabilities> {
         TidbCapabilities::for_engine(self.engine)
+    }
+
+    async fn ensure_session_conn<'a>(
+        &self,
+        slot: &'a mut Option<Conn>,
+    ) -> CairnResult<&'a mut Conn> {
+        if slot.is_none() {
+            let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+            if self.is_read_only() {
+                conn.query_drop(MYSQL_READ_ONLY_SQL)
+                    .await
+                    .map_err(map_mysql_error)?;
+            }
+            *slot = Some(conn);
+        }
+        slot.as_mut()
+            .ok_or_else(|| CairnError::internal("mysql session connection unavailable"))
+    }
+
+    /// Dynamically apply MySQL/MariaDB/TiDB session read-only mode on the pinned session connection.
+    pub async fn apply_read_only(&self, read_only: bool) -> CairnResult<()> {
+        let mut slot = self.session_conn.lock().await;
+        let conn = self.ensure_session_conn(&mut slot).await?;
+        let sql = if read_only {
+            MYSQL_READ_ONLY_SQL
+        } else {
+            MYSQL_READ_WRITE_SQL
+        };
+        conn.query_drop(sql).await.map_err(map_mysql_error)?;
+        self.read_only.store(read_only, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Fetch `SHOW CREATE TABLE` DDL for a table or view.
+    pub async fn fetch_table_ddl(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> CairnResult<String> {
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let target = match namespace
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.default_database.as_deref())
+        {
+            Some(db) => format!("{}.{}", quote_mysql_ident(db), quote_mysql_ident(table)),
+            None => quote_mysql_ident(table),
+        };
+        let row: Option<Row> = conn
+            .query_first(format!("SHOW CREATE TABLE {target}"))
+            .await
+            .map_err(map_mysql_error)?;
+        let Some(r) = row else {
+            return Err(CairnError::not_found(format!(
+                "MySQL table or view `{table}` not found"
+            )));
+        };
+        r.get::<String, usize>(1).ok_or_else(|| {
+            CairnError::protocol(format!(
+                "SHOW CREATE TABLE `{table}` returned missing DDL column"
+            ))
+        })
     }
 
     async fn kill_query_on_server(pool: Pool, server_conn_id: u64) {
@@ -203,11 +324,14 @@ impl MysqlArrowKind {
             | ColumnType::MYSQL_TYPE_LONG_BLOB
             | ColumnType::MYSQL_TYPE_BLOB
             | ColumnType::MYSQL_TYPE_BIT
+            | ColumnType::MYSQL_TYPE_STRING
+            | ColumnType::MYSQL_TYPE_VAR_STRING
+            | ColumnType::MYSQL_TYPE_VARCHAR
                 if is_binary =>
             {
                 Self::Binary
             }
-            // DECIMAL, NEWDECIMAL, JSON, DATETIME, TIMESTAMP, VARCHAR, etc. -> lossless UTF-8
+            // DECIMAL, NEWDECIMAL, JSON, DATETIME, TIMESTAMP, VARCHAR (text), etc. -> lossless UTF-8
             _ => Self::Utf8,
         }
     }
@@ -223,7 +347,7 @@ impl MysqlArrowKind {
     }
 }
 
-/// Convert MySQL `Value` rows into an Arrow `RecordBatch` without precision loss.
+/// Convert MySQL `Value` rows into an Arrow `RecordBatch` without precision loss or silent NULL corruption.
 pub fn build_mysql_batch_from_values(
     schema: &Arc<Schema>,
     kinds: &[MysqlArrowKind],
@@ -238,19 +362,35 @@ pub fn build_mysql_batch_from_values(
                 let mut b = Int64Builder::with_capacity(n);
                 for row in rows {
                     match row.get(col_idx) {
+                        Some(Value::NULL) | None => b.append_null(),
                         Some(Value::Int(v)) => b.append_value(*v),
-                        Some(Value::UInt(v)) => match i64::try_from(*v) {
-                            Ok(iv) => b.append_value(iv),
-                            Err(_) => b.append_null(),
-                        },
-                        Some(Value::Bytes(bytes)) => match std::str::from_utf8(bytes)
-                            .ok()
-                            .and_then(|s| s.parse::<i64>().ok())
-                        {
-                            Some(iv) => b.append_value(iv),
-                            None => b.append_null(),
-                        },
-                        _ => b.append_null(),
+                        Some(Value::UInt(v)) => {
+                            let iv = i64::try_from(*v).map_err(|_| {
+                                CairnError::protocol(format!(
+                                    "MySQL column {col_idx} unsigned value {v} overflows Int64"
+                                ))
+                            })?;
+                            b.append_value(iv);
+                        }
+                        Some(Value::Bytes(bytes)) => {
+                            let text = std::str::from_utf8(bytes).map_err(|e| {
+                                CairnError::protocol(format!(
+                                    "MySQL Int64 column {col_idx} contained non-UTF-8 bytes: {e}"
+                                ))
+                            })?;
+                            let iv = text.trim().parse::<i64>().map_err(|e| {
+                                CairnError::protocol(format!(
+                                    "MySQL Int64 column {col_idx} failed parsing `{text}`: {e}"
+                                ))
+                            })?;
+                            b.append_value(iv);
+                        }
+                        Some(other) => {
+                            return Err(CairnError::protocol(format!(
+                                "MySQL Int64 column {col_idx} received incompatible value: {}",
+                                format_mysql_value(other)
+                            )));
+                        }
                     }
                 }
                 Arc::new(b.finish())
@@ -259,19 +399,35 @@ pub fn build_mysql_batch_from_values(
                 let mut b = UInt64Builder::with_capacity(n);
                 for row in rows {
                     match row.get(col_idx) {
+                        Some(Value::NULL) | None => b.append_null(),
                         Some(Value::UInt(v)) => b.append_value(*v),
-                        Some(Value::Int(v)) => match u64::try_from(*v) {
-                            Ok(uv) => b.append_value(uv),
-                            Err(_) => b.append_null(),
-                        },
-                        Some(Value::Bytes(bytes)) => match std::str::from_utf8(bytes)
-                            .ok()
-                            .and_then(|s| s.parse::<u64>().ok())
-                        {
-                            Some(uv) => b.append_value(uv),
-                            None => b.append_null(),
-                        },
-                        _ => b.append_null(),
+                        Some(Value::Int(v)) => {
+                            let uv = u64::try_from(*v).map_err(|_| {
+                                CairnError::protocol(format!(
+                                    "MySQL UInt64 column {col_idx} received negative value {v}"
+                                ))
+                            })?;
+                            b.append_value(uv);
+                        }
+                        Some(Value::Bytes(bytes)) => {
+                            let text = std::str::from_utf8(bytes).map_err(|e| {
+                                CairnError::protocol(format!(
+                                    "MySQL UInt64 column {col_idx} contained non-UTF-8 bytes: {e}"
+                                ))
+                            })?;
+                            let uv = text.trim().parse::<u64>().map_err(|e| {
+                                CairnError::protocol(format!(
+                                    "MySQL UInt64 column {col_idx} failed parsing `{text}`: {e}"
+                                ))
+                            })?;
+                            b.append_value(uv);
+                        }
+                        Some(other) => {
+                            return Err(CairnError::protocol(format!(
+                                "MySQL UInt64 column {col_idx} received incompatible value: {}",
+                                format_mysql_value(other)
+                            )));
+                        }
                     }
                 }
                 Arc::new(b.finish())
@@ -280,18 +436,30 @@ pub fn build_mysql_batch_from_values(
                 let mut b = Float64Builder::with_capacity(n);
                 for row in rows {
                     match row.get(col_idx) {
+                        Some(Value::NULL) | None => b.append_null(),
                         Some(Value::Double(v)) => b.append_value(*v),
                         Some(Value::Float(v)) => b.append_value(f64::from(*v)),
                         Some(Value::Int(v)) => b.append_value(*v as f64),
                         Some(Value::UInt(v)) => b.append_value(*v as f64),
-                        Some(Value::Bytes(bytes)) => match std::str::from_utf8(bytes)
-                            .ok()
-                            .and_then(|s| s.parse::<f64>().ok())
-                        {
-                            Some(fv) => b.append_value(fv),
-                            None => b.append_null(),
-                        },
-                        _ => b.append_null(),
+                        Some(Value::Bytes(bytes)) => {
+                            let text = std::str::from_utf8(bytes).map_err(|e| {
+                                CairnError::protocol(format!(
+                                    "MySQL Float64 column {col_idx} contained non-UTF-8 bytes: {e}"
+                                ))
+                            })?;
+                            let fv = text.trim().parse::<f64>().map_err(|e| {
+                                CairnError::protocol(format!(
+                                    "MySQL Float64 column {col_idx} failed parsing `{text}`: {e}"
+                                ))
+                            })?;
+                            b.append_value(fv);
+                        }
+                        Some(other) => {
+                            return Err(CairnError::protocol(format!(
+                                "MySQL Float64 column {col_idx} received incompatible value: {}",
+                                format_mysql_value(other)
+                            )));
+                        }
                     }
                 }
                 Arc::new(b.finish())
@@ -395,7 +563,7 @@ impl DataSourceDriver for MysqlDriver {
             ok: true,
             latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             server_version: version,
-            detail: Some(if self.read_only {
+            detail: Some(if self.is_read_only() {
                 "read-only".to_string()
             } else {
                 "read-write".to_string()
@@ -404,6 +572,18 @@ impl DataSourceDriver for MysqlDriver {
     }
 
     async fn disconnect(&self) -> CairnResult<()> {
+        let active_cids: Vec<u64> = self
+            .active_conn_ids
+            .lock()
+            .map(|mut guard| guard.drain().map(|(_, cid)| cid).collect())
+            .unwrap_or_default();
+        for cid in active_cids {
+            Self::kill_query_on_server(self.pool.clone(), cid).await;
+        }
+        {
+            let mut session = self.session_conn.lock().await;
+            drop(session.take());
+        }
         let _ = self.pool.clone().disconnect().await;
         let mut tunnel_guard = self.tunnel.lock().await;
         if let Some(tunnel) = tunnel_guard.take() {
@@ -430,36 +610,110 @@ impl RelationalDriver for MysqlDriver {
 
         let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
 
-        let table_rows: Vec<(String, String, String)> = conn
-            .query(
-                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE \
-                 FROM information_schema.TABLES \
-                 WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
-                 ORDER BY TABLE_SCHEMA, TABLE_NAME",
-            )
+        let active_db: Option<String> = conn
+            .query_first::<Option<String>, _>("SELECT DATABASE()")
             .await
-            .map_err(map_mysql_error)?;
+            .ok()
+            .flatten()
+            .flatten()
+            .or_else(|| self.default_database.clone())
+            .filter(|s| !s.trim().is_empty());
 
-        let col_rows: Vec<(String, String, String, String, String, Option<String>, String)> = conn
-            .query(
-                "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, \
-                        IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY \
-                 FROM information_schema.COLUMNS \
-                 WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
-                 ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
-            )
-            .await
-            .map_err(map_mysql_error)?;
+        let (table_rows, col_rows, idx_rows, fk_rows) = if let Some(ref db_name) = active_db {
+            let table_rows: Vec<(String, String, String)> = conn
+                .exec(
+                    "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE \
+                     FROM information_schema.TABLES \
+                     WHERE TABLE_SCHEMA = ? \
+                     ORDER BY TABLE_SCHEMA, TABLE_NAME",
+                    (db_name,),
+                )
+                .await
+                .map_err(map_mysql_error)?;
 
-        let idx_rows: Vec<(String, String, String, i64, String)> = conn
-            .query(
-                "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
-                 FROM information_schema.STATISTICS \
-                 WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
-                 ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
-            )
-            .await
-            .map_err(map_mysql_error)?;
+            let col_rows: Vec<MysqlColRow> = conn
+                .exec(
+                    "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, \
+                            IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY \
+                     FROM information_schema.COLUMNS \
+                     WHERE TABLE_SCHEMA = ? \
+                     ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
+                    (db_name,),
+                )
+                .await
+                .map_err(map_mysql_error)?;
+
+            let idx_rows: Vec<(String, String, String, i64, String)> = conn
+                .exec(
+                    "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
+                     FROM information_schema.STATISTICS \
+                     WHERE TABLE_SCHEMA = ? \
+                     ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
+                    (db_name,),
+                )
+                .await
+                .map_err(map_mysql_error)?;
+
+            let fk_rows: Vec<MysqlFkRow> = conn
+                .exec(
+                    "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, \
+                            REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+                     FROM information_schema.KEY_COLUMN_USAGE \
+                     WHERE TABLE_SCHEMA = ? \
+                       AND REFERENCED_TABLE_NAME IS NOT NULL \
+                     ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
+                    (db_name,),
+                )
+                .await
+                .map_err(map_mysql_error)?;
+
+            (table_rows, col_rows, idx_rows, fk_rows)
+        } else {
+            let table_rows: Vec<(String, String, String)> = conn
+                .query(
+                    "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE \
+                     FROM information_schema.TABLES \
+                     WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+                     ORDER BY TABLE_SCHEMA, TABLE_NAME",
+                )
+                .await
+                .map_err(map_mysql_error)?;
+
+            let col_rows: Vec<MysqlColRow> = conn
+                .query(
+                    "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, \
+                            IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY \
+                     FROM information_schema.COLUMNS \
+                     WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+                     ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
+                )
+                .await
+                .map_err(map_mysql_error)?;
+
+            let idx_rows: Vec<(String, String, String, i64, String)> = conn
+                .query(
+                    "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
+                     FROM information_schema.STATISTICS \
+                     WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+                     ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
+                )
+                .await
+                .map_err(map_mysql_error)?;
+
+            let fk_rows: Vec<MysqlFkRow> = conn
+                .query(
+                    "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, \
+                            REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+                     FROM information_schema.KEY_COLUMN_USAGE \
+                     WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+                       AND REFERENCED_TABLE_NAME IS NOT NULL \
+                     ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
+                )
+                .await
+                .map_err(map_mysql_error)?;
+
+            (table_rows, col_rows, idx_rows, fk_rows)
+        };
 
         let mut cols_by_table: HashMap<(String, String), Vec<ColumnMeta>> = HashMap::new();
         for (schema_name, table_name, col_name, col_type, is_null, default_expr, col_key) in
@@ -488,11 +742,28 @@ impl RelationalDriver for MysqlDriver {
             entry.1.push(col_name);
         }
 
+        let mut fk_by_table: FkGroupMap = HashMap::new();
+        for (schema_name, table_name, con_name, col_name, ref_schema, ref_table, ref_col) in fk_rows
+        {
+            let qualified_ref = if ref_schema == schema_name {
+                ref_table
+            } else {
+                format!("{ref_schema}.{ref_table}")
+            };
+            let entry = fk_by_table
+                .entry((schema_name, table_name))
+                .or_default()
+                .entry(con_name)
+                .or_insert_with(|| (qualified_ref, Vec::new(), Vec::new()));
+            entry.1.push(col_name);
+            entry.2.push(ref_col);
+        }
+
         let mut ns_map: HashMap<String, Vec<TableMeta>> = HashMap::new();
         for (schema_name, table_name, table_type) in table_rows {
             let key = (schema_name.clone(), table_name.clone());
             let columns = cols_by_table.remove(&key).unwrap_or_default();
-            let indexes = idx_by_table
+            let mut indexes: Vec<IndexMeta> = idx_by_table
                 .remove(&key)
                 .map(|m| {
                     m.into_iter()
@@ -500,6 +771,22 @@ impl RelationalDriver for MysqlDriver {
                             name,
                             columns,
                             unique,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            indexes.sort_by(|a, b| a.name.cmp(&b.name));
+            let foreign_keys: Vec<ForeignKeyMeta> = fk_by_table
+                .remove(&key)
+                .map(|m| {
+                    m.into_iter()
+                        .map(|(name, (referenced_table, columns, referenced_columns))| {
+                            ForeignKeyMeta {
+                                name,
+                                columns,
+                                referenced_table,
+                                referenced_columns,
+                            }
                         })
                         .collect()
                 })
@@ -514,6 +801,7 @@ impl RelationalDriver for MysqlDriver {
                 },
                 columns,
                 indexes,
+                foreign_keys,
             });
         }
 
@@ -535,18 +823,9 @@ impl RelationalDriver for MysqlDriver {
             return Err(CairnError::Cancelled);
         }
 
-        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
-        if self.read_only {
-            conn.query_drop(MYSQL_READ_ONLY_SQL)
-                .await
-                .map_err(map_mysql_error)?;
-        }
-
-        let server_conn_id: u64 = conn
-            .query_first("SELECT CONNECTION_ID()")
-            .await
-            .map_err(map_mysql_error)?
-            .unwrap_or(0);
+        let mut conn_slot = self.session_conn.lock().await;
+        let conn = self.ensure_session_conn(&mut conn_slot).await?;
+        let server_conn_id = u64::from(conn.id());
 
         let request_id = ctx.request_id;
         if server_conn_id > 0 {
@@ -573,6 +852,8 @@ impl RelationalDriver for MysqlDriver {
         });
 
         let started = Instant::now();
+        let mut drop_session_conn = false;
+
         let exec_res: CairnResult<RelationalExecutionOutcome> = async {
             let mut result_set = conn.query_iter(sql).await.map_err(map_mysql_error)?;
             let cols = result_set.columns_ref().to_vec();
@@ -591,9 +872,17 @@ impl RelationalDriver for MysqlDriver {
                 .iter()
                 .map(|c| {
                     let flags = c.flags();
-                    let is_unsigned =
-                        flags.contains(mysql_async::consts::ColumnFlags::UNSIGNED_FLAG);
-                    let is_binary = flags.contains(mysql_async::consts::ColumnFlags::BINARY_FLAG);
+                    let is_unsigned = flags.contains(ColumnFlags::UNSIGNED_FLAG);
+                    let is_binary = c.character_set() == MYSQL_BINARY_CHARSET_ID
+                        || (flags.contains(ColumnFlags::BINARY_FLAG)
+                            && matches!(
+                                c.column_type(),
+                                ColumnType::MYSQL_TYPE_TINY_BLOB
+                                    | ColumnType::MYSQL_TYPE_MEDIUM_BLOB
+                                    | ColumnType::MYSQL_TYPE_LONG_BLOB
+                                    | ColumnType::MYSQL_TYPE_BLOB
+                                    | ColumnType::MYSQL_TYPE_BIT
+                            ));
                     MysqlArrowKind::from_mysql_col(c.column_type(), is_unsigned, is_binary)
                 })
                 .collect();
@@ -616,31 +905,33 @@ impl RelationalDriver for MysqlDriver {
             let mut writer = ArrowPageWriter::create(&self.spill_dir, Arc::clone(&schema))?;
 
             let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(STREAM_BATCH_ROWS.min(256));
-            let mut write_err: Option<CairnError> = None;
 
-            result_set
-                .for_each(|row: Row| {
-                    if write_err.is_some() {
-                        return;
+            if let Some(stream) = result_set.stream::<Row>().await.map_err(map_mysql_error)? {
+                futures_util::pin_mut!(stream);
+                while let Some(row) = stream.try_next().await.map_err(map_mysql_error)? {
+                    if ctx.cancel.is_cancelled() {
+                        drop_session_conn = true;
+                        return Err(CairnError::Cancelled);
                     }
                     let vals: Vec<Value> = (0..row.len())
                         .map(|i| row.as_ref(i).cloned().unwrap_or(Value::NULL))
                         .collect();
                     chunk.push(vals);
                     if chunk.len() >= STREAM_BATCH_ROWS {
-                        match build_mysql_batch_from_values(&schema, &kinds, &chunk)
-                            .and_then(|batch| writer.write_batch(&batch))
-                        {
-                            Ok(()) => chunk.clear(),
-                            Err(e) => write_err = Some(e),
+                        let batch = match build_mysql_batch_from_values(&schema, &kinds, &chunk) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                drop_session_conn = true;
+                                return Err(e);
+                            }
+                        };
+                        if let Err(e) = writer.write_batch(&batch) {
+                            drop_session_conn = true;
+                            return Err(e);
                         }
+                        chunk.clear();
                     }
-                })
-                .await
-                .map_err(map_mysql_error)?;
-
-            if let Some(err) = write_err {
-                return Err(err);
+                }
             }
 
             if !chunk.is_empty() {
@@ -664,6 +955,11 @@ impl RelationalDriver for MysqlDriver {
             active.remove(&request_id);
         }
 
+        if drop_session_conn || matches!(exec_res, Err(CairnError::Cancelled)) {
+            // Discard potentially desynchronized wire connection; next call acquires a fresh one.
+            let _ = conn_slot.take();
+        }
+
         exec_res
     }
 
@@ -679,5 +975,21 @@ impl RelationalDriver for MysqlDriver {
             Self::kill_query_on_server(self.pool.clone(), cid).await;
         }
         Ok(())
+    }
+
+    async fn get_table_ddl(
+        &self,
+        ctx: &ExecutionContext,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> CairnResult<String> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        self.fetch_table_ddl(namespace, table).await
+    }
+
+    async fn set_read_only(&self, read_only: bool) -> CairnResult<()> {
+        self.apply_read_only(read_only).await
     }
 }

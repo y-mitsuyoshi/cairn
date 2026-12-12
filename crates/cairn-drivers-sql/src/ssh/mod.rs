@@ -15,7 +15,7 @@ use cairn_core::{CairnError, CairnResult, SecretString};
 use russh::client::{self, Handle};
 use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 /// Host key verification callback injected by the caller (e.g. `cairn-store::KnownHostsRepo`).
@@ -97,7 +97,7 @@ impl client::Handler for TunnelClientHandler {
 pub struct SshTunnelHandle {
     local_addr: SocketAddr,
     cancel: CancellationToken,
-    session: Arc<Mutex<Option<Handle<TunnelClientHandler>>>>,
+    session: Arc<RwLock<Option<Handle<TunnelClientHandler>>>>,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
@@ -153,12 +153,22 @@ impl SshTunnelHandle {
                 )
                 .map_err(|e| CairnError::auth_failed(format!("invalid SSH private key: {e}")))?;
 
-                let hash_alg = handle
+                let negotiated_hash = handle
                     .best_supported_rsa_hash()
                     .await
                     .ok()
                     .flatten()
                     .flatten();
+                let is_rsa = private_key
+                    .algorithm()
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("rsa");
+                let hash_alg = if is_rsa {
+                    negotiated_hash.or(Some(HashAlg::Sha256))
+                } else {
+                    None
+                };
 
                 handle
                     .authenticate_publickey(
@@ -184,7 +194,7 @@ impl SshTunnelHandle {
 
         let cancel = CancellationToken::new();
         let cancel_loop = cancel.clone();
-        let session = Arc::new(Mutex::new(Some(handle)));
+        let session = Arc::new(RwLock::new(Some(handle)));
         let session_loop = Arc::clone(&session);
         let target_host = cfg.target_host.clone();
         let target_port = u32::from(cfg.target_port);
@@ -204,7 +214,7 @@ impl SshTunnelHandle {
                         let conn_cancel = cancel_loop.clone();
                         tokio::spawn(async move {
                             let channel_res = {
-                                let guard = session_ref.lock().await;
+                                let guard = session_ref.read().await;
                                 match guard.as_ref() {
                                     Some(h) => {
                                         h.channel_open_direct_tcpip(
@@ -248,7 +258,7 @@ impl SshTunnelHandle {
     /// Explicitly shut down the forwarding loop and disconnect the SSH session cleanly.
     pub async fn close(self) {
         self.cancel.cancel();
-        let mut guard = self.session.lock().await;
+        let mut guard = self.session.write().await;
         if let Some(handle) = guard.take() {
             let _ = handle
                 .disconnect(

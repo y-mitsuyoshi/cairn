@@ -11,6 +11,17 @@ description = "Tauri v2 thin desktop shell and Binary IPC host for cairn"
 name = "cairn_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[lints]
+workspace = true
+
+[features]
+default = []
+live-db-tests = []
+
+[[test]]
+name = "live_db_integration"
+required-features = ["live-db-tests"]
+
 [build-dependencies]
 tauri-build.workspace = true
 
@@ -21,6 +32,7 @@ cairn-drivers-nosql.workspace = true
 cairn-drivers-sql.workspace = true
 cairn-plugin-host.workspace = true
 cairn-store.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true
@@ -32,4 +44,5 @@ uuid.workspace = true
 [dev-dependencies]
 arrow-array.workspace = true
 arrow-ipc.workspace = true
+async-trait.workspace = true
 tempfile.workspace = true

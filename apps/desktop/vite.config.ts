@@ -10,16 +10,18 @@ export default defineConfig({
     strictPort: true,
   },
   build: {
+    target: "es2022",
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes("apache-arrow")) {
+          const normalized = id.replace(/\\/g, "/");
+          if (normalized.includes("/node_modules/apache-arrow/")) {
             return "vendor-arrow";
           }
-          if (id.includes("@codemirror")) {
+          if (normalized.includes("/node_modules/@codemirror/")) {
             return "vendor-codemirror";
           }
-          if (id.includes("node_modules/react")) {
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(normalized)) {
             return "vendor-react";
           }
           return undefined;

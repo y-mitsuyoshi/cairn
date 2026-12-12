@@ -2,22 +2,23 @@
 
 pub mod arrow_bridge;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cairn_core::{
     default_spill_dir, CairnError, CairnResult, ColumnMeta, DataSourceDriver, EngineId,
-    ExecutionContext, HealthStatus, IndexMeta, Paradigm, RelationalDriver,
+    ExecutionContext, ForeignKeyMeta, HealthStatus, IndexMeta, Paradigm, RelationalDriver,
     RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, SqlDialect, TableMeta,
 };
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::sqlite::arrow_bridge::{map_sqlite_error, stream_statement_to_arrow};
+use crate::sqlite::arrow_bridge::{map_sqlite_error, stream_statement_to_arrow_cancellable};
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
 const INTERRUPT_RETRY_INTERVAL: Duration = Duration::from_millis(5);
@@ -31,12 +32,15 @@ pub struct SqliteDriver {
     interrupt_handle: Arc<InterruptHandle>,
     active_requests: Arc<Mutex<ActiveRequests>>,
     spill_dir: PathBuf,
-    read_only: bool,
+    opened_read_only: bool,
+    read_only: Arc<AtomicBool>,
 }
 
 impl SqliteDriver {
     /// Open a file-backed SQLite database.
     ///
+    /// Uses `SQLITE_OPEN_FULL_MUTEX` (serialized mode) so concurrent `sqlite3_interrupt()`
+    /// from Tokio cancellation watchers is strictly thread-safe.
     /// When `read_only` is true, SQLite is opened strictly with `SQLITE_OPEN_READ_ONLY`
     /// and additionally protected with `PRAGMA query_only = ON`.
     pub fn open_file(
@@ -45,25 +49,29 @@ impl SqliteDriver {
         spill_dir: Option<PathBuf>,
     ) -> CairnResult<Self> {
         let flags = if read_only {
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_FULL_MUTEX
         } else {
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_FULL_MUTEX
         };
 
         let conn = Connection::open_with_flags(path.as_ref(), flags).map_err(map_sqlite_error)?;
-        Self::from_connection(conn, read_only, spill_dir)
+        Self::from_connection(conn, read_only, read_only, spill_dir)
     }
 
     /// Open an in-memory SQLite database (useful for scratchpads and E2E tests).
     pub fn open_in_memory(read_only: bool, spill_dir: Option<PathBuf>) -> CairnResult<Self> {
-        let conn = Connection::open_in_memory().map_err(map_sqlite_error)?;
-        Self::from_connection(conn, read_only, spill_dir)
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_FULL_MUTEX;
+        let conn = Connection::open_in_memory_with_flags(flags).map_err(map_sqlite_error)?;
+        Self::from_connection(conn, false, read_only, spill_dir)
     }
 
     fn from_connection(
         conn: Connection,
+        opened_read_only: bool,
         read_only: bool,
         spill_dir: Option<PathBuf>,
     ) -> CairnResult<Self> {
@@ -80,12 +88,73 @@ impl SqliteDriver {
             interrupt_handle,
             active_requests: Arc::new(Mutex::new(HashMap::new())),
             spill_dir: spill_dir.unwrap_or_else(default_spill_dir),
-            read_only,
+            opened_read_only,
+            read_only: Arc::new(AtomicBool::new(read_only)),
         })
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.read_only
+        self.read_only.load(Ordering::SeqCst)
+    }
+
+    /// Fetch table/view `CREATE` DDL from `sqlite_master`.
+    pub async fn fetch_table_ddl(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> CairnResult<String> {
+        let conn = Arc::clone(&self.conn);
+        let ns = namespace.map(str::to_string);
+        let table_name = table.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| CairnError::internal("sqlite connection mutex poisoned"))?;
+            let master_table = match ns.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None | Some("main") => "sqlite_master".to_string(),
+                Some(schema) => format!("{}.sqlite_master", quote_sqlite_ident(schema)),
+            };
+            let sql_query = format!(
+                "SELECT sql FROM {master_table} WHERE name = ?1 AND type IN ('table', 'view') LIMIT 1"
+            );
+            let ddl: Option<String> = guard
+                .query_row(&sql_query, [&table_name], |row| row.get(0))
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => {
+                        CairnError::not_found(format!("table or view `{table_name}` not found"))
+                    }
+                    other => map_sqlite_error(other),
+                })?;
+            ddl.ok_or_else(|| {
+                CairnError::not_found(format!("DDL not available for `{table_name}`"))
+            })
+        })
+        .await
+        .map_err(|e| CairnError::internal(format!("sqlite ddl task failed: {e}")))?
+    }
+
+    /// Dynamically toggle SQLite `PRAGMA query_only` on connections opened read-write.
+    pub async fn apply_read_only(&self, read_only: bool) -> CairnResult<()> {
+        if !read_only && self.opened_read_only {
+            return Err(CairnError::read_only_violation(
+                "SQLite file was opened with SQLITE_OPEN_READ_ONLY; reconnect in read-write mode to disable read-only",
+            ));
+        }
+        let conn = Arc::clone(&self.conn);
+        let ro_flag = Arc::clone(&self.read_only);
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| CairnError::internal("sqlite connection mutex poisoned"))?;
+            guard
+                .pragma_update(None, "query_only", read_only)
+                .map_err(map_sqlite_error)?;
+            ro_flag.store(read_only, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .map_err(|e| CairnError::internal(format!("sqlite set_read_only task failed: {e}")))?
     }
 }
 
@@ -125,7 +194,7 @@ impl DataSourceDriver for SqliteDriver {
             ok: true,
             latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             server_version: Some(format!("SQLite {version}")),
-            detail: if self.read_only {
+            detail: if self.is_read_only() {
                 Some("read-only".to_string())
             } else {
                 Some("read-write".to_string())
@@ -154,6 +223,7 @@ impl RelationalDriver for SqliteDriver {
             return Err(CairnError::Cancelled);
         }
         let conn = Arc::clone(&self.conn);
+        let cancel = ctx.cancel.clone();
 
         tokio::task::spawn_blocking(move || {
             let guard = conn
@@ -176,6 +246,9 @@ impl RelationalDriver for SqliteDriver {
 
             let mut tables = Vec::with_capacity(table_entries.len());
             for (table_name, table_kind) in table_entries {
+                if cancel.is_cancelled() {
+                    return Err(CairnError::Cancelled);
+                }
                 let quoted = quote_sqlite_ident(&table_name);
 
                 let mut col_stmt = guard
@@ -241,11 +314,57 @@ impl RelationalDriver for SqliteDriver {
                     });
                 }
 
+                let mut fk_stmt = guard
+                    .prepare(&format!("PRAGMA foreign_key_list({quoted})"))
+                    .map_err(map_sqlite_error)?;
+                let fk_rows: Vec<(i64, i64, String, String, Option<String>)> = fk_stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    })
+                    .map_err(map_sqlite_error)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sqlite_error)?;
+
+                let mut fk_grouped: BTreeMap<i64, (String, Vec<(i64, String, Option<String>)>)> =
+                    BTreeMap::new();
+                for (fk_id, seq, ref_table, from_col, to_col) in fk_rows {
+                    let entry = fk_grouped
+                        .entry(fk_id)
+                        .or_insert_with(|| (ref_table, Vec::new()));
+                    entry.1.push((seq, from_col, to_col));
+                }
+
+                let mut foreign_keys = Vec::with_capacity(fk_grouped.len());
+                for (fk_id, (referenced_table, mut pairs)) in fk_grouped {
+                    pairs.sort_by_key(|(seq, _, _)| *seq);
+                    let mut fk_cols = Vec::with_capacity(pairs.len());
+                    let mut ref_cols = Vec::with_capacity(pairs.len());
+                    for (_, from_col, to_col) in pairs {
+                        fk_cols.push(from_col);
+                        if let Some(rc) = to_col {
+                            ref_cols.push(rc);
+                        }
+                    }
+                    foreign_keys.push(ForeignKeyMeta {
+                        name: format!("fk_{table_name}_{fk_id}"),
+                        columns: fk_cols,
+                        referenced_table,
+                        referenced_columns: ref_cols,
+                    });
+                }
+
                 tables.push(TableMeta {
                     name: table_name,
                     kind: table_kind,
                     columns,
                     indexes,
+                    foreign_keys,
                 });
             }
 
@@ -321,7 +440,8 @@ impl RelationalDriver for SqliteDriver {
             }
 
             if stmt.column_count() > 0 {
-                let (handle, columns) = stream_statement_to_arrow(&mut stmt, &spill_dir)?;
+                let (handle, columns) =
+                    stream_statement_to_arrow_cancellable(&mut stmt, &spill_dir, &blocking_cancel)?;
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 Ok(RelationalExecutionOutcome::ResultSet {
                     handle,
@@ -362,5 +482,21 @@ impl RelationalDriver for SqliteDriver {
             ih.interrupt();
         }
         Ok(())
+    }
+
+    async fn get_table_ddl(
+        &self,
+        ctx: &ExecutionContext,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> CairnResult<String> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        self.fetch_table_ddl(namespace, table).await
+    }
+
+    async fn set_read_only(&self, read_only: bool) -> CairnResult<()> {
+        self.apply_read_only(read_only).await
     }
 }

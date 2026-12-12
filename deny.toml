@@ -5,7 +5,9 @@
 # Inspect workspace dependencies across cairn's supported desktop targets (Linux, Windows, macOS).
 targets = [
     "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
 ]
@@ -74,6 +76,9 @@ deny = [
     { crate = "openssl", reason = "cairn standardizes on pure Rust TLS (rustls without brotli); OpenSSL is prohibited" },
     { crate = "openssl-sys", reason = "C OpenSSL system bindings are prohibited; use pure Rust rustls" },
     { crate = "openssl-src", reason = "Bundled C OpenSSL builds are prohibited; use pure Rust rustls" },
+    { crate = "native-tls", reason = "cairn standardizes on pure Rust TLS (rustls); native-tls is prohibited" },
+    { crate = "boring", reason = "cairn standardizes on pure Rust TLS (rustls); BoringSSL bindings are prohibited" },
+    { crate = "boring-sys", reason = "cairn standardizes on pure Rust TLS (rustls); C BoringSSL bindings are prohibited" },
     { crate = "sqlx", reason = "sqlx is prohibited by cairn architecture policy; use dedicated drivers (tokio-postgres, mysql_async, rusqlite)" },
     { crate = "sqlx-core", reason = "sqlx-core is prohibited by cairn architecture policy" },
     { crate = "sqlx-macros", reason = "sqlx-macros is prohibited by cairn architecture policy" },

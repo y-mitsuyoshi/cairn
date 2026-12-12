@@ -2,11 +2,15 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{BinaryArray, BooleanArray, Int64Array, RecordBatch, StringArray};
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::{DataType, Field, Schema};
-use cairn_core::{sweep_orphan_spill_files, ArrowPageWriter, NdjsonPageWriter};
+use cairn_core::{
+    pid_spill_dir, sweep_orphan_spill_files, ArrowPageWriter, CairnError, ExportFormat,
+    ExportOptions, NdjsonPageWriter, SqlDialect,
+};
 use tempfile::tempdir;
+use tokio_util::sync::CancellationToken;
 
 #[test]
 fn arrow_pager_spills_with_0600_slices_across_batches_and_cleans_up_on_drop() {
@@ -37,6 +41,10 @@ fn arrow_pager_spills_with_0600_slices_across_batches_and_cleans_up_on_drop() {
     let handle = writer.finish().unwrap();
     let spill_path = handle.file_path.clone();
     assert!(spill_path.exists());
+    assert!(
+        spill_path.starts_with(pid_spill_dir(dir.path())),
+        "Arrow spill file must reside inside per-PID subdirectory"
+    );
     assert_eq!(handle.total_rows, 150);
 
     #[cfg(unix)]
@@ -75,6 +83,12 @@ fn arrow_pager_spills_with_0600_slices_across_batches_and_cleans_up_on_drop() {
     assert_eq!(collected_names[0], "row-45");
     assert_eq!(collected_names[59], "row-104");
 
+    // Second backward slice reuses cached FileReader cleanly (rows 0..10)
+    let first_bytes = handle.read_slice_ipc(0, 10).unwrap();
+    let first_reader = StreamReader::try_new(Cursor::new(first_bytes), None).unwrap();
+    let first_rows: usize = first_reader.map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(first_rows, 10);
+
     // Out-of-bounds offset returns valid empty IPC stream with schema intact
     let empty_bytes = handle.read_slice_ipc(500, 10).unwrap();
     let empty_reader = StreamReader::try_new(Cursor::new(empty_bytes), None).unwrap();
@@ -82,7 +96,7 @@ fn arrow_pager_spills_with_0600_slices_across_batches_and_cleans_up_on_drop() {
     let empty_batches: Vec<_> = empty_reader.collect();
     assert!(empty_batches.is_empty());
 
-    // RAII Drop must remove the temporary spill file
+    // RAII Drop must close cached handle and remove the temporary spill file
     drop(handle);
     assert!(
         !spill_path.exists(),
@@ -121,6 +135,13 @@ fn ndjson_pager_supports_o1_seek_0600_and_drop_cleanup() {
     assert_eq!(slice[0], r#"{"_id":125,"label":"doc-125"}"#);
     assert_eq!(slice[4], r#"{"_id":129,"label":"doc-129"}"#);
 
+    let raw_bytes = handle.read_slice_bytes(125, 2).unwrap();
+    let raw_text = String::from_utf8(raw_bytes).unwrap();
+    assert_eq!(
+        raw_text,
+        "{\"_id\":125,\"label\":\"doc-125\"}\n{\"_id\":126,\"label\":\"doc-126\"}\n"
+    );
+
     drop(handle);
     assert!(!data_path.exists());
     assert!(!index_path.exists());
@@ -145,4 +166,223 @@ fn sweep_orphan_spill_files_removes_only_spill_extensions() {
     assert!(!ndjson_file.exists());
     assert!(!idx_file.exists());
     assert!(keep_file.exists());
+}
+
+#[test]
+fn sweep_preserves_live_pid_dir_and_cleans_dead_pid_dir() {
+    let dir = tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let mut writer = ArrowPageWriter::create(dir.path(), Arc::clone(&schema)).unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![1i64]))],
+    )
+    .unwrap();
+    writer.write_batch(&batch).unwrap();
+    let live_handle = writer.finish().unwrap();
+
+    // Simulate a dead sibling PID directory (`i32::MAX - 1` is valid for Windows `tasklist`,
+    // macOS `ps`, and Linux `/proc`, while not corresponding to a live OS process).
+    let dead_pid_dir = dir.path().join("pid-2147483646");
+    std::fs::create_dir_all(&dead_pid_dir).unwrap();
+    let dead_arrow = dead_pid_dir.join("stale.arrow");
+    std::fs::write(&dead_arrow, b"stale").unwrap();
+
+    let removed = sweep_orphan_spill_files(dir.path(), Duration::ZERO).unwrap();
+    assert_eq!(removed, 1);
+    assert!(!dead_arrow.exists());
+    assert!(!dead_pid_dir.exists());
+    assert!(
+        live_handle.file_path.exists(),
+        "live process spill file must never be deleted by orphan sweep"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_spill_dir_rejects_symlinks() {
+    use cairn_core::ensure_spill_dir;
+
+    let dir = tempdir().unwrap();
+    let real_target = dir.path().join("real");
+    let link_path = dir.path().join("symlink_spill");
+    std::fs::create_dir(&real_target).unwrap();
+    std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
+
+    let err = ensure_spill_dir(&link_path).unwrap_err();
+    assert_eq!(err.code(), "STORAGE");
+}
+
+#[test]
+fn arrow_streaming_export_supports_csv_json_ndjson_sql_and_cancellation() {
+    let dir = tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("note", DataType::Utf8, true),
+        Field::new("active", DataType::Boolean, true),
+        Field::new("raw", DataType::Binary, true),
+    ]));
+
+    let mut writer = ArrowPageWriter::create(dir.path(), Arc::clone(&schema)).unwrap();
+    let b1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1i64, 9_007_199_254_740_993i64])),
+            Arc::new(StringArray::from(vec![
+                Some("=SUM(A1:A2)"),
+                Some(r"foo\' OR 1=1--"),
+            ])),
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false)])),
+            Arc::new(BinaryArray::from_opt_vec(vec![Some(b"\xca\xfe"), None])),
+        ],
+    )
+    .unwrap();
+    let b2 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![3i64])),
+            Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(BooleanArray::from(vec![None])),
+            Arc::new(BinaryArray::from_opt_vec(vec![Some(b"\x01\x02")])),
+        ],
+    )
+    .unwrap();
+    writer.write_batch(&b1).unwrap();
+    writer.write_batch(&b2).unwrap();
+    let handle = writer.finish().unwrap();
+
+    let cancel = CancellationToken::new();
+
+    // 1. CSV with formula injection guard
+    let mut csv_buf = Vec::new();
+    let csv_summary = handle
+        .export_to_writer(
+            ExportFormat::Csv,
+            &ExportOptions {
+                csv_formula_guard: true,
+                ..ExportOptions::default()
+            },
+            &mut csv_buf,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(csv_summary.rows_exported, 3);
+    assert_eq!(csv_summary.bytes_written, csv_buf.len() as u64);
+    let csv_text = String::from_utf8(csv_buf).unwrap();
+    assert!(csv_text.starts_with("id,note,active,raw\n"));
+    assert!(csv_text.contains("'=SUM(A1:A2)"));
+    assert!(csv_text.contains("0xcafe"));
+
+    // 2. JSON array preserving BigInt > 2^53 as string and nulls
+    let mut json_buf = Vec::new();
+    let json_summary = handle
+        .export_to_writer(
+            ExportFormat::Json,
+            &ExportOptions::default(),
+            &mut json_buf,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(json_summary.rows_exported, 3);
+    let parsed_json: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+    let arr = parsed_json.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    assert_eq!(arr[0]["id"], 1);
+    assert_eq!(arr[1]["id"], "9007199254740993");
+    assert_eq!(arr[2]["note"], serde_json::Value::Null);
+
+    // 3. NDJSON
+    let mut ndjson_buf = Vec::new();
+    let ndjson_summary = handle
+        .export_to_writer(
+            ExportFormat::Ndjson,
+            &ExportOptions::default(),
+            &mut ndjson_buf,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(ndjson_summary.rows_exported, 3);
+    let ndjson_lines: Vec<&str> = std::str::from_utf8(&ndjson_buf).unwrap().lines().collect();
+    assert_eq!(ndjson_lines.len(), 3);
+
+    // 4. SQL INSERT with MySQL backticks & backslash escaping
+    let mut sql_buf = Vec::new();
+    let sql_summary = handle
+        .export_to_writer(
+            ExportFormat::Sql,
+            &ExportOptions {
+                table_name: Some("shop.ledger".to_string()),
+                dialect: Some(SqlDialect::Mysql),
+                csv_formula_guard: false,
+            },
+            &mut sql_buf,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(sql_summary.rows_exported, 3);
+    let sql_text = String::from_utf8(sql_buf).unwrap();
+    assert!(
+        sql_text.contains("INSERT INTO `shop`.`ledger` (`id`, `note`, `active`, `raw`) VALUES (")
+    );
+    assert!(sql_text.contains(r"'foo\\'' OR 1=1--'"));
+    assert!(sql_text.contains("VALUES (3, NULL, NULL, '0x0102');"));
+
+    // 5. Cancellation aborts immediately
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let mut cancel_buf = Vec::new();
+    let err = handle
+        .export_to_writer(
+            ExportFormat::Csv,
+            &ExportOptions::default(),
+            &mut cancel_buf,
+            &cancelled,
+        )
+        .unwrap_err();
+    assert!(matches!(err, CairnError::Cancelled));
+}
+
+#[test]
+fn ndjson_streaming_export_supports_ndjson_json_csv_sql_and_cancel() {
+    let dir = tempdir().unwrap();
+    let mut writer = NdjsonPageWriter::create(dir.path()).unwrap();
+    writer
+        .push_json_line(r#"{"_id":"1","name":"Alice","age":30}"#)
+        .unwrap();
+    writer
+        .push_json_line(r#"{"_id":"2","name":"Bob, Jr.","role":"admin"}"#)
+        .unwrap();
+    let handle = writer.finish().unwrap();
+    let cancel = CancellationToken::new();
+
+    let mut json_buf = Vec::new();
+    let json_sum = handle
+        .export_to_writer(ExportFormat::Json, &mut json_buf, &cancel)
+        .unwrap();
+    assert_eq!(json_sum.rows_exported, 2);
+    let parsed: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+    assert_eq!(parsed.as_array().unwrap().len(), 2);
+
+    let mut csv_buf = Vec::new();
+    let csv_sum = handle
+        .export_to_writer(ExportFormat::Csv, &mut csv_buf, &cancel)
+        .unwrap();
+    assert_eq!(csv_sum.rows_exported, 2);
+    let csv_text = String::from_utf8(csv_buf).unwrap();
+    assert!(csv_text.starts_with("_id,age,name,role\n"));
+    assert!(csv_text.contains("\"Bob, Jr.\""));
+
+    let mut ndjson_buf = Vec::new();
+    let nd_sum = handle
+        .export_to_writer(ExportFormat::Ndjson, &mut ndjson_buf, &cancel)
+        .unwrap();
+    assert_eq!(nd_sum.rows_exported, 2);
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let mut out = Vec::new();
+    let err = handle
+        .export_to_writer(ExportFormat::Ndjson, &mut out, &cancelled)
+        .unwrap_err();
+    assert!(matches!(err, CairnError::Cancelled));
 }

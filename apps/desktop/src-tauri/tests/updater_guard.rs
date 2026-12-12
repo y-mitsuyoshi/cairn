@@ -79,6 +79,29 @@ fn is_valid_updater_pubkey_accepts_syntactically_valid_nonzero_minisign_key() {
         [0x42; 32],
     );
     assert!(is_valid_updater_pubkey(Some(&valid)));
+
+    // Valid random key material whose base64 encoding happens to contain "ToDo" must NOT false-positive
+    let mut key_with_todo_b64 = [0x42u8; 32];
+    key_with_todo_b64[2..5].copy_from_slice(&[0x4E, 0x80, 0xE8]);
+    let with_todo = build_valid_minisign_pubkey(
+        "cairn production release key",
+        [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18],
+        key_with_todo_b64,
+    );
+    assert!(is_valid_updater_pubkey(Some(&with_todo)));
+
+    // Decoded comment containing placeholder markers MUST still be rejected
+    for marker in ["placeholder", "changeme", "replace_me", "TODO", "dummy"] {
+        let bad = build_valid_minisign_pubkey(
+            &format!("cairn {marker} key"),
+            [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18],
+            [0x42; 32],
+        );
+        assert!(
+            !is_valid_updater_pubkey(Some(&bad)),
+            "decoded comment containing `{marker}` must be rejected"
+        );
+    }
 }
 
 #[test]

@@ -64,9 +64,7 @@ CREATE TABLE IF NOT EXISTS ssh_known_hosts (
 );
 "#;
 
-fn apply_version(conn: &Connection, version: i64, sql: &str) -> CairnResult<()> {
-    conn.execute_batch(sql).map_err(map_store_err)?;
-
+fn record_version_if_missing(conn: &Connection, version: i64) -> CairnResult<()> {
     let already_applied: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
@@ -88,8 +86,43 @@ fn apply_version(conn: &Connection, version: i64, sql: &str) -> CairnResult<()> 
     Ok(())
 }
 
+fn apply_version(conn: &Connection, version: i64, sql: &str) -> CairnResult<()> {
+    conn.execute_batch(sql).map_err(map_store_err)?;
+    record_version_if_missing(conn, version)
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> CairnResult<bool> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(map_store_err)?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(map_store_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_store_err)?;
+    Ok(cols.iter().any(|c| c.eq_ignore_ascii_case(column)))
+}
+
+fn apply_migration_v3(conn: &Connection) -> CairnResult<()> {
+    if !table_has_column(conn, "connection_profiles", "extra_options_json")? {
+        conn.execute(
+            "ALTER TABLE connection_profiles ADD COLUMN extra_options_json TEXT",
+            [],
+        )
+        .map_err(map_store_err)?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_query_history_profile_executed \
+         ON query_history(profile_id, executed_at_ms DESC)",
+        [],
+    )
+    .map_err(map_store_err)?;
+    record_version_if_missing(conn, 3)
+}
+
 pub fn run_migrations(conn: &Connection) -> CairnResult<()> {
     apply_version(conn, 1, MIGRATION_V1)?;
     apply_version(conn, 2, MIGRATION_V2)?;
+    apply_migration_v3(conn)?;
     Ok(())
 }

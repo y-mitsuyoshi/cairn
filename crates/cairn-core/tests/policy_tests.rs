@@ -1,7 +1,13 @@
+use std::collections::HashSet;
+
+use async_trait::async_trait;
 use cairn_core::{
-    split_statements, CairnError, CredentialKind, CredentialProvider, DefaultSafetyPolicy,
-    DocumentOpKind, EngineId, EnvironmentTag, ExecutionContext, ExecutionIntent,
-    MemoryCredentialProvider, PolicyDecision, PreExecutionPolicy, Redactor, SecretString,
+    all_credential_kinds, split_statements, CairnError, CairnResult, CollectionMeta,
+    CredentialKind, CredentialProvider, DefaultSafetyPolicy, DocumentDriver,
+    DocumentExecutionOutcome, DocumentOpKind, DocumentQuerySpec, EngineId, EnvironmentTag,
+    ExecutionContext, ExecutionIntent, KeyValueDriver, KvCommandOutcome, KvScanPage, KvTopology,
+    KvValueEntry, KvValueType, MemoryCredentialProvider, PolicyDecision, PreExecutionPolicy,
+    Redactor, RelationalDriver, RelationalExecutionOutcome, RelationalSchema, SecretString,
     SqlDialect,
 };
 use uuid::Uuid;
@@ -136,6 +142,100 @@ async fn policy_guards_document_and_redis_keys_operations() {
 }
 
 #[tokio::test]
+async fn policy_enforces_redis_cluster_sentinel_subcommands_and_dangerous_commands() {
+    let policy = DefaultSafetyPolicy::new();
+    let pid = Uuid::new_v4();
+    let prod_ro = ExecutionContext::new(pid, EnvironmentTag::Production, true);
+    let prod_rw = ExecutionContext::new(pid, EnvironmentTag::Production, false);
+    let dev_rw = ExecutionContext::new(pid, EnvironmentTag::Development, false);
+
+    // Read-only CLUSTER and SENTINEL inspection subcommands are allowed even in Production RO.
+    for cmd in [
+        vec!["CLUSTER", "INFO"],
+        vec!["CLUSTER", "NODES"],
+        vec!["CLUSTER", "SLOTS"],
+        vec!["CLUSTER", "SHARDS"],
+        vec!["CLUSTER", "KEYSLOT", "user:1"],
+        vec!["SENTINEL", "MASTERS"],
+        vec!["SENTINEL", "REPLICAS", "mymaster"],
+        vec!["SENTINEL", "CKQUORUM", "mymaster"],
+    ] {
+        let dec = policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: prod_ro.clone(),
+                engine: EngineId::Redis,
+                command: cmd.iter().map(|s| s.to_string()).collect(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(dec, PolicyDecision::Allow, "expected Allow for {cmd:?}");
+    }
+
+    // Mutating CLUSTER/SENTINEL subcommands and dangerous commands are DENIED in RO and
+    // REQUIRE CONFIRMATION in both Dev RW and Prod RW.
+    for cmd in [
+        vec!["CLUSTER", "RESET"],
+        vec!["CLUSTER", "FAILOVER"],
+        vec!["CLUSTER", "FLUSHSLOTS"],
+        vec!["CLUSTER"],
+        vec!["SENTINEL", "FAILOVER", "mymaster"],
+        vec!["SENTINEL", "RESET", "*"],
+        vec!["SENTINEL", "SET", "mymaster", "quorum", "1"],
+        vec!["EVAL", "return 1", "0"],
+        vec!["EVALSHA", "deadbeef", "0"],
+        vec!["FCALL", "myfunc", "0"],
+        vec!["SCRIPT", "FLUSH"],
+        vec!["ACL", "SETUSER", "alice", "on"],
+        vec!["SWAPDB", "0", "1"],
+        vec!["RESTORE", "k", "0", "payload"],
+        vec!["MIGRATE", "127.0.0.1", "6379", "k", "0", "5000"],
+        vec!["BGSAVE"],
+        vec!["BGREWRITEAOF"],
+    ] {
+        let command: Vec<String> = cmd.iter().map(|s| s.to_string()).collect();
+
+        let dec_ro = policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: prod_ro.clone(),
+                engine: EngineId::Valkey,
+                command: command.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(dec_ro, PolicyDecision::Deny { .. }),
+            "expected Deny in RO for {cmd:?}, got {dec_ro:?}"
+        );
+
+        let dec_dev = policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: dev_rw.clone(),
+                engine: EngineId::Valkey,
+                command: command.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(dec_dev, PolicyDecision::RequireConfirmation { .. }),
+            "expected RequireConfirmation in Dev RW for {cmd:?}, got {dec_dev:?}"
+        );
+
+        let dec_prod = policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: prod_rw.clone(),
+                engine: EngineId::Valkey,
+                command,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(dec_prod, PolicyDecision::RequireConfirmation { .. }),
+            "expected RequireConfirmation in Prod RW for {cmd:?}, got {dec_prod:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn secret_string_and_redactor_mask_sensitive_data() {
     let secret = SecretString::new("super-secret-value-123");
     assert_eq!(format!("{secret}"), "[REDACTED]");
@@ -183,4 +283,240 @@ async fn secret_string_and_redactor_mask_sensitive_data() {
     let err = CairnError::auth_failed("failed for postgres://u:s3cr3t@localhost/db");
     assert!(!err.to_string().contains("s3cr3t"));
     assert!(err.to_string().contains("[REDACTED]"));
+}
+
+#[test]
+fn redactor_covers_sql_redis_headers_multiline_escaped_quotes_uri_and_pgp() {
+    // 1. SQL PASSWORD / IDENTIFIED BY / SECRET (with doubled SQL quotes and multiline whitespace)
+    let pg_sql = "ALTER USER alice WITH PASSWORD\n  'sup''er_secret_pw';";
+    let r_pg = Redactor::redact(pg_sql);
+    assert!(!r_pg.contains("sup''er_secret_pw"));
+    assert!(!r_pg.contains("er_secret_pw"));
+    assert!(r_pg.contains("PASSWORD\n  '[REDACTED]'"));
+
+    let mysql_sql = "CREATE USER 'bob'@'%' IDENTIFIED WITH caching_sha2_password BY 'my''mysql_pw'";
+    let r_mysql = Redactor::redact(mysql_sql);
+    assert!(!r_mysql.contains("mysql_pw"));
+    assert!(r_mysql.contains("BY '[REDACTED]'"));
+
+    let secret_sql = "CREATE SECRET 'vault_top_secret'";
+    let r_secret = Redactor::redact(secret_sql);
+    assert!(!r_secret.contains("vault_top_secret"));
+    assert!(r_secret.contains("SECRET '[REDACTED]'"));
+
+    // Regular SQL referencing `auth` table or `password` column name must NOT be corrupted.
+    let benign_sql = "SELECT password FROM auth WHERE id = 1";
+    assert_eq!(Redactor::redact(benign_sql), benign_sql);
+
+    // 2. Redis AUTH, CONFIG SET requirepass, ACL SETUSER
+    let r_auth1 = Redactor::redact("AUTH my_redis_pass");
+    assert_eq!(r_auth1, "AUTH [REDACTED]");
+
+    let r_auth2 = Redactor::redact("AUTH alice my_redis_pass");
+    assert_eq!(r_auth2, "AUTH alice [REDACTED]");
+
+    let r_cfg = Redactor::redact("CONFIG SET requirepass super_requirepass");
+    assert_eq!(r_cfg, "CONFIG SET requirepass [REDACTED]");
+
+    let r_acl = Redactor::redact("ACL SETUSER alice on >AclSecret99 ~* +@all");
+    assert!(!r_acl.contains("AclSecret99"));
+    assert!(r_acl.contains(">[REDACTED]"));
+
+    // 3. Hyphenated headers, AWS keys, multiline JSON, multi-space Bearer, SQL '' escape in KV
+    let headers = r#"x-api-key: KeyAlpha123 api-key=KeyBeta456 client-secret: CsGamma789 access-token: AtDelta000 aws_secret_access_key=AwsSec111 aws_session_token=AwsTok222 "authorization": "RawAuth333""#;
+    let r_hdr = Redactor::redact(headers);
+    for leaked in [
+        "KeyAlpha123",
+        "KeyBeta456",
+        "CsGamma789",
+        "AtDelta000",
+        "AwsSec111",
+        "AwsTok222",
+        "RawAuth333",
+    ] {
+        assert!(!r_hdr.contains(leaked), "leaked {leaked} in: {r_hdr}");
+    }
+
+    let multiline =
+        "{\n  \"password\":\n    \"multi_line_secret\",\n  \"token\":\t\"tab_secret\"\n}";
+    let r_ml = Redactor::redact(multiline);
+    assert!(!r_ml.contains("multi_line_secret"));
+    assert!(!r_ml.contains("tab_secret"));
+
+    let multi_bearer =
+        "Authorization: Bearer   multi_space_jwt_token\nAuthorization: Bearer\ttab_jwt_token";
+    let r_mb = Redactor::redact(multi_bearer);
+    assert!(!r_mb.contains("multi_space_jwt_token"));
+    assert!(!r_mb.contains("tab_jwt_token"));
+    assert!(r_mb.contains("Bearer   [REDACTED]"));
+    assert!(r_mb.contains("Bearer\t[REDACTED]"));
+
+    let kv_sq = "password='a''b_tail' host=localhost";
+    let r_kv_sq = Redactor::redact(kv_sq);
+    assert!(!r_kv_sq.contains("b_tail"));
+    assert_eq!(r_kv_sq, "password='[REDACTED]' host=localhost");
+
+    // 4. URI passwords containing `)` / `'` / `"` before `@`
+    let weird_uri = r#"(postgres://admin:p'a)ss"word@db.internal:5432/prod)"#;
+    let r_uri = Redactor::redact(weird_uri);
+    assert!(!r_uri.contains("p'a)ss"));
+    assert!(!r_uri.contains("word"));
+    assert_eq!(r_uri, "(postgres://admin:[REDACTED]@db.internal:5432/prod)");
+
+    // 5. PGP PRIVATE KEY BLOCK
+    let pgp = "before -----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\nSecretMaterial==\n-----END PGP PRIVATE KEY BLOCK----- after";
+    let r_pgp = Redactor::redact(pgp);
+    assert!(!r_pgp.contains("SecretMaterial"));
+    assert_eq!(r_pgp, "before [REDACTED] after");
+}
+
+#[test]
+fn all_credential_kinds_covers_all_six_variants() {
+    let kinds = all_credential_kinds();
+    assert_eq!(kinds.len(), 6);
+    assert_eq!(kinds, CredentialKind::ALL);
+    let unique: HashSet<CredentialKind> = kinds.iter().copied().collect();
+    assert_eq!(unique.len(), 6);
+}
+
+struct StubDriver;
+
+#[async_trait]
+impl RelationalDriver for StubDriver {
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::Ansi
+    }
+    async fn introspect_schema(&self, _ctx: &ExecutionContext) -> CairnResult<RelationalSchema> {
+        Ok(RelationalSchema { namespaces: vec![] })
+    }
+    async fn execute_query(
+        &self,
+        _ctx: &ExecutionContext,
+        _sql: &str,
+    ) -> CairnResult<RelationalExecutionOutcome> {
+        Ok(RelationalExecutionOutcome::Affected {
+            rows_affected: 0,
+            elapsed_ms: 0,
+        })
+    }
+    async fn cancel_query(&self, _request_id: Uuid) -> CairnResult<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl DocumentDriver for StubDriver {
+    async fn list_collections(&self, _ctx: &ExecutionContext) -> CairnResult<Vec<CollectionMeta>> {
+        Ok(vec![])
+    }
+    async fn execute_find(
+        &self,
+        _ctx: &ExecutionContext,
+        _spec: DocumentQuerySpec,
+    ) -> CairnResult<DocumentExecutionOutcome> {
+        Err(CairnError::unsupported("stub"))
+    }
+    async fn cancel_operation(&self, _request_id: Uuid) -> CairnResult<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl KeyValueDriver for StubDriver {
+    async fn topology_info(&self, _ctx: &ExecutionContext) -> CairnResult<KvTopology> {
+        Ok(KvTopology::Standalone)
+    }
+    async fn scan_keys(
+        &self,
+        _ctx: &ExecutionContext,
+        _cursor: u64,
+        _pattern: Option<&str>,
+        _count: u32,
+    ) -> CairnResult<KvScanPage> {
+        Ok(KvScanPage {
+            next_cursor: 0,
+            keys: vec![],
+        })
+    }
+    async fn get_value(&self, _ctx: &ExecutionContext, _key: &str) -> CairnResult<KvValueEntry> {
+        Err(CairnError::unsupported("stub"))
+    }
+    async fn execute_command(
+        &self,
+        _ctx: &ExecutionContext,
+        _command: &[String],
+    ) -> CairnResult<KvCommandOutcome> {
+        Err(CairnError::unsupported("stub"))
+    }
+}
+
+#[tokio::test]
+async fn default_trait_methods_return_unsupported() {
+    let stub = StubDriver;
+    let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+
+    assert_eq!(
+        stub.get_table_ddl(&ctx, None, "t")
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        stub.set_read_only(true).await.unwrap_err().code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        stub.list_databases(&ctx).await.unwrap_err().code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        stub.execute_aggregate(&ctx, "db", "c", "[]", None)
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        stub.insert_document(&ctx, "db", "c", "{}")
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        stub.replace_document(&ctx, "db", "c", "{}", "{}")
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        stub.delete_document(&ctx, "db", "c", "{}")
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        stub.set_value(&ctx, "k", KvValueType::String, "\"v\"", None)
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        stub.update_ttl(&ctx, "k", Some(60))
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
+    assert_eq!(
+        stub.delete_keys(&ctx, &["k".to_string()])
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
 }

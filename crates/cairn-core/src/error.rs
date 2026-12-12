@@ -49,6 +49,9 @@ pub enum CairnError {
     #[error("local storage error: {0}")]
     Storage(String),
 
+    #[error("unsupported operation: {0}")]
+    Unsupported(String),
+
     #[error("I/O error: {0}")]
     Io(String),
 
@@ -105,6 +108,10 @@ impl CairnError {
         Self::Storage(Redactor::redact(msg.as_ref()))
     }
 
+    pub fn unsupported(msg: impl AsRef<str>) -> Self {
+        Self::Unsupported(Redactor::redact(msg.as_ref()))
+    }
+
     pub fn io(err: std::io::Error) -> Self {
         Self::Io(Redactor::redact(&err.to_string()))
     }
@@ -129,6 +136,7 @@ impl CairnError {
             Self::NotFound(_) => "NOT_FOUND",
             Self::InvalidInput(_) => "INVALID_INPUT",
             Self::Storage(_) => "STORAGE",
+            Self::Unsupported(_) => "UNSUPPORTED",
             Self::Io(_) => "IO",
             Self::Internal(_) => "INTERNAL",
         }

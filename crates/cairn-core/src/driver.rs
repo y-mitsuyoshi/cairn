@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::context::{EnvironmentTag, ExecutionContext};
-use crate::error::CairnResult;
+use crate::error::{CairnError, CairnResult};
 use crate::pager::{ArrowPageHandle, NdjsonPageHandle};
 
 /// Supported database engines across Relational, Document, and Key-Value paradigms.
@@ -74,6 +74,8 @@ pub struct ConnectionConfig {
     pub file_path: Option<String>,
     pub tls_enabled: bool,
     pub ssh_enabled: bool,
+    #[serde(default)]
+    pub extra_options_json: Option<String>,
 }
 
 /// Result of a driver connectivity / health check.
@@ -103,6 +105,15 @@ pub struct IndexMeta {
     pub unique: bool,
 }
 
+/// Relational foreign key constraint metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignKeyMeta {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub referenced_table: String,
+    pub referenced_columns: Vec<String>,
+}
+
 /// Relational table or view metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableMeta {
@@ -110,6 +121,8 @@ pub struct TableMeta {
     pub kind: String,
     pub columns: Vec<ColumnMeta>,
     pub indexes: Vec<IndexMeta>,
+    #[serde(default)]
+    pub foreign_keys: Vec<ForeignKeyMeta>,
 }
 
 /// Namespace (database / schema) containing tables and views.
@@ -145,7 +158,12 @@ pub struct QueryResultMeta {
 }
 
 /// Outcome of executing a relational SQL statement.
+///
+/// `ResultSet` holds `ArrowPageHandle` directly (including its cached `FileReader`) rather than
+/// boxing it to preserve public field ergonomics across driver crates; each query produces at most
+/// one `RelationalExecutionOutcome` per statement so stack footprint is negligible.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum RelationalExecutionOutcome {
     ResultSet {
         handle: ArrowPageHandle,
@@ -274,6 +292,23 @@ pub trait RelationalDriver: Send + Sync {
     ) -> CairnResult<RelationalExecutionOutcome>;
 
     async fn cancel_query(&self, request_id: Uuid) -> CairnResult<()>;
+
+    async fn get_table_ddl(
+        &self,
+        _ctx: &ExecutionContext,
+        _namespace: Option<&str>,
+        _table: &str,
+    ) -> CairnResult<String> {
+        Err(CairnError::unsupported(
+            "table DDL introspection is not supported by this driver",
+        ))
+    }
+
+    async fn set_read_only(&self, _read_only: bool) -> CairnResult<()> {
+        Err(CairnError::unsupported(
+            "runtime read-only toggle is not supported by this driver",
+        ))
+    }
 }
 
 /// Paradigm 2: Document capability trait (implemented by MongoDB in Milestone 3).
@@ -288,6 +323,62 @@ pub trait DocumentDriver: Send + Sync {
     ) -> CairnResult<DocumentExecutionOutcome>;
 
     async fn cancel_operation(&self, request_id: Uuid) -> CairnResult<()>;
+
+    async fn list_databases(&self, _ctx: &ExecutionContext) -> CairnResult<Vec<String>> {
+        Err(CairnError::unsupported(
+            "database listing is not supported by this driver",
+        ))
+    }
+
+    async fn execute_aggregate(
+        &self,
+        _ctx: &ExecutionContext,
+        _database: &str,
+        _collection: &str,
+        _pipeline_json: &str,
+        _max_time_ms: Option<u64>,
+    ) -> CairnResult<DocumentExecutionOutcome> {
+        Err(CairnError::unsupported(
+            "aggregation pipeline execution is not supported by this driver",
+        ))
+    }
+
+    async fn insert_document(
+        &self,
+        _ctx: &ExecutionContext,
+        _database: &str,
+        _collection: &str,
+        _document_json: &str,
+    ) -> CairnResult<String> {
+        Err(CairnError::unsupported(
+            "document insertion is not supported by this driver",
+        ))
+    }
+
+    async fn replace_document(
+        &self,
+        _ctx: &ExecutionContext,
+        _database: &str,
+        _collection: &str,
+        _filter_json: &str,
+        _replacement_json: &str,
+    ) -> CairnResult<u64> {
+        Err(CairnError::unsupported(
+            "document replacement is not supported by this driver",
+        ))
+    }
+
+    async fn delete_document(
+        &self,
+        _ctx: &ExecutionContext,
+        _database: &str,
+        _collection: &str,
+        _filter_json: &str,
+    ) -> CairnResult<u64> {
+        Err(CairnError::unsupported(
+            "document deletion is not supported by this driver",
+        ))
+    }
 }
 
 /// Paradigm 3: Key-Value capability trait (implemented by Redis/Valkey in Milestone 3).
@@ -313,4 +404,34 @@ pub trait KeyValueDriver: Send + Sync {
         ctx: &ExecutionContext,
         command: &[String],
     ) -> CairnResult<KvCommandOutcome>;
+
+    async fn set_value(
+        &self,
+        _ctx: &ExecutionContext,
+        _key: &str,
+        _value_type: KvValueType,
+        _value_json: &str,
+        _ttl_seconds: Option<i64>,
+    ) -> CairnResult<()> {
+        Err(CairnError::unsupported(
+            "structured key mutation is not supported by this driver",
+        ))
+    }
+
+    async fn update_ttl(
+        &self,
+        _ctx: &ExecutionContext,
+        _key: &str,
+        _ttl_seconds: Option<i64>,
+    ) -> CairnResult<bool> {
+        Err(CairnError::unsupported(
+            "key TTL update is not supported by this driver",
+        ))
+    }
+
+    async fn delete_keys(&self, _ctx: &ExecutionContext, _keys: &[String]) -> CairnResult<u64> {
+        Err(CairnError::unsupported(
+            "key deletion is not supported by this driver",
+        ))
+    }
 }

@@ -1,14 +1,24 @@
 //! Out-of-process Sidecar host implementing `DataSourceDriver` and `RelationalDriver`.
+//!
+//! Guarantees:
+//! - Bounded backpressure channel (`mpsc::channel(16)`) with concurrent Arrow disk spilling
+//!   so large result sets maintain O(1) bounded memory.
+//! - Cooperative cancellation racing `ctx.cancel` against in-flight RPCs and notifying `driver.cancel`.
+//! - Zero leaked `pending_rpc` entries on timeout or cancellation.
+//! - Preserves Arrow column schema on 0-row result sets.
+//! - Retains a 32-line redacted stderr ring buffer for `SidecarCrashed` diagnostics.
+//! - Deterministic background task abort on `Drop` and `CREATE_NO_WINDOW` on Windows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use arrow_ipc::reader::StreamReader;
+use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use cairn_core::{
     default_spill_dir, ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnSummary,
@@ -19,6 +29,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::manifest::{verify_plugin_manifest, PluginManifest};
@@ -27,10 +38,14 @@ use crate::protocol::{
 };
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
-const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const QUERY_RPC_TIMEOUT: Duration = Duration::from_secs(300);
+const ARROW_STREAM_CHANNEL_CAPACITY: usize = 16;
+const MAX_STDERR_RING_LINES: usize = 32;
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<CairnResult<serde_json::Value>>>>>;
-type StreamMap = Arc<Mutex<HashMap<Uuid, mpsc::UnboundedSender<Vec<u8>>>>>;
+type StreamMap = Arc<Mutex<HashMap<Uuid, mpsc::Sender<Vec<u8>>>>>;
+type StderrRing = Arc<StdMutex<VecDeque<String>>>;
 
 #[derive(Debug, Deserialize)]
 struct ExecuteRpcResult {
@@ -39,6 +54,50 @@ struct ExecuteRpcResult {
     columns: Vec<ColumnSummary>,
     #[serde(default)]
     rows_affected: u64,
+}
+
+fn arrow_data_type_from_summary(data_type: &str) -> DataType {
+    let upper = data_type.trim().to_ascii_uppercase();
+    if upper == "INT64" || upper == "BIGINT" || upper == "INTEGER" {
+        DataType::Int64
+    } else if upper == "INT32" || upper == "INT" || upper == "SMALLINT" {
+        DataType::Int32
+    } else if upper == "UINT64" {
+        DataType::UInt64
+    } else if upper == "FLOAT64" || upper == "DOUBLE" || upper == "REAL" || upper == "FLOAT" {
+        DataType::Float64
+    } else if upper == "BOOL" || upper == "BOOLEAN" {
+        DataType::Boolean
+    } else if upper == "BYTES" || upper == "BINARY" || upper == "BYTEA" || upper == "BLOB" {
+        DataType::Binary
+    } else {
+        DataType::Utf8
+    }
+}
+
+fn schema_from_column_summaries(columns: &[ColumnSummary]) -> Arc<Schema> {
+    let fields: Vec<Field> = columns
+        .iter()
+        .map(|col| {
+            Field::new(
+                &col.name,
+                arrow_data_type_from_summary(&col.data_type),
+                col.nullable,
+            )
+        })
+        .collect();
+    Arc::new(Schema::new(fields))
+}
+
+fn format_stderr_tail(ring: &StderrRing) -> String {
+    let Ok(guard) = ring.lock() else {
+        return String::new();
+    };
+    if guard.is_empty() {
+        return String::new();
+    }
+    let joined = guard.iter().cloned().collect::<Vec<_>>().join(" | ");
+    format!(" (stderr: {joined})")
 }
 
 /// Crash-isolated Sidecar plugin driver communicating via `CRNP` JSON-RPC 2.0 + Arrow IPC over stdio.
@@ -50,11 +109,12 @@ pub struct SidecarDriver {
     child: Arc<Mutex<Child>>,
     pending_rpc: PendingMap,
     arrow_streams: StreamMap,
+    stderr_ring: StderrRing,
     next_id: AtomicU64,
     crashed: Arc<AtomicBool>,
     spill_dir: PathBuf,
-    reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    reader_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    stderr_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl SidecarDriver {
@@ -68,18 +128,24 @@ impl SidecarDriver {
     ) -> CairnResult<Self> {
         verify_plugin_manifest(&manifest, air_gapped)?;
 
-        let mut child = Command::new(&manifest.binary_path)
-            .stdin(Stdio::piped())
+        let mut cmd = Command::new(&manifest.binary_path);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| {
-                CairnError::sidecar_crashed(format!(
-                    "failed to spawn sidecar `{}`: {e}",
-                    manifest.plugin_id
-                ))
-            })?;
+            .kill_on_drop(true);
+
+        #[cfg(windows)]
+        {
+            // CREATE_NO_WINDOW prevents transient console window flash on Windows desktop builds.
+            cmd.creation_flags(0x0800_0000);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            CairnError::sidecar_crashed(format!(
+                "failed to spawn sidecar `{}`: {e}",
+                manifest.plugin_id
+            ))
+        })?;
 
         let stdin = child
             .stdin
@@ -96,19 +162,30 @@ impl SidecarDriver {
 
         let pending_rpc: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let arrow_streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let stderr_ring: StderrRing = Arc::new(StdMutex::new(VecDeque::with_capacity(
+            MAX_STDERR_RING_LINES,
+        )));
         let crashed = Arc::new(AtomicBool::new(false));
 
-        // Redacted stderr drain task (prevents deadlocks and credential leaks).
+        // Redacted stderr ring buffer drain task (prevents pipe deadlocks & credential leaks).
+        let stderr_ring_writer = Arc::clone(&stderr_ring);
         let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let _redacted = Redactor::redact(&line);
+                let redacted = Redactor::redact(&line);
+                if let Ok(mut ring) = stderr_ring_writer.lock() {
+                    if ring.len() >= MAX_STDERR_RING_LINES {
+                        ring.pop_front();
+                    }
+                    ring.push_back(redacted);
+                }
             }
         });
 
         let pending_loop = Arc::clone(&pending_rpc);
         let streams_loop = Arc::clone(&arrow_streams);
         let crashed_loop = Arc::clone(&crashed);
+        let stderr_ring_reader = Arc::clone(&stderr_ring);
         let plugin_label = manifest.plugin_id.clone();
 
         let reader_task = tokio::spawn(async move {
@@ -139,19 +216,24 @@ impl SidecarDriver {
                             if let Ok((req_id, arrow_bytes)) =
                                 decode_arrow_frame_payload(&frame.payload)
                             {
-                                let map = streams_loop.lock().await;
-                                if let Some(tx) = map.get(&req_id) {
-                                    let _ = tx.send(arrow_bytes.to_vec());
+                                // Clone bounded Sender before releasing lock so backpressure never deadlocks.
+                                let tx_opt = {
+                                    let map = streams_loop.lock().await;
+                                    map.get(&req_id).cloned()
+                                };
+                                if let Some(tx) = tx_opt {
+                                    let _ = tx.send(arrow_bytes.to_vec()).await;
                                 }
                             }
                         }
                     },
                     Ok(None) | Err(_) => {
                         crashed_loop.store(true, Ordering::SeqCst);
+                        let tail = format_stderr_tail(&stderr_ring_reader);
                         let mut pending = pending_loop.lock().await;
                         for (_, tx) in pending.drain() {
                             let _ = tx.send(Err(CairnError::sidecar_crashed(format!(
-                                "sidecar plugin `{plugin_label}` terminated unexpectedly"
+                                "sidecar plugin `{plugin_label}` terminated unexpectedly{tail}"
                             ))));
                         }
                         let mut streams = streams_loop.lock().await;
@@ -170,11 +252,12 @@ impl SidecarDriver {
             child: Arc::new(Mutex::new(child)),
             pending_rpc,
             arrow_streams,
+            stderr_ring,
             next_id: AtomicU64::new(1),
             crashed,
             spill_dir: spill_dir.unwrap_or_else(default_spill_dir),
-            reader_task: Mutex::new(Some(reader_task)),
-            stderr_task: Mutex::new(Some(stderr_task)),
+            reader_task: StdMutex::new(Some(reader_task)),
+            stderr_task: StdMutex::new(Some(stderr_task)),
         };
 
         let _handshake = driver
@@ -192,10 +275,50 @@ impl SidecarDriver {
         self.crashed.load(Ordering::SeqCst)
     }
 
+    /// Snapshot of recent redacted stderr lines emitted by the sidecar process.
+    pub fn recent_stderr_lines(&self) -> Vec<String> {
+        self.stderr_ring
+            .lock()
+            .map(|r| r.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Force-kill the child process (used for testing crash isolation or emergency teardown).
     pub async fn terminate_child(&self) {
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
+    }
+
+    /// Fetch DDL for a table via `relational.table_ddl` RPC.
+    pub async fn fetch_table_ddl(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> CairnResult<String> {
+        let val = self
+            .rpc_call(
+                "relational.table_ddl",
+                serde_json::json!({
+                    "namespace": namespace,
+                    "table": table,
+                }),
+            )
+            .await?;
+        val.get("ddl")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| CairnError::not_found(format!("DDL not available for `{table}`")))
+    }
+
+    /// Dynamically toggle Read-Only mode on the sidecar via `driver.set_read_only`.
+    pub async fn apply_read_only(&self, read_only: bool) -> CairnResult<()> {
+        let _ = self
+            .rpc_call(
+                "driver.set_read_only",
+                serde_json::json!({ "readOnly": read_only }),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn rpc_call(
@@ -203,11 +326,27 @@ impl SidecarDriver {
         method: &str,
         params: serde_json::Value,
     ) -> CairnResult<serde_json::Value> {
+        self.rpc_call_with_options(method, params, CONTROL_RPC_TIMEOUT, None, None)
+            .await
+    }
+
+    async fn rpc_call_with_options(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        cancel: Option<&CancellationToken>,
+        cancel_request_id: Option<Uuid>,
+    ) -> CairnResult<serde_json::Value> {
         if self.is_crashed() {
+            let tail = format_stderr_tail(&self.stderr_ring);
             return Err(CairnError::sidecar_crashed(format!(
-                "sidecar plugin `{}` is no longer running",
+                "sidecar plugin `{}` is no longer running{tail}",
                 self.plugin_id
             )));
+        }
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CairnError::Cancelled);
         }
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -226,22 +365,61 @@ impl SidecarDriver {
                 self.crashed.store(true, Ordering::SeqCst);
                 let mut map = self.pending_rpc.lock().await;
                 map.remove(&id);
+                let tail = format_stderr_tail(&self.stderr_ring);
                 return Err(CairnError::sidecar_crashed(format!(
-                    "failed writing RPC `{method}` to sidecar `{}`: {err}",
+                    "failed writing RPC `{method}` to sidecar `{}`: {err}{tail}",
                     self.plugin_id
                 )));
             }
         }
 
-        tokio::time::timeout(RPC_TIMEOUT, rx)
-            .await
-            .map_err(|_| CairnError::timeout(format!("sidecar RPC `{method}` timed out")))?
-            .map_err(|_| {
-                CairnError::sidecar_crashed(format!(
-                    "sidecar plugin `{}` closed channel during `{method}`",
+        let wait_fut = tokio::time::timeout(timeout, rx);
+
+        let waited = if let Some(cancel_tok) = cancel {
+            tokio::select! {
+                res = wait_fut => Some(res),
+                () = cancel_tok.cancelled() => {
+                    {
+                        let mut map = self.pending_rpc.lock().await;
+                        map.remove(&id);
+                    }
+                    if let Some(req_id) = cancel_request_id {
+                        let _ = self.cancel_query(req_id).await;
+                    }
+                    None
+                }
+            }
+        } else {
+            Some(wait_fut.await)
+        };
+
+        let Some(timeout_res) = waited else {
+            return Err(CairnError::Cancelled);
+        };
+
+        match timeout_res {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => {
+                let tail = format_stderr_tail(&self.stderr_ring);
+                Err(CairnError::sidecar_crashed(format!(
+                    "sidecar plugin `{}` closed channel during `{method}`{tail}",
                     self.plugin_id
-                ))
-            })?
+                )))
+            }
+            Err(_) => {
+                {
+                    let mut map = self.pending_rpc.lock().await;
+                    map.remove(&id);
+                }
+                if let Some(req_id) = cancel_request_id {
+                    let _ = self.cancel_query(req_id).await;
+                }
+                Err(CairnError::timeout(format!(
+                    "sidecar RPC `{method}` timed out after {}s",
+                    timeout.as_secs()
+                )))
+            }
+        }
     }
 
     async fn rpc_notify(&self, method: &str, params: serde_json::Value) -> CairnResult<()> {
@@ -254,6 +432,21 @@ impl SidecarDriver {
         let _ = write_frame(&mut *stdin, FrameType::JsonRpc, &bytes).await;
         Ok(())
     }
+
+    fn abort_background_tasks(&self) {
+        if let Some(t) = self.reader_task.lock().ok().and_then(|mut g| g.take()) {
+            t.abort();
+        }
+        if let Some(t) = self.stderr_task.lock().ok().and_then(|mut g| g.take()) {
+            t.abort();
+        }
+    }
+}
+
+impl Drop for SidecarDriver {
+    fn drop(&mut self) {
+        self.abort_background_tasks();
+    }
 }
 
 fn map_rpc_error(code: i64, msg: &str) -> CairnError {
@@ -261,6 +454,7 @@ fn map_rpc_error(code: i64, msg: &str) -> CairnError {
         -32001 => CairnError::read_only_violation(msg),
         -32002 => CairnError::Cancelled,
         -32003 => CairnError::auth_failed(msg),
+        -32004 => CairnError::not_found(msg),
         -32602 => CairnError::invalid_input(msg),
         _ => CairnError::protocol(msg),
     }
@@ -280,21 +474,30 @@ impl DataSourceDriver for SidecarDriver {
         if ctx.cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
-        let val = self.rpc_call("driver.ping", serde_json::json!({})).await?;
+        let val = self
+            .rpc_call_with_options(
+                "driver.ping",
+                serde_json::json!({}),
+                CONTROL_RPC_TIMEOUT,
+                Some(&ctx.cancel),
+                None,
+            )
+            .await?;
         Ok(serde_json::from_value(val)?)
     }
 
     async fn disconnect(&self) -> CairnResult<()> {
         let _ = self
-            .rpc_call("driver.disconnect", serde_json::json!({}))
+            .rpc_call_with_options(
+                "driver.disconnect",
+                serde_json::json!({}),
+                Duration::from_secs(5),
+                None,
+                None,
+            )
             .await;
         self.terminate_child().await;
-        if let Some(t) = self.reader_task.lock().await.take() {
-            t.abort();
-        }
-        if let Some(t) = self.stderr_task.lock().await.take() {
-            t.abort();
-        }
+        self.abort_background_tasks();
         Ok(())
     }
 
@@ -314,7 +517,13 @@ impl RelationalDriver for SidecarDriver {
             return Err(CairnError::Cancelled);
         }
         let val = self
-            .rpc_call("relational.introspect", serde_json::json!({}))
+            .rpc_call_with_options(
+                "relational.introspect",
+                serde_json::json!({}),
+                CONTROL_RPC_TIMEOUT,
+                Some(&ctx.cancel),
+                None,
+            )
             .await?;
         Ok(serde_json::from_value(val)?)
     }
@@ -329,67 +538,112 @@ impl RelationalDriver for SidecarDriver {
         }
 
         let request_id = ctx.request_id;
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(ARROW_STREAM_CHANNEL_CAPACITY);
         {
             let mut streams = self.arrow_streams.lock().await;
             streams.insert(request_id, tx);
         }
 
+        // Concurrent spill task writes incoming 0x02 Arrow IPC chunks directly to 0600 disk files
+        // as they arrive, keeping resident RAM strictly bounded.
+        let spill_dir = self.spill_dir.clone();
+        let spill_cancel = ctx.cancel.clone();
+        let spill_task: tokio::task::JoinHandle<CairnResult<Option<ArrowPageHandle>>> =
+            tokio::spawn(async move {
+                let mut writer_opt: Option<ArrowPageWriter> = None;
+                while let Some(chunk_bytes) = rx.recv().await {
+                    if spill_cancel.is_cancelled() {
+                        return Err(CairnError::Cancelled);
+                    }
+                    if chunk_bytes.is_empty() {
+                        continue;
+                    }
+                    let spill_dir_clone = spill_dir.clone();
+                    let existing_writer = writer_opt.take();
+                    let updated_writer =
+                        tokio::task::spawn_blocking(move || -> CairnResult<ArrowPageWriter> {
+                            let reader = StreamReader::try_new(Cursor::new(chunk_bytes), None)?;
+                            let schema = reader.schema();
+                            let mut writer = match existing_writer {
+                                Some(w) => w,
+                                None => ArrowPageWriter::create(&spill_dir_clone, schema)?,
+                            };
+                            for batch_res in reader {
+                                let batch = batch_res?;
+                                writer.write_batch(&batch)?;
+                            }
+                            Ok(writer)
+                        })
+                        .await
+                        .map_err(|e| {
+                            CairnError::internal(format!("sidecar arrow spill task panicked: {e}"))
+                        })??;
+                    writer_opt = Some(updated_writer);
+                }
+                match writer_opt {
+                    Some(w) => Ok(Some(w.finish()?)),
+                    None => Ok(None),
+                }
+            });
+
         let started = Instant::now();
         let rpc_res = self
-            .rpc_call(
+            .rpc_call_with_options(
                 "relational.execute",
                 serde_json::json!({
                     "requestId": request_id.to_string(),
                     "sql": sql,
                     "readOnly": ctx.read_only,
                 }),
+                QUERY_RPC_TIMEOUT,
+                Some(&ctx.cancel),
+                Some(request_id),
             )
             .await;
 
+        // Dropping tx from arrow_streams closes rx cleanly so spill_task finishes.
         {
             let mut streams = self.arrow_streams.lock().await;
             streams.remove(&request_id);
         }
 
-        let result_val = rpc_res?;
-        let parsed: ExecuteRpcResult = serde_json::from_value(result_val)?;
+        let result_val = match rpc_res {
+            Ok(v) => v,
+            Err(err) => {
+                spill_task.abort();
+                let _ = spill_task.await;
+                return Err(err);
+            }
+        };
+
+        let parsed: ExecuteRpcResult = match serde_json::from_value(result_val) {
+            Ok(p) => p,
+            Err(e) => {
+                spill_task.abort();
+                let _ = spill_task.await;
+                return Err(e.into());
+            }
+        };
+
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         if !parsed.is_result_set {
+            let _ = spill_task.await;
             return Ok(RelationalExecutionOutcome::Affected {
                 rows_affected: parsed.rows_affected,
                 elapsed_ms,
             });
         }
 
-        // Collect all 0x02 Arrow IPC chunks received for this request and spill directly into 0600 ArrowPageHandle.
-        let mut writer_opt: Option<ArrowPageWriter> = None;
-        while let Ok(chunk_bytes) = rx.try_recv() {
-            if chunk_bytes.is_empty() {
-                continue;
-            }
-            let reader = StreamReader::try_new(Cursor::new(chunk_bytes), None)?;
-            let schema = reader.schema();
-            let writer = match writer_opt.as_mut() {
-                Some(w) => w,
-                None => {
-                    writer_opt = Some(ArrowPageWriter::create(&self.spill_dir, schema)?);
-                    writer_opt
-                        .as_mut()
-                        .ok_or_else(|| CairnError::internal("arrow writer initialization failed"))?
-                }
-            };
-            for batch_res in reader {
-                let batch = batch_res?;
-                writer.write_batch(&batch)?;
-            }
-        }
+        let maybe_handle = spill_task
+            .await
+            .map_err(|e| CairnError::internal(format!("sidecar spill task failed: {e}")))??;
 
-        let handle: ArrowPageHandle = match writer_opt {
-            Some(w) => w.finish()?,
+        let handle: ArrowPageHandle = match maybe_handle {
+            Some(h) => h,
             None => {
-                let empty_schema = Arc::new(arrow_schema::Schema::empty());
+                // Preserve column schema even when 0 rows were returned by the sidecar.
+                let empty_schema = schema_from_column_summaries(&parsed.columns);
                 ArrowPageWriter::create(&self.spill_dir, empty_schema)?.finish()?
             }
         };
@@ -407,5 +661,21 @@ impl RelationalDriver for SidecarDriver {
             serde_json::json!({ "requestId": request_id.to_string() }),
         )
         .await
+    }
+
+    async fn get_table_ddl(
+        &self,
+        ctx: &ExecutionContext,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> CairnResult<String> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        self.fetch_table_ddl(namespace, table).await
+    }
+
+    async fn set_read_only(&self, read_only: bool) -> CairnResult<()> {
+        self.apply_read_only(read_only).await
     }
 }

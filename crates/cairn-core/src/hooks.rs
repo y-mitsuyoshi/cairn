@@ -25,6 +25,23 @@ pub enum CredentialKind {
     CloudCredential,
 }
 
+impl CredentialKind {
+    /// Complete slice of all credential slots for lifecycle cleanup and iteration.
+    pub const ALL: &'static [Self] = &[
+        Self::DatabasePassword,
+        Self::ApiToken,
+        Self::SshPassword,
+        Self::SshPrivateKey,
+        Self::SshPassphrase,
+        Self::CloudCredential,
+    ];
+}
+
+/// Return all `CredentialKind` variants (for profile secret save/delete cleanup).
+pub fn all_credential_kinds() -> &'static [CredentialKind] {
+    CredentialKind::ALL
+}
+
 /// DI Hook 1: Secret storage and dynamic credential resolution.
 #[async_trait]
 pub trait CredentialProvider: Send + Sync {
@@ -102,6 +119,7 @@ pub enum DocumentOpKind {
     AggregateReadOnly,
     AggregateWithWriteStage,
     Insert,
+    ReplaceOne,
     UpdateMany,
     DeleteOne,
     DeleteMany,
@@ -193,8 +211,30 @@ const KV_READ_ONLY_COMMANDS: &[&str] = &[
     "INFO",
     "DBSIZE",
     "TIME",
-    "CLUSTER",
-    "SENTINEL",
+];
+
+const KV_CLUSTER_READ_ONLY_SUBCOMMANDS: &[&str] = &[
+    "INFO",
+    "NODES",
+    "SLOTS",
+    "SHARDS",
+    "KEYSLOT",
+    "COUNTKEYSINSLOT",
+    "GETKEYSINSLOT",
+    "LINKS",
+    "MYID",
+    "MYSHARDID",
+];
+
+const KV_SENTINEL_READ_ONLY_SUBCOMMANDS: &[&str] = &[
+    "MASTERS",
+    "MASTER",
+    "REPLICAS",
+    "SLAVES",
+    "SENTINELS",
+    "GET-MASTER-ADDR-BY-NAME",
+    "CKQUORUM",
+    "MYID",
 ];
 
 const KV_DANGEROUS_COMMANDS: &[&str] = &[
@@ -206,6 +246,16 @@ const KV_DANGEROUS_COMMANDS: &[&str] = &[
     "DEBUG",
     "SLAVEOF",
     "REPLICAOF",
+    "EVAL",
+    "EVALSHA",
+    "FCALL",
+    "SCRIPT",
+    "ACL",
+    "SWAPDB",
+    "RESTORE",
+    "MIGRATE",
+    "BGSAVE",
+    "BGREWRITEAOF",
 ];
 
 /// Default open-source `PreExecutionPolicy` enforcing Read-Only mode, Production safeguards,
@@ -294,7 +344,7 @@ impl DefaultSafetyPolicy {
             DocumentOpKind::DropCollection | DocumentOpKind::DropDatabase
         ) || (matches!(
             operation,
-            DocumentOpKind::DeleteMany | DocumentOpKind::UpdateMany
+            DocumentOpKind::DeleteMany | DocumentOpKind::UpdateMany | DocumentOpKind::ReplaceOne
         ) && empty_filter);
 
         if is_destructive && !ctx.confirmed_dangerous {
@@ -348,17 +398,40 @@ impl DefaultSafetyPolicy {
             }
         }
 
-        let is_read = KV_READ_ONLY_COMMANDS.contains(&cmd.as_str());
+        let subcmd = command.get(1).map(|s| s.trim().to_ascii_uppercase());
+        let (is_read, is_dangerous_subcmd) = match cmd.as_str() {
+            "CLUSTER" => {
+                let ro = subcmd
+                    .as_deref()
+                    .is_some_and(|s| KV_CLUSTER_READ_ONLY_SUBCOMMANDS.contains(&s));
+                (ro, !ro)
+            }
+            "SENTINEL" => {
+                let ro = subcmd
+                    .as_deref()
+                    .is_some_and(|s| KV_SENTINEL_READ_ONLY_SUBCOMMANDS.contains(&s));
+                (ro, !ro)
+            }
+            _ => (KV_READ_ONLY_COMMANDS.contains(&cmd.as_str()), false),
+        };
+
+        let display_cmd = match (cmd.as_str(), subcmd.as_deref()) {
+            ("CLUSTER" | "SENTINEL", Some(sub)) if !sub.is_empty() => format!("{cmd} {sub}"),
+            _ => cmd.clone(),
+        };
+
         if ctx.read_only && !is_read {
             return PolicyDecision::Deny {
-                reason: format!("Read-only mode blocks Key-Value command `{cmd}`"),
+                reason: format!("Read-only mode blocks Key-Value command `{display_cmd}`"),
             };
         }
 
-        if KV_DANGEROUS_COMMANDS.contains(&cmd.as_str()) && !ctx.confirmed_dangerous {
+        if (is_dangerous_subcmd || KV_DANGEROUS_COMMANDS.contains(&cmd.as_str()))
+            && !ctx.confirmed_dangerous
+        {
             return PolicyDecision::RequireConfirmation {
                 reason: format!(
-                    "Dangerous Key-Value command `{cmd}` on {} environment requires explicit confirmation",
+                    "Dangerous Key-Value command `{display_cmd}` on {} environment requires explicit confirmation",
                     ctx.environment.as_str()
                 ),
             };
@@ -367,7 +440,7 @@ impl DefaultSafetyPolicy {
         if ctx.environment.is_production() && !is_read && !ctx.confirmed_dangerous {
             return PolicyDecision::RequireConfirmation {
                 reason: format!(
-                    "Mutating Key-Value command `{cmd}` on Production environment requires explicit confirmation"
+                    "Mutating Key-Value command `{display_cmd}` on Production environment requires explicit confirmation"
                 ),
             };
         }

@@ -107,6 +107,38 @@ impl KnownHostsRepo {
         }
     }
 
+    /// Explicitly pin or replace a trusted SSH host fingerprint (user-confirmed).
+    pub fn upsert(
+        &self,
+        host_port: &str,
+        key_type: &str,
+        sha256_fingerprint: &str,
+    ) -> CairnResult<KnownHostEntry> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| CairnError::storage("store lock poisoned"))?;
+        let now = now_epoch_ms();
+        guard
+            .execute(
+                "INSERT INTO ssh_known_hosts(host_port, key_type, sha256_fingerprint, verified_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(host_port) DO UPDATE SET
+                    key_type = excluded.key_type,
+                    sha256_fingerprint = excluded.sha256_fingerprint,
+                    verified_at_ms = excluded.verified_at_ms",
+                params![host_port, key_type, sha256_fingerprint, now as i64],
+            )
+            .map_err(map_store_err)?;
+
+        Ok(KnownHostEntry {
+            host_port: host_port.to_string(),
+            key_type: key_type.to_string(),
+            sha256_fingerprint: sha256_fingerprint.to_string(),
+            verified_at_ms: now,
+        })
+    }
+
     pub fn remove(&self, host_port: &str) -> CairnResult<bool> {
         let guard = self
             .conn

@@ -4,27 +4,58 @@
 //! `CRNP` multiplexed stdio framing (`0x01` JSON-RPC 2.0 + `0x02` Apache Arrow IPC).
 //!
 //! Supports:
-//! - GoogleSQL and PostgreSQL interface dialects on Cloud Spanner
-//! - Read-Only transactions with Stale Read (`staleness_secs` / `read_timestamp_rfc3339`)
-//! - Interleaved Tables (`INTERLEAVE IN PARENT`) schema introspection
-//! - Spanner Emulator / local sandbox mode and GCP ADC/OAuth2 configuration validation
+//! - Pure-Rust Cloud Spanner REST v1 HTTP/1.1 client (plain HTTP for local Spanner Emulator
+//!   and `rustls` + `ring` HTTPS for Google Cloud Spanner — zero OpenSSL, zero `brotli`).
+//! - GoogleSQL and PostgreSQL interface dialects on Cloud Spanner.
+//! - Read-Only transactions with Stale Read (`exactStaleness` / `readTimestamp`).
+//! - Real `INFORMATION_SCHEMA` introspection including Interleaved Tables (`PARENT_TABLE_NAME`).
+//! - Concurrent execution with real `driver.cancel` notification cancellation via `CancellationToken`.
+//! - Deterministic offline mock mode (`mock://...` or unreachable/omitted emulator in local tests).
 
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex as StdMutex, Once};
+use std::time::{Duration, Instant};
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::builder::{
+    BinaryBuilder, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder,
+};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use cairn_core::{
-    split_statements, ColumnMeta, ColumnSummary, HealthStatus, IndexMeta, RelationalSchema,
-    SchemaNamespace, SqlDialect, StatementKind, TableMeta,
+    split_statements, ColumnMeta, ColumnSummary, ForeignKeyMeta, HealthStatus, IndexMeta,
+    RelationalSchema, SchemaNamespace, SqlDialect, StatementKind, TableMeta,
 };
 use cairn_plugin_host::{
     encode_arrow_frame_payload, read_frame, write_frame, FrameType, JsonRpcRequest, JsonRpcResponse,
 };
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
-use tokio::io::{stdin, stdout};
+use tokio::io::{stdin, stdout, Stdout};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+const STREAM_BATCH_ROWS: usize = 4_096;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(60);
+const EMULATOR_PROBE_TIMEOUT: Duration = Duration::from_millis(450);
+
+static RUSTLS_PROVIDER_INIT: Once = Once::new();
+
+fn ensure_rustls_ring_provider() {
+    RUSTLS_PROVIDER_INIT.call_once(|| {
+        #[allow(deprecated)]
+        {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
+    });
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -66,6 +97,8 @@ struct SpannerConnectParams {
     read_timestamp_rfc3339: Option<String>,
     #[serde(default)]
     emulator_host: Option<String>,
+    #[serde(default, alias = "cloudCredential")]
+    access_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,33 +110,612 @@ struct ExecuteParams {
     read_only: bool,
 }
 
-struct SpannerSession {
-    config: SpannerConnectParams,
-    singers: Vec<(i64, String, String)>,
-    albums: Vec<(i64, i64, String)>,
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelParams {
+    request_id: String,
 }
 
-impl SpannerSession {
-    fn new(config: SpannerConnectParams) -> Self {
-        Self {
-            config,
-            singers: vec![
-                (1, "Elena".to_string(), "Vance".to_string()),
-                (
-                    9_007_199_254_740_993,
-                    "Kenji".to_string(),
-                    "Sato".to_string(),
-                ),
-                (3, "Amara".to_string(), "Okafor".to_string()),
-            ],
-            albums: vec![
-                (1, 10, "Northern Lights".to_string()),
-                (9_007_199_254_740_993, 20, "Kyoto Echoes".to_string()),
-            ],
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TableDdlParams {
+    #[serde(default)]
+    namespace: Option<String>,
+    table: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetReadOnlyParams {
+    read_only: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RestEndpoint {
+    https: bool,
+    host: String,
+    port: u16,
+    base_path: String,
+    access_token: Option<String>,
+}
+
+impl RestEndpoint {
+    fn parse(raw: &str, access_token: Option<String>) -> Result<Self, String> {
+        let trimmed = raw.trim().trim_end_matches('/');
+        let (https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = trimmed.strip_prefix("http://") {
+            (false, r)
+        } else {
+            (false, trimmed)
+        };
+
+        let (authority, path_part) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+
+        if authority.is_empty() {
+            return Err("empty Spanner REST host".to_string());
+        }
+
+        let default_port = if https { 443 } else { 80 };
+        let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+            let (ipv6, tail) = stripped
+                .split_once(']')
+                .ok_or_else(|| "malformed IPv6 host in Spanner endpoint".to_string())?;
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            (ipv6.to_string(), port)
+        } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+            let port = p_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port `{p_str}` in Spanner endpoint"))?;
+            (h.to_string(), port)
+        } else {
+            (authority.to_string(), default_port)
+        };
+
+        Ok(Self {
+            https,
+            host,
+            port,
+            base_path: path_part.trim_end_matches('/').to_string(),
+            access_token,
+        })
+    }
+
+    fn host_header(&self) -> String {
+        if (self.https && self.port == 443) || (!self.https && self.port == 80) {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct HttpJsonError {
+    rpc_code: i64,
+    message: String,
+}
+
+fn build_tls_client_config() -> Result<Arc<ClientConfig>, HttpJsonError> {
+    ensure_rustls_ring_provider();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut root_store = RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = root_store.add(cert);
+    }
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| HttpJsonError {
+            rpc_code: -32000,
+            message: format!("TLS init failed: {e}"),
+        })?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(crlf_rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + crlf_rel])
+            .map_err(|e| format!("invalid chunked size header: {e}"))?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|e| format!("invalid hex chunk size `{hex_part}`: {e}"))?;
+        pos += crlf_rel + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| "chunked response length overflow".to_string())?;
+        if end > raw.len() {
+            return Err("truncated HTTP chunked response body".to_string());
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), HttpJsonError> {
+    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(HttpJsonError {
+            rpc_code: -32000,
+            message: "malformed HTTP response from Spanner endpoint (missing header terminator)"
+                .to_string(),
+        });
+    };
+    let header_str = std::str::from_utf8(&raw[..header_end]).map_err(|e| HttpJsonError {
+        rpc_code: -32000,
+        message: format!("invalid UTF-8 in Spanner HTTP headers: {e}"),
+    })?;
+    let mut lines = header_str.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| HttpJsonError {
+            rpc_code: -32000,
+            message: format!("invalid HTTP status line from Spanner: `{status_line}`"),
+        })?;
+
+    let mut is_chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            is_chunked = true;
         }
     }
 
-    fn introspect(&self) -> RelationalSchema {
+    let body_raw = &raw[header_end + 4..];
+    let body = if is_chunked {
+        decode_chunked_body(body_raw).map_err(|msg| HttpJsonError {
+            rpc_code: -32000,
+            message: msg,
+        })?
+    } else {
+        body_raw.to_vec()
+    };
+
+    Ok((status_code, body))
+}
+
+fn http_json_request_blocking(
+    endpoint: &RestEndpoint,
+    method: &str,
+    path: &str,
+    body_json: Option<&serde_json::Value>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<serde_json::Value, HttpJsonError> {
+    let addr_str = format!("{}:{}", endpoint.host, endpoint.port);
+    let sock_addr = addr_str
+        .to_socket_addrs()
+        .map_err(|e| HttpJsonError {
+            rpc_code: -32000,
+            message: format!("failed resolving Spanner host `{addr_str}`: {e}"),
+        })?
+        .next()
+        .ok_or_else(|| HttpJsonError {
+            rpc_code: -32000,
+            message: format!("Spanner host `{addr_str}` resolved to no addresses"),
+        })?;
+
+    let stream =
+        TcpStream::connect_timeout(&sock_addr, connect_timeout).map_err(|e| HttpJsonError {
+            rpc_code: -32000,
+            message: format!("failed connecting to Spanner endpoint `{addr_str}`: {e}"),
+        })?;
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
+
+    let payload_bytes = match body_json {
+        Some(v) => serde_json::to_vec(v).map_err(|e| HttpJsonError {
+            rpc_code: -32602,
+            message: format!("failed serializing Spanner REST request body: {e}"),
+        })?,
+        None => Vec::new(),
+    };
+
+    let full_path = format!("{}{}", endpoint.base_path, path);
+    let mut req_head = format!(
+        "{method} {full_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
+        endpoint.host_header()
+    );
+    if let Some(token) = endpoint.access_token.as_deref().filter(|t| !t.is_empty()) {
+        let _ = write!(&mut req_head, "Authorization: Bearer {token}\r\n");
+    }
+    if body_json.is_some() {
+        let _ = write!(
+            &mut req_head,
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload_bytes.len()
+        );
+    }
+    req_head.push_str("\r\n");
+
+    let mut req_bytes = Vec::with_capacity(req_head.len() + payload_bytes.len());
+    req_bytes.extend_from_slice(req_head.as_bytes());
+    req_bytes.extend_from_slice(&payload_bytes);
+
+    let mut response_bytes = Vec::new();
+    if endpoint.https {
+        let tls_cfg = build_tls_client_config()?;
+        let server_name =
+            ServerName::try_from(endpoint.host.clone()).map_err(|e| HttpJsonError {
+                rpc_code: -32000,
+                message: format!("invalid TLS server name `{}`: {e}", endpoint.host),
+            })?;
+        let conn = ClientConnection::new(tls_cfg, server_name).map_err(|e| HttpJsonError {
+            rpc_code: -32000,
+            message: format!("TLS connection init failed: {e}"),
+        })?;
+        let mut tls_stream = StreamOwned::new(conn, stream);
+        tls_stream
+            .write_all(&req_bytes)
+            .and_then(|()| tls_stream.flush())
+            .map_err(|e| HttpJsonError {
+                rpc_code: -32000,
+                message: format!("TLS write to Spanner failed: {e}"),
+            })?;
+        let _ = tls_stream.read_to_end(&mut response_bytes);
+    } else {
+        let mut plain_stream = stream;
+        plain_stream
+            .write_all(&req_bytes)
+            .and_then(|()| plain_stream.flush())
+            .map_err(|e| HttpJsonError {
+                rpc_code: -32000,
+                message: format!("HTTP write to Spanner failed: {e}"),
+            })?;
+        let _ = plain_stream.read_to_end(&mut response_bytes);
+    }
+
+    let (status, body) = parse_http_response(&response_bytes)?;
+    if status >= 400 {
+        let body_text = String::from_utf8_lossy(&body).into_owned();
+        let detail = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or(body_text);
+        let rpc_code = match status {
+            401 | 403 => -32003,
+            404 => -32004,
+            400 => -32602,
+            _ => -32000,
+        };
+        return Err(HttpJsonError {
+            rpc_code,
+            message: format!("Spanner REST HTTP {status}: {detail}"),
+        });
+    }
+
+    if body.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_slice(&body).map_err(|e| HttpJsonError {
+        rpc_code: -32000,
+        message: format!("invalid JSON response from Spanner REST endpoint: {e}"),
+    })
+}
+
+async fn http_json_request(
+    endpoint: RestEndpoint,
+    method: &'static str,
+    path: String,
+    body_json: Option<serde_json::Value>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<serde_json::Value, HttpJsonError> {
+    if cancel.is_cancelled() {
+        return Err(HttpJsonError {
+            rpc_code: -32002,
+            message: "Spanner query cancelled".to_string(),
+        });
+    }
+    let handle = tokio::task::spawn_blocking(move || {
+        http_json_request_blocking(
+            &endpoint,
+            method,
+            &path,
+            body_json.as_ref(),
+            connect_timeout,
+            io_timeout,
+        )
+    });
+
+    tokio::select! {
+        () = cancel.cancelled() => {
+            Err(HttpJsonError {
+                rpc_code: -32002,
+                message: "Spanner query cancelled".to_string(),
+            })
+        }
+        join_res = handle => {
+            match join_res {
+                Ok(inner) => inner,
+                Err(e) => Err(HttpJsonError {
+                    rpc_code: -32000,
+                    message: format!("Spanner REST worker failed: {e}"),
+                }),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RestSessionState {
+    endpoint: RestEndpoint,
+    session_name: String,
+}
+
+#[derive(Debug, Clone)]
+enum SessionBackend {
+    Rest(RestSessionState),
+    Mock {
+        singers: Vec<(i64, String, String)>,
+        albums: Vec<(i64, i64, String)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct SpannerSession {
+    config: SpannerConnectParams,
+    backend: SessionBackend,
+}
+
+impl SpannerSession {
+    fn new_mock(config: SpannerConnectParams) -> Self {
+        Self {
+            config,
+            backend: SessionBackend::Mock {
+                singers: vec![
+                    (1, "Elena".to_string(), "Vance".to_string()),
+                    (
+                        9_007_199_254_740_993,
+                        "Kenji".to_string(),
+                        "Sato".to_string(),
+                    ),
+                    (3, "Amara".to_string(), "Okafor".to_string()),
+                ],
+                albums: vec![
+                    (1, 10, "Northern Lights".to_string()),
+                    (9_007_199_254_740_993, 20, "Kyoto Echoes".to_string()),
+                ],
+            },
+        }
+    }
+
+    async fn connect(config: SpannerConnectParams) -> Result<Self, HttpJsonError> {
+        let emu_raw = config
+            .emulator_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (endpoint_opt, strict_rest) = match emu_raw {
+            Some(h) if h.starts_with("mock://") => (None, false),
+            Some(h) if h.starts_with("http://") || h.starts_with("https://") => {
+                let ep = RestEndpoint::parse(h, config.access_token.clone()).map_err(|msg| {
+                    HttpJsonError {
+                        rpc_code: -32602,
+                        message: msg,
+                    }
+                })?;
+                (Some(ep), true)
+            }
+            Some(h) => {
+                // Bare host:port: probe REST v1 emulator, falling back to deterministic mock when
+                // no live HTTP emulator is listening (preserves offline test compatibility).
+                let ep = RestEndpoint::parse(h, config.access_token.clone()).map_err(|msg| {
+                    HttpJsonError {
+                        rpc_code: -32602,
+                        message: msg,
+                    }
+                })?;
+                (Some(ep), false)
+            }
+            None => {
+                if config
+                    .access_token
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty())
+                {
+                    let ep = RestEndpoint::parse(
+                        "https://spanner.googleapis.com",
+                        config.access_token.clone(),
+                    )
+                    .map_err(|msg| HttpJsonError {
+                        rpc_code: -32602,
+                        message: msg,
+                    })?;
+                    (Some(ep), true)
+                } else {
+                    (None, false)
+                }
+            }
+        };
+
+        let Some(endpoint) = endpoint_opt else {
+            return Ok(Self::new_mock(config));
+        };
+
+        let create_path = format!(
+            "/v1/projects/{}/instances/{}/databases/{}/sessions",
+            config.project_id, config.instance_id, config.database_id
+        );
+        let connect_timeout = if strict_rest {
+            Duration::from_secs(10)
+        } else {
+            EMULATOR_PROBE_TIMEOUT
+        };
+        let cancel = CancellationToken::new();
+
+        match http_json_request(
+            endpoint.clone(),
+            "POST",
+            create_path,
+            Some(serde_json::json!({})),
+            connect_timeout,
+            if strict_rest {
+                HTTP_IO_TIMEOUT
+            } else {
+                Duration::from_secs(2)
+            },
+            &cancel,
+        )
+        .await
+        {
+            Ok(resp) => {
+                let session_name = resp
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .ok_or_else(|| HttpJsonError {
+                        rpc_code: -32000,
+                        message: "Spanner REST sessions.create response missing `name`".to_string(),
+                    })?;
+                Ok(Self {
+                    config,
+                    backend: SessionBackend::Rest(RestSessionState {
+                        endpoint,
+                        session_name,
+                    }),
+                })
+            }
+            Err(err) if strict_rest => Err(err),
+            Err(_) => Ok(Self::new_mock(config)),
+        }
+    }
+
+    fn read_only_transaction_options(&self) -> serde_json::Value {
+        if let Some(secs) = self.config.stale_read_secs {
+            serde_json::json!({
+                "singleUse": {
+                    "readOnly": {
+                        "exactStaleness": format!("{secs}s")
+                    }
+                }
+            })
+        } else if let Some(ts) = self
+            .config
+            .read_timestamp_rfc3339
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+        {
+            serde_json::json!({
+                "singleUse": {
+                    "readOnly": {
+                        "readTimestamp": ts
+                    }
+                }
+            })
+        } else {
+            serde_json::json!({
+                "singleUse": {
+                    "readOnly": {
+                        "strong": true
+                    }
+                }
+            })
+        }
+    }
+
+    async fn ping(&self, cancel: &CancellationToken) -> Result<HealthStatus, HttpJsonError> {
+        let started = Instant::now();
+        let mode_label = match &self.backend {
+            SessionBackend::Rest(rest) => {
+                let path = format!("/v1/{}:executeSql", rest.session_name);
+                let body = serde_json::json!({
+                    "sql": "SELECT 1",
+                    "transaction": self.read_only_transaction_options(),
+                });
+                let _ = http_json_request(
+                    rest.endpoint.clone(),
+                    "POST",
+                    path,
+                    Some(body),
+                    Duration::from_secs(10),
+                    Duration::from_secs(15),
+                    cancel,
+                )
+                .await?;
+                "rest-v1"
+            }
+            SessionBackend::Mock { .. } => "mock",
+        };
+
+        let stale_detail = if let Some(secs) = self.config.stale_read_secs {
+            format!("stale_read={secs}s")
+        } else if let Some(ts) = &self.config.read_timestamp_rfc3339 {
+            format!("read_timestamp={ts}")
+        } else {
+            "strong_read".to_string()
+        };
+        let emu_tag = self
+            .config
+            .emulator_host
+            .as_deref()
+            .map(|h| format!(", emulator={h}"))
+            .unwrap_or_default();
+
+        Ok(HealthStatus {
+            ok: true,
+            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+            server_version: Some(format!(
+                "Cloud Spanner ({}{emu_tag})",
+                self.config.dialect.as_str()
+            )),
+            detail: Some(format!(
+                "{}, {}, {mode_label}",
+                if self.config.read_only {
+                    "read-only"
+                } else {
+                    "read-write"
+                },
+                stale_detail
+            )),
+        })
+    }
+
+    async fn introspect(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<RelationalSchema, HttpJsonError> {
+        match &self.backend {
+            SessionBackend::Mock { .. } => Ok(self.introspect_mock()),
+            SessionBackend::Rest(rest) => self.introspect_rest(rest, cancel).await,
+        }
+    }
+
+    fn introspect_mock(&self) -> RelationalSchema {
         let singers_table = TableMeta {
             name: "Singers".to_string(),
             kind: "table".to_string(),
@@ -135,9 +747,9 @@ impl SpannerSession {
                 columns: vec!["SingerId".to_string()],
                 unique: true,
             }],
+            foreign_keys: Vec::new(),
         };
 
-        // Interleaved child table explicitly marked with parent relationship for tree visualization.
         let albums_table = TableMeta {
             name: "Albums".to_string(),
             kind: "interleaved_table(parent=Singers)".to_string(),
@@ -169,6 +781,12 @@ impl SpannerSession {
                 columns: vec!["SingerId".to_string(), "AlbumId".to_string()],
                 unique: true,
             }],
+            foreign_keys: vec![ForeignKeyMeta {
+                name: "INTERLEAVE_Singers".to_string(),
+                columns: vec!["SingerId".to_string()],
+                referenced_table: "Singers".to_string(),
+                referenced_columns: vec!["SingerId".to_string()],
+            }],
         };
 
         RelationalSchema {
@@ -182,26 +800,414 @@ impl SpannerSession {
         }
     }
 
-    fn execute_to_arrow(&self, sql: &str) -> Result<(Vec<u8>, Vec<ColumnSummary>), String> {
+    async fn rest_query_rows(
+        &self,
+        rest: &RestSessionState,
+        sql: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Vec<serde_json::Value>>, HttpJsonError> {
+        let path = format!("/v1/{}:executeSql", rest.session_name);
+        let body = serde_json::json!({
+            "sql": sql,
+            "transaction": self.read_only_transaction_options(),
+        });
+        let resp = http_json_request(
+            rest.endpoint.clone(),
+            "POST",
+            path,
+            Some(body),
+            Duration::from_secs(10),
+            HTTP_IO_TIMEOUT,
+            cancel,
+        )
+        .await?;
+        let mut out = Vec::new();
+        if let Some(rows) = resp.get("rows").and_then(|v| v.as_array()) {
+            for r in rows {
+                if let Some(cells) = r.as_array() {
+                    out.push(cells.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn introspect_rest(
+        &self,
+        rest: &RestSessionState,
+        cancel: &CancellationToken,
+    ) -> Result<RelationalSchema, HttpJsonError> {
+        let schema_filter = match self.config.dialect {
+            SpannerDialect::GoogleSql => "TABLE_SCHEMA = ''",
+            SpannerDialect::Postgres => "table_schema = 'public'",
+        };
+
+        let tables_sql = format!(
+            "SELECT TABLE_NAME, TABLE_TYPE, PARENT_TABLE_NAME \
+             FROM INFORMATION_SCHEMA.TABLES \
+             WHERE {schema_filter} \
+             ORDER BY TABLE_NAME"
+        );
+        let table_rows = self.rest_query_rows(rest, &tables_sql, cancel).await?;
+
+        let cols_sql = format!(
+            "SELECT TABLE_NAME, COLUMN_NAME, SPANNER_TYPE, IS_NULLABLE, COLUMN_DEFAULT \
+             FROM INFORMATION_SCHEMA.COLUMNS \
+             WHERE {schema_filter} \
+             ORDER BY TABLE_NAME, ORDINAL_POSITION"
+        );
+        let col_rows = self.rest_query_rows(rest, &cols_sql, cancel).await?;
+
+        let idx_sql = format!(
+            "SELECT i.TABLE_NAME, i.INDEX_NAME, i.IS_UNIQUE, ic.COLUMN_NAME \
+             FROM INFORMATION_SCHEMA.INDEXES i \
+             JOIN INFORMATION_SCHEMA.INDEX_COLUMNS ic \
+               ON ic.TABLE_SCHEMA = i.TABLE_SCHEMA \
+              AND ic.TABLE_NAME = i.TABLE_NAME \
+              AND ic.INDEX_NAME = i.INDEX_NAME \
+             WHERE i.{schema_filter} \
+             ORDER BY i.TABLE_NAME, i.INDEX_NAME, ic.ORDINAL_POSITION"
+        );
+        let idx_rows = self
+            .rest_query_rows(rest, &idx_sql, cancel)
+            .await
+            .unwrap_or_default();
+
+        let mut pk_cols: HashMap<String, Vec<String>> = HashMap::new();
+        let mut idx_by_table: HashMap<String, HashMap<String, (bool, Vec<String>)>> =
+            HashMap::new();
+        for r in idx_rows {
+            let tname = json_cell_str(r.first()).unwrap_or_default();
+            let iname = json_cell_str(r.get(1)).unwrap_or_default();
+            let unique = r
+                .get(2)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+                || iname == "PRIMARY_KEY";
+            let cname = json_cell_str(r.get(3)).unwrap_or_default();
+            if iname == "PRIMARY_KEY" {
+                pk_cols
+                    .entry(tname.clone())
+                    .or_default()
+                    .push(cname.clone());
+            }
+            let entry = idx_by_table
+                .entry(tname)
+                .or_default()
+                .entry(iname)
+                .or_insert_with(|| (unique, Vec::new()));
+            entry.1.push(cname);
+        }
+
+        let mut cols_by_table: HashMap<String, Vec<ColumnMeta>> = HashMap::new();
+        for r in col_rows {
+            let tname = json_cell_str(r.first()).unwrap_or_default();
+            let cname = json_cell_str(r.get(1)).unwrap_or_default();
+            let dtype = json_cell_str(r.get(2)).unwrap_or_else(|| "STRING".to_string());
+            let nullable = json_cell_str(r.get(3))
+                .map(|s| s.eq_ignore_ascii_case("YES"))
+                .unwrap_or(true);
+            let default_expr = json_cell_str(r.get(4));
+            let is_primary_key = pk_cols
+                .get(&tname)
+                .is_some_and(|pks| pks.iter().any(|pk| pk == &cname));
+            cols_by_table.entry(tname).or_default().push(ColumnMeta {
+                name: cname,
+                data_type: dtype,
+                nullable,
+                is_primary_key,
+                default_expr,
+            });
+        }
+
+        let mut tables = Vec::with_capacity(table_rows.len());
+        for r in table_rows {
+            let tname = json_cell_str(r.first()).unwrap_or_default();
+            let ttype = json_cell_str(r.get(1)).unwrap_or_else(|| "BASE TABLE".to_string());
+            let parent = json_cell_str(r.get(2)).filter(|p| !p.trim().is_empty());
+
+            let kind = if let Some(parent_name) = parent {
+                format!("interleaved_table(parent={parent_name})")
+            } else if ttype.to_ascii_uppercase().contains("VIEW") {
+                "view".to_string()
+            } else {
+                "table".to_string()
+            };
+
+            let columns = cols_by_table.remove(&tname).unwrap_or_default();
+            let mut indexes: Vec<IndexMeta> = idx_by_table
+                .remove(&tname)
+                .map(|m| {
+                    m.into_iter()
+                        .map(|(name, (unique, columns))| IndexMeta {
+                            name,
+                            columns,
+                            unique,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            indexes.sort_by(|a, b| a.name.cmp(&b.name));
+
+            let mut foreign_keys = Vec::new();
+            if let Some(parent_name) = kind
+                .strip_prefix("interleaved_table(parent=")
+                .and_then(|r| r.strip_suffix(')'))
+            {
+                let shared_pks: Vec<String> = columns
+                    .iter()
+                    .filter(|c| c.is_primary_key)
+                    .take(1)
+                    .map(|c| c.name.clone())
+                    .collect();
+                if !shared_pks.is_empty() {
+                    foreign_keys.push(ForeignKeyMeta {
+                        name: format!("INTERLEAVE_{parent_name}"),
+                        columns: shared_pks.clone(),
+                        referenced_table: parent_name.to_string(),
+                        referenced_columns: shared_pks,
+                    });
+                }
+            }
+
+            tables.push(TableMeta {
+                name: tname,
+                kind,
+                columns,
+                indexes,
+                foreign_keys,
+            });
+        }
+
+        Ok(RelationalSchema {
+            namespaces: vec![SchemaNamespace {
+                name: format!(
+                    "{}/{}/{}",
+                    self.config.project_id, self.config.instance_id, self.config.database_id
+                ),
+                tables,
+            }],
+        })
+    }
+
+    async fn table_ddl(
+        &self,
+        _namespace: Option<&str>,
+        table: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, HttpJsonError> {
+        let schema = self.introspect(cancel).await?;
+        let found = schema
+            .namespaces
+            .into_iter()
+            .flat_map(|ns| ns.tables)
+            .find(|t| t.name.eq_ignore_ascii_case(table));
+        let Some(tbl) = found else {
+            return Err(HttpJsonError {
+                rpc_code: -32004,
+                message: format!("Spanner table `{table}` not found"),
+            });
+        };
+
+        let mut col_lines = Vec::with_capacity(tbl.columns.len());
+        let mut pks = Vec::new();
+        for col in &tbl.columns {
+            if col.is_primary_key {
+                pks.push(format!("`{}`", col.name.replace('`', "``")));
+            }
+            let mut line = format!("  `{}` {}", col.name.replace('`', "``"), col.data_type);
+            if !col.nullable {
+                line.push_str(" NOT NULL");
+            }
+            if let Some(def) = &col.default_expr {
+                let _ = write!(&mut line, " DEFAULT ({def})");
+            }
+            col_lines.push(line);
+        }
+
+        let mut ddl = format!(
+            "CREATE TABLE `{}` (\n{}\n) PRIMARY KEY ({})",
+            tbl.name.replace('`', "``"),
+            col_lines.join(",\n"),
+            pks.join(", ")
+        );
+        if let Some(parent) = tbl
+            .kind
+            .strip_prefix("interleaved_table(parent=")
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            let _ = write!(
+                &mut ddl,
+                ",\n  INTERLEAVE IN PARENT `{}` ON DELETE CASCADE",
+                parent.replace('`', "``")
+            );
+        }
+        ddl.push(';');
+        Ok(ddl)
+    }
+
+    async fn execute_rest(
+        &self,
+        rest: &RestSessionState,
+        sql: &str,
+        is_write: bool,
+        req_uuid: Uuid,
+        writer: &Arc<AsyncMutex<Stdout>>,
+        cancel: &CancellationToken,
+    ) -> Result<serde_json::Value, HttpJsonError> {
+        if is_write {
+            let begin_path = format!("/v1/{}:beginTransaction", rest.session_name);
+            let begin_resp = http_json_request(
+                rest.endpoint.clone(),
+                "POST",
+                begin_path,
+                Some(serde_json::json!({ "options": { "readWrite": {} } })),
+                Duration::from_secs(10),
+                HTTP_IO_TIMEOUT,
+                cancel,
+            )
+            .await?;
+            let tx_id = begin_resp
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .ok_or_else(|| HttpJsonError {
+                    rpc_code: -32000,
+                    message: "Spanner beginTransaction response missing `id`".to_string(),
+                })?;
+
+            let exec_path = format!("/v1/{}:executeSql", rest.session_name);
+            let exec_res = http_json_request(
+                rest.endpoint.clone(),
+                "POST",
+                exec_path,
+                Some(serde_json::json!({
+                    "sql": sql,
+                    "transaction": { "id": tx_id },
+                })),
+                Duration::from_secs(10),
+                HTTP_IO_TIMEOUT,
+                cancel,
+            )
+            .await;
+
+            let exec_val = match exec_res {
+                Ok(v) => v,
+                Err(err) => {
+                    let rb_path = format!("/v1/{}:rollback", rest.session_name);
+                    let rb_cancel = CancellationToken::new();
+                    let _ = http_json_request(
+                        rest.endpoint.clone(),
+                        "POST",
+                        rb_path,
+                        Some(serde_json::json!({ "transactionId": tx_id })),
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                        &rb_cancel,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+
+            let commit_path = format!("/v1/{}:commit", rest.session_name);
+            let _ = http_json_request(
+                rest.endpoint.clone(),
+                "POST",
+                commit_path,
+                Some(serde_json::json!({ "transactionId": tx_id })),
+                Duration::from_secs(10),
+                HTTP_IO_TIMEOUT,
+                cancel,
+            )
+            .await?;
+
+            let rows_affected = exec_val
+                .get("stats")
+                .and_then(|s| {
+                    s.get("rowCountExact")
+                        .or_else(|| s.get("rowCountLowerBound"))
+                })
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .unwrap_or(0);
+
+            return Ok(serde_json::json!({
+                "is_result_set": false,
+                "rows_affected": rows_affected,
+                "columns": []
+            }));
+        }
+
+        let exec_path = format!("/v1/{}:executeSql", rest.session_name);
+        let resp = http_json_request(
+            rest.endpoint.clone(),
+            "POST",
+            exec_path,
+            Some(serde_json::json!({
+                "sql": sql,
+                "transaction": self.read_only_transaction_options(),
+            })),
+            Duration::from_secs(10),
+            HTTP_IO_TIMEOUT,
+            cancel,
+        )
+        .await?;
+
+        let (schema, columns, spanner_codes) = parse_spanner_rest_schema(&resp);
+        let rows = resp
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        for chunk in rows.chunks(STREAM_BATCH_ROWS) {
+            if cancel.is_cancelled() {
+                return Err(HttpJsonError {
+                    rpc_code: -32002,
+                    message: "Spanner query cancelled".to_string(),
+                });
+            }
+            let arrow_bytes = build_spanner_rest_arrow_chunk(&schema, &spanner_codes, chunk)
+                .map_err(|msg| HttpJsonError {
+                    rpc_code: -32000,
+                    message: msg,
+                })?;
+            let payload = encode_arrow_frame_payload(req_uuid, &arrow_bytes);
+            let mut w = writer.lock().await;
+            write_frame(&mut *w, FrameType::ArrowIpc, &payload)
+                .await
+                .map_err(|e| HttpJsonError {
+                    rpc_code: -32000,
+                    message: e.to_string(),
+                })?;
+        }
+
+        Ok(serde_json::json!({
+            "is_result_set": true,
+            "columns": columns,
+            "rows_affected": 0
+        }))
+    }
+
+    fn execute_mock_to_arrow(
+        singers: &[(i64, String, String)],
+        albums: &[(i64, i64, String)],
+        sql: &str,
+    ) -> Result<(Option<Vec<u8>>, Vec<ColumnSummary>), String> {
         let lower = sql.to_ascii_lowercase();
-        let (schema, batch, columns) = if lower.contains("albums") {
+        let force_empty = lower.contains("where 1 = 0")
+            || lower.contains("where 1=0")
+            || lower.contains("limit 0");
+
+        let (schema, batch_opt, columns) = if lower.contains("albums") {
             let schema = Arc::new(Schema::new(vec![
                 Field::new("SingerId", DataType::Int64, false),
                 Field::new("AlbumId", DataType::Int64, false),
                 Field::new("AlbumTitle", DataType::Utf8, false),
             ]));
-            let sids: Vec<i64> = self.albums.iter().map(|r| r.0).collect();
-            let aids: Vec<i64> = self.albums.iter().map(|r| r.1).collect();
-            let titles: Vec<String> = self.albums.iter().map(|r| r.2.clone()).collect();
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from(sids)),
-                    Arc::new(Int64Array::from(aids)),
-                    Arc::new(StringArray::from(titles)),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
             let cols = vec![
                 ColumnSummary {
                     name: "SingerId".to_string(),
@@ -219,25 +1225,31 @@ impl SpannerSession {
                     nullable: false,
                 },
             ];
-            (schema, batch, cols)
+            let batch_opt = if force_empty {
+                None
+            } else {
+                let sids: Vec<i64> = albums.iter().map(|r| r.0).collect();
+                let aids: Vec<i64> = albums.iter().map(|r| r.1).collect();
+                let titles: Vec<String> = albums.iter().map(|r| r.2.clone()).collect();
+                Some(
+                    RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![
+                            Arc::new(Int64Array::from(sids)),
+                            Arc::new(Int64Array::from(aids)),
+                            Arc::new(StringArray::from(titles)),
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?,
+                )
+            };
+            (schema, batch_opt, cols)
         } else {
             let schema = Arc::new(Schema::new(vec![
                 Field::new("SingerId", DataType::Int64, false),
                 Field::new("FirstName", DataType::Utf8, false),
                 Field::new("LastName", DataType::Utf8, false),
             ]));
-            let ids: Vec<i64> = self.singers.iter().map(|r| r.0).collect();
-            let firsts: Vec<String> = self.singers.iter().map(|r| r.1.clone()).collect();
-            let lasts: Vec<String> = self.singers.iter().map(|r| r.2.clone()).collect();
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from(ids)),
-                    Arc::new(StringArray::from(firsts)),
-                    Arc::new(StringArray::from(lasts)),
-                ],
-            )
-            .map_err(|e| e.to_string())?;
             let cols = vec![
                 ColumnSummary {
                     name: "SingerId".to_string(),
@@ -255,7 +1267,29 @@ impl SpannerSession {
                     nullable: false,
                 },
             ];
-            (schema, batch, cols)
+            let batch_opt = if force_empty {
+                None
+            } else {
+                let ids: Vec<i64> = singers.iter().map(|r| r.0).collect();
+                let firsts: Vec<String> = singers.iter().map(|r| r.1.clone()).collect();
+                let lasts: Vec<String> = singers.iter().map(|r| r.2.clone()).collect();
+                Some(
+                    RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![
+                            Arc::new(Int64Array::from(ids)),
+                            Arc::new(StringArray::from(firsts)),
+                            Arc::new(StringArray::from(lasts)),
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?,
+                )
+            };
+            (schema, batch_opt, cols)
+        };
+
+        let Some(batch) = batch_opt else {
+            return Ok((None, columns));
         };
 
         let mut bytes = Vec::new();
@@ -263,168 +1297,581 @@ impl SpannerSession {
         writer.write(&batch).map_err(|e| e.to_string())?;
         writer.finish().map_err(|e| e.to_string())?;
         drop(writer);
-        Ok((bytes, columns))
+        Ok((Some(bytes), columns))
+    }
+
+    async fn disconnect(&self) {
+        if let SessionBackend::Rest(rest) = &self.backend {
+            let path = format!("/v1/{}", rest.session_name);
+            let cancel = CancellationToken::new();
+            let _ = http_json_request(
+                rest.endpoint.clone(),
+                "DELETE",
+                path,
+                None,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                &cancel,
+            )
+            .await;
+        }
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
+fn json_cell_str(cell: Option<&serde_json::Value>) -> Option<String> {
+    match cell? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+fn parse_mock_delay_ms(sql: &str) -> Option<u64> {
+    let marker = "/* sleep_ms=";
+    let start = sql.find(marker)? + marker.len();
+    let tail = &sql[start..];
+    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u64>().ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpannerArrowKind {
+    Int64,
+    Float64,
+    Bool,
+    Binary,
+    Utf8,
+}
+
+impl SpannerArrowKind {
+    fn from_code(code: &str) -> Self {
+        match code.trim().to_ascii_uppercase().as_str() {
+            "INT64" => Self::Int64,
+            "FLOAT64" | "FLOAT32" => Self::Float64,
+            "BOOL" => Self::Bool,
+            "BYTES" => Self::Binary,
+            _ => Self::Utf8,
+        }
+    }
+
+    fn arrow_type(self) -> DataType {
+        match self {
+            Self::Int64 => DataType::Int64,
+            Self::Float64 => DataType::Float64,
+            Self::Bool => DataType::Boolean,
+            Self::Binary => DataType::Binary,
+            Self::Utf8 => DataType::Utf8,
+        }
+    }
+}
+
+fn parse_spanner_rest_schema(
+    resp: &serde_json::Value,
+) -> (Arc<Schema>, Vec<ColumnSummary>, Vec<SpannerArrowKind>) {
+    let raw_fields = resp
+        .get("metadata")
+        .and_then(|m| m.get("rowType"))
+        .and_then(|rt| rt.get("fields"))
+        .and_then(|f| f.as_array());
+
+    let mut fields = Vec::new();
+    let mut summaries = Vec::new();
+    let mut kinds = Vec::new();
+
+    if let Some(list) = raw_fields {
+        for (idx, item) in list.iter().enumerate() {
+            let name = item
+                .get("name")
+                .and_then(|n| n.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("col_{idx}"));
+            let code = item
+                .get("type")
+                .and_then(|t| t.get("code"))
+                .and_then(|c| c.as_str())
+                .unwrap_or("STRING");
+            let kind = SpannerArrowKind::from_code(code);
+            fields.push(Field::new(&name, kind.arrow_type(), true));
+            summaries.push(ColumnSummary {
+                name,
+                data_type: code.to_string(),
+                nullable: true,
+            });
+            kinds.push(kind);
+        }
+    }
+
+    (Arc::new(Schema::new(fields)), summaries, kinds)
+}
+
+fn build_spanner_rest_arrow_chunk(
+    schema: &Arc<Schema>,
+    kinds: &[SpannerArrowKind],
+    rows: &[serde_json::Value],
+) -> Result<Vec<u8>, String> {
+    let n = rows.len();
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(kinds.len());
+
+    for (col_idx, &kind) in kinds.iter().enumerate() {
+        let array: ArrayRef = match kind {
+            SpannerArrowKind::Int64 => {
+                let mut b = Int64Builder::with_capacity(n);
+                for row in rows {
+                    let cell = row.as_array().and_then(|arr| arr.get(col_idx));
+                    match cell {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::Number(num)) => match num.as_i64() {
+                            Some(v) => b.append_value(v),
+                            None => {
+                                return Err(format!(
+                                    "Spanner INT64 column {col_idx} value out of range: {num}"
+                                ));
+                            }
+                        },
+                        Some(serde_json::Value::String(s)) => {
+                            let v = s.parse::<i64>().map_err(|e| {
+                                format!("invalid Spanner INT64 `{s}` in column {col_idx}: {e}")
+                            })?;
+                            b.append_value(v);
+                        }
+                        Some(other) => {
+                            return Err(format!(
+                                "unexpected Spanner INT64 JSON value in column {col_idx}: {other}"
+                            ));
+                        }
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            SpannerArrowKind::Float64 => {
+                let mut b = Float64Builder::with_capacity(n);
+                for row in rows {
+                    let cell = row.as_array().and_then(|arr| arr.get(col_idx));
+                    match cell {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::Number(num)) => match num.as_f64() {
+                            Some(v) => b.append_value(v),
+                            None => {
+                                return Err(format!(
+                                    "Spanner FLOAT64 column {col_idx} invalid number: {num}"
+                                ));
+                            }
+                        },
+                        Some(serde_json::Value::String(s)) => match s.as_str() {
+                            "NaN" => b.append_value(f64::NAN),
+                            "Infinity" => b.append_value(f64::INFINITY),
+                            "-Infinity" => b.append_value(f64::NEG_INFINITY),
+                            other => {
+                                let v = other.parse::<f64>().map_err(|e| {
+                                    format!("invalid Spanner FLOAT64 `{other}`: {e}")
+                                })?;
+                                b.append_value(v);
+                            }
+                        },
+                        Some(other) => {
+                            return Err(format!(
+                                "unexpected Spanner FLOAT64 JSON value in column {col_idx}: {other}"
+                            ));
+                        }
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            SpannerArrowKind::Bool => {
+                let mut b = BooleanBuilder::with_capacity(n);
+                for row in rows {
+                    let cell = row.as_array().and_then(|arr| arr.get(col_idx));
+                    match cell {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::Bool(v)) => b.append_value(*v),
+                        Some(serde_json::Value::String(s)) => {
+                            b.append_value(s.eq_ignore_ascii_case("true"));
+                        }
+                        Some(other) => {
+                            return Err(format!(
+                                "unexpected Spanner BOOL JSON value in column {col_idx}: {other}"
+                            ));
+                        }
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            SpannerArrowKind::Binary => {
+                let mut b = BinaryBuilder::with_capacity(n, n * 16);
+                for row in rows {
+                    let cell = row.as_array().and_then(|arr| arr.get(col_idx));
+                    match cell {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::String(s)) => {
+                            let decoded = BASE64_STANDARD
+                                .decode(s)
+                                .unwrap_or_else(|_| s.as_bytes().to_vec());
+                            b.append_value(decoded);
+                        }
+                        Some(other) => b.append_value(other.to_string().as_bytes()),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            SpannerArrowKind::Utf8 => {
+                let mut b = StringBuilder::with_capacity(n, n * 16);
+                for row in rows {
+                    let cell = row.as_array().and_then(|arr| arr.get(col_idx));
+                    match cell {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::String(s)) => b.append_value(s),
+                        Some(other) => b.append_value(other.to_string()),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+        };
+        arrays.push(array);
+    }
+
+    let batch = RecordBatch::try_new(Arc::clone(schema), arrays).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    let mut writer = StreamWriter::try_new(&mut bytes, schema).map_err(|e| e.to_string())?;
+    writer.write(&batch).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    drop(writer);
+    Ok(bytes)
+}
+
+async fn send_rpc_response(
+    writer: &Arc<AsyncMutex<Stdout>>,
+    resp: &JsonRpcResponse,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let resp_bytes = serde_json::to_vec(resp)?;
+    let mut w = writer.lock().await;
+    write_frame(&mut *w, FrameType::JsonRpc, &resp_bytes).await?;
+    Ok(())
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
+    ensure_rustls_ring_provider();
     if let Err(err) = run_loop().await {
         eprintln!("cairn-plugin-spanner fatal error: {err}");
         std::process::exit(1);
     }
 }
 
-async fn run_loop() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_loop() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut reader = stdin();
-    let mut writer = stdout();
-    let mut session: Option<SpannerSession> = None;
+    let writer = Arc::new(AsyncMutex::new(stdout()));
+    let session: Arc<AsyncMutex<Option<SpannerSession>>> = Arc::new(AsyncMutex::new(None));
+    let active_cancels: Arc<StdMutex<HashMap<Uuid, CancellationToken>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
 
     while let Some(frame) = read_frame(&mut reader).await? {
         if frame.frame_type != FrameType::JsonRpc {
             continue;
         }
         let req: JsonRpcRequest = serde_json::from_slice(&frame.payload)?;
+
+        // Handle JSON-RPC notifications (id == None), including cooperative `driver.cancel`.
         let Some(id) = req.id else {
-            // Notifications such as `driver.cancel` need no response.
+            if req.method == "driver.cancel" {
+                let token_opt = serde_json::from_value::<CancelParams>(req.params)
+                    .ok()
+                    .and_then(|p| Uuid::parse_str(&p.request_id).ok())
+                    .and_then(|req_uuid| {
+                        active_cancels
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&req_uuid).cloned())
+                    });
+                if let Some(tok) = token_opt {
+                    tok.cancel();
+                }
+            }
             continue;
         };
 
-        let resp = match req.method.as_str() {
-            "plugin.handshake" => JsonRpcResponse::ok(
-                id,
-                serde_json::json!({
-                    "pluginId": "cairn-plugin-spanner",
-                    "protocolVersion": 1,
-                    "engine": "cloud_spanner",
-                    "paradigms": ["relational"],
-                    "dialects": ["google_sql", "postgres"],
-                    "supportsStaleRead": true,
-                    "supportsInterleavedTables": true
-                }),
-            ),
-            "driver.connect" => match serde_json::from_value::<SpannerConnectParams>(req.params) {
-                Ok(params) => {
-                    if params.project_id.trim().is_empty()
-                        || params.instance_id.trim().is_empty()
-                        || params.database_id.trim().is_empty()
-                    {
-                        JsonRpcResponse::err(
-                            id,
-                            -32602,
-                            "projectId, instanceId, and databaseId are required",
-                        )
-                    } else {
-                        session = Some(SpannerSession::new(params));
-                        JsonRpcResponse::ok(id, serde_json::json!({ "connected": true }))
-                    }
-                }
-                Err(e) => JsonRpcResponse::err(id, -32602, format!("invalid connect params: {e}")),
-            },
-            "driver.ping" => match session.as_ref() {
-                Some(s) => {
-                    let started = Instant::now();
-                    let stale_detail = if let Some(secs) = s.config.stale_read_secs {
-                        format!("stale_read={secs}s")
-                    } else if let Some(ts) = &s.config.read_timestamp_rfc3339 {
-                        format!("read_timestamp={ts}")
-                    } else {
-                        "strong_read".to_string()
-                    };
-                    let emu_tag = s
-                        .config
-                        .emulator_host
-                        .as_deref()
-                        .map(|h| format!(", emulator={h}"))
-                        .unwrap_or_default();
-                    let status = HealthStatus {
-                        ok: true,
-                        latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
-                        server_version: Some(format!(
-                            "Cloud Spanner ({}{emu_tag})",
-                            s.config.dialect.as_str()
-                        )),
-                        detail: Some(format!(
-                            "{}, {}",
-                            if s.config.read_only {
-                                "read-only"
-                            } else {
-                                "read-write"
-                            },
-                            stale_detail
-                        )),
-                    };
-                    JsonRpcResponse::ok(id, serde_json::to_value(status)?)
-                }
-                None => JsonRpcResponse::err(id, -32003, "spanner session not connected"),
-            },
-            "relational.introspect" => match session.as_ref() {
-                Some(s) => JsonRpcResponse::ok(id, serde_json::to_value(s.introspect())?),
-                None => JsonRpcResponse::err(id, -32003, "spanner session not connected"),
-            },
-            "relational.execute" => match (
-                session.as_ref(),
-                serde_json::from_value::<ExecuteParams>(req.params),
-            ) {
-                (Some(s), Ok(exec)) => {
-                    let req_uuid =
-                        Uuid::parse_str(&exec.request_id).unwrap_or_else(|_| Uuid::new_v4());
-                    let effective_ro = s.config.read_only || exec.read_only;
-                    let stmts = split_statements(&exec.sql, s.config.dialect.to_core_dialect());
-                    let is_write = stmts.iter().any(|st| st.kind != StatementKind::Read);
-
-                    if effective_ro && is_write {
-                        JsonRpcResponse::err(
-                            id,
-                            -32001,
-                            "Cloud Spanner ReadOnlyTransaction blocks non-read SQL statements",
-                        )
-                    } else if is_write {
-                        JsonRpcResponse::ok(
-                            id,
-                            serde_json::json!({
-                                "is_result_set": false,
-                                "rows_affected": 1,
-                                "columns": []
-                            }),
-                        )
-                    } else {
-                        match s.execute_to_arrow(&exec.sql) {
-                            Ok((arrow_bytes, columns)) => {
-                                let payload = encode_arrow_frame_payload(req_uuid, &arrow_bytes);
-                                write_frame(&mut writer, FrameType::ArrowIpc, &payload).await?;
-                                JsonRpcResponse::ok(
-                                    id,
-                                    serde_json::json!({
-                                        "is_result_set": true,
-                                        "columns": columns,
-                                        "rows_affected": 0
-                                    }),
-                                )
+        match req.method.as_str() {
+            "plugin.handshake" => {
+                let resp = JsonRpcResponse::ok(
+                    id,
+                    serde_json::json!({
+                        "pluginId": "cairn-plugin-spanner",
+                        "protocolVersion": 1,
+                        "engine": "cloud_spanner",
+                        "paradigms": ["relational"],
+                        "dialects": ["google_sql", "postgres"],
+                        "supportsStaleRead": true,
+                        "supportsInterleavedTables": true,
+                        "supportsRestV1": true
+                    }),
+                );
+                send_rpc_response(&writer, &resp).await?;
+            }
+            "driver.connect" => {
+                let resp = match serde_json::from_value::<SpannerConnectParams>(req.params) {
+                    Ok(params) => {
+                        if params.project_id.trim().is_empty()
+                            || params.instance_id.trim().is_empty()
+                            || params.database_id.trim().is_empty()
+                        {
+                            JsonRpcResponse::err(
+                                id,
+                                -32602,
+                                "projectId, instanceId, and databaseId are required",
+                            )
+                        } else {
+                            match SpannerSession::connect(params).await {
+                                Ok(new_session) => {
+                                    let mode = match &new_session.backend {
+                                        SessionBackend::Rest(_) => "rest-v1",
+                                        SessionBackend::Mock { .. } => "mock",
+                                    };
+                                    *session.lock().await = Some(new_session);
+                                    JsonRpcResponse::ok(
+                                        id,
+                                        serde_json::json!({ "connected": true, "mode": mode }),
+                                    )
+                                }
+                                Err(err) => JsonRpcResponse::err(id, err.rpc_code, err.message),
                             }
-                            Err(msg) => JsonRpcResponse::err(id, -32000, msg),
                         }
                     }
+                    Err(e) => {
+                        JsonRpcResponse::err(id, -32602, format!("invalid connect params: {e}"))
+                    }
+                };
+                send_rpc_response(&writer, &resp).await?;
+            }
+            "driver.ping" => {
+                let sess_opt = session.lock().await.clone();
+                let resp = match sess_opt {
+                    Some(s) => {
+                        let cancel = CancellationToken::new();
+                        match s.ping(&cancel).await {
+                            Ok(status) => JsonRpcResponse::ok(id, serde_json::to_value(status)?),
+                            Err(err) => JsonRpcResponse::err(id, err.rpc_code, err.message),
+                        }
+                    }
+                    None => JsonRpcResponse::err(id, -32003, "spanner session not connected"),
+                };
+                send_rpc_response(&writer, &resp).await?;
+            }
+            "driver.set_read_only" => {
+                let resp = match serde_json::from_value::<SetReadOnlyParams>(req.params) {
+                    Ok(params) => {
+                        let mut guard = session.lock().await;
+                        match guard.as_mut() {
+                            Some(s) => {
+                                s.config.read_only = params.read_only;
+                                JsonRpcResponse::ok(
+                                    id,
+                                    serde_json::json!({ "readOnly": params.read_only }),
+                                )
+                            }
+                            None => {
+                                JsonRpcResponse::err(id, -32003, "spanner session not connected")
+                            }
+                        }
+                    }
+                    Err(e) => JsonRpcResponse::err(
+                        id,
+                        -32602,
+                        format!("invalid set_read_only params: {e}"),
+                    ),
+                };
+                send_rpc_response(&writer, &resp).await?;
+            }
+            "relational.introspect" => {
+                let sess_opt = session.lock().await.clone();
+                let resp = match sess_opt {
+                    Some(s) => {
+                        let cancel = CancellationToken::new();
+                        match s.introspect(&cancel).await {
+                            Ok(schema) => JsonRpcResponse::ok(id, serde_json::to_value(schema)?),
+                            Err(err) => JsonRpcResponse::err(id, err.rpc_code, err.message),
+                        }
+                    }
+                    None => JsonRpcResponse::err(id, -32003, "spanner session not connected"),
+                };
+                send_rpc_response(&writer, &resp).await?;
+            }
+            "relational.table_ddl" => {
+                let sess_opt = session.lock().await.clone();
+                let resp = match (
+                    sess_opt,
+                    serde_json::from_value::<TableDdlParams>(req.params),
+                ) {
+                    (Some(s), Ok(params)) => {
+                        let cancel = CancellationToken::new();
+                        match s
+                            .table_ddl(params.namespace.as_deref(), &params.table, &cancel)
+                            .await
+                        {
+                            Ok(ddl) => JsonRpcResponse::ok(id, serde_json::json!({ "ddl": ddl })),
+                            Err(err) => JsonRpcResponse::err(id, err.rpc_code, err.message),
+                        }
+                    }
+                    (None, _) => JsonRpcResponse::err(id, -32003, "spanner session not connected"),
+                    (_, Err(e)) => {
+                        JsonRpcResponse::err(id, -32602, format!("invalid table_ddl params: {e}"))
+                    }
+                };
+                send_rpc_response(&writer, &resp).await?;
+            }
+            "relational.execute" => {
+                let sess_opt = session.lock().await.clone();
+                match (
+                    sess_opt,
+                    serde_json::from_value::<ExecuteParams>(req.params),
+                ) {
+                    (Some(s), Ok(exec)) => {
+                        let req_uuid =
+                            Uuid::parse_str(&exec.request_id).unwrap_or_else(|_| Uuid::new_v4());
+                        let cancel_token = CancellationToken::new();
+                        if let Ok(mut map) = active_cancels.lock() {
+                            map.insert(req_uuid, cancel_token.clone());
+                        }
+
+                        // Spawn query execution concurrently so stdin continues reading `driver.cancel`.
+                        let writer_clone = Arc::clone(&writer);
+                        let cancels_clone = Arc::clone(&active_cancels);
+                        tokio::spawn(async move {
+                            let effective_ro = s.config.read_only || exec.read_only;
+                            let stmts =
+                                split_statements(&exec.sql, s.config.dialect.to_core_dialect());
+                            let is_write = stmts.iter().any(|st| st.kind != StatementKind::Read);
+
+                            let resp = if effective_ro && is_write {
+                                JsonRpcResponse::err(
+                                    id,
+                                    -32001,
+                                    "Cloud Spanner ReadOnlyTransaction blocks non-read SQL statements",
+                                )
+                            } else {
+                                match &s.backend {
+                                    SessionBackend::Rest(rest) => {
+                                        match s
+                                            .execute_rest(
+                                                rest,
+                                                &exec.sql,
+                                                is_write,
+                                                req_uuid,
+                                                &writer_clone,
+                                                &cancel_token,
+                                            )
+                                            .await
+                                        {
+                                            Ok(val) => JsonRpcResponse::ok(id, val),
+                                            Err(err) => {
+                                                JsonRpcResponse::err(id, err.rpc_code, err.message)
+                                            }
+                                        }
+                                    }
+                                    SessionBackend::Mock { singers, albums } => {
+                                        if let Some(delay_ms) = parse_mock_delay_ms(&exec.sql) {
+                                            tokio::select! {
+                                                () = cancel_token.cancelled() => {
+                                                    if let Ok(mut map) = cancels_clone.lock() {
+                                                        map.remove(&req_uuid);
+                                                    }
+                                                    let _ = send_rpc_response(
+                                                        &writer_clone,
+                                                        &JsonRpcResponse::err(id, -32002, "Spanner query cancelled"),
+                                                    ).await;
+                                                    return;
+                                                }
+                                                () = tokio::time::sleep(Duration::from_millis(delay_ms.min(30_000))) => {}
+                                            }
+                                        }
+                                        if cancel_token.is_cancelled() {
+                                            JsonRpcResponse::err(
+                                                id,
+                                                -32002,
+                                                "Spanner query cancelled",
+                                            )
+                                        } else if is_write {
+                                            JsonRpcResponse::ok(
+                                                id,
+                                                serde_json::json!({
+                                                    "is_result_set": false,
+                                                    "rows_affected": 1,
+                                                    "columns": []
+                                                }),
+                                            )
+                                        } else {
+                                            match SpannerSession::execute_mock_to_arrow(
+                                                singers, albums, &exec.sql,
+                                            ) {
+                                                Ok((maybe_arrow_bytes, columns)) => {
+                                                    if let Some(arrow_bytes) = maybe_arrow_bytes {
+                                                        let payload = encode_arrow_frame_payload(
+                                                            req_uuid,
+                                                            &arrow_bytes,
+                                                        );
+                                                        let mut w = writer_clone.lock().await;
+                                                        let _ = write_frame(
+                                                            &mut *w,
+                                                            FrameType::ArrowIpc,
+                                                            &payload,
+                                                        )
+                                                        .await;
+                                                    }
+                                                    JsonRpcResponse::ok(
+                                                        id,
+                                                        serde_json::json!({
+                                                            "is_result_set": true,
+                                                            "columns": columns,
+                                                            "rows_affected": 0
+                                                        }),
+                                                    )
+                                                }
+                                                Err(msg) => JsonRpcResponse::err(id, -32000, msg),
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+
+                            if let Ok(mut map) = cancels_clone.lock() {
+                                map.remove(&req_uuid);
+                            }
+                            let _ = send_rpc_response(&writer_clone, &resp).await;
+                        });
+                    }
+                    (None, _) => {
+                        let resp =
+                            JsonRpcResponse::err(id, -32003, "spanner session not connected");
+                        send_rpc_response(&writer, &resp).await?;
+                    }
+                    (_, Err(e)) => {
+                        let resp = JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            format!("invalid execute params: {e}"),
+                        );
+                        send_rpc_response(&writer, &resp).await?;
+                    }
                 }
-                (None, _) => JsonRpcResponse::err(id, -32003, "spanner session not connected"),
-                (_, Err(e)) => {
-                    JsonRpcResponse::err(id, -32602, format!("invalid execute params: {e}"))
-                }
-            },
+            }
             "driver.disconnect" => {
-                drop(session.take());
-                let resp_bytes = serde_json::to_vec(&JsonRpcResponse::ok(
-                    id,
-                    serde_json::json!({ "disconnected": true }),
-                ))?;
-                write_frame(&mut writer, FrameType::JsonRpc, &resp_bytes).await?;
+                if let Ok(mut map) = active_cancels.lock() {
+                    for (_, tok) in map.drain() {
+                        tok.cancel();
+                    }
+                }
+                let old_session = session.lock().await.take();
+                if let Some(s) = old_session {
+                    s.disconnect().await;
+                }
+                let resp = JsonRpcResponse::ok(id, serde_json::json!({ "disconnected": true }));
+                send_rpc_response(&writer, &resp).await?;
                 break;
             }
-            other => JsonRpcResponse::err(id, -32601, format!("unknown method `{other}`")),
-        };
-
-        let resp_bytes = serde_json::to_vec(&resp)?;
-        write_frame(&mut writer, FrameType::JsonRpc, &resp_bytes).await?;
+            other => {
+                let resp = JsonRpcResponse::err(id, -32601, format!("unknown method `{other}`"));
+                send_rpc_response(&writer, &resp).await?;
+            }
+        }
     }
 
     Ok(())

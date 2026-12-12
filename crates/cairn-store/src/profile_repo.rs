@@ -34,8 +34,8 @@ impl ProfileRepo {
                 "INSERT INTO connection_profiles (
                     profile_id, name, engine, environment, read_only,
                     host, port, database_name, username, file_path,
-                    tls_enabled, ssh_enabled, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                    tls_enabled, ssh_enabled, extra_options_json, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(profile_id) DO UPDATE SET
                     name = excluded.name,
                     engine = excluded.engine,
@@ -48,6 +48,7 @@ impl ProfileRepo {
                     file_path = excluded.file_path,
                     tls_enabled = excluded.tls_enabled,
                     ssh_enabled = excluded.ssh_enabled,
+                    extra_options_json = excluded.extra_options_json,
                     updated_at_ms = excluded.updated_at_ms",
                 params![
                     cfg.profile_id.to_string(),
@@ -62,6 +63,7 @@ impl ProfileRepo {
                     cfg.file_path,
                     i64::from(cfg.tls_enabled),
                     i64::from(cfg.ssh_enabled),
+                    cfg.extra_options_json,
                     now,
                 ],
             )
@@ -80,7 +82,7 @@ impl ProfileRepo {
             .query_row(
                 "SELECT profile_id, name, engine, environment, read_only,
                         host, port, database_name, username, file_path,
-                        tls_enabled, ssh_enabled
+                        tls_enabled, ssh_enabled, extra_options_json
                  FROM connection_profiles WHERE profile_id = ?1",
                 params![profile_id.to_string()],
                 row_to_raw_profile,
@@ -101,7 +103,7 @@ impl ProfileRepo {
             .prepare(
                 "SELECT profile_id, name, engine, environment, read_only,
                         host, port, database_name, username, file_path,
-                        tls_enabled, ssh_enabled
+                        tls_enabled, ssh_enabled, extra_options_json
                  FROM connection_profiles ORDER BY updated_at_ms DESC",
             )
             .map_err(map_store_err)?;
@@ -143,6 +145,7 @@ struct RawProfileRow {
     file_path: Option<String>,
     tls_enabled: i64,
     ssh_enabled: i64,
+    extra_options_json: Option<String>,
 }
 
 fn row_to_raw_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawProfileRow> {
@@ -159,6 +162,7 @@ fn row_to_raw_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawProfileRow
         file_path: row.get(9)?,
         tls_enabled: row.get(10)?,
         ssh_enabled: row.get(11)?,
+        extra_options_json: row.get(12)?,
     })
 }
 
@@ -185,5 +189,6 @@ fn parse_raw_profile(raw: RawProfileRow) -> CairnResult<ConnectionConfig> {
         file_path: raw.file_path,
         tls_enabled: raw.tls_enabled != 0,
         ssh_enabled: raw.ssh_enabled != 0,
+        extra_options_json: raw.extra_options_json,
     })
 }

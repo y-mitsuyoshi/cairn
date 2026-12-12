@@ -1,4 +1,4 @@
-//! Repository for automatically redacted query execution history.
+//! Repository for automatically redacted query execution history with bounded retention.
 
 use std::sync::{Arc, Mutex};
 
@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::map_store_err;
+
+/// Maximum number of history entries retained automatically on insert.
+pub const MAX_HISTORY_ENTRIES: usize = 5_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -22,6 +25,18 @@ pub struct HistoryEntry {
     pub executed_at_ms: u64,
 }
 
+type RawHistoryTuple = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Option<i64>,
+    i64,
+);
+
 pub struct HistoryRepo {
     conn: Arc<Mutex<Connection>>,
 }
@@ -31,7 +46,8 @@ impl HistoryRepo {
         Self { conn }
     }
 
-    /// Persist a query execution entry after unconditionally applying `Redactor::redact`.
+    /// Persist a query execution entry after unconditionally applying `Redactor::redact`,
+    /// automatically pruning entries beyond `MAX_HISTORY_ENTRIES` (5,000 rows).
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
@@ -74,6 +90,8 @@ impl HistoryRepo {
             )
             .map_err(map_store_err)?;
 
+        prune_locked(&guard, MAX_HISTORY_ENTRIES)?;
+
         Ok(HistoryEntry {
             id,
             profile_id,
@@ -88,57 +106,82 @@ impl HistoryRepo {
     }
 
     pub fn list_recent(&self, limit: usize) -> CairnResult<Vec<HistoryEntry>> {
+        self.list_filtered(None, None, limit)
+    }
+
+    /// List recent history entries with optional `profile_id` and case-insensitive substring filter.
+    pub fn list_filtered(
+        &self,
+        profile_id: Option<Uuid>,
+        search: Option<&str>,
+        limit: usize,
+    ) -> CairnResult<Vec<HistoryEntry>> {
         let guard = self
             .conn
             .lock()
             .map_err(|_| CairnError::storage("store lock poisoned"))?;
 
-        let mut stmt = guard
-            .prepare(
-                "SELECT id, profile_id, engine, environment, redacted_sql,
-                        status, elapsed_ms, row_count, executed_at_ms
-                 FROM query_history
-                 ORDER BY executed_at_ms DESC
-                 LIMIT ?1",
-            )
-            .map_err(map_store_err)?;
+        let search_pattern = search
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(build_like_pattern);
 
-        let rows = stmt
-            .query_map(params![limit as i64], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
-                    row.get::<_, i64>(8)?,
-                ))
-            })
-            .map_err(map_store_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(map_store_err)?;
+        let rows: Vec<RawHistoryTuple> = match (profile_id, search_pattern) {
+            (None, None) => {
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT id, profile_id, engine, environment, redacted_sql,
+                                status, elapsed_ms, row_count, executed_at_ms
+                         FROM query_history
+                         ORDER BY executed_at_ms DESC, rowid DESC
+                         LIMIT ?1",
+                    )
+                    .map_err(map_store_err)?;
+                collect_raw_rows(&mut stmt, params![limit as i64])?
+            }
+            (Some(pid), None) => {
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT id, profile_id, engine, environment, redacted_sql,
+                                status, elapsed_ms, row_count, executed_at_ms
+                         FROM query_history
+                         WHERE profile_id = ?1
+                         ORDER BY executed_at_ms DESC, rowid DESC
+                         LIMIT ?2",
+                    )
+                    .map_err(map_store_err)?;
+                collect_raw_rows(&mut stmt, params![pid.to_string(), limit as i64])?
+            }
+            (None, Some(pattern)) => {
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT id, profile_id, engine, environment, redacted_sql,
+                                status, elapsed_ms, row_count, executed_at_ms
+                         FROM query_history
+                         WHERE LOWER(redacted_sql) LIKE ?1 ESCAPE '\\'
+                         ORDER BY executed_at_ms DESC, rowid DESC
+                         LIMIT ?2",
+                    )
+                    .map_err(map_store_err)?;
+                collect_raw_rows(&mut stmt, params![pattern, limit as i64])?
+            }
+            (Some(pid), Some(pattern)) => {
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT id, profile_id, engine, environment, redacted_sql,
+                                status, elapsed_ms, row_count, executed_at_ms
+                         FROM query_history
+                         WHERE profile_id = ?1
+                           AND LOWER(redacted_sql) LIKE ?2 ESCAPE '\\'
+                         ORDER BY executed_at_ms DESC, rowid DESC
+                         LIMIT ?3",
+                    )
+                    .map_err(map_store_err)?;
+                collect_raw_rows(&mut stmt, params![pid.to_string(), pattern, limit as i64])?
+            }
+        };
 
-        let mut entries = Vec::with_capacity(rows.len());
-        for (id_s, pid_s, eng_s, env_s, sql, status, elapsed, row_count, ts) in rows {
-            entries.push(HistoryEntry {
-                id: Uuid::parse_str(&id_s)
-                    .map_err(|e| CairnError::storage(format!("invalid history id: {e}")))?,
-                profile_id: Uuid::parse_str(&pid_s)
-                    .map_err(|e| CairnError::storage(format!("invalid profile id: {e}")))?,
-                engine: serde_json::from_str(&eng_s)?,
-                environment: serde_json::from_str(&env_s)?,
-                redacted_sql: sql,
-                status,
-                elapsed_ms: u64::try_from(elapsed).unwrap_or(0),
-                row_count: row_count.and_then(|r| u64::try_from(r).ok()),
-                executed_at_ms: u64::try_from(ts).unwrap_or(0),
-            });
-        }
-
-        Ok(entries)
+        parse_raw_rows(rows)
     }
 
     pub fn clear(&self) -> CairnResult<()> {
@@ -151,4 +194,104 @@ impl HistoryRepo {
             .map_err(map_store_err)?;
         Ok(())
     }
+
+    /// Clear history entries belonging to a single profile and return the deleted count.
+    pub fn clear_for_profile(&self, profile_id: Uuid) -> CairnResult<usize> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| CairnError::storage("store lock poisoned"))?;
+        let deleted = guard
+            .execute(
+                "DELETE FROM query_history WHERE profile_id = ?1",
+                params![profile_id.to_string()],
+            )
+            .map_err(map_store_err)?;
+        Ok(deleted)
+    }
+
+    /// Explicitly prune history to at most `max_entries` most-recent rows.
+    pub fn prune(&self, max_entries: usize) -> CairnResult<usize> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| CairnError::storage("store lock poisoned"))?;
+        prune_locked(&guard, max_entries)
+    }
+}
+
+fn prune_locked(conn: &Connection, max_entries: usize) -> CairnResult<usize> {
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM query_history", [], |r| r.get(0))
+        .map_err(map_store_err)?;
+    if count <= max_entries as i64 {
+        return Ok(0);
+    }
+    let deleted = conn
+        .execute(
+            "DELETE FROM query_history WHERE rowid IN (
+                SELECT rowid FROM query_history
+                ORDER BY executed_at_ms DESC, rowid DESC
+                LIMIT -1 OFFSET ?1
+             )",
+            params![max_entries as i64],
+        )
+        .map_err(map_store_err)?;
+    Ok(deleted)
+}
+
+fn build_like_pattern(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    let mut escaped = String::with_capacity(lower.len() + 2);
+    escaped.push('%');
+    for ch in lower.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('%');
+    escaped
+}
+
+fn collect_raw_rows<P: rusqlite::Params>(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: P,
+) -> CairnResult<Vec<RawHistoryTuple>> {
+    stmt.query_map(params, |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, i64>(6)?,
+            row.get::<_, Option<i64>>(7)?,
+            row.get::<_, i64>(8)?,
+        ))
+    })
+    .map_err(map_store_err)?
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(map_store_err)
+}
+
+fn parse_raw_rows(rows: Vec<RawHistoryTuple>) -> CairnResult<Vec<HistoryEntry>> {
+    let mut entries = Vec::with_capacity(rows.len());
+    for (id_s, pid_s, eng_s, env_s, sql, status, elapsed, row_count, ts) in rows {
+        entries.push(HistoryEntry {
+            id: Uuid::parse_str(&id_s)
+                .map_err(|e| CairnError::storage(format!("invalid history id: {e}")))?,
+            profile_id: Uuid::parse_str(&pid_s)
+                .map_err(|e| CairnError::storage(format!("invalid profile id: {e}")))?,
+            engine: serde_json::from_str(&eng_s)?,
+            environment: serde_json::from_str(&env_s)?,
+            redacted_sql: sql,
+            status,
+            elapsed_ms: u64::try_from(elapsed).unwrap_or(0),
+            row_count: row_count.and_then(|r| u64::try_from(r).ok()),
+            executed_at_ms: u64::try_from(ts).unwrap_or(0),
+        });
+    }
+    Ok(entries)
 }

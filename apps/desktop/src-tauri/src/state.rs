@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 
 use cairn_core::{
     default_spill_dir, ArrowPageHandle, AuditSink, CairnResult, CredentialProvider,
@@ -13,6 +14,23 @@ use cairn_store::{KeyringCredentialProvider, Store, StoreAuditSink};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+use crate::updater::{
+    default_enterprise_policy_path, load_enterprise_policy_fail_closed, EffectiveSecurityPolicy,
+};
+
+/// Install the Pure Rust `ring` `rustls::CryptoProvider` as the process-level default once.
+///
+/// Essential when unified workspace dependencies enable both `ring` (`cairn-drivers-sql`)
+/// and `aws_lc_rs` (`mongodb` `rustls-tls`), which otherwise causes `rustls::ClientConfig::builder()`
+/// to panic at runtime.
+pub fn ensure_rustls_crypto_provider() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
 
 pub struct ActiveConnection {
     pub profile_id: Uuid,
@@ -26,12 +44,16 @@ pub struct AppState {
     pub connections: RwLock<HashMap<Uuid, ActiveConnection>>,
     pub result_sessions: RwLock<HashMap<Uuid, Arc<ArrowPageHandle>>>,
     pub ndjson_sessions: RwLock<HashMap<Uuid, Arc<NdjsonPageHandle>>>,
+    pub session_owners: RwLock<HashMap<Uuid, Uuid>>,
     pub active_cancels: RwLock<HashMap<Uuid, CancellationToken>>,
+    pub cancel_owners: RwLock<HashMap<Uuid, Uuid>>,
     pub credentials: Arc<dyn CredentialProvider>,
     pub policy: Arc<dyn PreExecutionPolicy>,
     pub audit: Arc<dyn AuditSink>,
     pub store: Store,
     pub spill_dir: PathBuf,
+    pub enterprise_policy_path: Option<PathBuf>,
+    pub updater_registered: AtomicBool,
 }
 
 impl AppState {
@@ -42,17 +64,30 @@ impl AppState {
         policy: Arc<dyn PreExecutionPolicy>,
         audit: Arc<dyn AuditSink>,
     ) -> Self {
+        ensure_rustls_crypto_provider();
         Self {
             connections: RwLock::new(HashMap::new()),
             result_sessions: RwLock::new(HashMap::new()),
             ndjson_sessions: RwLock::new(HashMap::new()),
+            session_owners: RwLock::new(HashMap::new()),
             active_cancels: RwLock::new(HashMap::new()),
+            cancel_owners: RwLock::new(HashMap::new()),
             credentials,
             policy,
             audit,
             store,
             spill_dir,
+            enterprise_policy_path: None,
+            updater_registered: AtomicBool::new(false),
         }
+    }
+
+    pub fn set_updater_registered(&self, registered: bool) {
+        self.updater_registered.store(registered, Ordering::Release);
+    }
+
+    pub fn is_updater_registered(&self) -> bool {
+        self.updater_registered.load(Ordering::Acquire)
     }
 
     /// Standard OSS composition root backed by OS Keychain (`keyring` v3),
@@ -72,12 +107,173 @@ impl AppState {
     pub fn in_memory_for_test(spill_dir: PathBuf) -> CairnResult<Self> {
         let store = Store::open_in_memory()?;
         let audit = Arc::new(StoreAuditSink::new(store.clone()));
-        Ok(Self::new(
+        let isolated_policy_path = spill_dir.join("__test_enterprise_policy_absent.json");
+        let mut state = Self::new(
             store,
             spill_dir,
             Arc::new(MemoryCredentialProvider::new()),
             Arc::new(DefaultSafetyPolicy::new()),
             audit,
+        );
+        state.enterprise_policy_path = Some(isolated_policy_path);
+        Ok(state)
+    }
+
+    /// Override the enterprise policy file path (for deterministic enterprise policy testing).
+    pub fn with_enterprise_policy_path(mut self, path: PathBuf) -> Self {
+        self.enterprise_policy_path = Some(path);
+        self
+    }
+
+    /// Resolve effective runtime security posture combining user settings and the
+    /// fail-closed OS-managed enterprise policy file.
+    pub fn resolve_effective_security_policy(&self) -> CairnResult<EffectiveSecurityPolicy> {
+        let settings = self.store.settings().get()?;
+        let path = self
+            .enterprise_policy_path
+            .clone()
+            .unwrap_or_else(default_enterprise_policy_path);
+        let enterprise = load_enterprise_policy_fail_closed(&path);
+        Ok(EffectiveSecurityPolicy::resolve(
+            &settings,
+            enterprise.as_ref(),
         ))
+    }
+
+    pub async fn register_arrow_session(
+        &self,
+        connection_id: Uuid,
+        handle: ArrowPageHandle,
+    ) -> Uuid {
+        let session_id = handle.session_id;
+        {
+            let mut sessions = self.result_sessions.write().await;
+            sessions.insert(session_id, Arc::new(handle));
+        }
+        {
+            let mut owners = self.session_owners.write().await;
+            owners.insert(session_id, connection_id);
+        }
+        session_id
+    }
+
+    pub async fn register_ndjson_session(
+        &self,
+        connection_id: Uuid,
+        handle: NdjsonPageHandle,
+    ) -> Uuid {
+        let session_id = handle.session_id;
+        {
+            let mut sessions = self.ndjson_sessions.write().await;
+            sessions.insert(session_id, Arc::new(handle));
+        }
+        {
+            let mut owners = self.session_owners.write().await;
+            owners.insert(session_id, connection_id);
+        }
+        session_id
+    }
+
+    pub async fn remove_arrow_session(&self, session_id: Uuid) {
+        {
+            let mut sessions = self.result_sessions.write().await;
+            sessions.remove(&session_id);
+        }
+        {
+            let mut owners = self.session_owners.write().await;
+            owners.remove(&session_id);
+        }
+    }
+
+    pub async fn remove_ndjson_session(&self, session_id: Uuid) {
+        {
+            let mut sessions = self.ndjson_sessions.write().await;
+            sessions.remove(&session_id);
+        }
+        {
+            let mut owners = self.session_owners.write().await;
+            owners.remove(&session_id);
+        }
+    }
+
+    pub async fn register_cancel(
+        &self,
+        request_id: Uuid,
+        connection_id: Uuid,
+        token: CancellationToken,
+    ) {
+        {
+            let mut cancels = self.active_cancels.write().await;
+            cancels.insert(request_id, token);
+        }
+        {
+            let mut owners = self.cancel_owners.write().await;
+            owners.insert(request_id, connection_id);
+        }
+    }
+
+    pub async fn remove_cancel(&self, request_id: Uuid) {
+        {
+            let mut cancels = self.active_cancels.write().await;
+            cancels.remove(&request_id);
+        }
+        {
+            let mut owners = self.cancel_owners.write().await;
+            owners.remove(&request_id);
+        }
+    }
+
+    /// Cancel all active requests and drop all Arrow/NDJSON spill sessions owned by `connection_id`.
+    /// Returns the list of cancelled `request_id`s so callers can also notify driver cancel hooks.
+    pub async fn cleanup_connection_resources(&self, connection_id: Uuid) -> Vec<Uuid> {
+        let cancel_ids: Vec<Uuid> = {
+            let mut owners = self.cancel_owners.write().await;
+            let ids: Vec<Uuid> = owners
+                .iter()
+                .filter_map(|(&req_id, &cid)| (cid == connection_id).then_some(req_id))
+                .collect();
+            for id in &ids {
+                owners.remove(id);
+            }
+            ids
+        };
+
+        {
+            let mut cancels = self.active_cancels.write().await;
+            for req_id in &cancel_ids {
+                if let Some(tok) = cancels.remove(req_id) {
+                    tok.cancel();
+                }
+            }
+        }
+
+        let owned_sessions: Vec<Uuid> = {
+            let mut owners = self.session_owners.write().await;
+            let ids: Vec<Uuid> = owners
+                .iter()
+                .filter_map(|(&sid, &cid)| (cid == connection_id).then_some(sid))
+                .collect();
+            for id in &ids {
+                owners.remove(id);
+            }
+            ids
+        };
+
+        if !owned_sessions.is_empty() {
+            {
+                let mut arrow = self.result_sessions.write().await;
+                for sid in &owned_sessions {
+                    arrow.remove(sid);
+                }
+            }
+            {
+                let mut ndjson = self.ndjson_sessions.write().await;
+                for sid in &owned_sessions {
+                    ndjson.remove(sid);
+                }
+            }
+        }
+
+        cancel_ids
     }
 }

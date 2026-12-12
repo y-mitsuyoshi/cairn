@@ -1,15 +1,18 @@
 //! Streaming conversion from `rusqlite::Rows` into Apache Arrow `RecordBatch` chunks
 //! spilled directly to a `0600` `ArrowPageHandle`.
 
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::builder::{BinaryBuilder, Float64Builder, Int64Builder, StringBuilder};
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::{Array, ArrayRef, BinaryArray, Float64Array, Int64Array, RecordBatch};
+use arrow_ipc::reader::FileReader;
 use arrow_schema::{DataType, Field, Schema};
 use cairn_core::{ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnSummary};
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::Statement;
+use tokio_util::sync::CancellationToken;
 
 /// Number of rows accumulated per Arrow `RecordBatch` before spilling to disk.
 pub const STREAM_BATCH_ROWS: usize = 4_096;
@@ -231,11 +234,143 @@ fn read_row_values(row: &rusqlite::Row<'_>, col_count: usize) -> rusqlite::Resul
     Ok(vals)
 }
 
+fn detect_incompatible_columns(kinds: &[InferredKind], rows: &[Vec<Value>]) -> Vec<usize> {
+    let mut incompatible = Vec::new();
+    for (col_idx, &kind) in kinds.iter().enumerate() {
+        let needs_promote = match kind {
+            InferredKind::Utf8 => false,
+            InferredKind::Int64 => rows.iter().any(|row| {
+                matches!(
+                    row.get(col_idx),
+                    Some(Value::Real(_) | Value::Text(_) | Value::Blob(_))
+                )
+            }),
+            InferredKind::Float64 => rows.iter().any(|row| match row.get(col_idx) {
+                Some(Value::Text(_) | Value::Blob(_)) => true,
+                Some(Value::Integer(v)) => v.unsigned_abs() > (1u64 << 53),
+                _ => false,
+            }),
+            InferredKind::Binary => rows.iter().any(|row| {
+                matches!(
+                    row.get(col_idx),
+                    Some(Value::Text(_) | Value::Integer(_) | Value::Real(_))
+                )
+            }),
+        };
+        if needs_promote {
+            incompatible.push(col_idx);
+        }
+    }
+    incompatible
+}
+
+fn widen_batch_columns(
+    batch: &RecordBatch,
+    new_schema: &Arc<Schema>,
+    old_kinds: &[InferredKind],
+    new_kinds: &[InferredKind],
+) -> CairnResult<RecordBatch> {
+    let row_count = batch.num_rows();
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(new_kinds.len());
+
+    for (col_idx, (&old_k, &new_k)) in old_kinds.iter().zip(new_kinds.iter()).enumerate() {
+        if old_k == new_k {
+            arrays.push(Arc::clone(batch.column(col_idx)));
+            continue;
+        }
+        let col = batch.column(col_idx);
+        let mut builder = StringBuilder::with_capacity(row_count, row_count * 16);
+        match old_k {
+            InferredKind::Int64 => {
+                let arr = col
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .ok_or_else(|| CairnError::internal("expected Int64Array during widening"))?;
+                for r in 0..row_count {
+                    if arr.is_null(r) {
+                        builder.append_null();
+                    } else {
+                        builder.append_value(arr.value(r).to_string());
+                    }
+                }
+            }
+            InferredKind::Float64 => {
+                let arr = col
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| CairnError::internal("expected Float64Array during widening"))?;
+                for r in 0..row_count {
+                    if arr.is_null(r) {
+                        builder.append_null();
+                    } else {
+                        builder.append_value(arr.value(r).to_string());
+                    }
+                }
+            }
+            InferredKind::Binary => {
+                let arr = col
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()
+                    .ok_or_else(|| CairnError::internal("expected BinaryArray during widening"))?;
+                for r in 0..row_count {
+                    if arr.is_null(r) {
+                        builder.append_null();
+                    } else {
+                        builder.append_value(encode_hex(arr.value(r)));
+                    }
+                }
+            }
+            InferredKind::Utf8 => {
+                arrays.push(Arc::clone(col));
+                continue;
+            }
+        }
+        arrays.push(Arc::new(builder.finish()));
+    }
+
+    Ok(RecordBatch::try_new(Arc::clone(new_schema), arrays)?)
+}
+
+fn build_schema_and_summaries(
+    col_names: &[String],
+    kinds: &[InferredKind],
+) -> (Arc<Schema>, Vec<ColumnSummary>) {
+    let fields: Vec<Field> = col_names
+        .iter()
+        .zip(kinds.iter())
+        .map(|(name, kind)| Field::new(name, kind.arrow_type(), true))
+        .collect();
+    let summaries: Vec<ColumnSummary> = col_names
+        .iter()
+        .zip(kinds.iter())
+        .map(|(name, kind)| ColumnSummary {
+            name: name.clone(),
+            data_type: kind.display_name().to_string(),
+            nullable: true,
+        })
+        .collect();
+    (Arc::new(Schema::new(fields)), summaries)
+}
+
 /// Stream all rows from a prepared SQLite statement into an `ArrowPageHandle` on disk.
 pub fn stream_statement_to_arrow(
     stmt: &mut Statement<'_>,
     spill_dir: &Path,
 ) -> CairnResult<(ArrowPageHandle, Vec<ColumnSummary>)> {
+    stream_statement_to_arrow_cancellable(stmt, spill_dir, &CancellationToken::new())
+}
+
+/// Stream all rows from a prepared SQLite statement into an `ArrowPageHandle` on disk,
+/// checking `cancel` between batches and gracefully widening mixed-affinity columns to `Utf8`.
+pub fn stream_statement_to_arrow_cancellable(
+    stmt: &mut Statement<'_>,
+    spill_dir: &Path,
+    cancel: &CancellationToken,
+) -> CairnResult<(ArrowPageHandle, Vec<ColumnSummary>)> {
+    if cancel.is_cancelled() {
+        return Err(CairnError::Cancelled);
+    }
+
     let col_count = stmt.column_count();
     let col_names: Vec<String> = (0..col_count)
         .map(|i| {
@@ -254,29 +389,21 @@ pub fn stream_statement_to_arrow(
     // Buffer first chunk to lock down exact Arrow schema without losing BigInt/Blob fidelity.
     let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(STREAM_BATCH_ROWS.min(256));
     while chunk.len() < STREAM_BATCH_ROWS {
+        if (chunk.len() & 0xff) == 0 && cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
         match rows_cursor.next().map_err(map_sqlite_error)? {
             Some(row) => chunk.push(read_row_values(row, col_count).map_err(map_sqlite_error)?),
             None => break,
         }
     }
 
-    let kinds = infer_column_kinds(&decl_types, &chunk);
-    let fields: Vec<Field> = col_names
-        .iter()
-        .zip(kinds.iter())
-        .map(|(name, kind)| Field::new(name, kind.arrow_type(), true))
-        .collect();
-    let summaries: Vec<ColumnSummary> = col_names
-        .iter()
-        .zip(kinds.iter())
-        .map(|(name, kind)| ColumnSummary {
-            name: name.clone(),
-            data_type: kind.display_name().to_string(),
-            nullable: true,
-        })
-        .collect();
+    if cancel.is_cancelled() {
+        return Err(CairnError::Cancelled);
+    }
 
-    let schema = Arc::new(Schema::new(fields));
+    let mut kinds = infer_column_kinds(&decl_types, &chunk);
+    let (mut schema, mut summaries) = build_schema_and_summaries(&col_names, &kinds);
     let mut writer = ArrowPageWriter::create(spill_dir, Arc::clone(&schema))?;
 
     if !chunk.is_empty() {
@@ -285,9 +412,15 @@ pub fn stream_statement_to_arrow(
         chunk.clear();
     }
 
-    // Stream remaining chunks with bounded memory usage.
+    // Stream remaining chunks with bounded memory usage and automatic mixed-affinity widening.
     loop {
+        if cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
         while chunk.len() < STREAM_BATCH_ROWS {
+            if (chunk.len() & 0xff) == 0 && cancel.is_cancelled() {
+                return Err(CairnError::Cancelled);
+            }
             match rows_cursor.next().map_err(map_sqlite_error)? {
                 Some(row) => {
                     chunk.push(read_row_values(row, col_count).map_err(map_sqlite_error)?);
@@ -298,6 +431,39 @@ pub fn stream_statement_to_arrow(
         if chunk.is_empty() {
             break;
         }
+        if cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+
+        let incompatible = detect_incompatible_columns(&kinds, &chunk);
+        if !incompatible.is_empty() {
+            let old_kinds = kinds.clone();
+            for col_idx in incompatible {
+                kinds[col_idx] = InferredKind::Utf8;
+            }
+            let (new_schema, new_summaries) = build_schema_and_summaries(&col_names, &kinds);
+            let old_handle = writer.finish()?;
+            let mut new_writer = ArrowPageWriter::create(spill_dir, Arc::clone(&new_schema))?;
+
+            if old_handle.total_rows > 0 {
+                let old_file = File::open(&old_handle.file_path)?;
+                let reader = FileReader::try_new(old_file, None)?;
+                for batch_res in reader {
+                    if cancel.is_cancelled() {
+                        return Err(CairnError::Cancelled);
+                    }
+                    let old_batch = batch_res?;
+                    let widened = widen_batch_columns(&old_batch, &new_schema, &old_kinds, &kinds)?;
+                    new_writer.write_batch(&widened)?;
+                }
+            }
+            drop(old_handle);
+
+            schema = new_schema;
+            summaries = new_summaries;
+            writer = new_writer;
+        }
+
         let batch = build_record_batch(&schema, &kinds, &chunk)?;
         writer.write_batch(&batch)?;
         chunk.clear();

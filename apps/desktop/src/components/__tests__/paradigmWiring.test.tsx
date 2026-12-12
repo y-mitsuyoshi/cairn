@@ -214,7 +214,20 @@ async function flushMicrotasks(): Promise<void> {
   await act(async () => {
     await Promise.resolve();
     await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
   });
+}
+
+async function waitForSuspenseReady(container: HTMLElement, expectedText: string): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    if (container.textContent?.includes(expectedText)) {
+      return;
+    }
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+  }
 }
 
 describe("M2 GUI Connection & Paradigm Wiring", () => {
@@ -333,6 +346,7 @@ describe("M2 GUI Connection & Paradigm Wiring", () => {
       connectBtn!.click();
     });
     await flushMicrotasks();
+    await waitForSuspenseReady(container, "shop.orders");
 
     // Auto-switched to Document tab and loaded collections
     expect(container.textContent).toContain("shop.orders");
@@ -395,6 +409,7 @@ describe("M2 GUI Connection & Paradigm Wiring", () => {
       connectBtn!.click();
     });
     await flushMicrotasks();
+    await waitForSuspenseReady(container, "SCAN cursor=17");
 
     // Auto-switched to KV tab and ran SCAN cursor=0 -> nextCursor became 17
     expect(ipc.scanKvKeys).toHaveBeenCalledWith("conn-redis", 0, null, 200, ":");

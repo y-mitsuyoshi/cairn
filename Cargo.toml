@@ -17,6 +17,20 @@ license = "Apache-2.0"
 repository = "https://github.com/y-mitsuyoshi/cairn"
 rust-version = "1.85"
 
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
+# Keep default panic = "unwind" so tokio::task::spawn_blocking panic capture remains safe.
+
 [workspace.dependencies]
 cairn-core = { path = "crates/cairn-core", version = "0.1.0" }
 cairn-drivers-nosql = { path = "crates/cairn-drivers-nosql", version = "0.1.0" }

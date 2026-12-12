@@ -1,11 +1,16 @@
 /**
- * Extended JSON lossless flattening and NDJSON page parsing helpers for Document paradigm
- * (MongoDB JSON Tree View & Flatten Table View).
+ * Extended JSON lossless flattening, JSON validation/diffing, and NDJSON page parsing helpers
+ * for the Document paradigm (MongoDB JSON Tree View & Flatten Table View).
  */
 
 export interface FlattenedDocumentTable {
   columns: string[];
   rows: (string | null)[][];
+}
+
+export interface JsonDiffLine {
+  kind: "same" | "add" | "remove";
+  text: string;
 }
 
 /** Format MongoDB Extended JSON special wrappers cleanly without losing precision. */
@@ -48,7 +53,7 @@ export function formatExtendedJsonLeaf(value: unknown): string | null {
   return JSON.stringify(value);
 }
 
-function isExtendedJsonWrapper(obj: Record<string, unknown>): boolean {
+export function isExtendedJsonWrapper(obj: Record<string, unknown>): boolean {
   return (
     "$oid" in obj ||
     "$numberLong" in obj ||
@@ -130,4 +135,91 @@ export function computeBoundedPageWindow(
   const totalPages = safeTotal === 0 ? 1 : Math.ceil(safeTotal / safeSize);
   const currentPage = Math.floor(offset / safeSize) + 1;
   return { offset, count, totalPages, currentPage };
+}
+
+/** Validate a JSON string as an object (or array when `expectArray` is true). */
+export function validateJsonText(
+  raw: string,
+  expectArray = false,
+): { valid: true; parsed: unknown } | { valid: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { valid: false, error: "JSON cannot be empty." };
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (expectArray && !Array.isArray(parsed)) {
+      return { valid: false, error: "Expected a JSON array (e.g. [{\"$match\": {}}])." };
+    }
+    if (!expectArray && (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))) {
+      return { valid: false, error: "Expected a JSON object (e.g. {\"status\": \"active\"})." };
+    }
+    return { valid: true, parsed };
+  } catch (err) {
+    return { valid: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** Extract an Extended JSON `_id` filter for targeting a single MongoDB document safely. */
+export function extractDocumentIdFilter(doc: Record<string, unknown>): string | null {
+  if (!("_id" in doc) || doc["_id"] === undefined) {
+    return null;
+  }
+  return JSON.stringify({ _id: doc["_id"] });
+}
+
+/** Compute a simple readable line-based JSON diff for MongoDB inline document edit review. */
+export function computeJsonDiffLines(beforeText: string, afterText: string): JsonDiffLine[] {
+  const a = beforeText.split("\n");
+  const b = afterText.split("\n");
+  const m = a.length;
+  const n = b.length;
+
+  // Guard LCS table size for huge documents
+  if (m * n > 250_000) {
+    return [
+      ...a.map((text): JsonDiffLine => ({ kind: "remove", text })),
+      ...b.map((text): JsonDiffLine => ({ kind: "add", text })),
+    ];
+  }
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i -= 1) {
+    const row = dp[i];
+    const nextRow = dp[i + 1];
+    if (!row || !nextRow) continue;
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (a[i] === b[j]) {
+        row[j] = (nextRow[j + 1] ?? 0) + 1;
+      } else {
+        row[j] = Math.max(nextRow[j] ?? 0, row[j + 1] ?? 0);
+      }
+    }
+  }
+
+  const out: JsonDiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      out.push({ kind: "same", text: a[i] ?? "" });
+      i += 1;
+      j += 1;
+    } else if ((dp[i + 1]?.[j] ?? 0) >= (dp[i]?.[j + 1] ?? 0)) {
+      out.push({ kind: "remove", text: a[i] ?? "" });
+      i += 1;
+    } else {
+      out.push({ kind: "add", text: b[j] ?? "" });
+      j += 1;
+    }
+  }
+  while (i < m) {
+    out.push({ kind: "remove", text: a[i] ?? "" });
+    i += 1;
+  }
+  while (j < n) {
+    out.push({ kind: "add", text: b[j] ?? "" });
+    j += 1;
+  }
+  return out;
 }

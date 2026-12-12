@@ -1,12 +1,13 @@
-//! Air-Gapped offline policy, read-only enterprise policy file override,
+//! Air-Gapped offline policy, read-only enterprise policy file override (fail-closed),
 //! and signed updater gating (`tauri-plugin-updater >= 2.14.1` with `require_signed_version`).
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use cairn_core::CairnResult;
+use cairn_core::{CairnError, CairnResult};
 use cairn_store::AppSettings;
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,19 @@ impl Default for EnterprisePolicy {
             force_air_gapped: false,
             disable_updater: false,
             enforce_read_only_production: false,
+            require_signed_version: true,
+        }
+    }
+}
+
+impl EnterprisePolicy {
+    /// Locked-down fail-closed posture applied whenever an enterprise policy file exists
+    /// on disk but cannot be safely read or parsed.
+    pub fn fail_closed() -> Self {
+        Self {
+            force_air_gapped: true,
+            disable_updater: true,
+            enforce_read_only_production: true,
             require_signed_version: true,
         }
     }
@@ -72,52 +86,104 @@ impl EffectiveSecurityPolicy {
     }
 }
 
-/// Standard OS path for an optional IT-managed read-only enterprise policy file.
-pub fn default_enterprise_policy_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("CAIRN_POLICY_FILE") {
-        if !explicit.trim().is_empty() {
-            return PathBuf::from(explicit);
-        }
-    }
+/// Structured status returned by `check_for_updates` after dynamic Air-Gapped / policy evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckStatus {
+    pub allowed: bool,
+    pub update_available: bool,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub reason: String,
+    pub air_gapped: bool,
+    pub managed_by_enterprise_policy: bool,
+    pub require_signed_version: bool,
+}
+
+/// Canonical OS-managed system paths for IT/MDM enterprise policy files.
+pub fn system_enterprise_policy_paths() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        PathBuf::from("/Library/Application Support/dev.cairn.desktop/policy.json")
+        vec![
+            PathBuf::from("/Library/Application Support/cairn/policy.json"),
+            PathBuf::from("/Library/Application Support/dev.cairn.desktop/policy.json"),
+        ]
     }
     #[cfg(target_os = "windows")]
     {
         let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
-        PathBuf::from(base).join("cairn").join("policy.json")
+        vec![PathBuf::from(base).join("cairn").join("policy.json")]
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        PathBuf::from("/etc/cairn/policy.json")
+        vec![PathBuf::from("/etc/cairn/policy.json")]
     }
 }
 
-/// Load an optional enterprise policy JSON file from disk. Returns `Ok(None)` if absent.
-pub fn load_enterprise_policy(path: &Path) -> CairnResult<Option<EnterprisePolicy>> {
-    if !path.is_file() {
-        return Ok(None);
+/// Standard OS path for an optional IT-managed read-only enterprise policy file.
+///
+/// Security invariant:
+/// - OS-managed system paths are ALWAYS checked first so a non-admin user can NEVER
+///   bypass an IT-deployed policy by setting `CAIRN_POLICY_FILE`.
+/// - `CAIRN_POLICY_FILE` is only honored in debug/test builds when no system policy exists.
+pub fn default_enterprise_policy_path() -> PathBuf {
+    let system_paths = system_enterprise_policy_paths();
+    for candidate in &system_paths {
+        if fs::symlink_metadata(candidate).is_ok() {
+            return candidate.clone();
+        }
     }
+
+    #[cfg(any(debug_assertions, test))]
+    {
+        if let Ok(explicit) = std::env::var("CAIRN_POLICY_FILE") {
+            if !explicit.trim().is_empty() {
+                return PathBuf::from(explicit);
+            }
+        }
+    }
+
+    system_paths
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("/etc/cairn/policy.json"))
+}
+
+/// Load an optional enterprise policy JSON file from disk.
+/// Returns `Ok(None)` strictly when the path does not exist (`NotFound`).
+/// Any read/permission/parse error on an existing path is returned as `Err` so callers fail closed.
+pub fn load_enterprise_policy(path: &Path) -> CairnResult<Option<EnterprisePolicy>> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CairnError::io(err)),
+    }
+
     let raw = fs::read_to_string(path)?;
     let parsed: EnterprisePolicy = serde_json::from_str(&raw)?;
     Ok(Some(parsed))
 }
 
+/// Load enterprise policy fail-closed:
+/// - Absent path -> `None` (unmanaged)
+/// - Valid policy -> `Some(policy)`
+/// - Existing path that fails read or JSON parse -> `Some(EnterprisePolicy::fail_closed())`
+pub fn load_enterprise_policy_fail_closed(path: &Path) -> Option<EnterprisePolicy> {
+    match load_enterprise_policy(path) {
+        Ok(opt) => opt,
+        Err(_) => Some(EnterprisePolicy::fail_closed()),
+    }
+}
+
 /// Validate that `plugins.updater.pubkey` is a syntactically valid, non-zero,
 /// non-placeholder minisign Ed25519 public key.
+///
+/// Placeholder markers are checked strictly against the decoded `untrusted comment:` header
+/// line (never raw base64 key material) to avoid false-positive rejection of valid random keys.
 pub fn is_valid_updater_pubkey(pubkey: Option<&str>) -> bool {
     let Some(trimmed) = pubkey.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-
-    let lower_raw = trimmed.to_ascii_lowercase();
-    if PLACEHOLDER_MARKERS
-        .iter()
-        .any(|marker| lower_raw.contains(marker))
-    {
-        return false;
-    }
 
     let Ok(decoded_bytes) = STANDARD.decode(trimmed) else {
         return false;
@@ -125,10 +191,6 @@ pub fn is_valid_updater_pubkey(pubkey: Option<&str>) -> bool {
     let Ok(decoded_str) = String::from_utf8(decoded_bytes) else {
         return false;
     };
-
-    if decoded_str.to_ascii_lowercase().contains("placeholder") {
-        return false;
-    }
 
     let lines: Vec<&str> = decoded_str
         .lines()
@@ -138,9 +200,20 @@ pub fn is_valid_updater_pubkey(pubkey: Option<&str>) -> bool {
     if lines.len() < 2 {
         return false;
     }
-    if !lines[0].starts_with("untrusted comment:") {
+
+    let comment_line = lines[0];
+    if !comment_line.starts_with("untrusted comment:") {
         return false;
     }
+
+    let comment_lower = comment_line.to_ascii_lowercase();
+    if PLACEHOLDER_MARKERS
+        .iter()
+        .any(|marker| comment_lower.contains(marker))
+    {
+        return false;
+    }
+
     if !lines[1].starts_with("RW") {
         return false;
     }
@@ -162,6 +235,56 @@ pub fn should_initialize_updater(
     pubkey: Option<&str>,
 ) -> bool {
     effective.updater_enabled && is_valid_updater_pubkey(pubkey)
+}
+
+/// Evaluate dynamic pre-flight policy before any outbound update request is allowed.
+/// Returns `Err(UpdateCheckStatus)` with `allowed = false` whenever Air-Gapped mode,
+/// enterprise policy, or missing/placeholder signing key blocks updates.
+pub fn evaluate_update_check_preflight(
+    effective: &EffectiveSecurityPolicy,
+    pubkey: Option<&str>,
+    current_version: &str,
+) -> Result<(), UpdateCheckStatus> {
+    if effective.air_gapped {
+        return Err(UpdateCheckStatus {
+            allowed: false,
+            update_available: false,
+            current_version: current_version.to_string(),
+            latest_version: None,
+            reason: "Updates blocked: Air-Gapped offline mode is active".to_string(),
+            air_gapped: true,
+            managed_by_enterprise_policy: effective.managed_by_enterprise_policy,
+            require_signed_version: effective.require_signed_version,
+        });
+    }
+
+    if !effective.updater_enabled {
+        return Err(UpdateCheckStatus {
+            allowed: false,
+            update_available: false,
+            current_version: current_version.to_string(),
+            latest_version: None,
+            reason: "Updates disabled by enterprise security policy".to_string(),
+            air_gapped: false,
+            managed_by_enterprise_policy: effective.managed_by_enterprise_policy,
+            require_signed_version: effective.require_signed_version,
+        });
+    }
+
+    if !is_valid_updater_pubkey(pubkey) {
+        return Err(UpdateCheckStatus {
+            allowed: false,
+            update_available: false,
+            current_version: current_version.to_string(),
+            latest_version: None,
+            reason: "Updates unavailable: release signing public key is not configured".to_string(),
+            air_gapped: false,
+            managed_by_enterprise_policy: effective.managed_by_enterprise_policy,
+            require_signed_version: effective.require_signed_version,
+        });
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -213,9 +336,26 @@ mod tests {
     }
 
     #[test]
-    fn accepts_valid_minisign_pubkey_and_gates_with_effective_policy() {
+    fn accepts_valid_minisign_pubkey_even_when_key_bytes_encode_marker_substring() {
         let valid = sample_valid_pubkey();
         assert!(is_valid_updater_pubkey(Some(&valid)));
+
+        // Construct a real 42-byte key whose inner base64 contains "ToDo" (valid random bytes)
+        let mut raw_key = [0x42u8; 42];
+        raw_key[0..2].copy_from_slice(b"Ed");
+        // Bytes [0x4E, 0x80, 0xE8] encode to "ToDo" in standard base64
+        raw_key[12..15].copy_from_slice(&[0x4E, 0x80, 0xE8]);
+        let key_b64 = STANDARD.encode(raw_key);
+        assert!(key_b64.to_ascii_lowercase().contains("todo"));
+        let full = format!("untrusted comment: cairn production release key\n{key_b64}");
+        let encoded = STANDARD.encode(full.as_bytes());
+        assert!(is_valid_updater_pubkey(Some(&encoded)));
+
+        // Conversely, a marker inside the decoded comment line is still rejected
+        let dummy_comment = format!("untrusted comment: dummy key\n{key_b64}");
+        assert!(!is_valid_updater_pubkey(Some(
+            &STANDARD.encode(dummy_comment.as_bytes())
+        )));
 
         let online_policy = EffectiveSecurityPolicy::resolve(
             &AppSettings {

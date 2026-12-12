@@ -1,21 +1,60 @@
+import {
+  autocompletion,
+  closeBrackets,
+  closeBracketsKeymap,
+  completionKeymap,
+} from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { MySQL, PostgreSQL, SQLite, sql as sqlLang } from "@codemirror/lang-sql";
-import { defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import {
+  MySQL,
+  PostgreSQL,
+  SQLite,
+  StandardSQL,
+  sql as sqlLang,
+} from "@codemirror/lang-sql";
+import {
+  bracketMatching,
+  defaultHighlightStyle,
+  indentOnInput,
+  syntaxHighlighting,
+} from "@codemirror/language";
 import { Compartment, EditorState } from "@codemirror/state";
-import { EditorView, keymap, placeholder } from "@codemirror/view";
-import { useEffect, useMemo, useRef } from "react";
+import {
+  EditorView,
+  drawSelection,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  keymap,
+  lineNumbers,
+  placeholder,
+} from "@codemirror/view";
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react";
 
-import type { EngineId, RelationalSchema } from "../ipc/client";
+import type { EngineId, RelationalSchema } from "../ipc/tauriClient";
+import type { SpannerDialectKind } from "../utils/sqlUtils";
 
-interface SqlEditorProps {
-  value: string;
-  engine?: EngineId | undefined;
-  schema?: RelationalSchema | null | undefined;
-  onChange: (nextValue: string) => void;
-  onExecute: () => void;
+export interface SqlEditorHandle {
+  getSelectedSql(): string;
+  focus(): void;
+  openFind(): void;
 }
 
-function buildSqlSchemaMap(schema: RelationalSchema | null | undefined): Record<string, string[]> {
+export interface SqlEditorProps {
+  editorRef?: Ref<SqlEditorHandle> | undefined;
+  value: string;
+  engine?: EngineId | undefined;
+  spannerDialect?: SpannerDialectKind | undefined;
+  schema?: RelationalSchema | null | undefined;
+  theme?: string | undefined;
+  isProduction?: boolean | undefined;
+  heightPx?: number | undefined;
+  onChange: (nextValue: string) => void;
+  onExecute: (selectedSql?: string) => void;
+}
+
+export function buildSqlSchemaMap(
+  schema: RelationalSchema | null | undefined,
+): Record<string, string[]> {
   const map: Record<string, string[]> = {};
   if (!schema) {
     return map;
@@ -30,7 +69,10 @@ function buildSqlSchemaMap(schema: RelationalSchema | null | undefined): Record<
   return map;
 }
 
-function selectSqlDialect(engine: EngineId | undefined) {
+export function selectSqlDialect(
+  engine: EngineId | undefined,
+  spannerDialect?: SpannerDialectKind,
+) {
   switch (engine) {
     case "postgres":
       return PostgreSQL;
@@ -38,12 +80,14 @@ function selectSqlDialect(engine: EngineId | undefined) {
     case "maria_db":
     case "ti_db":
       return MySQL;
+    case "cloud_spanner":
+      return spannerDialect === "postgres" ? PostgreSQL : StandardSQL;
     default:
       return SQLite;
   }
 }
 
-const editorTheme = EditorView.theme(
+const darkEditorTheme = EditorView.theme(
   {
     "&": {
       backgroundColor: "#020617",
@@ -61,6 +105,16 @@ const editorTheme = EditorView.theme(
       color: "#64748b",
       borderRight: "1px solid #1e293b",
     },
+    ".cm-activeLine": {
+      backgroundColor: "rgba(30, 41, 59, 0.45)",
+    },
+    ".cm-activeLineGutter": {
+      backgroundColor: "#1e293b",
+      color: "#cbd5e1",
+    },
+    ".cm-selectionBackground, ::selection": {
+      backgroundColor: "rgba(16, 185, 129, 0.28) !important",
+    },
     "&.cm-focused": {
       outline: "none",
     },
@@ -68,17 +122,87 @@ const editorTheme = EditorView.theme(
   { dark: true },
 );
 
-export function SqlEditor({ value, engine, schema, onChange, onExecute }: SqlEditorProps) {
+const lightEditorTheme = EditorView.theme(
+  {
+    "&": {
+      backgroundColor: "#ffffff",
+      color: "#0f172a",
+      height: "100%",
+      fontSize: "13px",
+      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+    },
+    ".cm-content": {
+      caretColor: "#059669",
+      padding: "10px 0",
+    },
+    ".cm-gutters": {
+      backgroundColor: "#f8fafc",
+      color: "#64748b",
+      borderRight: "1px solid #e2e8f0",
+    },
+    ".cm-activeLine": {
+      backgroundColor: "rgba(241, 245, 249, 0.8)",
+    },
+    ".cm-activeLineGutter": {
+      backgroundColor: "#e2e8f0",
+      color: "#334155",
+    },
+    ".cm-selectionBackground, ::selection": {
+      backgroundColor: "rgba(16, 185, 129, 0.22) !important",
+    },
+    "&.cm-focused": {
+      outline: "none",
+    },
+  },
+  { dark: false },
+);
+
+export function SqlEditor({
+  editorRef,
+  value,
+  engine,
+  spannerDialect,
+  schema,
+  theme = "dark",
+  isProduction = false,
+  heightPx = 176,
+  onChange,
+  onExecute,
+}: SqlEditorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const langCompartmentRef = useRef(new Compartment());
+  const themeCompartmentRef = useRef(new Compartment());
   const onChangeRef = useRef(onChange);
   const onExecuteRef = useRef(onExecute);
+
+  const [findOpen, setFindOpen] = useState(false);
+  const [findText, setFindText] = useState("");
+  const [replaceText, setReplaceText] = useState("");
+  const findInputRef = useRef<HTMLInputElement | null>(null);
 
   onChangeRef.current = onChange;
   onExecuteRef.current = onExecute;
 
   const schemaMap = useMemo(() => buildSqlSchemaMap(schema), [schema]);
+  const isLight = theme === "light";
+
+  useImperativeHandle(editorRef, () => ({
+    getSelectedSql() {
+      const view = viewRef.current;
+      if (!view) return "";
+      const sel = view.state.selection.main;
+      if (sel.empty) return "";
+      return view.state.sliceDoc(sel.from, sel.to);
+    },
+    focus() {
+      viewRef.current?.focus();
+    },
+    openFind() {
+      setFindOpen(true);
+      requestAnimationFrame(() => findInputRef.current?.focus());
+    },
+  }));
 
   useEffect(() => {
     const parent = hostRef.current;
@@ -89,21 +213,45 @@ export function SqlEditor({ value, engine, schema, onChange, onExecute }: SqlEdi
     const state = EditorState.create({
       doc: value,
       extensions: [
+        lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightActiveLine(),
+        drawSelection(),
         history(),
+        indentOnInput(),
+        bracketMatching(),
+        closeBrackets(),
+        autocompletion({ activateOnTyping: true, maxRenderedOptions: 30 }),
         langCompartmentRef.current.of(
-          sqlLang({ dialect: selectSqlDialect(engine), schema: schemaMap }),
+          sqlLang({
+            dialect: selectSqlDialect(engine, spannerDialect),
+            schema: schemaMap,
+            upperCaseKeywords: true,
+          }),
         ),
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
-        editorTheme,
-        placeholder("-- Enter SQL query (Cmd/Ctrl + Enter to run)"),
+        themeCompartmentRef.current.of(isLight ? lightEditorTheme : darkEditorTheme),
+        placeholder("-- Enter SQL query (Cmd/Ctrl+Enter runs selection or full script)"),
         keymap.of([
           {
             key: "Mod-Enter",
-            run: () => {
-              onExecuteRef.current();
+            run: (view) => {
+              const sel = view.state.selection.main;
+              const selected = sel.empty ? "" : view.state.sliceDoc(sel.from, sel.to);
+              onExecuteRef.current(selected.trim() ? selected : undefined);
               return true;
             },
           },
+          {
+            key: "Mod-f",
+            run: () => {
+              setFindOpen(true);
+              requestAnimationFrame(() => findInputRef.current?.focus());
+              return true;
+            },
+          },
+          ...closeBracketsKeymap,
+          ...completionKeymap,
           ...defaultKeymap,
           ...historyKeymap,
         ]),
@@ -122,7 +270,7 @@ export function SqlEditor({ value, engine, schema, onChange, onExecute }: SqlEdi
       view.destroy();
       viewRef.current = null;
     };
-    // Initialize CodeMirror instance once; text & schema updates use dispatches below.
+    // Initialize CodeMirror instance once; text, schema, dialect & theme updates use dispatches below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -133,10 +281,26 @@ export function SqlEditor({ value, engine, schema, onChange, onExecute }: SqlEdi
     }
     view.dispatch({
       effects: langCompartmentRef.current.reconfigure(
-        sqlLang({ dialect: selectSqlDialect(engine), schema: schemaMap }),
+        sqlLang({
+          dialect: selectSqlDialect(engine, spannerDialect),
+          schema: schemaMap,
+          upperCaseKeywords: true,
+        }),
       ),
     });
-  }, [engine, schemaMap]);
+  }, [engine, spannerDialect, schemaMap]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) {
+      return;
+    }
+    view.dispatch({
+      effects: themeCompartmentRef.current.reconfigure(
+        isLight ? lightEditorTheme : darkEditorTheme,
+      ),
+    });
+  }, [isLight]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -151,5 +315,111 @@ export function SqlEditor({ value, engine, schema, onChange, onExecute }: SqlEdi
     }
   }, [value]);
 
-  return <div ref={hostRef} className="h-44 w-full overflow-auto border-b border-slate-800" />;
+  const findNextMatch = () => {
+    const view = viewRef.current;
+    if (!view || !findText) return;
+    const docText = view.state.doc.toString();
+    const lowerDoc = docText.toLowerCase();
+    const needle = findText.toLowerCase();
+    const fromPos = view.state.selection.main.to;
+    let idx = lowerDoc.indexOf(needle, fromPos);
+    if (idx === -1) {
+      idx = lowerDoc.indexOf(needle, 0);
+    }
+    if (idx !== -1) {
+      view.dispatch({
+        selection: { anchor: idx, head: idx + findText.length },
+        scrollIntoView: true,
+      });
+      view.focus();
+    }
+  };
+
+  const replaceNextMatch = () => {
+    const view = viewRef.current;
+    if (!view || !findText) return;
+    const sel = view.state.selection.main;
+    const currentSel = view.state.sliceDoc(sel.from, sel.to);
+    if (currentSel.toLowerCase() === findText.toLowerCase()) {
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert: replaceText },
+        selection: { anchor: sel.from + replaceText.length },
+      });
+    }
+    findNextMatch();
+  };
+
+  return (
+    <div
+      style={{ height: `${heightPx}px` }}
+      className={`relative flex w-full shrink-0 flex-col border-b ${
+        isProduction
+          ? "border-red-500/70 ring-1 ring-inset ring-red-500/50"
+          : "border-slate-200 dark:border-slate-800"
+      }`}
+    >
+      {findOpen ? (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 bg-slate-100 px-3 py-1 text-xs dark:border-slate-800 dark:bg-slate-900">
+          <input
+            ref={findInputRef}
+            type="text"
+            aria-label="Find in SQL"
+            value={findText}
+            onChange={(e) => setFindText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                findNextMatch();
+              } else if (e.key === "Escape") {
+                setFindOpen(false);
+                viewRef.current?.focus();
+              }
+            }}
+            placeholder="Find..."
+            className="w-40 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+          />
+          <input
+            type="text"
+            aria-label="Replace in SQL"
+            value={replaceText}
+            onChange={(e) => setReplaceText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                setFindOpen(false);
+                viewRef.current?.focus();
+              }
+            }}
+            placeholder="Replace..."
+            className="w-40 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+          />
+          <button
+            type="button"
+            onClick={findNextMatch}
+            className="rounded border border-slate-300 px-2 py-0.5 text-[11px] hover:bg-slate-200 dark:border-slate-700 dark:hover:bg-slate-800"
+          >
+            Next
+          </button>
+          <button
+            type="button"
+            onClick={replaceNextMatch}
+            className="rounded border border-slate-300 px-2 py-0.5 text-[11px] hover:bg-slate-200 dark:border-slate-700 dark:hover:bg-slate-800"
+          >
+            Replace
+          </button>
+          <button
+            type="button"
+            aria-label="Close find bar"
+            onClick={() => {
+              setFindOpen(false);
+              viewRef.current?.focus();
+            }}
+            className="ml-auto rounded px-1.5 py-0.5 text-[11px] text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
+          >
+            ✕
+          </button>
+        </div>
+      ) : null}
+      <div ref={hostRef} className="min-h-0 flex-1 overflow-auto" />
+    </div>
+  );
 }

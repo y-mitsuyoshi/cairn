@@ -1,7 +1,7 @@
 use std::io::Cursor;
 use std::time::Duration;
 
-use arrow_array::{Float64Array, Int64Array, StringArray};
+use arrow_array::{Array, Float64Array, Int64Array, StringArray};
 use arrow_ipc::reader::StreamReader;
 use cairn_core::{
     CairnError, DataSourceDriver, EngineId, EnvironmentTag, ExecutionContext, RelationalDriver,
@@ -219,4 +219,167 @@ async fn sqlite_cancel_query_interrupts_long_running_cte() {
         matches!(result, Err(CairnError::Cancelled)),
         "expected CairnError::Cancelled, got: {result:?}"
     );
+}
+
+#[tokio::test]
+async fn sqlite_mixed_affinity_after_4096_rows_widens_gracefully_without_crashing() {
+    let dir = tempdir().unwrap();
+    let driver = SqliteDriver::open_in_memory(false, Some(dir.path().to_path_buf())).unwrap();
+    let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+    let rel = driver.relational().unwrap();
+
+    rel.execute_query(
+        &ctx,
+        "CREATE TABLE mixed_tbl (id INTEGER PRIMARY KEY, dynamic_col)",
+    )
+    .await
+    .unwrap();
+
+    // First 4,100 rows store strictly INTEGER in dynamic_col (exceeding STREAM_BATCH_ROWS=4096).
+    rel.execute_query(
+        &ctx,
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 4100) \
+         INSERT INTO mixed_tbl(id, dynamic_col) SELECT x, x * 10 FROM cnt",
+    )
+    .await
+    .unwrap();
+
+    // Subsequent rows store TEXT, REAL, BLOB, and NULL in the same column.
+    rel.execute_query(
+        &ctx,
+        "INSERT INTO mixed_tbl(id, dynamic_col) VALUES \
+         (4101, 'hello-mixed'), \
+         (4102, 3.25), \
+         (4103, X'CAFE'), \
+         (4104, NULL)",
+    )
+    .await
+    .unwrap();
+
+    let outcome = rel
+        .execute_query(
+            &ctx,
+            "SELECT id, dynamic_col FROM mixed_tbl ORDER BY id ASC",
+        )
+        .await
+        .unwrap();
+
+    let (handle, columns) = match outcome {
+        RelationalExecutionOutcome::ResultSet {
+            handle, columns, ..
+        } => (handle, columns),
+        RelationalExecutionOutcome::Affected { .. } => panic!("expected ResultSet"),
+    };
+
+    assert_eq!(handle.total_rows, 4104);
+    assert_eq!(columns[1].data_type, "Utf8");
+
+    // Verify first row preserved after widening re-spill
+    let first_bytes = handle.read_slice_ipc(0, 1).unwrap();
+    let mut first_reader = StreamReader::try_new(Cursor::new(first_bytes), None).unwrap();
+    let first_batch = first_reader.next().unwrap().unwrap();
+    let first_dyn = first_batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(first_dyn.value(0), "10");
+
+    // Verify mixed rows after boundary (4100..4104)
+    let tail_bytes = handle.read_slice_ipc(4100, 4).unwrap();
+    let tail_reader = StreamReader::try_new(Cursor::new(tail_bytes), None).unwrap();
+    let mut tail_vals: Vec<Option<String>> = Vec::new();
+    for batch_res in tail_reader {
+        let batch = batch_res.unwrap();
+        let dyn_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            if dyn_col.is_null(i) {
+                tail_vals.push(None);
+            } else {
+                tail_vals.push(Some(dyn_col.value(i).to_string()));
+            }
+        }
+    }
+    assert_eq!(
+        tail_vals,
+        vec![
+            Some("hello-mixed".to_string()),
+            Some("3.25".to_string()),
+            Some("0xcafe".to_string()),
+            None,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sqlite_foreign_keys_table_ddl_and_dynamic_read_only_toggle() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("fk_ddl.db");
+    let spill_dir = dir.path().join("spill");
+
+    let driver = SqliteDriver::open_file(&db_path, false, Some(spill_dir.clone())).unwrap();
+    let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+    let rel = driver.relational().unwrap();
+
+    rel.execute_query(
+        &ctx,
+        "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT)",
+    )
+    .await
+    .unwrap();
+    rel.execute_query(
+        &ctx,
+        "CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL REFERENCES authors(id), title TEXT)",
+    )
+    .await
+    .unwrap();
+
+    // Foreign key introspection
+    let schema = rel.introspect_schema(&ctx).await.unwrap();
+    let books = schema.namespaces[0]
+        .tables
+        .iter()
+        .find(|t| t.name == "books")
+        .unwrap();
+    assert_eq!(books.foreign_keys.len(), 1);
+    assert_eq!(books.foreign_keys[0].columns, vec!["author_id"]);
+    assert_eq!(books.foreign_keys[0].referenced_table, "authors");
+    assert_eq!(books.foreign_keys[0].referenced_columns, vec!["id"]);
+
+    // DDL retrieval
+    let ddl = rel
+        .get_table_ddl(&ctx, Some("main"), "books")
+        .await
+        .unwrap();
+    assert!(ddl.contains("CREATE TABLE books"));
+    assert!(ddl.contains("REFERENCES authors(id)"));
+
+    // Dynamic read-only toggle on RW handle
+    rel.set_read_only(true).await.unwrap();
+    assert!(driver.is_read_only());
+    let blocked = rel
+        .execute_query(&ctx, "INSERT INTO authors(id, name) VALUES (1, 'Blocked')")
+        .await
+        .unwrap_err();
+    assert!(matches!(blocked, CairnError::ReadOnlyViolation(_)));
+
+    rel.set_read_only(false).await.unwrap();
+    assert!(!driver.is_read_only());
+    rel.execute_query(&ctx, "INSERT INTO authors(id, name) VALUES (1, 'Allowed')")
+        .await
+        .unwrap();
+
+    // File opened with SQLITE_OPEN_READ_ONLY cannot escalate to read-write
+    let ro_driver = SqliteDriver::open_file(&db_path, true, Some(spill_dir)).unwrap();
+    let escalate_err = ro_driver
+        .relational()
+        .unwrap()
+        .set_read_only(false)
+        .await
+        .unwrap_err();
+    assert!(matches!(escalate_err, CairnError::ReadOnlyViolation(_)));
 }

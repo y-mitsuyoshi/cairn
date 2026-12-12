@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -182,10 +184,39 @@ fn ci_workflow_defines_3os_sidecar_staging_tauri_build_and_artifacts() {
         "ci.yml must stage cairn-plugin-spanner with target triple"
     );
     assert!(ci.contains("tauri build"), "ci.yml must run tauri build");
+    assert!(
+        ci.contains("permissions:") && ci.contains("concurrency:"),
+        "ci.yml must declare least-privilege permissions and concurrency group"
+    );
+    assert!(
+        ci.contains("live-db-integration") && ci.contains("postgres:17-alpine"),
+        "ci.yml must define live-db-integration job with postgres:17-alpine"
+    );
+    assert!(
+        ci.contains("cargo audit --deny warnings"),
+        "ci.yml must enforce cargo audit --deny warnings"
+    );
     for ext in [".exe", ".dmg", ".AppImage"] {
         assert!(
             ci.contains(ext),
             "ci.yml must upload {ext} bundle artifacts"
         );
     }
+}
+
+#[test]
+fn workspace_cargo_toml_enforces_release_optimization_and_strict_safety_lints() {
+    let root = repo_root();
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(cargo_toml.contains("[profile.release]"));
+    assert!(cargo_toml.contains(r#"lto = "thin""#));
+    assert!(cargo_toml.contains(r#"strip = "symbols""#));
+    assert!(cargo_toml.contains("codegen-units = 1"));
+    assert!(cargo_toml.contains(r#"unsafe_code = "deny""#));
+    assert!(cargo_toml.contains(r#"unwrap_used = "deny""#));
+    assert!(cargo_toml.contains(r#"expect_used = "deny""#));
+
+    let clippy_toml = fs::read_to_string(root.join("clippy.toml")).unwrap();
+    assert!(clippy_toml.contains("allow-unwrap-in-tests = true"));
+    assert!(clippy_toml.contains("allow-expect-in-tests = true"));
 }

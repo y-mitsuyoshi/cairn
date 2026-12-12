@@ -3,16 +3,18 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arrow_array::{Array, Float64Array, Int64Array, StringArray, UInt64Array};
+use arrow_array::{Array, BinaryArray, Float64Array, Int64Array, StringArray, UInt64Array};
 use arrow_schema::{Field, Schema};
 use cairn_core::{CairnError, CairnResult, EngineId, SecretString};
 use cairn_drivers_sql::mysql::{build_mysql_batch_from_values, MysqlArrowKind};
 use cairn_drivers_sql::postgres::PgArrowKind;
 use cairn_drivers_sql::{
-    build_rustls_config, classify_mysql_engine_from_version, HostKeyVerifier, SshAuth,
+    build_mysql_ssl_opts, build_rustls_config, classify_mysql_engine_from_version,
+    decode_pg_binary_to_string, ensure_rustls_ring_provider, HostKeyVerifier, SshAuth,
     SshTunnelConfig, SshTunnelHandle, TidbCapabilities, TlsConfig, MYSQL_READ_ONLY_SQL,
     POSTGRES_READ_ONLY_SQL,
 };
+use mysql_async::consts::ColumnType;
 use mysql_async::Value;
 use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
 use russh::keys::{HashAlg, PrivateKey};
@@ -302,4 +304,268 @@ async fn russh_tunnel_forwards_tcp_and_blocks_mitm_host_key_mismatch() {
     tunnel.close().await;
     server_task.abort();
     echo_task.abort();
+}
+
+#[test]
+fn tls_config_redacts_client_private_key_and_installs_ring_provider() {
+    ensure_rustls_ring_provider();
+    ensure_rustls_ring_provider();
+
+    let cfg = TlsConfig {
+        enabled: true,
+        ca_cert_pem: None,
+        client_cert_pem: Some("-----BEGIN CERTIFICATE-----\nPUB\n-----END CERTIFICATE-----".into()),
+        client_key_pem: Some(SecretString::new(
+            "-----BEGIN PRIVATE KEY-----\nTOP_SECRET_KEY_MATERIAL\n-----END PRIVATE KEY-----",
+        )),
+        accept_invalid_certs: false,
+    };
+    let debug_str = format!("{cfg:?}");
+    assert!(debug_str.contains("[REDACTED]"));
+    assert!(!debug_str.contains("TOP_SECRET_KEY_MATERIAL"));
+
+    // MySQL SSL opts validate half-mTLS and custom CA PEM, and accept SSH tunnel mode cleanly
+    let half_mtls = TlsConfig {
+        enabled: true,
+        client_cert_pem: Some("cert-only".to_string()),
+        client_key_pem: None,
+        ..TlsConfig::default()
+    };
+    assert!(matches!(
+        build_mysql_ssl_opts(&half_mtls, false),
+        Err(CairnError::Tls(_))
+    ));
+    let bad_ca = TlsConfig {
+        enabled: true,
+        ca_cert_pem: Some("not-a-cert".to_string()),
+        ..TlsConfig::default()
+    };
+    assert!(matches!(
+        build_mysql_ssl_opts(&bad_ca, false),
+        Err(CairnError::Tls(_))
+    ));
+    assert!(build_mysql_ssl_opts(
+        &TlsConfig {
+            enabled: true,
+            ..TlsConfig::default()
+        },
+        true
+    )
+    .is_ok());
+}
+
+#[test]
+fn postgres_binary_wire_decoder_handles_all_standard_types_and_arrays() {
+    // UUID (16 raw bytes)
+    let uuid_bytes: [u8; 16] = [
+        0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00,
+        0x00,
+    ];
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::UUID, &uuid_bytes).unwrap(),
+        "550e8400-e29b-41d4-a716-446655440000"
+    );
+
+    // OID
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::OID, &16_384u32.to_be_bytes()).unwrap(),
+        "16384"
+    );
+
+    // DATE (days since 2000-01-01)
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::DATE, &0i32.to_be_bytes()).unwrap(),
+        "2000-01-01"
+    );
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::DATE, &59i32.to_be_bytes()).unwrap(),
+        "2000-02-29"
+    );
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::DATE, &(-10_957i32).to_be_bytes()).unwrap(),
+        "1970-01-01"
+    );
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::DATE, &i32::MAX.to_be_bytes()).unwrap(),
+        "infinity"
+    );
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::DATE, &i32::MIN.to_be_bytes()).unwrap(),
+        "-infinity"
+    );
+
+    // TIME (microseconds since midnight)
+    let time_us: i64 = (13 * 3600 + 45 * 60 + 9) * 1_000_000 + 250_000;
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::TIME, &time_us.to_be_bytes()).unwrap(),
+        "13:45:09.25"
+    );
+
+    // TIMESTAMP & TIMESTAMPTZ (positive & pre-2000 negative microseconds)
+    let ts_2000_us: i64 = 3600 * 1_000_000 + 123_456;
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::TIMESTAMP, &ts_2000_us.to_be_bytes()).unwrap(),
+        "2000-01-01T01:00:00.123456"
+    );
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::TIMESTAMPTZ, &(-1_000_000i64).to_be_bytes()).unwrap(),
+        "1999-12-31T23:59:59Z"
+    );
+
+    // NUMERIC: 123.45 (ndigits=2, weight=0, sign=0x0000, dscale=2, digits=[123, 4500])
+    let mut num_pos = Vec::new();
+    num_pos.extend_from_slice(&2u16.to_be_bytes());
+    num_pos.extend_from_slice(&0i16.to_be_bytes());
+    num_pos.extend_from_slice(&0x0000u16.to_be_bytes());
+    num_pos.extend_from_slice(&2u16.to_be_bytes());
+    num_pos.extend_from_slice(&123u16.to_be_bytes());
+    num_pos.extend_from_slice(&4500u16.to_be_bytes());
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::NUMERIC, &num_pos).unwrap(),
+        "123.45"
+    );
+
+    // NUMERIC: -0.00005 (ndigits=1, weight=-2, sign=0x4000, dscale=5, digits=[5000])
+    let mut num_neg = Vec::new();
+    num_neg.extend_from_slice(&1u16.to_be_bytes());
+    num_neg.extend_from_slice(&(-2i16).to_be_bytes());
+    num_neg.extend_from_slice(&0x4000u16.to_be_bytes());
+    num_neg.extend_from_slice(&5u16.to_be_bytes());
+    num_neg.extend_from_slice(&5000u16.to_be_bytes());
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::NUMERIC, &num_neg).unwrap(),
+        "-0.00005"
+    );
+
+    // NUMERIC: NaN, Infinity, -Infinity
+    for (sign, expected) in [
+        (0xC000u16, "NaN"),
+        (0xD000, "Infinity"),
+        (0xF000, "-Infinity"),
+    ] {
+        let mut special = Vec::new();
+        special.extend_from_slice(&0u16.to_be_bytes());
+        special.extend_from_slice(&0i16.to_be_bytes());
+        special.extend_from_slice(&sign.to_be_bytes());
+        special.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(
+            decode_pg_binary_to_string(&Type::NUMERIC, &special).unwrap(),
+            expected
+        );
+    }
+
+    // INET (IPv4 host & CIDR subnet, IPv6)
+    let inet_v4 = [2u8, 32, 0, 4, 192, 168, 1, 10];
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::INET, &inet_v4).unwrap(),
+        "192.168.1.10"
+    );
+    let cidr_v4 = [2u8, 24, 1, 4, 10, 20, 30, 0];
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::CIDR, &cidr_v4).unwrap(),
+        "10.20.30.0/24"
+    );
+    let inet_v6 = [
+        3u8, 64, 0, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    ];
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::INET, &inet_v6).unwrap(),
+        "2001:db8::1/64"
+    );
+
+    // JSONB (version 1 + UTF-8 JSON)
+    let mut jsonb = vec![1u8];
+    jsonb.extend_from_slice(br#"{"ok":true}"#);
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::JSONB, &jsonb).unwrap(),
+        r#"{"ok":true}"#
+    );
+
+    // Binary 1D INT4[] array: {1, NULL, 42}
+    let mut int4_arr = Vec::new();
+    int4_arr.extend_from_slice(&1i32.to_be_bytes()); // ndim
+    int4_arr.extend_from_slice(&1i32.to_be_bytes()); // has_null
+    int4_arr.extend_from_slice(&Type::INT4.oid().to_be_bytes()); // elem oid
+    int4_arr.extend_from_slice(&3i32.to_be_bytes()); // len=3
+    int4_arr.extend_from_slice(&1i32.to_be_bytes()); // lbound=1
+    int4_arr.extend_from_slice(&4i32.to_be_bytes());
+    int4_arr.extend_from_slice(&1i32.to_be_bytes());
+    int4_arr.extend_from_slice(&(-1i32).to_be_bytes()); // NULL
+    int4_arr.extend_from_slice(&4i32.to_be_bytes());
+    int4_arr.extend_from_slice(&42i32.to_be_bytes());
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::INT4_ARRAY, &int4_arr).unwrap(),
+        "{1,NULL,42}"
+    );
+
+    // Binary 1D TEXT[] array with quoting & NULL: {"hello, world","a\"b",NULL}
+    let mut text_arr = Vec::new();
+    text_arr.extend_from_slice(&1i32.to_be_bytes());
+    text_arr.extend_from_slice(&1i32.to_be_bytes());
+    text_arr.extend_from_slice(&Type::TEXT.oid().to_be_bytes());
+    text_arr.extend_from_slice(&3i32.to_be_bytes());
+    text_arr.extend_from_slice(&1i32.to_be_bytes());
+    let s1 = b"hello, world";
+    text_arr.extend_from_slice(&(s1.len() as i32).to_be_bytes());
+    text_arr.extend_from_slice(s1);
+    let s2 = br#"a"b"#;
+    text_arr.extend_from_slice(&(s2.len() as i32).to_be_bytes());
+    text_arr.extend_from_slice(s2);
+    text_arr.extend_from_slice(&(-1i32).to_be_bytes());
+    assert_eq!(
+        decode_pg_binary_to_string(&Type::TEXT_ARRAY, &text_arr).unwrap(),
+        r#"{"hello, world","a\"b",NULL}"#
+    );
+
+    // Truncated UUID MUST return Err (never silently emit empty/NULL)
+    assert!(decode_pg_binary_to_string(&Type::UUID, &[1, 2, 3]).is_err());
+}
+
+#[test]
+fn mysql_binary_flag_maps_varbinary_to_binary_and_rejects_corrupt_ints() {
+    assert_eq!(
+        MysqlArrowKind::from_mysql_col(ColumnType::MYSQL_TYPE_VAR_STRING, false, true),
+        MysqlArrowKind::Binary
+    );
+    assert_eq!(
+        MysqlArrowKind::from_mysql_col(ColumnType::MYSQL_TYPE_STRING, false, true),
+        MysqlArrowKind::Binary
+    );
+    assert_eq!(
+        MysqlArrowKind::from_mysql_col(ColumnType::MYSQL_TYPE_VAR_STRING, false, false),
+        MysqlArrowKind::Utf8
+    );
+
+    // Raw binary UUID (non-UTF8 bytes) preserved losslessly in Binary column
+    let uuid_raw = vec![0xde, 0xad, 0xbe, 0xef, 0xff, 0x00, 0x11, 0x22];
+    let bin_schema = Arc::new(Schema::new(vec![Field::new(
+        "bin_id",
+        MysqlArrowKind::Binary.arrow_type(),
+        true,
+    )]));
+    let bin_batch = build_mysql_batch_from_values(
+        &bin_schema,
+        &[MysqlArrowKind::Binary],
+        &[vec![Value::Bytes(uuid_raw.clone())]],
+    )
+    .unwrap();
+    let bin_col = bin_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .unwrap();
+    assert_eq!(bin_col.value(0), uuid_raw.as_slice());
+
+    // Unparseable non-NULL bytes in Int64 column MUST error (not silently become NULL)
+    let int_schema = Arc::new(Schema::new(vec![Field::new(
+        "id",
+        MysqlArrowKind::Int64.arrow_type(),
+        true,
+    )]));
+    let bad = build_mysql_batch_from_values(
+        &int_schema,
+        &[MysqlArrowKind::Int64],
+        &[vec![Value::Bytes(b"not-a-number".to_vec())]],
+    );
+    assert!(matches!(bad, Err(CairnError::Protocol(_))));
 }
