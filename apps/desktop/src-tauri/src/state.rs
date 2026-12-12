@@ -15,9 +15,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::updater::{
-    default_enterprise_policy_path, load_enterprise_policy_fail_closed, EffectiveSecurityPolicy,
-};
+use crate::updater::{load_effective_enterprise_policy_fail_closed, EffectiveSecurityPolicy};
 
 /// Install the Pure Rust `ring` `rustls::CryptoProvider` as the process-level default once.
 ///
@@ -180,14 +178,11 @@ impl AppState {
     }
 
     /// Resolve effective runtime security posture combining user settings and the
-    /// fail-closed OS-managed enterprise policy file.
+    /// fail-closed OS-managed enterprise policy file(s).
     pub fn resolve_effective_security_policy(&self) -> CairnResult<EffectiveSecurityPolicy> {
         let settings = self.store.settings().get()?;
-        let path = self
-            .enterprise_policy_path
-            .clone()
-            .unwrap_or_else(default_enterprise_policy_path);
-        let enterprise = load_enterprise_policy_fail_closed(&path);
+        let enterprise =
+            load_effective_enterprise_policy_fail_closed(self.enterprise_policy_path.as_deref());
         Ok(EffectiveSecurityPolicy::resolve(
             &settings,
             enterprise.as_ref(),

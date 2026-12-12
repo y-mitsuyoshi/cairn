@@ -6,6 +6,7 @@
 //! - Credentials are received exclusively as `SecretString` (never logged or persisted).
 //! - Binds strictly to loopback `127.0.0.1:0` (ephemeral local port) and tears down cleanly.
 
+use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -17,6 +18,10 @@ use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOr
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+/// Default network connection timeout across SQL drivers and SSH tunnels (15 seconds).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Host key verification callback injected by the caller (e.g. `cairn-store::KnownHostsRepo`).
 pub trait HostKeyVerifier: Send + Sync {
@@ -39,6 +44,19 @@ pub enum SshAuth {
     },
 }
 
+impl fmt::Debug for SshAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password(_) => f.write_str("SshAuth::Password([REDACTED])"),
+            Self::PrivateKeyPem { passphrase, .. } => f
+                .debug_struct("SshAuth::PrivateKeyPem")
+                .field("key_pem", &"[REDACTED]")
+                .field("passphrase", &passphrase.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+        }
+    }
+}
+
 /// Configuration for establishing an SSH local port-forwarding tunnel.
 #[derive(Clone)]
 pub struct SshTunnelConfig {
@@ -49,6 +67,20 @@ pub struct SshTunnelConfig {
     pub target_host: String,
     pub target_port: u16,
     pub connect_timeout: Duration,
+}
+
+impl fmt::Debug for SshTunnelConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshTunnelConfig")
+            .field("ssh_host", &self.ssh_host)
+            .field("ssh_port", &self.ssh_port)
+            .field("username", &self.username)
+            .field("auth", &self.auth)
+            .field("target_host", &self.target_host)
+            .field("target_port", &self.target_port)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
 }
 
 impl SshTunnelConfig {
@@ -123,8 +155,14 @@ impl SshTunnelHandle {
             last_rejection: Arc::clone(&last_rejection),
         };
 
+        let dial_timeout = if cfg.connect_timeout.is_zero() {
+            DEFAULT_CONNECT_TIMEOUT
+        } else {
+            cfg.connect_timeout
+        };
+
         let mut handle = tokio::time::timeout(
-            cfg.connect_timeout,
+            dial_timeout,
             client::connect(client_cfg, (cfg.ssh_host.as_str(), cfg.ssh_port), handler),
         )
         .await
@@ -139,10 +177,15 @@ impl SshTunnelHandle {
         })?;
 
         let auth_res = match &cfg.auth {
-            SshAuth::Password(password) => handle
-                .authenticate_password(cfg.username.clone(), password.expose().to_string())
-                .await
-                .map_err(|e| CairnError::auth_failed(format!("SSH password auth failed: {e}")))?,
+            SshAuth::Password(password) => {
+                let pw_copy = Zeroizing::new(password.expose().to_string());
+                handle
+                    .authenticate_password(cfg.username.clone(), pw_copy.as_str())
+                    .await
+                    .map_err(|e| {
+                        CairnError::auth_failed(format!("SSH password auth failed: {e}"))
+                    })?
+            }
             SshAuth::PrivateKeyPem {
                 key_pem,
                 passphrase,

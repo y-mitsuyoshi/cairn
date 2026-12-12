@@ -1153,3 +1153,258 @@ fn parse_spanner_duration_ms(raw: &str) -> Option<f64> {
     }
     trimmed.parse::<f64>().ok()
 }
+
+/// Parse ClickHouse `EXPLAIN json = 1, indexes = 1 <sql>` output into a normalized plan tree.
+pub fn parse_clickhouse_explain_json(
+    raw_json: &str,
+    analyzed: bool,
+) -> CairnResult<ExplainPlanResult> {
+    let parsed: Value = serde_json::from_str(raw_json.trim()).map_err(|e| {
+        CairnError::protocol(format!("invalid ClickHouse EXPLAIN JSON payload: {e}"))
+    })?;
+
+    let plan_val = match &parsed {
+        Value::Array(items) => items
+            .first()
+            .and_then(|v| v.get("Plan").or(Some(v)))
+            .ok_or_else(|| CairnError::protocol("empty ClickHouse EXPLAIN JSON array"))?,
+        Value::Object(map) => map.get("Plan").unwrap_or(&parsed),
+        _ => {
+            return Err(CairnError::protocol(
+                "unexpected ClickHouse EXPLAIN JSON root type",
+            ));
+        }
+    };
+
+    let mut next_id = 1usize;
+    let root_node = parse_clickhouse_node(plan_val, &mut next_id)?;
+    let root_nodes = vec![root_node];
+    let mut warnings = Vec::new();
+    collect_all_warnings(&root_nodes, &mut warnings);
+
+    Ok(ExplainPlanResult {
+        engine: EngineId::ClickHouse,
+        dialect: SqlDialect::ClickHouse,
+        analyzed,
+        planning_time_ms: None,
+        execution_time_ms: None,
+        root_nodes,
+        warnings,
+        raw_plan: raw_json.to_string(),
+    })
+}
+
+fn parse_clickhouse_node(val: &Value, next_id: &mut usize) -> CairnResult<ExplainPlanNode> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| CairnError::protocol("ClickHouse plan node is not a JSON object"))?;
+    let id = format!("ch-{}", *next_id);
+    *next_id += 1;
+
+    let node_type = json_str(obj.get("Node Type")).unwrap_or_else(|| "Operator".to_string());
+    let description = json_str(obj.get("Description"));
+    let relation = json_str(obj.get("Table"))
+        .or_else(|| json_str(obj.get("Relation Name")))
+        .or_else(|| {
+            description
+                .clone()
+                .filter(|_| node_type.contains("ReadFrom"))
+        });
+
+    let mut index_name = None;
+    let mut extra = BTreeMap::new();
+    if let Some(desc) = &description {
+        extra.insert("description".to_string(), desc.clone());
+    }
+    if let Some(read_type) = json_str(obj.get("Read Type")) {
+        extra.insert("read_type".to_string(), read_type);
+    }
+
+    let mut used_primary_index = false;
+    if let Some(indexes) = obj.get("Indexes").and_then(Value::as_array) {
+        let mut names = Vec::new();
+        for idx in indexes {
+            if let Some(kind) = json_str(idx.get("Type")) {
+                if (kind.eq_ignore_ascii_case("PrimaryKey") || kind.eq_ignore_ascii_case("MinMax"))
+                    && json_str(idx.get("Condition")).is_some()
+                {
+                    used_primary_index = true;
+                }
+                let name = json_str(idx.get("Name")).unwrap_or(kind);
+                names.push(name);
+            }
+        }
+        if !names.is_empty() {
+            index_name = Some(names.join(", "));
+            extra.insert("indexes".to_string(), names.join(", "));
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if node_type.eq_ignore_ascii_case("ReadFromMergeTree") && !used_primary_index {
+        warnings.push(ExplainWarning {
+            severity: ExplainWarningSeverity::Warning,
+            code: "FULL_TABLE_SCAN".to_string(),
+            message: format!(
+                "ClickHouse ReadFromMergeTree on `{}` without primary/minmax index pruning",
+                relation.as_deref().unwrap_or("table")
+            ),
+            node_id: Some(id.clone()),
+        });
+    }
+    if node_type.to_ascii_lowercase().contains("sorting") {
+        warnings.push(ExplainWarning {
+            severity: ExplainWarningSeverity::Info,
+            code: "USING_FILESORT".to_string(),
+            message: format!("ClickHouse `{node_type}` operator sorts rows"),
+            node_id: Some(id.clone()),
+        });
+    }
+
+    let mut children = Vec::new();
+    if let Some(plans) = obj.get("Plans").and_then(Value::as_array) {
+        for child_val in plans {
+            children.push(parse_clickhouse_node(child_val, next_id)?);
+        }
+    }
+
+    Ok(ExplainPlanNode {
+        id,
+        node_type,
+        relation,
+        index_name,
+        filter: json_str(obj.get("Filter")),
+        startup_cost: None,
+        total_cost: None,
+        plan_rows: json_f64(obj.get("Rows")),
+        actual_rows: None,
+        actual_time_ms: None,
+        loops: None,
+        buffers_shared_hit: None,
+        buffers_shared_read: None,
+        warnings,
+        children,
+        extra,
+    })
+}
+
+/// Parse text-formatted `EXPLAIN` plans (CockroachDB `EXPLAIN (VERBOSE)`, Amazon Redshift
+/// `EXPLAIN`, BigQuery `dryRun` summary, SQL Server text plans) into a normalized node tree.
+pub fn parse_text_explain_plan(
+    raw_text: &str,
+    engine: EngineId,
+    dialect: SqlDialect,
+    analyzed: bool,
+) -> ExplainPlanResult {
+    let mut next_id = 1usize;
+    let mut stack: Vec<(usize, ExplainPlanNode)> = Vec::new();
+    let mut root_nodes: Vec<ExplainPlanNode> = Vec::new();
+
+    for line in raw_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Compute logical indentation across spaces, box-drawing chars, and bullets.
+        let indent = line
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '\t' | '│' | '├' | '└' | '─' | '•'))
+            .count();
+        let strip_prefix_chars = ['│', '├', '└', '─', '•', ' '];
+        let cleaned = trimmed
+            .trim_start_matches(strip_prefix_chars)
+            .strip_prefix("->")
+            .unwrap_or_else(|| trimmed.trim_start_matches(strip_prefix_chars))
+            .trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+
+        let id = format!("plan-{}", next_id);
+        next_id += 1;
+
+        let lower = cleaned.to_ascii_lowercase();
+        let mut warnings = Vec::new();
+        if lower.contains("seq scan")
+            || lower.contains("full scan")
+            || lower.contains("table scan")
+            || lower.contains("xn seq scan")
+        {
+            warnings.push(ExplainWarning {
+                severity: ExplainWarningSeverity::Warning,
+                code: "FULL_TABLE_SCAN".to_string(),
+                message: format!("Full table scan detected: `{cleaned}`"),
+                node_id: Some(id.clone()),
+            });
+        }
+        if lower.contains("ds_bcast_inner") {
+            warnings.push(ExplainWarning {
+                severity: ExplainWarningSeverity::Warning,
+                code: "NETWORK_BROADCAST".to_string(),
+                message: format!(
+                    "Redshift broadcast redistribution (`DS_BCAST_INNER`): `{cleaned}`"
+                ),
+                node_id: Some(id.clone()),
+            });
+        }
+
+        let mut extra = BTreeMap::new();
+        extra.insert("detail".to_string(), cleaned.to_string());
+
+        let node = ExplainPlanNode {
+            id,
+            node_type: cleaned.to_string(),
+            relation: None,
+            index_name: None,
+            filter: None,
+            startup_cost: None,
+            total_cost: None,
+            plan_rows: None,
+            actual_rows: None,
+            actual_time_ms: None,
+            loops: None,
+            buffers_shared_hit: None,
+            buffers_shared_read: None,
+            warnings,
+            children: Vec::new(),
+            extra,
+        };
+
+        while let Some((top_indent, _)) = stack.last() {
+            if *top_indent >= indent {
+                if let Some((_, finished)) = stack.pop() {
+                    if let Some((_, parent)) = stack.last_mut() {
+                        parent.children.push(finished);
+                    } else {
+                        root_nodes.push(finished);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        stack.push((indent, node));
+    }
+
+    while let Some((_, finished)) = stack.pop() {
+        if let Some((_, parent)) = stack.last_mut() {
+            parent.children.push(finished);
+        } else {
+            root_nodes.push(finished);
+        }
+    }
+
+    let mut warnings = Vec::new();
+    collect_all_warnings(&root_nodes, &mut warnings);
+
+    ExplainPlanResult {
+        engine,
+        dialect,
+        analyzed,
+        planning_time_ms: None,
+        execution_time_ms: None,
+        root_nodes,
+        warnings,
+        raw_plan: raw_text.to_string(),
+    }
+}

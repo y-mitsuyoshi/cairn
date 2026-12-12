@@ -6,7 +6,8 @@ use arrow_array::{BinaryArray, BooleanArray, Float64Array, Int64Array, RecordBat
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::{DataType, Field, Schema};
 use cairn_core::{
-    parse_windows_whoami_sid, pid_spill_dir, sweep_orphan_spill_files, ArrowPageWriter, CairnError,
+    is_safe_windows_principal, needs_csv_formula_guard, parse_windows_whoami_sid, pid_spill_dir,
+    sweep_orphan_spill_files, validate_windows_system_root, ArrowPageWriter, CairnError,
     ExportFormat, ExportOptions, NdjsonPageWriter, SqlDialect,
 };
 use tempfile::tempdir;
@@ -584,4 +585,82 @@ fn compute_column_stats_computes_exact_metrics_and_handles_100k_high_cardinality
     assert!(hi_stats.distinct_count <= hi_stats.non_null_count);
     assert_eq!(hi_stats.top_values[0].value, "hot-value");
     assert_eq!(hi_stats.top_values[0].count, 2_200);
+}
+
+#[test]
+fn round4_c1_windows_principal_and_system_root_validation() {
+    assert!(is_safe_windows_principal("*S-1-5-21-100-200-300-1001"));
+    assert!(is_safe_windows_principal(r"CORP\alice.dev"));
+    assert!(!is_safe_windows_principal(""));
+    assert!(!is_safe_windows_principal("alice:(OI)(CI)F"));
+    assert!(!is_safe_windows_principal("alice*"));
+    assert!(!is_safe_windows_principal("alice\r\nevil"));
+    assert!(!is_safe_windows_principal("alice\0bob"));
+    assert!(!is_safe_windows_principal("*S-1-5-21;whoami"));
+
+    assert!(validate_windows_system_root(r"C:\Windows").is_some());
+    assert!(validate_windows_system_root(r"D:\WINNT").is_some());
+    assert!(validate_windows_system_root(r"relative\Windows").is_none());
+    assert!(validate_windows_system_root(r"\\attacker\share").is_none());
+    assert!(validate_windows_system_root(r"C:\Windows\..\Evil").is_none());
+    assert!(validate_windows_system_root("C:\\Windows\n").is_none());
+}
+
+#[test]
+fn round4_m7_csv_formula_guard_defaults_true_and_neutralizes_whitespace_prefixed_triggers() {
+    assert!(ExportOptions::default().csv_formula_guard);
+    let from_json: ExportOptions = serde_json::from_str("{}").unwrap();
+    assert!(from_json.csv_formula_guard);
+
+    for dangerous in [
+        "=SUM(A1:A2)",
+        "+1+1",
+        "-2+3",
+        "@SUM(1,2)",
+        "\t=CMD|' /C calc'!A0",
+        "\r=1+1",
+        "\n=1+1",
+        "   =HYPERLINK(\"http://evil\")",
+        "  +10",
+    ] {
+        assert!(
+            needs_csv_formula_guard(dangerous),
+            "expected formula guard for `{dangerous:?}`"
+        );
+    }
+    for benign in ["", "hello", "12345", "  normal text", "alice@example.com"] {
+        assert!(
+            !needs_csv_formula_guard(benign),
+            "did not expect formula guard for `{benign:?}`"
+        );
+    }
+
+    let dir = tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("cell", DataType::Utf8, false)]));
+    let mut writer = ArrowPageWriter::create(dir.path(), Arc::clone(&schema)).unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(StringArray::from(vec![
+            "  =SUM(A1:A2)",
+            "\n=CMD|' /C calc'!A0",
+            "safe",
+        ]))],
+    )
+    .unwrap();
+    writer.write_batch(&batch).unwrap();
+    let handle = writer.finish().unwrap();
+
+    let mut csv_buf = Vec::new();
+    handle
+        .export_to_writer(
+            ExportFormat::Csv,
+            &ExportOptions::default(),
+            &mut csv_buf,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    let csv = String::from_utf8(csv_buf).unwrap();
+    assert!(csv.contains("'  =SUM(A1:A2)"), "{csv}");
+    assert!(csv.contains("\"'\n=CMD|' /C calc'!A0\""), "{csv}");
+    assert!(csv.contains("\nsafe\n"), "{csv}");
 }

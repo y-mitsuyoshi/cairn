@@ -46,6 +46,7 @@ async fn live_postgres_e2e_binary_types_introspection_ro_cancel_and_arrow_spill(
         &state,
         ConnectPostgresRequest {
             profile_id: None,
+            engine: Some(EngineId::Postgres),
             host: host.clone(),
             port: Some(port),
             database: database.clone(),
@@ -55,6 +56,7 @@ async fn live_postgres_e2e_binary_types_introspection_ro_cancel_and_arrow_spill(
             read_only: Some(false),
             tls: None,
             ssh: None,
+            connect_timeout_ms: None,
         },
     )
     .await
@@ -483,6 +485,7 @@ async fn live_valkey_redis_e2e_scan_all_types_crud_and_guardrails() {
             },
             environment: Some(EnvironmentTag::Development),
             read_only: Some(false),
+            connect_timeout_ms: None,
         },
     )
     .await
@@ -784,6 +787,7 @@ async fn live_valkey_redis_e2e_scan_all_types_crud_and_guardrails() {
             topology: RedisTopologyConfig::Standalone { url: redis_url },
             environment: Some(EnvironmentTag::Production),
             read_only: Some(true),
+            connect_timeout_ms: None,
         },
     )
     .await

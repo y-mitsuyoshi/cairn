@@ -1,8 +1,10 @@
 //! Deterministic, 100% offline/Air-Gapped-compatible SQLite Interactive Demo Database
 //! and local SQLite path ergonomics for first-run onboarding.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,8 +17,9 @@ use cairn_store::SavedQuery;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::commands::{register_connection_pub, ConnectResponse};
+use crate::commands::{disconnect_source_impl, register_connection_pub, ConnectResponse};
 use crate::state::AppState;
+use crate::updater::is_symlink_or_reparse_point;
 
 /// Filename of the deterministic demo SQLite database stored inside `app_data_dir`.
 pub const DEMO_DB_FILENAME: &str = "cairn-demo-ecommerce.sqlite";
@@ -550,33 +553,129 @@ fn schema_has_demo_tables(schema: &RelationalSchema) -> bool {
     required.iter().all(|name| table_names.contains(name))
 }
 
-fn remove_sqlite_file_and_sidecars(path: &Path) {
-    let _ = fs::remove_file(path);
-    for suffix in ["-wal", "-shm"] {
-        let mut os = path.as_os_str().to_os_string();
-        os.push(suffix);
-        let _ = fs::remove_file(PathBuf::from(os));
+fn sqlite_sidecar_paths(path: &Path) -> [PathBuf; 3] {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    [path.to_path_buf(), PathBuf::from(wal), PathBuf::from(shm)]
+}
+
+fn reject_symlink_or_reparse(path: &Path) -> CairnResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(CairnError::policy_denied(format!(
+                    "refusing to access symlink or reparse point `{}`",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(CairnError::invalid_input(format!(
+                    "demo SQLite path `{}` must be a regular file",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CairnError::io(err)),
     }
 }
 
-fn tighten_demo_file_permissions(path: &Path) {
+fn reject_sqlite_and_sidecar_symlinks(path: &Path) -> CairnResult<()> {
+    for candidate in sqlite_sidecar_paths(path) {
+        reject_symlink_or_reparse(&candidate)?;
+    }
+    Ok(())
+}
+
+/// Remove the demo SQLite file and its `-wal`/`-shm` sidecars after rejecting symlinks/reparse points.
+/// Returns `Ok(true)` if all files were removed or absent, or `Ok(false)` if an external lock
+/// prevented deletion (allowing transactional in-place DROP + re-seed fallback).
+fn remove_sqlite_file_and_sidecars(path: &Path) -> CairnResult<bool> {
+    reject_sqlite_and_sidecar_symlinks(path)?;
+    let mut all_removed = true;
+    for candidate in sqlite_sidecar_paths(path) {
+        match fs::remove_file(&candidate) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                all_removed = false;
+            }
+        }
+    }
+    Ok(all_removed)
+}
+
+fn tighten_demo_file_permissions(path: &Path) -> CairnResult<()> {
+    reject_sqlite_and_sidecar_symlinks(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o600);
-        let _ = fs::set_permissions(path, perms.clone());
-        for suffix in ["-wal", "-shm"] {
-            let mut os = path.as_os_str().to_os_string();
-            os.push(suffix);
-            let candidate = PathBuf::from(os);
-            if candidate.is_file() {
-                let _ = fs::set_permissions(&candidate, perms.clone());
+        for candidate in sqlite_sidecar_paths(path) {
+            if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                if !is_symlink_or_reparse_point(&meta) && meta.file_type().is_file() {
+                    let _ = fs::set_permissions(&candidate, perms.clone());
+                }
             }
         }
     }
     #[cfg(not(unix))]
     {
         let _ = path;
+    }
+    Ok(())
+}
+
+async fn open_sqlite_file_blocking(
+    path: &Path,
+    read_only: bool,
+    spill_dir: PathBuf,
+) -> CairnResult<SqliteDriver> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || SqliteDriver::open_file(&owned, read_only, Some(spill_dir)))
+        .await
+        .map_err(|e| CairnError::internal(format!("SQLite open worker task failed: {e}")))?
+}
+
+async fn drop_demo_schema_objects(driver: &SqliteDriver) -> CairnResult<()> {
+    let ctx = ExecutionContext::new(DEMO_PROFILE_ID, EnvironmentTag::Development, false);
+    let drops = [
+        "DROP VIEW IF EXISTS v_customer_revenue",
+        "DROP TABLE IF EXISTS order_items",
+        "DROP TABLE IF EXISTS orders",
+        "DROP TABLE IF EXISTS products",
+        "DROP TABLE IF EXISTS customers",
+    ];
+    driver.execute_query(&ctx, "BEGIN").await?;
+    let tx_res: CairnResult<()> = async {
+        for stmt in drops {
+            driver.execute_query(&ctx, stmt).await?;
+        }
+        driver.execute_query(&ctx, "COMMIT").await?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = tx_res {
+        let _ = driver.execute_query(&ctx, "ROLLBACK").await;
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn close_active_demo_connections(state: &AppState) {
+    let demo_conn_ids: Vec<Uuid> = {
+        let conns = state.connections.read().await;
+        conns
+            .iter()
+            .filter(|(_, conn)| conn.profile_id == DEMO_PROFILE_ID)
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    for conn_id in demo_conn_ids {
+        let _ = disconnect_source_impl(state, conn_id).await;
     }
 }
 
@@ -590,33 +689,41 @@ async fn open_or_seed_file_demo(
         ensure_spill_dir(parent)?;
     }
 
-    if reset {
-        remove_sqlite_file_and_sidecars(demo_path);
-    }
+    reject_sqlite_and_sidecar_symlinks(demo_path)?;
 
     let inspect_ctx = ExecutionContext::new(DEMO_PROFILE_ID, EnvironmentTag::Development, true);
 
-    if !reset && demo_path.is_file() {
-        if let Ok(existing) = SqliteDriver::open_file(demo_path, read_only, Some(spill_dir.clone()))
-        {
-            if let Ok(schema) = existing.introspect_schema(&inspect_ctx).await {
-                if schema_has_demo_tables(&schema) {
-                    tighten_demo_file_permissions(demo_path);
-                    return Ok((existing, schema));
+    if !reset {
+        let is_regular = fs::symlink_metadata(demo_path)
+            .map(|m| !is_symlink_or_reparse_point(&m) && m.file_type().is_file())
+            .unwrap_or(false);
+        if is_regular {
+            if let Ok(existing) =
+                open_sqlite_file_blocking(demo_path, read_only, spill_dir.clone()).await
+            {
+                if let Ok(schema) = existing.introspect_schema(&inspect_ctx).await {
+                    if schema_has_demo_tables(&schema) {
+                        tighten_demo_file_permissions(demo_path)?;
+                        return Ok((existing, schema));
+                    }
                 }
+                let _ = existing.disconnect().await;
             }
-            let _ = existing.disconnect().await;
         }
     }
 
-    remove_sqlite_file_and_sidecars(demo_path);
-    let rw_driver = SqliteDriver::open_file(demo_path, false, Some(spill_dir.clone()))?;
+    let removed = remove_sqlite_file_and_sidecars(demo_path)?;
+    let rw_driver = open_sqlite_file_blocking(demo_path, false, spill_dir.clone()).await?;
+    if !removed {
+        // Transactional in-place DROP + re-seed fallback when an external lock kept the file handle.
+        drop_demo_schema_objects(&rw_driver).await?;
+    }
     seed_demo_schema_and_data(&rw_driver).await?;
-    tighten_demo_file_permissions(demo_path);
+    tighten_demo_file_permissions(demo_path)?;
 
     if read_only {
         let _ = rw_driver.disconnect().await;
-        let ro_driver = SqliteDriver::open_file(demo_path, true, Some(spill_dir))?;
+        let ro_driver = open_sqlite_file_blocking(demo_path, true, spill_dir).await?;
         let schema = ro_driver.introspect_schema(&inspect_ctx).await?;
         return Ok((ro_driver, schema));
     }
@@ -636,23 +743,14 @@ pub async fn connect_demo_sqlite_impl(
     let data_dir = state.resolve_data_dir();
     let candidate_path = data_dir.join(DEMO_DB_FILENAME);
 
-    let (driver, schema, demo_path) =
-        match open_or_seed_file_demo(&candidate_path, reset, read_only, state.spill_dir.clone())
-            .await
-        {
-            Ok((drv, sch)) => (drv, sch, candidate_path.to_string_lossy().into_owned()),
-            Err(_) => {
-                let mem = SqliteDriver::open_in_memory(false, Some(state.spill_dir.clone()))?;
-                seed_demo_schema_and_data(&mem).await?;
-                if read_only {
-                    mem.set_read_only(true).await?;
-                }
-                let inspect_ctx =
-                    ExecutionContext::new(DEMO_PROFILE_ID, EnvironmentTag::Development, read_only);
-                let sch = mem.introspect_schema(&inspect_ctx).await?;
-                (mem, sch, ":memory:".to_string())
-            }
-        };
+    if reset {
+        // Release active demo SQLite handles across tabs first so Windows file reset succeeds cleanly.
+        close_active_demo_connections(state).await;
+    }
+
+    let (driver, schema) =
+        open_or_seed_file_demo(&candidate_path, reset, read_only, state.spill_dir.clone()).await?;
+    let demo_path = candidate_path.to_string_lossy().into_owned();
 
     let connection = register_connection_pub(
         state,
@@ -668,8 +766,18 @@ pub async fn connect_demo_sqlite_impl(
     let store = state.store.clone();
     tokio::task::spawn_blocking(move || -> CairnResult<()> {
         let repo = store.saved_queries();
+        let existing_ids: HashSet<Uuid> = if reset {
+            HashSet::new()
+        } else {
+            repo.list_filtered(None, None, None, None, 1_000)?
+                .into_iter()
+                .map(|q| q.id)
+                .collect()
+        };
         for snippet in snippets {
-            let _ = repo.upsert(&snippet)?;
+            if reset || !existing_ids.contains(&snippet.id) {
+                let _ = repo.upsert(&snippet)?;
+            }
         }
         Ok(())
     })

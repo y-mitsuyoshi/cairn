@@ -6,9 +6,10 @@ use cairn_core::{
     RelationalSchema, SchemaNamespace, SecretString, TableMeta,
 };
 use cairn_store::{
-    chunk_account_key, delete_secret_chunked, resolve_secret_chunked, split_secret_utf8_chunks,
-    store_secret_chunked, AppSettings, HostKeyCheckResult, KeyringCredentialProvider,
-    KeyringSlotStore, SavedQuery, Store, StoreAuditSink, WINDOWS_KEYRING_CHUNK_BYTES,
+    chunk_account_key, delete_secret_chunked, normalize_locale, resolve_secret_chunked,
+    split_secret_utf8_chunks, store_secret_chunked, validate_profile_has_no_secrets, AppSettings,
+    HostKeyCheckResult, KeyringCredentialProvider, KeyringSlotStore, SavedQuery, Store,
+    StoreAuditSink, MAX_PROFILES_IMPORT_BYTES, WINDOWS_KEYRING_CHUNK_BYTES,
 };
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -89,14 +90,16 @@ fn store_persists_profiles_redacts_history_and_manages_air_gapped_settings() {
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].redacted_sql, entry.redacted_sql);
 
-    // 3. Settings default + Air-Gapped toggle persistence
+    // 3. Settings default + Air-Gapped toggle + locale persistence
     let defaults = store.settings().get().unwrap();
     assert!(!defaults.air_gapped);
+    assert_eq!(defaults.locale, "en");
 
     let updated = AppSettings {
         air_gapped: true,
         default_page_size: 500,
         theme: "dark".to_string(),
+        locale: "ja".to_string(),
     };
     store.settings().set(&updated).unwrap();
     assert_eq!(store.settings().get().unwrap(), updated);
@@ -623,4 +626,213 @@ fn keyring_chunking_splits_large_secrets_utf8_safely_and_cleans_all_chunks() {
     );
     delete_secret_chunked(&mut backend, &account).unwrap();
     assert!(backend.slots.is_empty());
+}
+
+#[test]
+fn round4_settings_locale_validation_and_backwards_compat_default() {
+    let store = Store::open_in_memory().unwrap();
+    assert_eq!(store.settings().get().unwrap().locale, "en");
+
+    // Legacy JSON without `locale` field deserializes cleanly to "en"
+    let legacy: AppSettings =
+        serde_json::from_str(r#"{"air_gapped":false,"default_page_size":200,"theme":"dark"}"#)
+            .unwrap();
+    assert_eq!(legacy.locale, "en");
+
+    // Supported locales normalize and persist cleanly
+    for (input, expected) in [
+        ("en", "en"),
+        ("ja", "ja"),
+        ("zh-cn", "zh-CN"),
+        ("zh-CN", "zh-CN"),
+        ("ES", "es"),
+    ] {
+        assert_eq!(normalize_locale(input).unwrap(), expected);
+        let s = AppSettings {
+            locale: input.to_string(),
+            ..Default::default()
+        };
+        store.settings().set(&s).unwrap();
+        assert_eq!(store.settings().get().unwrap().locale, expected);
+    }
+
+    // Unsupported locale rejected cleanly
+    let bad = AppSettings {
+        locale: "xx-INVALID".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        store.settings().set(&bad).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+}
+
+#[test]
+fn round4_h5_profile_repo_rejects_secrets_and_supports_safe_export_import() {
+    let store = Store::open_in_memory().unwrap();
+    let repo = store.profiles();
+
+    let clean_profile = ConnectionConfig {
+        profile_id: Uuid::new_v4(),
+        name: "Analytics ClickHouse".to_string(),
+        engine: EngineId::ClickHouse,
+        environment: EnvironmentTag::Staging,
+        read_only: true,
+        host: Some("ch.internal".to_string()),
+        port: Some(8443),
+        database: Some("analytics".to_string()),
+        username: Some("readonly".to_string()),
+        file_path: None,
+        tls_enabled: true,
+        ssh_enabled: false,
+        extra_options_json: Some(
+            r##"{"color":"#2563eb","folder":"Analytics","favorite":true}"##.to_string(),
+        ),
+    };
+    validate_profile_has_no_secrets(&clean_profile).unwrap();
+    repo.upsert(&clean_profile).unwrap();
+
+    // Reject URI password (including `/`, `?`, `#` in password)
+    let mut uri_secret = clean_profile.clone();
+    uri_secret.host = Some("postgres://admin:p/a?s#w@db.internal:5432/app".to_string());
+    assert_eq!(
+        repo.upsert(&uri_secret).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+
+    // Reject PEM private key in extra_options_json
+    let mut pem_secret = clean_profile.clone();
+    pem_secret.extra_options_json = Some(
+        r#"{"notes":"-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----"}"#.to_string(),
+    );
+    assert_eq!(
+        repo.upsert(&pem_secret).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+
+    // Reject forbidden secret keys in extra_options_json
+    for secret_json in [
+        r#"{"password":"leak"}"#,
+        r#"{"xClickhouseKey":"leak"}"#,
+        r#"{"awsSecretAccessKey":"leak"}"#,
+        r#"{"__proto__":{"admin":true}}"#,
+    ] {
+        let mut bad = clean_profile.clone();
+        bad.extra_options_json = Some(secret_json.to_string());
+        assert_eq!(
+            repo.upsert(&bad).unwrap_err().code(),
+            "INVALID_INPUT",
+            "expected rejection for {secret_json}"
+        );
+    }
+
+    // Export non-secret JSON and re-import into same store (must regenerate conflicting UUID!)
+    let exported = repo.export_profiles_json().unwrap();
+    assert!(exported.contains("Analytics ClickHouse"));
+    assert!(exported.contains("\"app\": \"cairn\""));
+
+    let reimport = repo.import_profiles_json(&exported).unwrap();
+    assert_eq!(reimport.imported_count, 1);
+    assert_eq!(reimport.skipped_count, 0);
+    assert!(
+        reimport
+            .warnings
+            .iter()
+            .any(|w| w.contains("conflicted with an existing")),
+        "expected UUID conflict warning: {:?}",
+        reimport.warnings
+    );
+    assert_eq!(repo.list().unwrap().len(), 2);
+
+    // Importing a profile with insecure TLS/SSH bypass flags strips them and warns
+    let insecure_bundle = serde_json::json!({
+        "version": 1,
+        "app": "cairn",
+        "profiles": [{
+            "profile_id": Uuid::new_v4(),
+            "name": "Imported Dev PG",
+            "engine": "postgres",
+            "environment": "development",
+            "read_only": false,
+            "host": "db.dev.local",
+            "port": 5432,
+            "database": "app",
+            "username": "dev",
+            "file_path": null,
+            "tls_enabled": true,
+            "ssh_enabled": true,
+            "extra_options_json": "{\"color\":\"#10b981\",\"folder\":\"Team\",\"favorite\":false,\"tlsAcceptInvalidCerts\":true,\"sshTrustOnFirstUse\":true,\"sshHost\":\"bastion.dev\"}"
+        }]
+    })
+    .to_string();
+
+    let res = repo.import_profiles_json(&insecure_bundle).unwrap();
+    assert_eq!(res.imported_count, 1);
+    assert!(
+        res.warnings
+            .iter()
+            .any(|w| w.contains("tlsAcceptInvalidCerts")),
+        "{:?}",
+        res.warnings
+    );
+    assert!(
+        res.warnings
+            .iter()
+            .any(|w| w.contains("sshTrustOnFirstUse")),
+        "{:?}",
+        res.warnings
+    );
+
+    let imported = repo
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "Imported Dev PG")
+        .unwrap();
+    let extra = imported.extra_options_json.unwrap();
+    assert!(!extra.contains("tlsAcceptInvalidCerts"), "{extra}");
+    assert!(!extra.contains("sshTrustOnFirstUse"), "{extra}");
+    assert!(extra.contains("\"color\":\"#10b981\""), "{extra}");
+    assert!(extra.contains("\"folder\":\"Team\""), "{extra}");
+    assert!(extra.contains("\"sshHost\":\"bastion.dev\""), "{extra}");
+
+    // Import rejects prototype pollution, raw secret fields, and >2 MiB payloads
+    let proto_payload = r#"{"version":1,"app":"cairn","profiles":[],"__proto__":{"evil":true}}"#;
+    assert_eq!(
+        repo.import_profiles_json(proto_payload).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+
+    let secret_payload = serde_json::json!({
+        "version": 1,
+        "app": "cairn",
+        "profiles": [{
+            "profile_id": "00000000-0000-0000-0000-000000000001",
+            "name": "Bad",
+            "engine": "postgres",
+            "environment": "development",
+            "read_only": true,
+            "host": "db",
+            "port": 5432,
+            "database": "app",
+            "username": "u",
+            "file_path": null,
+            "tls_enabled": true,
+            "ssh_enabled": false,
+            "password": "leak"
+        }]
+    })
+    .to_string();
+    assert_eq!(
+        repo.import_profiles_json(&secret_payload)
+            .unwrap_err()
+            .code(),
+        "INVALID_INPUT"
+    );
+
+    let oversized = " ".repeat(MAX_PROFILES_IMPORT_BYTES + 1);
+    assert_eq!(
+        repo.import_profiles_json(&oversized).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
 }

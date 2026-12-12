@@ -21,7 +21,9 @@ use std::fs::{self, OpenOptions};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use cairn_core::{ensure_spill_dir, CairnError, CairnResult};
+#[cfg(unix)]
+use cairn_core::current_unix_uid;
+use cairn_core::{ensure_spill_dir, is_symlink_or_reparse_point, CairnError, CairnResult};
 use rusqlite::Connection;
 
 pub use audit_sink::StoreAuditSink;
@@ -32,10 +34,13 @@ pub use keychain::{
     MAX_KEYRING_CHUNKS, WINDOWS_KEYRING_CHUNK_BYTES,
 };
 pub use known_hosts_repo::{HostKeyCheckResult, KnownHostEntry, KnownHostsRepo};
-pub use profile_repo::ProfileRepo;
+pub use profile_repo::{
+    validate_profile_has_no_secrets, ImportProfilesResult, ProfileRepo, MAX_PROFILES_IMPORT_BYTES,
+    MAX_PROFILES_IMPORT_COUNT,
+};
 pub use saved_queries_repo::{SavedQuery, SavedQueryRepo};
 pub use schema_cache_repo::{SchemaCacheRepo, DEFAULT_SCHEMA_CACHE_TTL_SECS};
-pub use settings_repo::{AppSettings, SettingsRepo};
+pub use settings_repo::{normalize_locale, AppSettings, SettingsRepo, SUPPORTED_LOCALES};
 
 /// Thread-safe handle to the local `cairn-store` SQLite database.
 #[derive(Clone)]
@@ -108,12 +113,6 @@ impl Store {
     }
 }
 
-#[cfg(unix)]
-fn current_unix_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata("/proc/self").ok().map(|m| m.uid())
-}
-
 fn ensure_store_parent_dir(parent: &Path) -> CairnResult<()> {
     match fs::symlink_metadata(parent) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -121,9 +120,9 @@ fn ensure_store_parent_dir(parent: &Path) -> CairnResult<()> {
             ensure_spill_dir(parent)
         }
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 return Err(CairnError::storage(format!(
-                    "refusing to use symlinked store parent directory `{}`",
+                    "refusing to use symlinked or reparse store parent directory `{}`",
                     parent.display()
                 )));
             }
@@ -168,9 +167,9 @@ fn ensure_store_parent_dir(parent: &Path) -> CairnResult<()> {
 fn prepare_secure_db_file(path: &Path) -> CairnResult<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 return Err(CairnError::storage(format!(
-                    "refusing to open symlinked store database `{}`",
+                    "refusing to open symlinked or reparse store database `{}`",
                     path.display()
                 )));
             }
@@ -221,7 +220,7 @@ fn tighten_sqlite_file_permissions(path: &Path) -> CairnResult<()> {
             sidecar_path(path, "-shm"),
         ] {
             if let Ok(meta) = fs::symlink_metadata(&candidate) {
-                if meta.is_file() && !meta.file_type().is_symlink() {
+                if meta.is_file() && !is_symlink_or_reparse_point(&meta) {
                     fs::set_permissions(&candidate, perms.clone())?;
                 }
             }

@@ -5,23 +5,40 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Core multi-paradigm traits, DI hooks, SQL lexer, Arrow/NDJSON spill pager, and redaction engine for cairn"
+description = "Core multi-paradigm traits, DI hooks, SQL lexer, Arrow/NDJSON spill pager, DDL/diff engine, HTTP/TLS transport, and redaction engine for cairn"
+
+[features]
+default = []
+http-tls = [
+    "dep:tokio-rustls",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:rustls-pki-types",
+    "dep:webpki-roots",
+    "dep:sha2",
+    "dep:base64",
+]
 
 [dependencies]
 arrow-array.workspace = true
 arrow-ipc.workspace = true
 arrow-schema.workspace = true
 async-trait.workspace = true
+base64 = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = { workspace = true, optional = true }
 tokio-util.workspace = true
 uuid.workspace = true
+webpki-roots = { workspace = true, optional = true }
 zeroize.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

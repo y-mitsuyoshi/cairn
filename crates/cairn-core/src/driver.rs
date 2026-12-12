@@ -22,16 +22,60 @@ pub enum EngineId {
     MongoDb,
     Redis,
     Valkey,
+    CockroachDb,
+    Redshift,
+    ClickHouse,
+    BigQuery,
+    Libsql,
+    Cassandra,
+    SqlServer,
+    Elasticsearch,
+    DynamoDb,
+    CouchDb,
+    Memcached,
 }
 
 impl EngineId {
     pub fn default_dialect(self) -> Option<SqlDialect> {
         match self {
-            Self::Postgres => Some(SqlDialect::Postgres),
+            Self::Postgres | Self::CockroachDb | Self::Redshift => Some(SqlDialect::Postgres),
             Self::Mysql | Self::MariaDb | Self::TiDb => Some(SqlDialect::Mysql),
-            Self::Sqlite => Some(SqlDialect::Sqlite),
+            Self::Sqlite | Self::Libsql => Some(SqlDialect::Sqlite),
             Self::CloudSpanner => Some(SqlDialect::SpannerGoogleSql),
-            Self::MongoDb | Self::Redis | Self::Valkey => None,
+            Self::ClickHouse => Some(SqlDialect::ClickHouse),
+            Self::BigQuery => Some(SqlDialect::BigQuery),
+            Self::Cassandra => Some(SqlDialect::Cql),
+            Self::SqlServer => Some(SqlDialect::TSql),
+            Self::MongoDb
+            | Self::Elasticsearch
+            | Self::DynamoDb
+            | Self::CouchDb
+            | Self::Redis
+            | Self::Valkey
+            | Self::Memcached => None,
+        }
+    }
+
+    /// Primary data model paradigm for this engine (single source of truth).
+    pub fn paradigm(self) -> Paradigm {
+        match self {
+            Self::Postgres
+            | Self::Mysql
+            | Self::MariaDb
+            | Self::TiDb
+            | Self::Sqlite
+            | Self::CloudSpanner
+            | Self::CockroachDb
+            | Self::Redshift
+            | Self::ClickHouse
+            | Self::BigQuery
+            | Self::Libsql
+            | Self::Cassandra
+            | Self::SqlServer => Paradigm::Relational,
+            Self::MongoDb | Self::Elasticsearch | Self::DynamoDb | Self::CouchDb => {
+                Paradigm::Document
+            }
+            Self::Redis | Self::Valkey | Self::Memcached => Paradigm::KeyValue,
         }
     }
 }
@@ -55,6 +99,10 @@ pub enum SqlDialect {
     Mysql,
     Sqlite,
     SpannerGoogleSql,
+    ClickHouse,
+    BigQuery,
+    Cql,
+    TSql,
 }
 
 /// Non-secret connection profile metadata persisted in `cairn-store`.
@@ -300,6 +348,24 @@ pub struct ServerMetricsSnapshot {
     pub collected_at_ms: u64,
 }
 
+/// Rich table metadata & storage summary returned by `RelationalDriver::get_table_info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableInfoSummary {
+    pub table_name: String,
+    pub namespace: Option<String>,
+    pub table_type: String,
+    pub exact_row_count: Option<u64>,
+    pub data_size_bytes: Option<u64>,
+    pub index_size_bytes: Option<u64>,
+    pub total_size_bytes: Option<u64>,
+    pub engine_name: Option<String>,
+    pub collation: Option<String>,
+    pub comment: Option<String>,
+    pub parent_table: Option<String>,
+    pub ddl: Option<String>,
+}
+
 /// Common lifecycle trait implemented by every built-in and Sidecar database driver.
 #[async_trait]
 pub trait DataSourceDriver: Send + Sync {
@@ -395,6 +461,17 @@ pub trait RelationalDriver: Send + Sync {
     ) -> CairnResult<ExplainPlanResult> {
         Err(CairnError::unsupported(
             "structured query plan inspection is not supported by this driver",
+        ))
+    }
+
+    async fn get_table_info(
+        &self,
+        _ctx: &ExecutionContext,
+        _namespace: Option<&str>,
+        _table: &str,
+    ) -> CairnResult<TableInfoSummary> {
+        Err(CairnError::unsupported(
+            "table info summary is not supported by this driver",
         ))
     }
 }

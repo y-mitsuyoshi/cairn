@@ -54,6 +54,8 @@ export function DataImportModal({
 }: DataImportModalProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [content, setContent] = useState("");
@@ -72,27 +74,37 @@ export function DataImportModal({
   const [outcome, setOutcome] = useState<ImportOutcome | null>(null);
 
   useEffect(() => {
-    if (open) {
-      previouslyFocusedRef.current =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      setStep(1);
-      setContent("");
-      setLoadedFileMeta(null);
-      setFormatOverride("");
-      setPreview(null);
-      setNamespace(initialNamespace);
-      setTable(initialTable);
-      setDatabase(initialDatabase);
-      setCollection(initialCollection);
-      setColumnMapping({});
-      setBatchSize(500);
-      setError(null);
-      setNeedsConfirmation(false);
-      setOutcome(null);
-    } else if (previouslyFocusedRef.current) {
-      previouslyFocusedRef.current.focus();
-      previouslyFocusedRef.current = null;
+    if (!open) {
+      if (previouslyFocusedRef.current) {
+        previouslyFocusedRef.current.focus();
+        previouslyFocusedRef.current = null;
+      }
+      return;
     }
+    previouslyFocusedRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setStep(1);
+    setContent("");
+    setLoadedFileMeta(null);
+    setFormatOverride("");
+    setPreview(null);
+    setNamespace(initialNamespace);
+    setTable(initialTable);
+    setDatabase(initialDatabase);
+    setCollection(initialCollection);
+    setColumnMapping({});
+    setBatchSize(500);
+    setError(null);
+    setNeedsConfirmation(false);
+    setOutcome(null);
+    const onWinKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onWinKey);
+    return () => window.removeEventListener("keydown", onWinKey);
   }, [open, initialNamespace, initialTable, initialDatabase, initialCollection]);
 
   const tableNames = useMemo(() => listSchemaTableNames(schema), [schema]);

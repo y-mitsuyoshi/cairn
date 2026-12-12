@@ -1,15 +1,25 @@
 import { create } from "zustand";
 
+import { type LocaleId, normalizeLocaleId, useI18nStore } from "../i18n";
 import {
   type AppSettings,
   type CairnIpcClient,
   type CollectionMeta,
   type ColumnStats,
+  type ConnectBigqueryRequest,
+  type ConnectCassandraRequest,
+  type ConnectClickhouseRequest,
+  type ConnectCouchdbRequest,
+  type ConnectDynamodbRequest,
+  type ConnectElasticsearchRequest,
+  type ConnectLibsqlRequest,
+  type ConnectMemcachedRequest,
   type ConnectMysqlRequest,
   type ConnectPostgresRequest,
   type ConnectRedisRequest,
   type ConnectResponse,
   type ConnectSpannerSidecarRequest,
+  type ConnectSqlServerRequest,
   type ConnectionConfig,
   type CredentialKindKey,
   type DecodedArrowPage,
@@ -41,6 +51,9 @@ import {
   type SqlitePathHints,
   type SshConnectInput,
   type StatementResultMeta,
+  type TableInfoSummary,
+  type TableMeta,
+  type TestConnectionRequest,
   type TlsConfig,
   type UpdateCheckStatus,
   decodeArrowIpcBytesLazy,
@@ -49,20 +62,36 @@ import {
 } from "../ipc/tauriClient";
 import { computeBoundedPageWindow } from "../utils/documentUtils";
 import {
+  type ConnectionColorTag,
+  engineToParadigm,
+  getEngineMeta,
+  mergeProfileExtra,
+  parseProfileExtra,
+} from "../utils/engineCatalog";
+import {
   type ExportFormat,
   downloadTextFile,
   exportArrowPage,
   exportDocuments,
+  quoteQualifiedTableName,
 } from "../utils/exportData";
 import {
+  type LocalDdlOperation,
+  type LocalTableSchemaDiff,
+  buildDdlSqlLocal,
+  diffTableSchemasLocal,
   engineToSqlDialect,
   extractSqlParamsLocal,
+  extractStatementAtOffset,
   fallbackFormatSql,
   inferTargetTableFromSql,
+  redactKvCommandForDisplay,
+  redactSqlForClientStorage,
 } from "../utils/sqlUtils";
 import {
   applyRedisTlsScheme,
   injectUriCredentials,
+  sanitizeUriList,
   sanitizeUriPassword,
   splitNodeList,
 } from "../utils/uriUtils";
@@ -76,8 +105,13 @@ import { useToastStore } from "./toastStore";
 export const DEFAULT_PAGE_SIZE = 200;
 export const DEFAULT_KV_SCAN_COUNT = 200;
 export const MAX_CACHED_ARROW_PAGES = 16;
+export const MAX_PINNED_RESULTS_PER_TAB = 5;
+export const MAX_PINNED_ROWS = 2000;
+export const MAX_ACTIVITY_CONSOLE_ENTRIES = 500;
+export const MAX_FK_HISTORY = 10;
 
 export type ActiveParadigm = "relational" | "document" | "key_value";
+export type WorkspaceMode = "content" | "structure" | "relations" | "info" | "query";
 export type SpannerDialect = "google_sql" | "postgres";
 export type RedisTopologyMode = "standalone" | "cluster" | "sentinel";
 export type DocumentQueryMode = "find" | "aggregate";
@@ -87,6 +121,44 @@ export interface ConnectedSecurityMeta {
   tls: boolean;
   ssh: boolean;
   engine: EngineId;
+  profileId?: string | null;
+  connectionName?: string;
+  targetSummaryRedacted?: string;
+  colorTag?: ConnectionColorTag;
+}
+
+export interface ActiveTableRef {
+  namespace: string | null;
+  name: string;
+}
+
+export interface FkBreadcrumbEntry {
+  tableName: string;
+  sql: string;
+  label: string;
+}
+
+export interface PinnedResultSnapshot {
+  id: string;
+  label: string;
+  sqlPreview: string;
+  capturedAtMs: number;
+  pageData: DecodedArrowPage;
+  totalRows: number;
+  truncated: boolean;
+}
+
+export interface ActivityLogEntry {
+  id: string;
+  timestampMs: number;
+  tabId: string;
+  engine: EngineId;
+  category: "query" | "connection" | "ddl" | "document" | "kv" | "export";
+  status: "ok" | "error";
+  summary: string;
+  detail?: string;
+  elapsedMs?: number;
+  rowCount?: number | null;
 }
 
 export interface PendingConfirmation {
@@ -94,18 +166,58 @@ export interface PendingConfirmation {
   reason: string;
   /** When true, confirmed SQL originated from an out-of-editor action (e.g. Staging Diff commit or Run Selection). */
   isDirectSql?: boolean;
+  /** P0 #2: When true, confirmed SQL originated from Staging Diff commit so staging clears on confirmed success. */
+  fromStaging?: boolean;
   /** When true, confirmation is for an EXPLAIN / EXPLAIN ANALYZE operation. */
   isExplain?: boolean;
   explainAnalyze?: boolean;
   params?: Record<string, ParamBindValue>;
 }
 
+/**
+ * M4: Snapshots reviewed target `database`, `collection`, and query/mutation payload so
+ * `confirmPendingDocAction` ALWAYS replays the exact reviewed operation (zero TOCTOU).
+ */
 export type PendingDocConfirmation =
-  | { kind: "aggregate"; pipelineJson: string; reason: string }
-  | { kind: "insert"; documentJson: string; reason: string }
-  | { kind: "replace"; filterJson: string; replacementJson: string; reason: string }
-  | { kind: "delete"; filterJson: string; reason: string }
-  | { kind: "find"; reason: string };
+  | {
+      kind: "aggregate";
+      database?: string;
+      collection?: string;
+      pipelineJson: string;
+      reason: string;
+    }
+  | {
+      kind: "insert";
+      database?: string;
+      collection?: string;
+      documentJson: string;
+      reason: string;
+    }
+  | {
+      kind: "replace";
+      database?: string;
+      collection?: string;
+      filterJson: string;
+      replacementJson: string;
+      reason: string;
+    }
+  | {
+      kind: "delete";
+      database?: string;
+      collection?: string;
+      filterJson: string;
+      reason: string;
+    }
+  | {
+      kind: "find";
+      database?: string;
+      collection?: string;
+      filterJson?: string;
+      projectionJson?: string;
+      sortJson?: string;
+      limit?: number;
+      reason: string;
+    };
 
 export interface PendingKvConfirmation {
   kind?: "command" | "set" | "ttl" | "delete";
@@ -140,6 +252,14 @@ export interface WorkspaceTab {
   isLoadingPage: boolean;
   isRefreshingSchema: boolean;
   activeRequestId: string | null;
+
+  // Sequel Ace / TablePlus / DataGrip relational workspace modes
+  workspaceMode: WorkspaceMode;
+  activeTable: ActiveTableRef | null;
+  tableInfo: TableInfoSummary | null;
+  isLoadingTableInfo: boolean;
+  fkNavHistory: FkBreadcrumbEntry[];
+  pinnedResults: PinnedResultSnapshot[];
 
   // Relational SQL state
   sql: string;
@@ -196,11 +316,23 @@ export interface ConnectionFormPatch {
   filePath?: string;
   environment?: EnvironmentTag;
   readOnly?: boolean;
+  profileFolder?: string;
+  profileColorTag?: ConnectionColorTag;
+  profileFavorite?: boolean;
   host?: string;
   port?: string;
   database?: string;
   username?: string;
   password?: string;
+  endpointUrl?: string;
+  cloudApiToken?: string;
+  awsRegion?: string;
+  awsAccessKeyId?: string;
+  awsSecretAccessKey?: string;
+  awsSessionToken?: string;
+  bigqueryDataset?: string;
+  bigqueryLocation?: string;
+  cassandraKeyspace?: string;
   tlsEnabled?: boolean;
   tlsAcceptInvalidCerts?: boolean;
   tlsCaCertPem?: string;
@@ -249,11 +381,23 @@ export interface SessionState {
   readOnly: boolean;
 
   // Relational network / TLS / SSH form fields
+  profileFolder: string;
+  profileColorTag: ConnectionColorTag;
+  profileFavorite: boolean;
   host: string;
   port: string;
   database: string;
   username: string;
   password: string;
+  endpointUrl: string;
+  cloudApiToken: string;
+  awsRegion: string;
+  awsAccessKeyId: string;
+  awsSecretAccessKey: string;
+  awsSessionToken: string;
+  bigqueryDataset: string;
+  bigqueryLocation: string;
+  cassandraKeyspace: string;
   tlsEnabled: boolean;
   tlsAcceptInvalidCerts: boolean;
   tlsCaCertPem: string;
@@ -313,6 +457,7 @@ export interface SessionState {
   securityCheckError: string | null;
   knownHostsError: string | null;
   importPreviewError: string | null;
+  activityConsole: ActivityLogEntry[];
 
   // Active tab mirrors
   connection: ConnectResponse | null;
@@ -320,6 +465,12 @@ export interface SessionState {
   schema: RelationalSchema | null;
   databases: string[];
   activeDatabase: string | null;
+  workspaceMode: WorkspaceMode;
+  activeTable: ActiveTableRef | null;
+  tableInfo: TableInfoSummary | null;
+  isLoadingTableInfo: boolean;
+  fkNavHistory: FkBreadcrumbEntry[];
+  pinnedResults: PinnedResultSnapshot[];
   sql: string;
   isConnecting: boolean;
   isExecuting: boolean;
@@ -409,27 +560,51 @@ export interface SessionState {
   clearKvCliOutput(): void;
   dismissKvConfirmation(): void;
   clearExplainPlan(): void;
+  setWorkspaceMode(mode: WorkspaceMode): void;
+  openTable(namespace: string | null, tableName: string, mode?: WorkspaceMode): Promise<void>;
+  loadTableInfo(namespace: string | null, tableName: string): Promise<TableInfoSummary | null>;
+  pushFkHistory(entry: FkBreadcrumbEntry): void;
+  popFkHistory(): Promise<void>;
+  pinCurrentResult(label?: string): void;
+  unpinResult(id: string): void;
+  clearActivityConsole(): void;
 
   // Lifecycle & Profile / Settings / Security actions
   connect(): Promise<void>;
+  connectInNewTab(profile?: ConnectionConfig): Promise<void>;
+  testConnection(): Promise<HealthStatus | null>;
   launchDemoDatabase(opts?: { reset?: boolean; readOnly?: boolean }): Promise<boolean>;
   loadSqlitePathHints(): Promise<SqlitePathHints | null>;
   disconnect(): Promise<void>;
   pingActiveConnection(): Promise<HealthStatus | null>;
   toggleConnectedReadOnly(nextReadOnly: boolean): Promise<void>;
-  refreshSchema(forceInvalidate?: boolean): Promise<void>;
-  refreshDatabases(): Promise<void>;
+  refreshSchema(forceInvalidate?: boolean, tabIdOverride?: string): Promise<void>;
+  refreshDatabases(tabIdOverride?: string): Promise<void>;
   switchDatabase(database: string): Promise<boolean>;
   getTableDdl(namespace: string | undefined, table: string): Promise<string | null>;
+  buildDdlSql(op: LocalDdlOperation): Promise<string>;
+  diffTableSchemas(
+    source: TableMeta,
+    target: TableMeta,
+    targetNamespace?: string | null,
+  ): Promise<LocalTableSchemaDiff>;
+  exportSqlDumpToFile(
+    namespace: string | null,
+    table: string,
+    fileName?: string,
+  ): Promise<string | null>;
   loadProfiles(): Promise<void>;
   saveCurrentProfile(clearSecrets?: CredentialKindKey[]): Promise<void>;
   duplicateProfile(profile: ConnectionConfig): Promise<void>;
+  exportProfilesJson(): Promise<string | null>;
+  importProfilesJson(json: string): Promise<number>;
   selectProfile(profile: ConnectionConfig): void;
   clearSelectedProfile(): void;
   deleteProfile(profileId: string): Promise<void>;
   loadAppSettings(): Promise<void>;
   toggleAirGapped(enabled: boolean): Promise<void>;
   setTheme(theme: CairnTheme): Promise<void>;
+  setLocale(locale: LocaleId): Promise<void>;
   checkForUpdates(): Promise<UpdateCheckStatus | null>;
   loadQueryHistory(search?: string, limit?: number, allProfiles?: boolean): Promise<void>;
   clearQueryHistory(allProfiles?: boolean): Promise<void>;
@@ -448,12 +623,15 @@ export interface SessionState {
 
   // Relational SQL actions
   extractSqlParams(sqlText: string): Promise<QueryParamSpec[]>;
-  executeQuery(confirmedDangerous?: boolean): Promise<void>;
+  executeQuery(confirmedDangerous?: boolean, tabIdOverride?: string): Promise<void>;
+  runStatementAtCursor(byteOffset: number): Promise<void>;
   executeSqlText(
     sqlText: string,
     options?: {
       confirmedDangerous?: boolean;
       updateEditor?: boolean;
+      fromStaging?: boolean;
+      tabIdOverride?: string;
       params?: Record<string, ParamBindValue>;
     },
   ): Promise<ExecuteSqlTextResult>;
@@ -488,17 +666,26 @@ export interface SessionState {
   closeResultSession(): Promise<void>;
 
   // Document actions
-  refreshCollections(databaseOverride?: string | null): Promise<void>;
+  refreshCollections(databaseOverride?: string | null, tabIdOverride?: string): Promise<void>;
   executeDocumentFind(confirmedDangerous?: boolean): Promise<void>;
   executeDocumentAggregate(confirmedDangerous?: boolean): Promise<void>;
   cancelDocumentQuery(): Promise<void>;
-  insertDocument(documentJson: string, confirmedDangerous?: boolean): Promise<boolean>;
+  insertDocument(
+    documentJson: string,
+    confirmedDangerous?: boolean,
+    targetOverride?: { database?: string; collection?: string },
+  ): Promise<boolean>;
   replaceDocument(
     filterJson: string,
     replacementJson: string,
     confirmedDangerous?: boolean,
+    targetOverride?: { database?: string; collection?: string },
   ): Promise<boolean>;
-  deleteDocument(filterJson: string, confirmedDangerous?: boolean): Promise<boolean>;
+  deleteDocument(
+    filterJson: string,
+    confirmedDangerous?: boolean,
+    targetOverride?: { database?: string; collection?: string },
+  ): Promise<boolean>;
   confirmPendingDocAction(): Promise<void>;
   loadDocumentPage(offset: number): Promise<void>;
   exportCurrentDocuments(
@@ -514,7 +701,7 @@ export interface SessionState {
   closeNdjsonSession(): Promise<void>;
 
   // Key-Value actions
-  scanKvKeys(cursor?: number, cursorToken?: string | null): Promise<void>;
+  scanKvKeys(cursor?: number, cursorToken?: string | null, tabIdOverride?: string): Promise<void>;
   selectKvKey(key: string): Promise<void>;
   runKvCommand(parts: string[], confirmedDangerous?: boolean): Promise<void>;
   setKvValue(
@@ -538,15 +725,82 @@ const PERSISTED_TABS_KEY = "cairn:workspace_tabs_v1";
 
 const DEFAULT_PORTS: Partial<Record<EngineId, string>> = {
   postgres: "5432",
+  cockroach_db: "26257",
+  redshift: "5439",
   mysql: "3306",
   maria_db: "3306",
   ti_db: "4000",
+  sql_server: "1433",
+  click_house: "8123",
+  libsql: "443",
+  cassandra: "9042",
   mongo_db: "27017",
+  elasticsearch: "9200",
+  dynamo_db: "443",
+  couch_db: "5984",
   redis: "6379",
   valkey: "6379",
+  memcached: "11211",
 };
 
 const KNOWN_DEFAULT_PORT_VALUES = new Set(Object.values(DEFAULT_PORTS));
+
+/** H3: Clears all transient plaintext secret inputs from in-memory store state. */
+const EMPTY_SECRET_PATCH: Partial<SessionState> = {
+  password: "",
+  tlsClientKeyPem: "",
+  sshPassword: "",
+  sshPrivateKeyPem: "",
+  sshPassphrase: "",
+  spannerAccessToken: "",
+  redisPassword: "",
+  cloudApiToken: "",
+  awsSecretAccessKey: "",
+  awsSessionToken: "",
+};
+
+function buildTargetSummaryRedacted(state: SessionState): string {
+  switch (state.engine) {
+    case "sqlite":
+      return normalizeSqlitePath(state.filePath) || ":memory:";
+    case "cloud_spanner":
+      return `${state.spannerProjectId.trim() || "project"}/${state.spannerInstanceId.trim() || "instance"}/${state.spannerDatabaseId.trim() || "db"}`;
+    case "big_query":
+      return `${state.spannerProjectId.trim() || "project"}${state.bigqueryDataset.trim() ? `.${state.bigqueryDataset.trim()}` : ""}`;
+    case "libsql":
+    case "elasticsearch":
+    case "couch_db":
+      return sanitizeUriPassword(state.endpointUrl.trim() || `${state.host}:${state.port}`);
+    case "dynamo_db":
+      return state.endpointUrl.trim()
+        ? sanitizeUriPassword(state.endpointUrl.trim())
+        : `aws:${state.awsRegion.trim() || "us-east-1"}`;
+    case "mongo_db":
+      return sanitizeUriPassword(state.mongoUri.trim() || "mongodb://127.0.0.1:27017");
+    case "redis":
+    case "valkey":
+      return state.redisTopologyMode === "standalone"
+        ? sanitizeUriPassword(state.redisUrl.trim() || "redis://127.0.0.1:6379")
+        : sanitizeUriList(state.redisNodes) || `${state.engine} (${state.redisTopologyMode})`;
+    case "cassandra":
+      return `${state.host.trim() || "127.0.0.1"}:${state.port || "9042"}${state.cassandraKeyspace.trim() ? `/${state.cassandraKeyspace.trim()}` : ""}`;
+    case "memcached":
+      return `${state.host.trim() || "127.0.0.1"}:${state.port || "11211"}`;
+    default:
+      return `${state.host.trim() || "127.0.0.1"}:${state.port || DEFAULT_PORTS[state.engine] || ""}${state.database.trim() ? `/${state.database.trim()}` : ""}`;
+  }
+}
+
+function pushFileSavedToast(message: string, savedPath: string): void {
+  useToastStore.getState().pushToast(message, "success", 6000, {
+    label: "Copy Path",
+    onClick: () => {
+      if (typeof navigator !== "undefined" && navigator.clipboard) {
+        void navigator.clipboard.writeText(savedPath).catch(() => undefined);
+      }
+    },
+  });
+}
 
 function formatError(err: unknown): string {
   if (isIpcError(err)) {
@@ -695,22 +949,36 @@ function buildConnectionConfigFromState(
 ): SaveProfileRequest {
   const profileId = state.selectedProfileId ?? generateUuid();
   const fallbackName = (() => {
+    const meta = getEngineMeta(state.engine);
     switch (state.engine) {
       case "sqlite":
         return `SQLite (${state.filePath || ":memory:"})`;
       case "cloud_spanner":
         return `Spanner (${state.spannerProjectId}/${state.spannerDatabaseId})`;
+      case "big_query":
+        return `BigQuery (${state.spannerProjectId || "project"})`;
       case "mongo_db":
         return `MongoDB (${state.mongoDefaultDatabase || state.host})`;
       case "redis":
       case "valkey":
-        return `${state.engine === "valkey" ? "Valkey" : "Redis"} (${state.redisTopologyMode})`;
+        return `${meta.label} (${state.redisTopologyMode})`;
+      case "dynamo_db":
+        return `DynamoDB (${state.awsRegion || "us-east-1"})`;
+      case "libsql":
+      case "elasticsearch":
+      case "couch_db":
+        return `${meta.shortLabel} (${sanitizeUriPassword(state.endpointUrl.trim() || state.host)})`;
       default:
-        return `${state.engine} (${state.host}:${state.port}/${state.database})`;
+        return `${meta.shortLabel} (${state.host}:${state.port}${state.database ? `/${state.database}` : ""})`;
     }
   })();
 
   const name = state.profileName.trim() || fallbackName;
+  const uiExtra: Record<string, unknown> = {};
+  if (state.profileColorTag) uiExtra["colorTag"] = state.profileColorTag;
+  if (state.profileFolder.trim()) uiExtra["folder"] = state.profileFolder.trim();
+  if (state.profileFavorite) uiExtra["favorite"] = true;
+
   const base: ConnectionConfig = {
     profile_id: profileId,
     name,
@@ -724,6 +992,7 @@ function buildConnectionConfigFromState(
     file_path: null,
     tls_enabled: false,
     ssh_enabled: false,
+    ...(Object.keys(uiExtra).length > 0 ? { extra_options_json: JSON.stringify(uiExtra) } : {}),
   };
 
   let secretPassword: string | undefined;
@@ -734,12 +1003,20 @@ function buildConnectionConfigFromState(
       base.file_path = state.filePath || ":memory:";
       break;
     case "postgres":
+    case "cockroach_db":
+    case "redshift":
     case "mysql":
     case "maria_db":
-    case "ti_db": {
+    case "ti_db":
+    case "sql_server":
+    case "click_house":
+    case "cassandra": {
       base.host = state.host.trim() || null;
       base.port = parseOptionalInt(state.port) ?? null;
-      base.database = state.database.trim() || null;
+      base.database =
+        state.engine === "cassandra"
+          ? state.cassandraKeyspace.trim() || state.database.trim() || null
+          : state.database.trim() || null;
       base.username = state.username.trim() || null;
       base.tls_enabled = state.tlsEnabled;
       base.ssh_enabled = state.sshEnabled;
@@ -752,7 +1029,7 @@ function buildConnectionConfigFromState(
         });
       }
       if (state.tlsEnabled) {
-        base.extra_options_json = JSON.stringify({
+        base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
           tlsAcceptInvalidCerts: state.tlsAcceptInvalidCerts,
           tlsCaCertPem: state.tlsCaCertPem.trim() || null,
           tlsClientCertPem: state.tlsClientCertPem.trim() || null,
@@ -780,12 +1057,54 @@ function buildConnectionConfigFromState(
       base.port = stale !== undefined ? Math.min(stale, 65535) : null;
       base.file_path = state.spannerBinaryPath.trim() || null;
       if (state.spannerReadTimestamp.trim()) {
-        base.extra_options_json = JSON.stringify({
+        base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
           readTimestampRfc3339: state.spannerReadTimestamp.trim(),
         });
       }
       if (state.spannerAccessToken.trim()) {
         extraSecrets.cloud_credential = state.spannerAccessToken.trim();
+      }
+      break;
+    }
+    case "big_query": {
+      base.host = state.endpointUrl.trim() ? sanitizeUriPassword(state.endpointUrl.trim()) : null;
+      base.database = `${state.spannerProjectId.trim()}${state.bigqueryDataset.trim() ? `/${state.bigqueryDataset.trim()}` : ""}`;
+      base.tls_enabled = true;
+      if (state.bigqueryLocation.trim()) {
+        base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
+          location: state.bigqueryLocation.trim(),
+        });
+      }
+      if (state.cloudApiToken.trim()) {
+        extraSecrets.cloud_credential = state.cloudApiToken.trim();
+      }
+      break;
+    }
+    case "libsql":
+    case "elasticsearch":
+    case "couch_db": {
+      base.host = sanitizeUriPassword(state.endpointUrl.trim()) || null;
+      base.database = state.database.trim() || null;
+      base.username = state.username.trim() || null;
+      base.tls_enabled = state.tlsEnabled;
+      if (state.password) {
+        secretPassword = state.password;
+      }
+      if (state.cloudApiToken.trim()) {
+        extraSecrets.api_token = state.cloudApiToken.trim();
+      }
+      break;
+    }
+    case "dynamo_db": {
+      base.host = state.endpointUrl.trim() ? sanitizeUriPassword(state.endpointUrl.trim()) : null;
+      base.database = state.awsRegion.trim() || "us-east-1";
+      base.username = state.awsAccessKeyId.trim() || null;
+      base.tls_enabled = true;
+      if (state.awsSecretAccessKey.trim()) {
+        secretPassword = state.awsSecretAccessKey.trim();
+      }
+      if (state.awsSessionToken.trim()) {
+        extraSecrets.cloud_credential = state.awsSessionToken.trim();
       }
       break;
     }
@@ -824,6 +1143,11 @@ function buildConnectionConfigFromState(
       }
       break;
     }
+    case "memcached": {
+      base.host = state.host.trim() || "127.0.0.1";
+      base.port = parseOptionalInt(state.port) ?? 11211;
+      break;
+    }
   }
 
   return {
@@ -835,13 +1159,7 @@ function buildConnectionConfigFromState(
 }
 
 function defaultParadigmForEngine(engine: EngineId): ActiveParadigm {
-  if (engine === "mongo_db") {
-    return "document";
-  }
-  if (engine === "redis" || engine === "valkey") {
-    return "key_value";
-  }
-  return "relational";
+  return engineToParadigm(engine);
 }
 
 function tryParseJsonRecord(raw: string | null | undefined): Record<string, unknown> | null {
@@ -907,6 +1225,12 @@ function createWorkspaceTab(
     isLoadingPage: false,
     isRefreshingSchema: false,
     activeRequestId: null,
+    workspaceMode: "query",
+    activeTable: null,
+    tableInfo: null,
+    isLoadingTableInfo: false,
+    fkNavHistory: [],
+    pinnedResults: [],
     sql,
     resultSets: [],
     activeResultIndex: 0,
@@ -969,6 +1293,12 @@ function snapshotActiveTabFromState(state: SessionState): WorkspaceTab {
     isLoadingPage: state.isLoadingPage,
     isRefreshingSchema: state.isRefreshingSchema,
     activeRequestId: state.activeRequestId,
+    workspaceMode: state.workspaceMode,
+    activeTable: state.activeTable,
+    tableInfo: state.tableInfo,
+    isLoadingTableInfo: state.isLoadingTableInfo,
+    fkNavHistory: state.fkNavHistory,
+    pinnedResults: state.pinnedResults,
     sql: state.sql,
     resultSets: state.resultSets,
     activeResultIndex: state.activeResultIndex,
@@ -1029,6 +1359,12 @@ function hydrateStateFromTab(tab: WorkspaceTab): Partial<SessionState> {
     isLoadingPage: tab.isLoadingPage,
     isRefreshingSchema: tab.isRefreshingSchema,
     activeRequestId: tab.activeRequestId,
+    workspaceMode: tab.workspaceMode,
+    activeTable: tab.activeTable,
+    tableInfo: tab.tableInfo,
+    isLoadingTableInfo: tab.isLoadingTableInfo,
+    fkNavHistory: tab.fkNavHistory,
+    pinnedResults: tab.pinnedResults,
     sql: tab.sql,
     resultSets: tab.resultSets,
     activeResultIndex: tab.activeResultIndex,
@@ -1076,13 +1412,14 @@ function hydrateStateFromTab(tab: WorkspaceTab): Partial<SessionState> {
 function persistTabsLayoutSafe(tabs: WorkspaceTab[], activeTabId: string): void {
   try {
     if (typeof window === "undefined" || !window.localStorage) return;
+    // Security (H3): redact embedded SQL secrets/URIs before storing tab drafts in localStorage.
     const payload = {
       activeTabId,
       tabs: tabs.slice(0, 20).map((t) => ({
         id: t.id,
         title: t.title,
         paradigm: t.paradigm,
-        sql: t.sql.slice(0, 16_000),
+        sql: redactSqlForClientStorage(t.sql).slice(0, 16_000),
       })),
     };
     window.localStorage.setItem(PERSISTED_TABS_KEY, JSON.stringify(payload));
@@ -1247,6 +1584,21 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       return s.tabs.find((t) => t.id === tabId);
     };
 
+    const appendActivity = (entry: Omit<ActivityLogEntry, "id" | "timestampMs">) => {
+      const nextEntry: ActivityLogEntry = {
+        ...entry,
+        id: `act-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+        timestampMs: Date.now(),
+        summary: redactSqlForClientStorage(entry.summary),
+        ...(entry.detail !== undefined
+          ? { detail: redactSqlForClientStorage(entry.detail) }
+          : {}),
+      };
+      set((state) => ({
+        activityConsole: [...state.activityConsole.slice(-(MAX_ACTIVITY_CONSOLE_ENTRIES - 1)), nextEntry],
+      }));
+    };
+
     return {
       tabs: [initialTab],
       activeTabId: initialTab.id,
@@ -1257,11 +1609,23 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       environment: "development",
       readOnly: false,
 
+      profileFolder: "",
+      profileColorTag: "terracotta",
+      profileFavorite: false,
       host: "127.0.0.1",
       port: "5432",
       database: "",
       username: "",
       password: "",
+      endpointUrl: "",
+      cloudApiToken: "",
+      awsRegion: "us-east-1",
+      awsAccessKeyId: "",
+      awsSecretAccessKey: "",
+      awsSessionToken: "",
+      bigqueryDataset: "",
+      bigqueryLocation: "",
+      cassandraKeyspace: "",
       tlsEnabled: false,
       tlsAcceptInvalidCerts: false,
       tlsCaCertPem: "",
@@ -1321,12 +1685,19 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       securityCheckError: null,
       knownHostsError: null,
       importPreviewError: null,
+      activityConsole: [],
 
       connection: null,
       connectedMeta: null,
       schema: null,
       databases: [],
       activeDatabase: null,
+      workspaceMode: "query",
+      activeTable: null,
+      tableInfo: null,
+      isLoadingTableInfo: false,
+      fkNavHistory: [],
+      pinnedResults: [],
       sql: DEFAULT_SQL,
       isConnecting: false,
       isExecuting: false,
@@ -1615,7 +1986,8 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           suggestedPort && (!currentPort || KNOWN_DEFAULT_PORT_VALUES.has(currentPort))
             ? suggestedPort
             : currentPort;
-        set({ engine, port: nextPort });
+        // Security (H3): clear in-memory secret inputs when switching engines
+        set({ ...EMPTY_SECRET_PATCH, engine, port: nextPort });
       },
 
       setActiveParadigm(activeParadigm) {
@@ -1756,6 +2128,152 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         applyTabPatch(get().activeTabId, { explainPlan: null });
       },
 
+      setWorkspaceMode(workspaceMode) {
+        applyTabPatch(get().activeTabId, { workspaceMode });
+      },
+
+      async openTable(namespace, tableName, mode = "content") {
+        const originTabId = get().activeTabId;
+        const tab = getTabById(originTabId);
+        const targetEngine = tab?.connection?.engine ?? get().engine;
+        const qualified =
+          namespace && namespace !== "main" && namespace !== "public"
+            ? `${namespace}.${tableName}`
+            : tableName;
+
+        applyTabPatch(originTabId, {
+          activeTable: { namespace, name: tableName },
+          workspaceMode: mode,
+          tableInfo: null,
+        });
+
+        if (mode === "info") {
+          await get().loadTableInfo(namespace, tableName);
+          return;
+        }
+        if (mode === "content") {
+          const tableIdent = quoteQualifiedTableName(
+            qualified,
+            targetEngine,
+            get().spannerDialect,
+          );
+          const previewSql = `SELECT * FROM ${tableIdent} LIMIT 200;`;
+          await get().executeSqlText(previewSql, {
+            updateEditor: true,
+            tabIdOverride: originTabId,
+          });
+        }
+      },
+
+      async loadTableInfo(namespace, tableName) {
+        const originTabId = get().activeTabId;
+        const tab = getTabById(originTabId);
+        const conn = tab?.connection;
+        if (!conn) return null;
+        const targetConnId = conn.connectionId;
+        applyTabPatch(originTabId, { isLoadingTableInfo: true });
+        try {
+          if (ipc.getTableInfo) {
+            const info = await ipc.getTableInfo({
+              connectionId: targetConnId,
+              namespace,
+              table: tableName,
+            });
+            const live = getTabById(originTabId);
+            if (!live?.connection || live.connection.connectionId !== targetConnId) {
+              return null;
+            }
+            applyTabPatch(originTabId, { tableInfo: info, isLoadingTableInfo: false });
+            return info;
+          }
+          // Fallback summary using DDL + cached schema
+          const ddl = await get().getTableDdl(namespace ?? undefined, tableName);
+          const fallbackInfo: TableInfoSummary = {
+            namespace,
+            tableName,
+            engine: getEngineMeta(conn.engine).label,
+            ddl,
+          };
+          applyTabPatch(originTabId, { tableInfo: fallbackInfo, isLoadingTableInfo: false });
+          return fallbackInfo;
+        } catch (err) {
+          applyTabPatch(originTabId, {
+            isLoadingTableInfo: false,
+            errorMessage: formatError(err),
+          });
+          return null;
+        }
+      },
+
+      pushFkHistory(entry) {
+        const originTabId = get().activeTabId;
+        const tab = getTabById(originTabId);
+        const prev = tab?.fkNavHistory ?? [];
+        const next = [...prev.slice(-(MAX_FK_HISTORY - 1)), entry];
+        applyTabPatch(originTabId, { fkNavHistory: next });
+      },
+
+      async popFkHistory() {
+        const originTabId = get().activeTabId;
+        const tab = getTabById(originTabId);
+        const history = tab?.fkNavHistory ?? [];
+        if (history.length === 0) return;
+        const last = history[history.length - 1];
+        const remaining = history.slice(0, -1);
+        applyTabPatch(originTabId, { fkNavHistory: remaining });
+        if (last) {
+          await get().executeSqlText(last.sql, {
+            updateEditor: true,
+            tabIdOverride: originTabId,
+          });
+        }
+      },
+
+      pinCurrentResult(label) {
+        const originTabId = get().activeTabId;
+        const tab = getTabById(originTabId);
+        if (!tab?.pageData) return;
+        const existing = tab.pinnedResults;
+        const cappedRows = tab.pageData.rows.slice(0, MAX_PINNED_ROWS);
+        const truncated = tab.pageData.rows.length > MAX_PINNED_ROWS;
+        const snapshot: PinnedResultSnapshot = {
+          id: `pin-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+          label: label?.trim() || `Pinned #${existing.length + 1}`,
+          sqlPreview: redactSqlForClientStorage(tab.sql.trim()).slice(0, 80),
+          capturedAtMs: Date.now(),
+          pageData: {
+            columns: tab.pageData.columns,
+            rows: cappedRows,
+            rowCount: cappedRows.length,
+          },
+          totalRows: tab.resultMeta?.total_rows ?? cappedRows.length,
+          truncated,
+        };
+        const next = [...existing.slice(-(MAX_PINNED_RESULTS_PER_TAB - 1)), snapshot];
+        applyTabPatch(originTabId, { pinnedResults: next });
+        useToastStore
+          .getState()
+          .pushToast(
+            truncated
+              ? `Pinned first ${MAX_PINNED_ROWS.toLocaleString()} rows as "${snapshot.label}"`
+              : `Pinned result as "${snapshot.label}"`,
+            "info",
+          );
+      },
+
+      unpinResult(id) {
+        const originTabId = get().activeTabId;
+        const tab = getTabById(originTabId);
+        if (!tab) return;
+        applyTabPatch(originTabId, {
+          pinnedResults: tab.pinnedResults.filter((p) => p.id !== id),
+        });
+      },
+
+      clearActivityConsole() {
+        set({ activityConsole: [] });
+      },
+
       async connect() {
         const originTabId = get().activeTabId;
         const originTab = getTabById(originTabId);
@@ -1775,19 +2293,37 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         );
 
         const targetParadigm = defaultParadigmForEngine(current.engine);
+        const engineMeta = getEngineMeta(current.engine);
         const isSqlNetwork =
           current.engine === "postgres" ||
+          current.engine === "cockroach_db" ||
+          current.engine === "redshift" ||
           current.engine === "mysql" ||
           current.engine === "maria_db" ||
-          current.engine === "ti_db";
+          current.engine === "ti_db" ||
+          current.engine === "sql_server" ||
+          current.engine === "click_house" ||
+          current.engine === "cassandra";
         const isKvEngine = current.engine === "redis" || current.engine === "valkey";
+        const targetSummaryRedacted = buildTargetSummaryRedacted(current);
         const connectedMeta: ConnectedSecurityMeta = {
           engine: current.engine,
           tls:
             (isSqlNetwork && current.tlsEnabled) ||
             (current.engine === "mongo_db" && current.mongoTlsEnabled) ||
-            (isKvEngine && current.redisTlsEnabled),
+            (isKvEngine && current.redisTlsEnabled) ||
+            ((current.engine === "libsql" ||
+              current.engine === "elasticsearch" ||
+              current.engine === "couch_db") &&
+              current.tlsEnabled) ||
+            current.engine === "big_query" ||
+            current.engine === "dynamo_db",
           ssh: isSqlNetwork && current.sshEnabled,
+          profileId: current.selectedProfileId,
+          connectionName:
+            current.profileName.trim() || `${engineMeta.shortLabel} · ${targetSummaryRedacted}`,
+          targetSummaryRedacted,
+          colorTag: current.profileColorTag,
         };
 
         // Hydrate cached schema instantly before network handshake if a saved profile is selected.
@@ -1815,18 +2351,27 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               });
               break;
             }
-            case "postgres": {
+            case "postgres":
+            case "cockroach_db":
+            case "redshift": {
               if (!ipc.connectPostgres) {
-                throw new Error("PostgreSQL IPC client is not available.");
+                throw new Error(`${engineMeta.label} IPC client is not available.`);
               }
               const tls = buildTlsConfig(current);
               const ssh = buildSshConfig(current);
               const port = parseOptionalInt(current.port);
               const req: ConnectPostgresRequest = {
                 ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                ...(current.engine !== "postgres" ? { engine: current.engine } : {}),
                 host: current.host.trim() || "127.0.0.1",
                 ...(port !== undefined ? { port } : {}),
-                database: current.database.trim() || "postgres",
+                database:
+                  current.database.trim() ||
+                  (current.engine === "cockroach_db"
+                    ? "defaultdb"
+                    : current.engine === "redshift"
+                      ? "dev"
+                      : "postgres"),
                 username: current.username.trim(),
                 ...(current.password ? { password: current.password } : {}),
                 environment: current.environment,
@@ -1860,6 +2405,109 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 ...(ssh ? { ssh } : {}),
               };
               resp = await ipc.connectMysql(req);
+              break;
+            }
+            case "sql_server": {
+              if (!ipc.connectSqlServer) {
+                throw new Error("SQL Server IPC client is not available.");
+              }
+              const tls = buildTlsConfig(current);
+              const ssh = buildSshConfig(current);
+              const port = parseOptionalInt(current.port);
+              const req: ConnectSqlServerRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                host: current.host.trim() || "127.0.0.1",
+                ...(port !== undefined ? { port } : {}),
+                ...(current.database.trim() ? { database: current.database.trim() } : {}),
+                username: current.username.trim(),
+                ...(current.password ? { password: current.password } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+                ...(ssh ? { ssh } : {}),
+              };
+              resp = await ipc.connectSqlServer(req);
+              break;
+            }
+            case "click_house": {
+              if (!ipc.connectClickhouse) {
+                throw new Error("ClickHouse IPC client is not available.");
+              }
+              const tls = buildTlsConfig(current);
+              const ssh = buildSshConfig(current);
+              const port = parseOptionalInt(current.port);
+              const req: ConnectClickhouseRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                host: current.host.trim() || "127.0.0.1",
+                ...(port !== undefined ? { port } : {}),
+                ...(current.database.trim() ? { database: current.database.trim() } : {}),
+                ...(current.username.trim() ? { username: current.username.trim() } : {}),
+                ...(current.password ? { password: current.password } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+                ...(ssh ? { ssh } : {}),
+              };
+              resp = await ipc.connectClickhouse(req);
+              break;
+            }
+            case "big_query": {
+              if (!ipc.connectBigquery) {
+                throw new Error("BigQuery IPC client is not available.");
+              }
+              const req: ConnectBigqueryRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                projectId: current.spannerProjectId.trim(),
+                ...(current.bigqueryDataset.trim() ? { dataset: current.bigqueryDataset.trim() } : {}),
+                ...(current.bigqueryLocation.trim()
+                  ? { location: current.bigqueryLocation.trim() }
+                  : {}),
+                ...(current.endpointUrl.trim() ? { endpointUrl: current.endpointUrl.trim() } : {}),
+                ...(current.cloudApiToken.trim() ? { accessToken: current.cloudApiToken.trim() } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+              };
+              resp = await ipc.connectBigquery(req);
+              break;
+            }
+            case "libsql": {
+              if (!ipc.connectLibsql) {
+                throw new Error("LibSQL / Turso IPC client is not available.");
+              }
+              const tls = buildTlsConfig(current);
+              const req: ConnectLibsqlRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                url: current.endpointUrl.trim() || "http://127.0.0.1:8080",
+                ...(current.cloudApiToken.trim() ? { authToken: current.cloudApiToken.trim() } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+              };
+              resp = await ipc.connectLibsql(req);
+              break;
+            }
+            case "cassandra": {
+              if (!ipc.connectCassandra) {
+                throw new Error("Cassandra / ScyllaDB IPC client is not available.");
+              }
+              const tls = buildTlsConfig(current);
+              const ssh = buildSshConfig(current);
+              const port = parseOptionalInt(current.port);
+              const req: ConnectCassandraRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                host: current.host.trim() || "127.0.0.1",
+                ...(port !== undefined ? { port } : {}),
+                ...(current.cassandraKeyspace.trim() || current.database.trim()
+                  ? { keyspace: current.cassandraKeyspace.trim() || current.database.trim() }
+                  : {}),
+                ...(current.username.trim() ? { username: current.username.trim() } : {}),
+                ...(current.password ? { password: current.password } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+                ...(ssh ? { ssh } : {}),
+              };
+              resp = await ipc.connectCassandra(req);
               break;
             }
             case "cloud_spanner": {
@@ -1915,6 +2563,68 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               });
               break;
             }
+            case "elasticsearch": {
+              if (!ipc.connectElasticsearch) {
+                throw new Error("Elasticsearch / OpenSearch IPC client is not available.");
+              }
+              const tls = buildTlsConfig(current);
+              const hasApiKey = current.cloudApiToken.trim().length > 0;
+              const hasBasic = current.username.trim().length > 0 || current.password.length > 0;
+              const req: ConnectElasticsearchRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                endpointUrl: current.endpointUrl.trim() || "http://127.0.0.1:9200",
+                authMode: hasApiKey ? "api_key" : hasBasic ? "basic" : "none",
+                ...(current.username.trim() ? { username: current.username.trim() } : {}),
+                ...(current.password ? { password: current.password } : {}),
+                ...(hasApiKey ? { apiKey: current.cloudApiToken.trim() } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+              };
+              resp = await ipc.connectElasticsearch(req);
+              break;
+            }
+            case "dynamo_db": {
+              if (!ipc.connectDynamodb) {
+                throw new Error("DynamoDB IPC client is not available.");
+              }
+              const tls = buildTlsConfig(current);
+              const req: ConnectDynamodbRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                region: current.awsRegion.trim() || "us-east-1",
+                accessKeyId: current.awsAccessKeyId.trim(),
+                ...(current.endpointUrl.trim() ? { endpointUrl: current.endpointUrl.trim() } : {}),
+                ...(current.awsSecretAccessKey.trim()
+                  ? { secretAccessKey: current.awsSecretAccessKey.trim() }
+                  : {}),
+                ...(current.awsSessionToken.trim()
+                  ? { sessionToken: current.awsSessionToken.trim() }
+                  : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+              };
+              resp = await ipc.connectDynamodb(req);
+              break;
+            }
+            case "couch_db": {
+              if (!ipc.connectCouchdb) {
+                throw new Error("CouchDB IPC client is not available.");
+              }
+              const tls = buildTlsConfig(current);
+              const req: ConnectCouchdbRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                endpointUrl: current.endpointUrl.trim() || "http://127.0.0.1:5984",
+                ...(current.database.trim() ? { defaultDatabase: current.database.trim() } : {}),
+                ...(current.username.trim() ? { username: current.username.trim() } : {}),
+                ...(current.password ? { password: current.password } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+              };
+              resp = await ipc.connectCouchdb(req);
+              break;
+            }
             case "redis":
             case "valkey": {
               if (!ipc.connectRedis) {
@@ -1964,6 +2674,23 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               resp = await ipc.connectRedis(req);
               break;
             }
+            case "memcached": {
+              if (!ipc.connectMemcached) {
+                throw new Error("Memcached IPC client is not available.");
+              }
+              const port = parseOptionalInt(current.port);
+              const tls = buildTlsConfig(current);
+              const req: ConnectMemcachedRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                host: current.host.trim() || "127.0.0.1",
+                ...(port !== undefined ? { port } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+              };
+              resp = await ipc.connectMemcached(req);
+              break;
+            }
           }
 
           if (getTabSeq(originTabId, "connect") !== opSeq || !getTabById(originTabId)) {
@@ -1980,8 +2707,11 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                   : "0"
                 : current.engine === "sqlite"
                   ? "main"
-                  : current.database.trim() || null;
+                  : current.engine === "cassandra"
+                    ? current.cassandraKeyspace.trim() || current.database.trim() || null
+                    : current.database.trim() || null;
 
+          // Security (H3): clear plaintext transient secret fields after successful handshake
           applyTabPatch(
             originTabId,
             {
@@ -1991,25 +2721,281 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               activeDatabase: initialDb,
               isConnecting: false,
             },
-            get().activeTabId === originTabId
-              ? { readOnly: resp.readOnly, environment: resp.environment }
-              : undefined,
+            {
+              ...EMPTY_SECRET_PATCH,
+              ...(get().activeTabId === originTabId
+                ? { readOnly: resp.readOnly, environment: resp.environment }
+                : {}),
+            },
           );
 
+          appendActivity({
+            tabId: originTabId,
+            engine: resp.engine,
+            category: "connection",
+            status: "ok",
+            summary: `Connected to ${connectedMeta.connectionName ?? resp.engine}`,
+            elapsedMs: resp.health.latency_ms,
+          });
+
+          // P0 #3: Always pass originTabId so post-connect hydration NEVER contaminates another active tab
           if (targetParadigm === "document") {
-            await get().refreshCollections();
+            await get().refreshCollections(undefined, originTabId);
           } else if (targetParadigm === "key_value") {
-            await get().scanKvKeys(0);
+            await get().scanKvKeys(0, undefined, originTabId);
           } else {
-            await get().refreshSchema();
+            await get().refreshSchema(false, originTabId);
           }
-          void get().refreshDatabases();
+          void get().refreshDatabases(originTabId);
         } catch (err) {
           if (getTabSeq(originTabId, "connect") !== opSeq) return;
+          const msg = formatError(err);
           applyTabPatch(originTabId, {
             isConnecting: false,
-            errorMessage: formatError(err),
+            errorMessage: msg,
           });
+          appendActivity({
+            tabId: originTabId,
+            engine: current.engine,
+            category: "connection",
+            status: "error",
+            summary: `Connection failed (${engineMeta.shortLabel})`,
+            detail: msg,
+          });
+        }
+      },
+
+      async connectInNewTab(profile) {
+        if (profile) {
+          get().selectProfile(profile);
+        }
+        const cur = get();
+        const paradigm = defaultParadigmForEngine(cur.engine);
+        const title = cur.profileName.trim() || getEngineMeta(cur.engine).shortLabel;
+        get().addTab(paradigm, title);
+        await get().connect();
+      },
+
+      async testConnection() {
+        const current = get();
+        if (!ipc.testConnection) {
+          useToastStore.getState().pushToast("Test connection IPC is unavailable.", "warning");
+          return null;
+        }
+        try {
+          const port = parseOptionalInt(current.port);
+          const tls = buildTlsConfig(current);
+          const ssh = buildSshConfig(current);
+          const effectiveReadOnly =
+            current.readOnly || isReadOnlyForcedByPolicy(current.environment, current.securityPolicy);
+
+          // Build internally tagged request matching Rust `TestConnectionRequest` (#146)
+          const baseCommon: Record<string, unknown> = {
+            engine: current.engine,
+            ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+            environment: current.environment,
+            readOnly: effectiveReadOnly,
+          };
+
+          let reqPayload: Record<string, unknown> = { ...baseCommon };
+          switch (current.engine) {
+            case "sqlite":
+              reqPayload = {
+                ...baseCommon,
+                filePath: normalizeSqlitePath(current.filePath) || ":memory:",
+              };
+              break;
+            case "postgres":
+            case "cockroach_db":
+            case "redshift":
+              reqPayload = {
+                ...baseCommon,
+                host: current.host.trim() || "127.0.0.1",
+                ...(port !== undefined ? { port } : {}),
+                database: current.database.trim() || "postgres",
+                username: current.username.trim() || "postgres",
+                ...(current.password ? { password: current.password } : {}),
+                ...(tls ? { tls } : {}),
+                ...(ssh ? { ssh } : {}),
+              };
+              break;
+            case "mysql":
+            case "maria_db":
+            case "ti_db":
+            case "sql_server":
+              reqPayload = {
+                ...baseCommon,
+                host: current.host.trim() || "127.0.0.1",
+                ...(port !== undefined ? { port } : {}),
+                ...(current.database.trim() ? { database: current.database.trim() } : {}),
+                username: current.username.trim() || (current.engine === "sql_server" ? "sa" : "root"),
+                ...(current.password ? { password: current.password } : {}),
+                ...(tls ? { tls } : {}),
+                ...(ssh ? { ssh } : {}),
+              };
+              break;
+            case "click_house":
+              reqPayload = {
+                ...baseCommon,
+                host: current.host.trim() || "127.0.0.1",
+                ...(port !== undefined ? { port } : {}),
+                ...(current.database.trim() ? { database: current.database.trim() } : {}),
+                ...(current.username.trim() ? { username: current.username.trim() } : {}),
+                ...(current.password ? { password: current.password } : {}),
+                ...(tls ? { tls } : {}),
+                ...(ssh ? { ssh } : {}),
+              };
+              break;
+            case "big_query":
+              reqPayload = {
+                ...baseCommon,
+                projectId: current.spannerProjectId.trim(),
+                ...(current.bigqueryDataset.trim() ? { dataset: current.bigqueryDataset.trim() } : {}),
+                ...(current.bigqueryLocation.trim()
+                  ? { location: current.bigqueryLocation.trim() }
+                  : {}),
+                ...(current.endpointUrl.trim() ? { endpointUrl: current.endpointUrl.trim() } : {}),
+                ...(current.cloudApiToken.trim()
+                  ? { accessToken: current.cloudApiToken.trim() }
+                  : {}),
+                ...(tls ? { tls } : {}),
+              };
+              break;
+            case "libsql":
+              reqPayload = {
+                ...baseCommon,
+                url: current.endpointUrl.trim() || "http://127.0.0.1:8080",
+                ...(current.cloudApiToken.trim() ? { authToken: current.cloudApiToken.trim() } : {}),
+                ...(tls ? { tls } : {}),
+              };
+              break;
+            case "cassandra":
+              reqPayload = {
+                ...baseCommon,
+                host: current.host.trim() || "127.0.0.1",
+                ...(port !== undefined ? { port } : {}),
+                ...(current.cassandraKeyspace.trim()
+                  ? { keyspace: current.cassandraKeyspace.trim() }
+                  : {}),
+                ...(current.username.trim() ? { username: current.username.trim() } : {}),
+                ...(current.password ? { password: current.password } : {}),
+                ...(tls ? { tls } : {}),
+                ...(ssh ? { ssh } : {}),
+              };
+              break;
+            case "cloud_spanner":
+              reqPayload = {
+                ...baseCommon,
+                projectId: current.spannerProjectId.trim(),
+                instanceId: current.spannerInstanceId.trim(),
+                databaseId: current.spannerDatabaseId.trim(),
+                dialect: current.spannerDialect,
+                ...(current.spannerEmulatorHost.trim()
+                  ? { emulatorHost: current.spannerEmulatorHost.trim() }
+                  : {}),
+                ...(current.spannerAccessToken.trim()
+                  ? { accessToken: current.spannerAccessToken.trim() }
+                  : {}),
+              };
+              break;
+            case "mongo_db":
+              reqPayload = {
+                ...baseCommon,
+                connectionUri: injectUriCredentials(
+                  current.mongoUri || "mongodb://127.0.0.1:27017",
+                  current.username,
+                  current.password,
+                  false,
+                ),
+                defaultDatabase: current.mongoDefaultDatabase.trim() || "admin",
+                ...(current.mongoTlsEnabled ? { tlsEnabled: true } : {}),
+              };
+              break;
+            case "elasticsearch": {
+              const hasKey = current.cloudApiToken.trim().length > 0;
+              const hasBasic = current.username.trim().length > 0 || current.password.length > 0;
+              reqPayload = {
+                ...baseCommon,
+                endpointUrl: current.endpointUrl.trim() || "http://127.0.0.1:9200",
+                authMode: hasKey ? "api_key" : hasBasic ? "basic" : "none",
+                ...(current.username.trim() ? { username: current.username.trim() } : {}),
+                ...(current.password ? { password: current.password } : {}),
+                ...(hasKey ? { apiKey: current.cloudApiToken.trim() } : {}),
+                ...(tls ? { tls } : {}),
+              };
+              break;
+            }
+            case "dynamo_db":
+              reqPayload = {
+                ...baseCommon,
+                region: current.awsRegion.trim() || "us-east-1",
+                accessKeyId: current.awsAccessKeyId.trim(),
+                ...(current.awsSecretAccessKey.trim()
+                  ? { secretAccessKey: current.awsSecretAccessKey.trim() }
+                  : {}),
+                ...(current.awsSessionToken.trim()
+                  ? { sessionToken: current.awsSessionToken.trim() }
+                  : {}),
+                ...(current.endpointUrl.trim() ? { endpointUrl: current.endpointUrl.trim() } : {}),
+                ...(tls ? { tls } : {}),
+              };
+              break;
+            case "couch_db":
+              reqPayload = {
+                ...baseCommon,
+                endpointUrl: current.endpointUrl.trim() || "http://127.0.0.1:5984",
+                ...(current.database.trim() ? { defaultDatabase: current.database.trim() } : {}),
+                ...(current.username.trim() ? { username: current.username.trim() } : {}),
+                ...(current.password ? { password: current.password } : {}),
+                ...(tls ? { tls } : {}),
+              };
+              break;
+            case "redis":
+            case "valkey":
+              reqPayload = {
+                ...baseCommon,
+                topology: {
+                  mode: "standalone",
+                  url: applyRedisTlsScheme(
+                    injectUriCredentials(
+                      current.redisUrl || "redis://127.0.0.1:6379",
+                      current.redisUsername,
+                      current.redisPassword,
+                      true,
+                    ),
+                    current.redisTlsEnabled,
+                  ),
+                },
+              };
+              break;
+            case "memcached":
+              reqPayload = {
+                ...baseCommon,
+                host: current.host.trim() || "127.0.0.1",
+                ...(port !== undefined ? { port } : {}),
+                ...(tls ? { tls } : {}),
+              };
+              break;
+          }
+
+          const res = await ipc.testConnection(reqPayload as TestConnectionRequest);
+          const health: HealthStatus = {
+            ok: res.ok,
+            latency_ms: res.latencyMs,
+            server_version: res.serverVersion,
+            detail: res.message,
+          };
+          useToastStore
+            .getState()
+            .pushToast(
+              `Connection OK (${health.latency_ms}ms${health.server_version ? ` · ${health.server_version}` : ""})`,
+              "success",
+            );
+          return health;
+        } catch (err) {
+          const msg = formatError(err);
+          useToastStore.getState().pushToast(`Connection test failed: ${msg}`, "error");
+          return null;
         }
       },
 
@@ -2060,8 +3046,17 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             {
               ...(shouldRename ? { title: "Demo SQLite" } : {}),
               connection: resp.connection,
-              connectedMeta: { tls: false, ssh: false, engine: "sqlite" },
+              connectedMeta: {
+                tls: false,
+                ssh: false,
+                engine: "sqlite",
+                connectionName: "Demo SQLite",
+                targetSummaryRedacted: resp.demoPath,
+                colorTag: "sage",
+              },
               paradigm: "relational",
+              workspaceMode: "query",
+              activeTable: { namespace: "main", name: "orders" },
               schema: resp.schema,
               databases: ["main"],
               activeDatabase: "main",
@@ -2085,7 +3080,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           }
 
           void get().loadSavedQueries();
-          await get().executeQuery(false);
+          await get().executeQuery(false, originTabId);
           useToastStore
             .getState()
             .pushToast(
@@ -2150,6 +3145,12 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           schema: null,
           databases: [],
           activeDatabase: null,
+          workspaceMode: "query",
+          activeTable: null,
+          tableInfo: null,
+          isLoadingTableInfo: false,
+          fkNavHistory: [],
+          pinnedResults: [],
           isConnecting: false,
           isExecuting: false,
           isLoadingPage: false,
@@ -2270,9 +3271,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
       },
 
-      async refreshSchema(forceInvalidate = false) {
-        const originTabId = get().activeTabId;
-        const conn = get().connection;
+      async refreshSchema(forceInvalidate = false, tabIdOverride) {
+        const originTabId = tabIdOverride ?? get().activeTabId;
+        const tab = getTabById(originTabId);
+        const conn = tab?.connection;
         if (!conn) {
           return;
         }
@@ -2297,9 +3299,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
       },
 
-      async refreshDatabases() {
-        const originTabId = get().activeTabId;
-        const conn = get().connection;
+      async refreshDatabases(tabIdOverride) {
+        const originTabId = tabIdOverride ?? get().activeTabId;
+        const tab = getTabById(originTabId);
+        const conn = tab?.connection;
         if (!conn) {
           return;
         }
@@ -2308,7 +3311,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           let dbs: string[] = [];
           if (conn.engine === "sqlite" || conn.engine === "cloud_spanner") {
             dbs = conn.engine === "sqlite" ? ["main"] : [];
-          } else if (conn.engine === "mongo_db" && ipc.listDocumentDatabases) {
+          } else if (
+            (conn.engine === "mongo_db" || conn.engine === "couch_db") &&
+            ipc.listDocumentDatabases
+          ) {
             dbs = await ipc.listDocumentDatabases(targetConnId);
           } else if (ipc.listDatabases) {
             dbs = await ipc.listDatabases(targetConnId);
@@ -2321,7 +3327,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           }
           applyTabPatch(originTabId, {
             databases: dbs,
-            ...(conn.engine === "mongo_db" ? { docDatabases: dbs } : {}),
+            ...(engineToParadigm(conn.engine) === "document" ? { docDatabases: dbs } : {}),
           });
         } catch {
           // Non-fatal; drivers that don't support listing databases cleanly omit switcher options
@@ -2335,6 +3341,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           return false;
         }
         const targetConnId = conn.connectionId;
+        const paradigm = engineToParadigm(conn.engine);
         try {
           if (ipc.switchDatabase) {
             const resp = await ipc.switchDatabase(targetConnId, database.trim());
@@ -2344,28 +3351,28 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             }
             applyTabPatch(originTabId, {
               activeDatabase: resp.database,
-              ...(conn.engine === "mongo_db" ? { docDatabase: resp.database } : {}),
+              ...(paradigm === "document" ? { docDatabase: resp.database } : {}),
               errorMessage: null,
             });
           } else {
             applyTabPatch(originTabId, {
               activeDatabase: database.trim(),
-              ...(conn.engine === "mongo_db" ? { docDatabase: database.trim() } : {}),
+              ...(paradigm === "document" ? { docDatabase: database.trim() } : {}),
             });
           }
 
-          if (conn.engine === "mongo_db") {
-            await get().refreshCollections(database.trim());
-          } else if (conn.engine === "redis" || conn.engine === "valkey") {
+          if (paradigm === "document") {
+            await get().refreshCollections(database.trim(), originTabId);
+          } else if (paradigm === "key_value") {
             applyTabPatch(originTabId, {
               kvNextCursor: 0,
               kvNextCursorToken: null,
               kvScanComplete: false,
               kvSelectedValue: null,
             });
-            await get().scanKvKeys(0);
+            await get().scanKvKeys(0, undefined, originTabId);
           } else {
-            await get().refreshSchema(true);
+            await get().refreshSchema(true, originTabId);
           }
           useToastStore.getState().pushToast(`Switched database to "${database.trim()}"`, "success");
           return true;
@@ -2393,6 +3400,171 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
       },
 
+      async buildDdlSql(op) {
+        const targetEngine = get().connection?.engine ?? get().engine;
+        const dialect = engineToSqlDialect(targetEngine, get().spannerDialect);
+        if (ipc.buildDdlSql) {
+          try {
+            // Map LocalDdlOperation to exact Rust `DdlAction` JSON schema (#143/#146)
+            let action: Record<string, unknown>;
+            switch (op.kind) {
+              case "create_table":
+                action = {
+                  kind: "create_table",
+                  namespace: op.namespace ?? null,
+                  tableName: op.table,
+                  columns: op.columns.map((c) => ({
+                    name: c.name,
+                    dataType: c.dataType,
+                    nullable: c.nullable,
+                    primaryKey: c.isPrimaryKey,
+                    defaultValue: c.defaultExpr ?? null,
+                  })),
+                };
+                break;
+              case "add_column":
+                action = {
+                  kind: "add_column",
+                  namespace: op.namespace ?? null,
+                  tableName: op.table,
+                  column: {
+                    name: op.column.name,
+                    dataType: op.column.dataType,
+                    nullable: op.column.nullable,
+                    primaryKey: op.column.isPrimaryKey,
+                    defaultValue: op.column.defaultExpr ?? null,
+                  },
+                };
+                break;
+              case "drop_column":
+                action = {
+                  kind: "drop_column",
+                  namespace: op.namespace ?? null,
+                  tableName: op.table,
+                  columnName: op.columnName,
+                };
+                break;
+              case "create_index":
+                action = {
+                  kind: "create_index",
+                  namespace: op.namespace ?? null,
+                  tableName: op.table,
+                  indexName: op.indexName,
+                  columns: op.columns,
+                  unique: op.unique,
+                };
+                break;
+              case "drop_index":
+                action = {
+                  kind: "drop_index",
+                  namespace: op.namespace ?? null,
+                  tableName: op.table ?? null,
+                  indexName: op.indexName,
+                };
+                break;
+              case "truncate_table":
+                action = {
+                  kind: "truncate_table",
+                  namespace: op.namespace ?? null,
+                  tableName: op.table,
+                };
+                break;
+              case "drop_table":
+                action = {
+                  kind: "drop_table",
+                  namespace: op.namespace ?? null,
+                  tableName: op.table,
+                };
+                break;
+            }
+            const resp = await ipc.buildDdlSql({ action, dialect });
+            if (resp.sql.trim()) {
+              return resp.sql;
+            }
+          } catch {
+            // Fall back to local dialect-safe DDL builder
+          }
+        }
+        return buildDdlSqlLocal(op, targetEngine, get().spannerDialect);
+      },
+
+      async diffTableSchemas(source, target, targetNamespace) {
+        const targetEngine = get().connection?.engine ?? get().engine;
+        const local = diffTableSchemasLocal(
+          source,
+          target,
+          targetEngine,
+          targetNamespace,
+          get().spannerDialect,
+        );
+        if (ipc.diffTableSchemas) {
+          try {
+            const resp = await ipc.diffTableSchemas({
+              sourceTable: source,
+              targetTable: target,
+              dialect: engineToSqlDialect(targetEngine, get().spannerDialect),
+            });
+            if (resp.migrationSql.length > 0) {
+              return { ...local, migrationSql: resp.migrationSql };
+            }
+          } catch {
+            // Use local schema diff
+          }
+        }
+        return local;
+      },
+
+      async exportSqlDumpToFile(namespace, table, fileName) {
+        const conn = get().connection;
+        if (!conn) return null;
+        const safeName = sanitizeExportFileName(fileName ?? `${table}-dump.sql`, "sql");
+        const qualified =
+          namespace && namespace !== "main" && namespace !== "public"
+            ? `${namespace}.${table}`
+            : table;
+        if (ipc.exportSqlDumpToFile) {
+          try {
+            const resp = await ipc.exportSqlDumpToFile({
+              connectionId: conn.connectionId,
+              tables: [qualified],
+              includeData: true,
+              fileName: safeName,
+            });
+            pushFileSavedToast(
+              `Saved SQL dump (${resp.rowsExported.toLocaleString()} rows) to ${resp.path}`,
+              resp.path,
+            );
+            appendActivity({
+              tabId: get().activeTabId,
+              engine: conn.engine,
+              category: "export",
+              status: "ok",
+              summary: `Exported SQL dump for ${table}`,
+              detail: resp.path,
+              rowCount: resp.rowsExported,
+            });
+            return resp.path;
+          } catch (err) {
+            applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
+            return null;
+          }
+        }
+        // Fallback: combine DDL + current page SQL inserts into a browser download
+        const ddl = (await get().getTableDdl(namespace ?? undefined, table)) ?? "";
+        const page = get().pageData;
+        const inserts = page
+          ? exportArrowPage(page, "sql", {
+              tableName: namespace && namespace !== "main" && namespace !== "public" ? `${namespace}.${table}` : table,
+              engine: conn.engine,
+              spannerDialect: get().spannerDialect,
+            })
+          : "";
+        const dump = [ddl, inserts].filter(Boolean).join("\n\n");
+        downloadTextFile(dump, safeName, "application/sql;charset=utf-8");
+        useToastStore.getState().pushToast(`Downloaded SQL dump ${safeName}`, "success");
+        return safeName;
+      },
+
       async loadProfiles() {
         if (!ipc.listProfiles) {
           return;
@@ -2415,7 +3587,9 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         const req = buildConnectionConfigFromState(get(), clearSecrets);
         try {
           await ipc.saveProfile(req);
+          // Security (H3): clear plaintext secret inputs from memory immediately after keychain persistence
           set({
+            ...EMPTY_SECRET_PATCH,
             selectedProfileId: req.profile.profile_id,
             profileName: req.profile.name,
           });
@@ -2446,33 +3620,105 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
       },
 
+      async exportProfilesJson() {
+        try {
+          if (ipc.exportProfilesJson) {
+            const resp = await ipc.exportProfilesJson();
+            downloadTextFile(resp.json, "cairn-profiles.json", "application/json;charset=utf-8");
+            useToastStore
+              .getState()
+              .pushToast(`Exported ${resp.count} non-secret connection profiles`, "success");
+            return resp.json;
+          }
+          // Non-secret client fallback (never includes passwords/tokens)
+          const safeProfiles = get().profiles.map((p) => ({
+            ...p,
+            host: p.host ? sanitizeUriPassword(p.host) : null,
+          }));
+          const json = JSON.stringify({ version: 1, profiles: safeProfiles }, null, 2);
+          downloadTextFile(json, "cairn-profiles.json", "application/json;charset=utf-8");
+          useToastStore
+            .getState()
+            .pushToast(`Exported ${safeProfiles.length} non-secret connection profiles`, "success");
+          return json;
+        } catch (err) {
+          applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
+          return null;
+        }
+      },
+
+      async importProfilesJson(json) {
+        if (!json.trim()) return 0;
+        try {
+          if (ipc.importProfilesJson) {
+            const resp = await ipc.importProfilesJson(json);
+            await get().loadProfiles();
+            useToastStore
+              .getState()
+              .pushToast(`Imported ${resp.importedCount} connection profile(s)`, "success");
+            return resp.importedCount;
+          }
+          if (!ipc.saveProfile) return 0;
+          const parsed = JSON.parse(json) as { profiles?: ConnectionConfig[] } | ConnectionConfig[];
+          const list = Array.isArray(parsed)
+            ? parsed
+            : Array.isArray(parsed?.profiles)
+              ? parsed.profiles
+              : [];
+          let count = 0;
+          for (const item of list) {
+            if (!item || typeof item.name !== "string" || typeof item.engine !== "string") continue;
+            await ipc.saveProfile({
+              profile: {
+                ...item,
+                profile_id: item.profile_id || generateUuid(),
+                host: item.host ? sanitizeUriPassword(item.host) : null,
+              },
+            });
+            count += 1;
+          }
+          await get().loadProfiles();
+          useToastStore
+            .getState()
+            .pushToast(`Imported ${count} connection profile(s)`, "success");
+          return count;
+        } catch (err) {
+          applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
+          return 0;
+        }
+      },
+
       selectProfile(profile) {
         const forcedRo = isReadOnlyForcedByPolicy(profile.environment, get().securityPolicy);
+        const uiMeta = parseProfileExtra(profile.extra_options_json);
         const basePatch: Partial<SessionState> = {
+          ...EMPTY_SECRET_PATCH,
           selectedProfileId: profile.profile_id,
           profileName: profile.name,
+          profileFolder: typeof uiMeta.folder === "string" ? uiMeta.folder : "",
+          profileColorTag: uiMeta.colorTag ?? "terracotta",
+          profileFavorite: Boolean(uiMeta.favorite),
           engine: profile.engine,
           environment: profile.environment,
           readOnly: forcedRo ? true : profile.read_only,
-          password: "",
           tlsEnabled: false,
           tlsAcceptInvalidCerts: false,
           tlsCaCertPem: "",
           tlsClientCertPem: "",
-          tlsClientKeyPem: "",
           sshEnabled: false,
           sshHost: "",
           sshPort: "22",
           sshUsername: "",
-          sshPassword: "",
-          sshPrivateKeyPem: "",
-          sshPassphrase: "",
           sshTrustOnFirstUse: false,
-          spannerAccessToken: "",
           spannerReadTimestamp: "",
           mongoTlsEnabled: false,
-          redisPassword: "",
           redisTlsEnabled: false,
+          endpointUrl: "",
+          bigqueryDataset: "",
+          bigqueryLocation: "",
+          cassandraKeyspace: "",
+          awsRegion: "us-east-1",
+          awsAccessKeyId: "",
           errorMessage: null,
         };
 
@@ -2487,9 +3733,14 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             break;
           }
           case "postgres":
+          case "cockroach_db":
+          case "redshift":
           case "mysql":
           case "maria_db":
-          case "ti_db": {
+          case "ti_db":
+          case "sql_server":
+          case "click_house":
+          case "cassandra": {
             const sshMeta = tryParseJsonRecord(profile.file_path);
             set({
               ...basePatch,
@@ -2499,6 +3750,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                   ? String(profile.port)
                   : (DEFAULT_PORTS[profile.engine] ?? "5432"),
               database: profile.database ?? "",
+              cassandraKeyspace: profile.engine === "cassandra" ? (profile.database ?? "") : "",
               username: profile.username ?? "",
               tlsEnabled: profile.tls_enabled,
               tlsAcceptInvalidCerts: Boolean(extraOpts?.["tlsAcceptInvalidCerts"]),
@@ -2535,6 +3787,39 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                   ? extraOpts["readTimestampRfc3339"]
                   : "",
               spannerBinaryPath: profile.file_path ?? "",
+            });
+            break;
+          }
+          case "big_query": {
+            const parts = (profile.database ?? "").split("/");
+            set({
+              ...basePatch,
+              spannerProjectId: parts[0] ?? "",
+              bigqueryDataset: parts[1] ?? "",
+              bigqueryLocation:
+                typeof extraOpts?.["location"] === "string" ? extraOpts["location"] : "",
+              endpointUrl: profile.host ?? "",
+            });
+            break;
+          }
+          case "libsql":
+          case "elasticsearch":
+          case "couch_db": {
+            set({
+              ...basePatch,
+              endpointUrl: profile.host ?? "",
+              database: profile.database ?? "",
+              username: profile.username ?? "",
+              tlsEnabled: profile.tls_enabled,
+            });
+            break;
+          }
+          case "dynamo_db": {
+            set({
+              ...basePatch,
+              endpointUrl: profile.host ?? "",
+              awsRegion: profile.database ?? "us-east-1",
+              awsAccessKeyId: profile.username ?? "",
             });
             break;
           }
@@ -2588,6 +3873,14 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             });
             break;
           }
+          case "memcached": {
+            set({
+              ...basePatch,
+              host: profile.host ?? "127.0.0.1",
+              port: profile.port !== null ? String(profile.port) : "11211",
+            });
+            break;
+          }
         }
 
         if (
@@ -2614,7 +3907,14 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       },
 
       clearSelectedProfile() {
-        set({ selectedProfileId: null, profileName: "" });
+        set({
+          ...EMPTY_SECRET_PATCH,
+          selectedProfileId: null,
+          profileName: "",
+          profileFolder: "",
+          profileColorTag: "terracotta",
+          profileFavorite: false,
+        });
       },
 
       async deleteProfile(profileId) {
@@ -2641,6 +3941,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             : null;
           if (settings) {
             applyThemeToDocument(settings.theme);
+            const normalizedLocale = normalizeLocaleId(settings.locale);
+            if (normalizedLocale) {
+              useI18nStore.getState().setLocale(normalizedLocale);
+            }
             set({
               appSettings: settings,
               pageSize:
@@ -2703,6 +4007,23 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             await ipc.updateAppSettings(nextSettings);
           } catch (err) {
             applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
+          }
+        }
+      },
+
+      async setLocale(locale) {
+        useI18nStore.getState().setLocale(locale);
+        const { appSettings } = get();
+        const nextSettings: AppSettings = {
+          ...appSettings,
+          locale,
+        };
+        set({ appSettings: nextSettings });
+        if (ipc.updateAppSettings) {
+          try {
+            await ipc.updateAppSettings(nextSettings);
+          } catch {
+            // Keep UI locale applied even when offline / mock IPC
           }
         }
       },
@@ -2865,22 +4186,27 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         if (!conn) {
           return;
         }
+        const targetConnId = conn.connectionId;
         set({ diagnosticsError: null });
         const errors: string[] = [];
         const [procs, metrics] = await Promise.all([
           ipc.listServerProcesses
-            ? ipc.listServerProcesses(conn.connectionId).catch((err) => {
+            ? ipc.listServerProcesses(targetConnId).catch((err) => {
                 errors.push(`Processes: ${formatError(err)}`);
                 return [] as ServerProcessEntry[];
               })
             : Promise.resolve([] as ServerProcessEntry[]),
           ipc.getServerMetrics
-            ? ipc.getServerMetrics(conn.connectionId).catch((err) => {
+            ? ipc.getServerMetrics(targetConnId).catch((err) => {
                 errors.push(`Metrics: ${formatError(err)}`);
                 return null;
               })
             : Promise.resolve(null),
         ]);
+        // P0 #3: ignore stale diagnostics if user disconnected or switched connections mid-flight
+        if (get().connection?.connectionId !== targetConnId) {
+          return;
+        }
         set({
           serverProcesses: procs,
           serverMetrics: metrics,
@@ -2931,34 +4257,59 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         return extractSqlParamsLocal(sqlText);
       },
 
-      async executeQuery(confirmedDangerous = false) {
-        const state = get();
-        if (confirmedDangerous && state.pendingConfirmation?.isExplain) {
+      async executeQuery(confirmedDangerous = false, tabIdOverride) {
+        const originTabId = tabIdOverride ?? get().activeTabId;
+        const tab = getTabById(originTabId);
+        const pending = tab?.pendingConfirmation ?? null;
+        if (confirmedDangerous && pending?.isExplain) {
           await get().explainActiveSql(
-            Boolean(state.pendingConfirmation.explainAnalyze),
+            Boolean(pending.explainAnalyze),
             true,
-            state.pendingConfirmation.params,
+            pending.params,
           );
           return;
         }
         // P0 safety invariant: when confirming a pending dangerous SQL warning, ALWAYS execute
         // the exact reviewed `pendingConfirmation.sql`, never re-read modified live editor text.
         const sqlToExecute =
-          confirmedDangerous && state.pendingConfirmation
-            ? state.pendingConfirmation.sql
-            : state.sql;
-        const params =
-          confirmedDangerous && state.pendingConfirmation?.params
-            ? state.pendingConfirmation.params
-            : undefined;
+          confirmedDangerous && pending ? pending.sql : (tab?.sql ?? get().sql);
+        const params = confirmedDangerous && pending?.params ? pending.params : undefined;
         await get().executeSqlText(sqlToExecute, {
           confirmedDangerous,
+          ...(confirmedDangerous && pending?.fromStaging ? { fromStaging: true } : {}),
+          tabIdOverride: originTabId,
           ...(params ? { params } : {}),
         });
       },
 
-      async executeSqlText(sqlText, options) {
+      async runStatementAtCursor(byteOffset) {
         const originTabId = get().activeTabId;
+        const tab = getTabById(originTabId);
+        const sql = tab?.sql ?? get().sql;
+        if (!sql.trim()) return;
+        const dialect = engineToSqlDialect(
+          tab?.connection?.engine ?? get().engine,
+          get().spannerDialect,
+        );
+        let stmtSql: string | null = null;
+        if (ipc.getStatementAtCursor) {
+          try {
+            const resp = await ipc.getStatementAtCursor(sql, byteOffset, dialect);
+            if (resp?.sql.trim()) {
+              stmtSql = resp.sql;
+            }
+          } catch {
+            // Fall back to local extractor
+          }
+        }
+        if (!stmtSql) {
+          stmtSql = extractStatementAtOffset(sql, byteOffset)?.sql ?? sql;
+        }
+        await get().executeSqlText(stmtSql, { tabIdOverride: originTabId });
+      },
+
+      async executeSqlText(sqlText, options) {
+        const originTabId = options?.tabIdOverride ?? get().activeTabId;
         const originTab = getTabById(originTabId);
         const confirmedDangerous = options?.confirmedDangerous ?? false;
         const conn = originTab?.connection ?? null;
@@ -3057,6 +4408,25 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             }
           }
 
+          // P0 #2: If this execution was a Staging Diff commit (including confirmed Production commits),
+          // clear the origin tab's staging buffer upon success so it can never be double-committed!
+          if (options?.fromStaging) {
+            if (get().activeTabId === originTabId) {
+              useStagingStore.getState().clearAll();
+              nextStagingPatch = {
+                ...nextStagingPatch,
+                staging: useStagingStore.getState().exportSnapshot(),
+              };
+            } else {
+              nextStagingPatch = {
+                ...nextStagingPatch,
+                staging: createEmptyStagingSnapshot(
+                  nextStagingPatch.targetTableName ?? liveTab.targetTableName,
+                ),
+              };
+            }
+          }
+
           // Keep isExecuting true until initial Arrow page fetch & decode finishes.
           if (primaryMeta.is_result_set && primaryMeta.session_id) {
             const bytes = await ipc.fetchArrowPage(primaryMeta.session_id, 0, pageSize);
@@ -3095,10 +4465,18 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               isExecuting: false,
               activeRequestId: null,
             });
-            if (get().activeTabId === originTabId) {
-              await get().refreshSchema();
-            }
+            await get().refreshSchema(false, originTabId);
           }
+
+          appendActivity({
+            tabId: originTabId,
+            engine: conn.engine,
+            category: /^\s*(CREATE|ALTER|DROP|TRUNCATE)\b/i.test(sqlText) ? "ddl" : "query",
+            status: "ok",
+            summary: sqlText.trim().replace(/\s+/g, " ").slice(0, 140),
+            elapsedMs: primaryMeta.elapsed_ms,
+            rowCount: primaryMeta.is_result_set ? primaryMeta.total_rows : primaryMeta.rows_affected,
+          });
           return { ok: true };
         } catch (err) {
           if (opId !== getTabSeq(originTabId, "query")) {
@@ -3113,6 +4491,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 sql: sqlText,
                 reason: err.message,
                 isDirectSql: sqlText !== (curTab?.sql ?? ""),
+                ...(options?.fromStaging ? { fromStaging: true } : {}),
                 ...(options?.params ? { params: options.params } : {}),
               },
             });
@@ -3123,6 +4502,14 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             isExecuting: false,
             activeRequestId: null,
             errorMessage: msg,
+          });
+          appendActivity({
+            tabId: originTabId,
+            engine: conn.engine,
+            category: "query",
+            status: "error",
+            summary: sqlText.trim().replace(/\s+/g, " ").slice(0, 140),
+            detail: msg,
           });
           return { ok: false, error: msg };
         }
@@ -3417,7 +4804,8 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         const { resultMeta, pageData, connection, engine, spannerDialect } = get();
         const targetEngine = connection?.engine ?? engine;
         const tableName = options?.tableName ?? useStagingStore.getState().tableName;
-        const csvFormulaGuard = Boolean(options?.csvFormulaGuard);
+        // Security (M7): Formula guard defaults to ON
+        const csvFormulaGuard = options?.csvFormulaGuard ?? true;
 
         if (scope === "all" && resultMeta?.session_id && ipc.exportResultSession) {
           try {
@@ -3475,15 +4863,12 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             fileName: safeFileName,
             tableName,
             dialect: engineToSqlDialect(targetEngine, spannerDialect),
-            csvFormulaGuard: Boolean(options?.csvFormulaGuard),
+            csvFormulaGuard: options?.csvFormulaGuard ?? true,
           });
-          useToastStore
-            .getState()
-            .pushToast(
-              `Saved ${resp.rowsExported.toLocaleString()} rows to ${resp.path}`,
-              "success",
-              5000,
-            );
+          pushFileSavedToast(
+            `Saved ${resp.rowsExported.toLocaleString()} rows to ${resp.path}`,
+            resp.path,
+          );
           return resp.path;
         } catch (err) {
           applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
@@ -3599,9 +4984,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         });
       },
 
-      async refreshCollections(databaseOverride) {
-        const originTabId = get().activeTabId;
-        const conn = get().connection;
+      async refreshCollections(databaseOverride, tabIdOverride) {
+        const originTabId = tabIdOverride ?? get().activeTabId;
+        const tab = getTabById(originTabId);
+        const conn = tab?.connection;
         if (!conn || !ipc.listCollections) {
           return;
         }
@@ -3641,19 +5027,22 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
 
       async executeDocumentFind(confirmedDangerous = false) {
         const originTabId = get().activeTabId;
-        const {
-          connection,
-          docDatabase,
-          docCollection,
-          docFilterJson,
-          docProjectionJson,
-          docSortJson,
-          docLimit,
-          docPageSize,
-        } = get();
+        const state = get();
+        const snap =
+          confirmedDangerous && state.pendingDocConfirmation?.kind === "find"
+            ? state.pendingDocConfirmation
+            : null;
+        const connection = state.connection;
+        const docDatabase = snap?.database ?? state.docDatabase;
+        const docCollection = snap?.collection ?? state.docCollection;
+        const docFilterJson = snap?.filterJson ?? state.docFilterJson;
+        const docProjectionJson = snap?.projectionJson ?? state.docProjectionJson;
+        const docSortJson = snap?.sortJson ?? state.docSortJson;
+        const docLimit = snap?.limit ?? state.docLimit;
+        const docPageSize = state.docPageSize;
         if (!connection) {
           applyTabPatch(originTabId, {
-            errorMessage: "Connect to MongoDB before running a document query.",
+            errorMessage: "Connect to a document database before running a document query.",
           });
           return;
         }
@@ -3667,6 +5056,8 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
 
         const targetConnId = connection.connectionId;
+        const resolvedDb = docDatabase.trim() || "admin";
+        const resolvedCol = docCollection.trim();
         await get().closeNdjsonSession();
         const opId = bumpTabSeq(originTabId, "doc");
         const requestId = generateUuid();
@@ -3680,8 +5071,8 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         try {
           const meta = await ipc.executeDocumentFind({
             connectionId: targetConnId,
-            database: docDatabase.trim() || "admin",
-            collection: docCollection.trim(),
+            database: resolvedDb,
+            collection: resolvedCol,
             filterJson: docFilterJson.trim() || "{}",
             ...(docProjectionJson.trim() ? { projectionJson: docProjectionJson.trim() } : {}),
             ...(docSortJson.trim() ? { sortJson: docSortJson.trim() } : {}),
@@ -3718,13 +5109,31 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             isDocLoading: false,
             activeDocRequestId: null,
           });
+          appendActivity({
+            tabId: originTabId,
+            engine: connection.engine,
+            category: "document",
+            status: "ok",
+            summary: `find ${resolvedDb}.${resolvedCol} ${docFilterJson.trim().slice(0, 80)}`,
+            elapsedMs: meta.elapsedMs,
+            rowCount: meta.totalItems,
+          });
         } catch (err) {
           if (opId !== getTabSeq(originTabId, "doc")) return;
           if (isIpcError(err) && err.code === "CONFIRMATION_REQUIRED") {
             applyTabPatch(originTabId, {
               isDocLoading: false,
               activeDocRequestId: null,
-              pendingDocConfirmation: { kind: "find", reason: err.message },
+              pendingDocConfirmation: {
+                kind: "find",
+                database: resolvedDb,
+                collection: resolvedCol,
+                filterJson: docFilterJson,
+                projectionJson: docProjectionJson,
+                sortJson: docSortJson,
+                limit: docLimit,
+                reason: err.message,
+              },
             });
             return;
           }
@@ -3738,10 +5147,19 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
 
       async executeDocumentAggregate(confirmedDangerous = false) {
         const originTabId = get().activeTabId;
-        const { connection, docDatabase, docCollection, docPipelineJson, docPageSize } = get();
+        const state = get();
+        const snap =
+          confirmedDangerous && state.pendingDocConfirmation?.kind === "aggregate"
+            ? state.pendingDocConfirmation
+            : null;
+        const connection = state.connection;
+        const docDatabase = snap?.database ?? state.docDatabase;
+        const docCollection = snap?.collection ?? state.docCollection;
+        const docPipelineJson = snap?.pipelineJson ?? state.docPipelineJson;
+        const docPageSize = state.docPageSize;
         if (!connection) {
           applyTabPatch(originTabId, {
-            errorMessage: "Connect to MongoDB before running an aggregation pipeline.",
+            errorMessage: "Connect to a document database before running an aggregation pipeline.",
           });
           return;
         }
@@ -3757,6 +5175,8 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
 
         const targetConnId = connection.connectionId;
+        const resolvedDb = docDatabase.trim() || "admin";
+        const resolvedCol = docCollection.trim();
         await get().closeNdjsonSession();
         const opId = bumpTabSeq(originTabId, "doc");
         const requestId = generateUuid();
@@ -3770,8 +5190,8 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         try {
           const meta = await ipc.executeDocumentAggregate({
             connectionId: targetConnId,
-            database: docDatabase.trim() || "admin",
-            collection: docCollection.trim(),
+            database: resolvedDb,
+            collection: resolvedCol,
             pipelineJson: docPipelineJson.trim() || "[]",
             confirmedDangerous,
             requestId,
@@ -3813,6 +5233,8 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               activeDocRequestId: null,
               pendingDocConfirmation: {
                 kind: "aggregate",
+                database: resolvedDb,
+                collection: resolvedCol,
                 pipelineJson: docPipelineJson,
                 reason: err.message,
               },
@@ -3840,18 +5262,20 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
       },
 
-      async insertDocument(documentJson, confirmedDangerous = false) {
+      async insertDocument(documentJson, confirmedDangerous = false, targetOverride) {
         const originTabId = get().activeTabId;
         const { connection, docDatabase, docCollection } = get();
-        if (!connection || !ipc.insertDocument || !docCollection.trim()) {
+        const targetDb = (targetOverride?.database ?? docDatabase).trim() || "admin";
+        const targetCol = (targetOverride?.collection ?? docCollection).trim();
+        if (!connection || !ipc.insertDocument || !targetCol) {
           return false;
         }
         applyTabPatch(originTabId, { pendingDocConfirmation: null, errorMessage: null });
         try {
           const resp = await ipc.insertDocument({
             connectionId: connection.connectionId,
-            database: docDatabase.trim() || "admin",
-            collection: docCollection.trim(),
+            database: targetDb,
+            collection: targetCol,
             documentJson,
             confirmedDangerous,
           });
@@ -3861,7 +5285,13 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         } catch (err) {
           if (isIpcError(err) && err.code === "CONFIRMATION_REQUIRED") {
             applyTabPatch(originTabId, {
-              pendingDocConfirmation: { kind: "insert", documentJson, reason: err.message },
+              pendingDocConfirmation: {
+                kind: "insert",
+                database: targetDb,
+                collection: targetCol,
+                documentJson,
+                reason: err.message,
+              },
             });
             return false;
           }
@@ -3870,18 +5300,20 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
       },
 
-      async replaceDocument(filterJson, replacementJson, confirmedDangerous = false) {
+      async replaceDocument(filterJson, replacementJson, confirmedDangerous = false, targetOverride) {
         const originTabId = get().activeTabId;
         const { connection, docDatabase, docCollection } = get();
-        if (!connection || !ipc.replaceDocument || !docCollection.trim()) {
+        const targetDb = (targetOverride?.database ?? docDatabase).trim() || "admin";
+        const targetCol = (targetOverride?.collection ?? docCollection).trim();
+        if (!connection || !ipc.replaceDocument || !targetCol) {
           return false;
         }
         applyTabPatch(originTabId, { pendingDocConfirmation: null, errorMessage: null });
         try {
           const resp = await ipc.replaceDocument({
             connectionId: connection.connectionId,
-            database: docDatabase.trim() || "admin",
-            collection: docCollection.trim(),
+            database: targetDb,
+            collection: targetCol,
             filterJson,
             replacementJson,
             confirmedDangerous,
@@ -3896,6 +5328,8 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             applyTabPatch(originTabId, {
               pendingDocConfirmation: {
                 kind: "replace",
+                database: targetDb,
+                collection: targetCol,
                 filterJson,
                 replacementJson,
                 reason: err.message,
@@ -3908,18 +5342,20 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
       },
 
-      async deleteDocument(filterJson, confirmedDangerous = false) {
+      async deleteDocument(filterJson, confirmedDangerous = false, targetOverride) {
         const originTabId = get().activeTabId;
         const { connection, docDatabase, docCollection } = get();
-        if (!connection || !ipc.deleteDocument || !docCollection.trim()) {
+        const targetDb = (targetOverride?.database ?? docDatabase).trim() || "admin";
+        const targetCol = (targetOverride?.collection ?? docCollection).trim();
+        if (!connection || !ipc.deleteDocument || !targetCol) {
           return false;
         }
         applyTabPatch(originTabId, { pendingDocConfirmation: null, errorMessage: null });
         try {
           const resp = await ipc.deleteDocument({
             connectionId: connection.connectionId,
-            database: docDatabase.trim() || "admin",
-            collection: docCollection.trim(),
+            database: targetDb,
+            collection: targetCol,
             filterJson,
             confirmedDangerous,
           });
@@ -3931,7 +5367,13 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         } catch (err) {
           if (isIpcError(err) && err.code === "CONFIRMATION_REQUIRED") {
             applyTabPatch(originTabId, {
-              pendingDocConfirmation: { kind: "delete", filterJson, reason: err.message },
+              pendingDocConfirmation: {
+                kind: "delete",
+                database: targetDb,
+                collection: targetCol,
+                filterJson,
+                reason: err.message,
+              },
             });
             return false;
           }
@@ -3943,7 +5385,13 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       async confirmPendingDocAction() {
         const pending = get().pendingDocConfirmation;
         if (!pending) return;
-        applyTabPatch(get().activeTabId, { pendingDocConfirmation: null });
+        const targetOverride =
+          pending.database || pending.collection
+            ? {
+                ...(pending.database ? { database: pending.database } : {}),
+                ...(pending.collection ? { collection: pending.collection } : {}),
+              }
+            : undefined;
         switch (pending.kind) {
           case "find":
             await get().executeDocumentFind(true);
@@ -3952,13 +5400,21 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             await get().executeDocumentAggregate(true);
             break;
           case "insert":
-            await get().insertDocument(pending.documentJson, true);
+            applyTabPatch(get().activeTabId, { pendingDocConfirmation: null });
+            await get().insertDocument(pending.documentJson, true, targetOverride);
             break;
           case "replace":
-            await get().replaceDocument(pending.filterJson, pending.replacementJson, true);
+            applyTabPatch(get().activeTabId, { pendingDocConfirmation: null });
+            await get().replaceDocument(
+              pending.filterJson,
+              pending.replacementJson,
+              true,
+              targetOverride,
+            );
             break;
           case "delete":
-            await get().deleteDocument(pending.filterJson, true);
+            applyTabPatch(get().activeTabId, { pendingDocConfirmation: null });
+            await get().deleteDocument(pending.filterJson, true, targetOverride);
             break;
         }
       },
@@ -3988,7 +5444,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
       },
 
-      async exportCurrentDocuments(format, scope, csvFormulaGuard = false) {
+      async exportCurrentDocuments(format, scope, csvFormulaGuard = true) {
         const { docSessionId, documents } = get();
         if (scope === "all" && docSessionId && ipc.exportNdjsonSession) {
           try {
@@ -4023,7 +5479,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           );
       },
 
-      async exportCurrentDocumentsToFile(format, fileName, csvFormulaGuard = false) {
+      async exportCurrentDocumentsToFile(format, fileName, csvFormulaGuard = true) {
         const { docSessionId } = get();
         if (!docSessionId || !ipc.exportNdjsonToFile) {
           return null;
@@ -4036,13 +5492,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             fileName: safeFileName,
             csvFormulaGuard,
           });
-          useToastStore
-            .getState()
-            .pushToast(
-              `Saved ${resp.rowsExported.toLocaleString()} documents to ${resp.path}`,
-              "success",
-              5000,
-            );
+          pushFileSavedToast(
+            `Saved ${resp.rowsExported.toLocaleString()} documents to ${resp.path}`,
+            resp.path,
+          );
           return resp.path;
         } catch (err) {
           applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
@@ -4069,17 +5522,16 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         });
       },
 
-      async scanKvKeys(cursor = 0, cursorTokenOverride) {
-        const originTabId = get().activeTabId;
-        const {
-          connection,
-          kvPattern,
-          kvCount,
-          kvDelimiter,
-          kvScanAppend,
-          kvKeyMetadata,
-          kvNextCursorToken,
-        } = get();
+      async scanKvKeys(cursor = 0, cursorTokenOverride, tabIdOverride) {
+        const originTabId = tabIdOverride ?? get().activeTabId;
+        const tab = getTabById(originTabId);
+        const connection = tab?.connection;
+        const kvPattern = tab?.kvPattern ?? get().kvPattern;
+        const kvCount = get().kvCount;
+        const kvDelimiter = tab?.kvDelimiter ?? get().kvDelimiter;
+        const kvScanAppend = tab?.kvScanAppend ?? get().kvScanAppend;
+        const kvKeyMetadata = tab?.kvKeyMetadata ?? get().kvKeyMetadata;
+        const kvNextCursorToken = tab?.kvNextCursorToken ?? get().kvNextCursorToken;
         if (!connection || !ipc.scanKvKeys) {
           return;
         }
@@ -4183,6 +5635,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           return;
         }
         applyTabPatch(originTabId, { pendingKvConfirmation: null, errorMessage: null });
+        const redactedDisplay = redactKvCommandForDisplay(parts);
         try {
           const outcome = await ipc.executeKvCommand({
             connectionId: conn.connectionId,
@@ -4193,9 +5646,17 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           applyTabPatch(originTabId, {
             kvCliOutput: [
               ...(liveTab?.kvCliOutput ?? []),
-              `> ${parts.join(" ")}`,
+              `> ${redactedDisplay}`,
               `${outcome.reply_text} (${outcome.elapsed_ms} ms)`,
             ],
+          });
+          appendActivity({
+            tabId: originTabId,
+            engine: conn.engine,
+            category: "kv",
+            status: "ok",
+            summary: redactedDisplay,
+            elapsedMs: outcome.elapsed_ms,
           });
         } catch (err) {
           if (isIpcError(err) && err.code === "CONFIRMATION_REQUIRED") {
@@ -4214,7 +5675,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             errorMessage: msg,
             kvCliOutput: [
               ...(liveTab?.kvCliOutput ?? []),
-              `> ${parts.join(" ")}`,
+              `> ${redactedDisplay}`,
               `ERROR: ${msg}`,
             ],
           });

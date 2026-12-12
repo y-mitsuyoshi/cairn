@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cairn_core::{
@@ -39,6 +39,9 @@ const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::KeyValue];
 
 /// Hard upper bound on `SCAN ... COUNT` to prevent blocking production Redis/Valkey event loops.
 pub const MAX_SCAN_COUNT: u32 = 1_000;
+
+/// Default connection establishment timeout applied when caller omits `connect_timeout_ms`.
+pub const DEFAULT_REDIS_CONNECT_TIMEOUT_MS: u64 = 15_000;
 
 /// Maximum number of items fetched per collection inspection call (`LRANGE`/`ZRANGE`/`HSCAN`/`SSCAN`).
 pub const MAX_COLLECTION_ITEMS: isize = 200;
@@ -110,6 +113,7 @@ pub struct RedisConnectOptions {
     pub engine: EngineId,
     pub topology: RedisTopologyConfig,
     pub read_only: bool,
+    pub connect_timeout_ms: Option<u64>,
 }
 
 impl fmt::Debug for RedisConnectOptions {
@@ -118,6 +122,7 @@ impl fmt::Debug for RedisConnectOptions {
             .field("engine", &self.engine)
             .field("topology", &self.topology)
             .field("read_only", &self.read_only)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
             .finish()
     }
 }
@@ -525,87 +530,110 @@ impl RedisDriver {
     pub async fn connect(opts: RedisConnectOptions) -> CairnResult<Self> {
         ensure_rustls_ring_provider();
 
+        let connect_timeout = Duration::from_millis(
+            opts.connect_timeout_ms
+                .filter(|&ms| ms > 0)
+                .unwrap_or(DEFAULT_REDIS_CONNECT_TIMEOUT_MS),
+        );
+
         let engine = match opts.engine {
             EngineId::Valkey => EngineId::Valkey,
             _ => EngineId::Redis,
         };
 
-        let (topology, handle, cluster_nodes, initial_db) = match opts.topology {
-            RedisTopologyConfig::Standalone { url } => {
-                let initial_db = parse_initial_db_from_url(&url);
-                let client = redis::Client::open(url).map_err(map_redis_error)?;
-                let conn = client
-                    .get_multiplexed_async_connection()
-                    .await
-                    .map_err(map_redis_error)?;
-                (
-                    KvTopology::Standalone,
-                    RedisConnHandle::Standalone(conn),
-                    Vec::new(),
-                    initial_db,
-                )
-            }
-            RedisTopologyConfig::Cluster { nodes } => {
-                let fallback_nodes: Vec<(String, u16)> = nodes
-                    .iter()
-                    .filter_map(|u| parse_host_port_from_url(u))
-                    .collect();
-                let client = ClusterClient::new(nodes).map_err(map_redis_error)?;
-                let mut conn = client
-                    .get_async_connection()
-                    .await
-                    .map_err(map_redis_error)?;
-                let discovered = match redis::cmd("CLUSTER")
-                    .arg("SLOTS")
-                    .query_async::<Value>(&mut conn)
-                    .await
-                {
-                    Ok(val) => {
-                        let parsed = parse_cluster_slots_primaries(&val);
-                        if parsed.is_empty() {
-                            fallback_nodes
-                        } else {
-                            parsed
-                        }
-                    }
-                    Err(_) => fallback_nodes,
-                };
-                (
-                    KvTopology::Cluster,
-                    RedisConnHandle::Cluster(conn),
-                    discovered,
-                    0u8,
-                )
-            }
-            RedisTopologyConfig::Sentinel {
-                sentinels,
-                service_name,
-                username,
-                password,
-            } => {
-                let mut conn_info = redis::RedisConnectionInfo::default();
-                if let Some(user) = username {
-                    conn_info = conn_info.set_username(user);
-                }
-                if let Some(pass) = password {
-                    conn_info = conn_info.set_password(pass);
-                }
-                let node_info =
-                    SentinelNodeConnectionInfo::default().set_redis_connection_info(conn_info);
+        let read_only = opts.read_only;
+        let topology_cfg = opts.topology;
 
-                let conn = if opts.read_only {
-                    // Prefer Replica in Read-Only mode, falling back to Master + client-side
-                    // Read-Only guard when no replica is provisioned.
-                    let replica_attempt = SentinelClient::build(
-                        sentinels.clone(),
-                        service_name.clone(),
-                        Some(node_info.clone()),
-                        redis::sentinel::SentinelServerType::Replica,
-                    );
-                    match replica_attempt {
-                        Ok(mut client) => match client.get_async_connection().await {
-                            Ok(c) => c,
-                            Err(_) => {
+        let connect_fut = async {
+            match topology_cfg {
+                RedisTopologyConfig::Standalone { url } => {
+                    let initial_db = parse_initial_db_from_url(&url);
+                    let client = redis::Client::open(url).map_err(map_redis_error)?;
+                    let conn = client
+                        .get_multiplexed_async_connection()
+                        .await
+                        .map_err(map_redis_error)?;
+                    Ok::<_, CairnError>((
+                        KvTopology::Standalone,
+                        RedisConnHandle::Standalone(conn),
+                        Vec::new(),
+                        initial_db,
+                    ))
+                }
+                RedisTopologyConfig::Cluster { nodes } => {
+                    let fallback_nodes: Vec<(String, u16)> = nodes
+                        .iter()
+                        .filter_map(|u| parse_host_port_from_url(u))
+                        .collect();
+                    let client = ClusterClient::new(nodes).map_err(map_redis_error)?;
+                    let mut conn = client
+                        .get_async_connection()
+                        .await
+                        .map_err(map_redis_error)?;
+                    let discovered = match redis::cmd("CLUSTER")
+                        .arg("SLOTS")
+                        .query_async::<Value>(&mut conn)
+                        .await
+                    {
+                        Ok(val) => {
+                            let parsed = parse_cluster_slots_primaries(&val);
+                            if parsed.is_empty() {
+                                fallback_nodes
+                            } else {
+                                parsed
+                            }
+                        }
+                        Err(_) => fallback_nodes,
+                    };
+                    Ok((
+                        KvTopology::Cluster,
+                        RedisConnHandle::Cluster(conn),
+                        discovered,
+                        0u8,
+                    ))
+                }
+                RedisTopologyConfig::Sentinel {
+                    sentinels,
+                    service_name,
+                    username,
+                    password,
+                } => {
+                    let mut conn_info = redis::RedisConnectionInfo::default();
+                    if let Some(user) = username {
+                        conn_info = conn_info.set_username(user);
+                    }
+                    if let Some(pass) = password {
+                        conn_info = conn_info.set_password(pass);
+                    }
+                    let node_info =
+                        SentinelNodeConnectionInfo::default().set_redis_connection_info(conn_info);
+
+                    let conn = if read_only {
+                        // Prefer Replica in Read-Only mode, falling back to Master + client-side
+                        // Read-Only guard when no replica is provisioned or reachable.
+                        let replica_budget = connect_timeout
+                            .checked_div(2)
+                            .unwrap_or(connect_timeout)
+                            .max(Duration::from_millis(100))
+                            .min(connect_timeout);
+                        let replica_attempt = SentinelClient::build(
+                            sentinels.clone(),
+                            service_name.clone(),
+                            Some(node_info.clone()),
+                            redis::sentinel::SentinelServerType::Replica,
+                        );
+                        let replica_conn = match replica_attempt {
+                            Ok(mut client) => {
+                                tokio::time::timeout(replica_budget, client.get_async_connection())
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                            }
+                            Err(_) => None,
+                        };
+                        match replica_conn {
+                            Some(c) => c,
+                            None => {
                                 let mut master_client = SentinelClient::build(
                                     sentinels,
                                     service_name,
@@ -618,42 +646,39 @@ impl RedisDriver {
                                     .await
                                     .map_err(map_redis_error)?
                             }
-                        },
-                        Err(_) => {
-                            let mut master_client = SentinelClient::build(
-                                sentinels,
-                                service_name,
-                                Some(node_info),
-                                redis::sentinel::SentinelServerType::Master,
-                            )
-                            .map_err(map_redis_error)?;
-                            master_client
-                                .get_async_connection()
-                                .await
-                                .map_err(map_redis_error)?
                         }
-                    }
-                } else {
-                    let mut sentinel_client = SentinelClient::build(
-                        sentinels,
-                        service_name,
-                        Some(node_info),
-                        redis::sentinel::SentinelServerType::Master,
-                    )
-                    .map_err(map_redis_error)?;
-                    sentinel_client
-                        .get_async_connection()
-                        .await
-                        .map_err(map_redis_error)?
-                };
-                (
-                    KvTopology::Sentinel,
-                    RedisConnHandle::Standalone(conn),
-                    Vec::new(),
-                    0u8,
-                )
+                    } else {
+                        let mut sentinel_client = SentinelClient::build(
+                            sentinels,
+                            service_name,
+                            Some(node_info),
+                            redis::sentinel::SentinelServerType::Master,
+                        )
+                        .map_err(map_redis_error)?;
+                        sentinel_client
+                            .get_async_connection()
+                            .await
+                            .map_err(map_redis_error)?
+                    };
+                    Ok((
+                        KvTopology::Sentinel,
+                        RedisConnHandle::Standalone(conn),
+                        Vec::new(),
+                        0u8,
+                    ))
+                }
             }
         };
+
+        let (topology, handle, cluster_nodes, initial_db) =
+            tokio::time::timeout(connect_timeout, connect_fut)
+                .await
+                .map_err(|_| {
+                    CairnError::timeout(format!(
+                        "Redis/Valkey connection timed out after {} ms",
+                        connect_timeout.as_millis()
+                    ))
+                })??;
 
         Ok(Self {
             engine,
@@ -663,7 +688,7 @@ impl RedisDriver {
             cluster_cursor_tokens: Mutex::new(HashMap::new()),
             next_cursor_token: AtomicU64::new(1),
             selected_db: AtomicU8::new(initial_db),
-            read_only: opts.read_only,
+            read_only,
             policy: DefaultSafetyPolicy::new(),
         })
     }

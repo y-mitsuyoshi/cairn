@@ -211,6 +211,7 @@ async fn redis_driver_enforces_scan_never_sends_keys_and_guards_read_only() {
             url: format!("redis://127.0.0.1:{port}/"),
         },
         read_only: true,
+        connect_timeout_ms: None,
     })
     .await
     .unwrap();
@@ -289,6 +290,7 @@ fn mongodb_kill_op_drop_guard_sharded_opid_pipeline_and_redacted_debug() {
         prefer_secondary_read: false,
         tls_enabled: true,
         default_max_time_ms: None,
+        connect_timeout_ms: None,
         spill_dir: None,
     };
     let dbg = format!("{opts:?}");
@@ -321,6 +323,7 @@ fn redis_zset_stream_formatting_cluster_cursors_and_redacted_debug() {
                 url: "rediss://default:TopSecretRedis@cache.internal:6379/0".to_string(),
             },
             read_only: true,
+            connect_timeout_ms: None,
         }
     );
     assert!(standalone_dbg.contains("[REDACTED]"));
@@ -455,6 +458,7 @@ async fn redis_driver_crud_ttl_delete_and_all_six_value_types() {
             url: format!("redis://127.0.0.1:{port}/"),
         },
         read_only: false,
+        connect_timeout_ms: None,
     })
     .await
     .unwrap();
@@ -516,10 +520,33 @@ async fn mongodb_tls_enabled_enforces_rustls_tls_and_parses_kill_op_ids() {
         prefer_secondary_read: false,
         tls_enabled: true,
         default_max_time_ms: None,
+        connect_timeout_ms: None,
         spill_dir: None,
     };
     let parsed_on = build_mongo_client_options(&tls_on).await.unwrap();
     assert!(matches!(parsed_on.tls, Some(MongoTls::Enabled(_))));
+    assert_eq!(
+        parsed_on.connect_timeout,
+        Some(std::time::Duration::from_millis(15_000))
+    );
+    assert_eq!(
+        parsed_on.server_selection_timeout,
+        Some(std::time::Duration::from_millis(15_000))
+    );
+
+    let custom_timeout = MongoConnectOptions {
+        connect_timeout_ms: Some(3_500),
+        ..tls_on.clone()
+    };
+    let parsed_custom = build_mongo_client_options(&custom_timeout).await.unwrap();
+    assert_eq!(
+        parsed_custom.connect_timeout,
+        Some(std::time::Duration::from_millis(3_500))
+    );
+    assert_eq!(
+        parsed_custom.server_selection_timeout,
+        Some(std::time::Duration::from_millis(3_500))
+    );
 
     let tls_off = MongoConnectOptions {
         tls_enabled: false,
@@ -692,6 +719,7 @@ async fn redis_atomic_writes_truncation_token_scan_ttl_guard_select_and_metrics(
             url: format!("redis://127.0.0.1:{port}/"),
         },
         read_only: false,
+        connect_timeout_ms: None,
     })
     .await
     .unwrap();
@@ -782,4 +810,38 @@ async fn redis_atomic_writes_truncation_token_scan_ttl_guard_select_and_metrics(
     assert_eq!(clients.len(), 1);
     assert_eq!(clients[0].id, "11");
     assert_eq!(clients[0].database.as_deref(), Some("db1"));
+}
+
+#[tokio::test]
+async fn redis_driver_enforces_connect_timeout_on_unresponsive_endpoint() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Accept the TCP connection and intentionally never reply so connect times out.
+    let _hold_server = tokio::spawn(async move {
+        if let Ok((_sock, _)) = listener.accept().await {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
+
+    let start = std::time::Instant::now();
+    let res = RedisDriver::connect(RedisConnectOptions {
+        engine: EngineId::Redis,
+        topology: RedisTopologyConfig::Standalone {
+            url: format!("redis://:secret@127.0.0.1:{port}/"),
+        },
+        read_only: true,
+        connect_timeout_ms: Some(150),
+    })
+    .await;
+    let elapsed = start.elapsed();
+
+    assert!(
+        matches!(res, Err(CairnError::Timeout(_))),
+        "expected Timeout error from stalled Redis handshake, got: {:?}",
+        res.err()
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "connect should fail promptly within timeout, took {elapsed:?}"
+    );
 }

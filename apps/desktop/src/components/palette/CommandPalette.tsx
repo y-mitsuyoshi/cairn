@@ -1,25 +1,50 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { useI18n } from "../../i18n";
+import { IconSearch } from "../ui/Icons";
+import { Kbd } from "../ui/Kbd";
+
+export type PaletteScope = "all" | "tables" | "columns" | "queries" | "connections" | "actions";
+
 export interface PaletteCommand {
   id: string;
   label: string;
   category: string;
-  shortcut?: string;
+  scope?: Exclude<PaletteScope, "all"> | undefined;
+  detail?: string | undefined;
+  shortcut?: string | undefined;
   action: () => void;
+  /** Optional Shift+Enter secondary action (e.g. insert table/column name directly into SQL editor). */
+  secondaryAction?: (() => void) | undefined;
 }
 
-/** Deterministic case-insensitive fuzzy/substring filter for the Cmd/Ctrl+K palette. */
+const MAX_RENDERED_RESULTS = 50;
+
+function inferScope(cmd: PaletteCommand): Exclude<PaletteScope, "all"> {
+  if (cmd.scope) return cmd.scope;
+  const cat = cmd.category.toLowerCase();
+  if (cat.includes("column")) return "columns";
+  if (cat.includes("table") || cat.includes("schema")) return "tables";
+  if (cat.includes("saved") || cat.includes("query") || cat.includes("history")) return "queries";
+  if (cat.includes("profile") || cat.includes("connect")) return "connections";
+  return "actions";
+}
+
+/** Deterministic case-insensitive multi-token filter for Search Everywhere / Cmd+K palette. */
 export function filterPaletteCommands(
   commands: PaletteCommand[],
   query: string,
+  scope: PaletteScope = "all",
 ): PaletteCommand[] {
+  const scoped =
+    scope === "all" ? commands : commands.filter((cmd) => inferScope(cmd) === scope);
   const q = query.trim().toLowerCase();
   if (!q) {
-    return commands;
+    return scoped;
   }
   const tokens = q.split(/\s+/);
-  return commands.filter((cmd) => {
-    const haystack = `${cmd.category} ${cmd.label}`.toLowerCase();
+  return scoped.filter((cmd) => {
+    const haystack = `${cmd.category} ${cmd.label} ${cmd.detail ?? ""}`.toLowerCase();
     return tokens.every((tok) => haystack.includes(tok));
   });
 }
@@ -31,33 +56,59 @@ interface CommandPaletteProps {
 }
 
 export function CommandPalette({ open, onClose, commands }: CommandPaletteProps) {
+  const { t } = useI18n();
   const [query, setQuery] = useState("");
+  const [scope, setScope] = useState<PaletteScope>("all");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
-  const filtered = useMemo(() => filterPaletteCommands(commands, query), [commands, query]);
+  const filteredAll = useMemo(
+    () => filterPaletteCommands(commands, query, scope),
+    [commands, query, scope],
+  );
+  const filtered = useMemo(() => filteredAll.slice(0, MAX_RENDERED_RESULTS), [filteredAll]);
 
-  // Clamp selectedIndex whenever filtered list shrinks dynamically (e.g. schema/connection change).
+  const availableScopes = useMemo(() => {
+    const present = new Set<PaletteScope>(["all"]);
+    for (const c of commands) {
+      present.add(inferScope(c));
+    }
+    return present;
+  }, [commands]);
+
   const clampedIndex =
     filtered.length === 0 ? 0 : Math.min(selectedIndex, filtered.length - 1);
 
   useEffect(() => {
-    if (open) {
-      previouslyFocusedRef.current =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      setQuery("");
-      setSelectedIndex(0);
-      requestAnimationFrame(() => inputRef.current?.focus());
-    } else if (previouslyFocusedRef.current) {
-      previouslyFocusedRef.current.focus();
+    if (!open) {
+      if (previouslyFocusedRef.current && previouslyFocusedRef.current.isConnected) {
+        previouslyFocusedRef.current.focus();
+      }
       previouslyFocusedRef.current = null;
+      return;
     }
+    previouslyFocusedRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setQuery("");
+    setScope("all");
+    setSelectedIndex(0);
+    requestAnimationFrame(() => inputRef.current?.focus());
+
+    const onWinKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onWinKey);
+    return () => window.removeEventListener("keydown", onWinKey);
   }, [open]);
 
-  // Keep active keyboard selection scrolled into view inside the palette list.
   useEffect(() => {
     if (!open) return;
     const activeBtn = itemRefs.current[clampedIndex];
@@ -70,27 +121,38 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
     return null;
   }
 
-  const runSelected = (idx: number) => {
+  const runSelected = (idx: number, useSecondary = false) => {
     const cmd = filtered[idx];
-    if (cmd) {
-      onClose();
+    if (!cmd) return;
+    onClose();
+    if (useSecondary && cmd.secondaryAction) {
+      cmd.secondaryAction();
+    } else {
       cmd.action();
     }
   };
+
+  const scopePills: Array<{ id: PaletteScope; label: string }> = [
+    { id: "all", label: t("palette.scopeAll") },
+    { id: "tables", label: t("palette.scopeTables") },
+    { id: "columns", label: t("palette.scopeColumns") },
+    { id: "queries", label: t("palette.scopeQueries") },
+    { id: "connections", label: t("palette.scopeConnections") },
+    { id: "actions", label: t("palette.scopeActions") },
+  ];
 
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Command Palette"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/40 pt-20 backdrop-blur-xs dark:bg-slate-950/75"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 pt-16 backdrop-blur-[2px]"
       onClick={onClose}
       onKeyDown={(e) => {
         if (e.key === "Escape") {
           e.preventDefault();
           onClose();
         } else if (e.key === "Tab" && dialogRef.current) {
-          // Focus trap within the palette dialog
           const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
             'input, button:not([disabled]), [tabindex]:not([tabindex="-1"])',
           );
@@ -110,10 +172,12 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
     >
       <div
         ref={dialogRef}
-        className="w-full max-w-xl overflow-hidden rounded-lg border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        className="w-full max-w-2xl overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+        style={{ boxShadow: "var(--shadow-modal)" }}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center border-b border-slate-200 px-3 py-2.5 dark:border-slate-800">
+        <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] px-3.5 py-3">
+          <IconSearch size={15} className="shrink-0 text-[var(--text-muted)]" />
           <input
             ref={inputRef}
             type="text"
@@ -137,20 +201,52 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
                 setSelectedIndex((prev) => Math.max(prev - 1, 0));
               } else if (e.key === "Enter") {
                 e.preventDefault();
-                runSelected(clampedIndex);
+                runSelected(clampedIndex, e.shiftKey);
               }
             }}
-            placeholder="Type a command, profile, table, paradigm, or export format..."
-            className="w-full bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder:text-slate-500"
+            placeholder={t("palette.placeholder")}
+            className="w-full bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
-          <kbd className="rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-400">
-            ESC
-          </kbd>
+          <Kbd shortcut="Esc" />
         </div>
 
-        <ul role="listbox" aria-label="Matching commands" className="max-h-80 overflow-auto py-1 text-xs">
+        {/* Search Everywhere Scope Pills */}
+        {availableScopes.size > 2 && (
+          <div className="flex flex-wrap items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 px-3 py-1.5 text-[11px]">
+            {scopePills
+              .filter((p) => availableScopes.has(p.id))
+              .map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setScope(p.id);
+                    setSelectedIndex(0);
+                  }}
+                  className={`rounded-md px-2 py-0.5 transition ${
+                    scope === p.id
+                      ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            <span className="ml-auto hidden text-[10px] text-[var(--text-muted)] sm:inline">
+              Shift+Enter inserts identifier
+            </span>
+          </div>
+        )}
+
+        <ul
+          role="listbox"
+          aria-label="Matching commands"
+          className="max-h-96 overflow-auto py-1.5 text-xs"
+        >
           {filtered.length === 0 ? (
-            <li className="px-4 py-6 text-center text-slate-500">No matching commands.</li>
+            <li className="px-4 py-8 text-center text-[var(--text-muted)]">
+              {t("palette.noMatches")}
+            </li>
           ) : (
             filtered.map((cmd, idx) => (
               <li key={cmd.id} role="option" aria-selected={idx === clampedIndex}>
@@ -160,29 +256,37 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
                   }}
                   type="button"
                   onMouseEnter={() => setSelectedIndex(idx)}
-                  onClick={() => runSelected(idx)}
-                  className={`flex w-full items-center justify-between px-4 py-2 text-left ${
+                  onClick={(e) => runSelected(idx, e.shiftKey)}
+                  className={`flex w-full items-center justify-between gap-3 px-4 py-2 text-left transition ${
                     idx === clampedIndex
-                      ? "bg-emerald-600/20 text-emerald-900 dark:bg-emerald-600/25 dark:text-emerald-200"
-                      : "text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                      ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                      : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]/70"
                   }`}
                 >
-                  <div className="flex items-center gap-2">
-                    <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                       {cmd.category}
                     </span>
-                    <span>{cmd.label}</span>
+                    <span className="truncate font-medium">{cmd.label}</span>
+                    {cmd.detail && (
+                      <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                        {cmd.detail}
+                      </span>
+                    )}
                   </div>
-                  {cmd.shortcut ? (
-                    <kbd className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                      {cmd.shortcut}
-                    </kbd>
-                  ) : null}
+                  {cmd.shortcut ? <Kbd shortcut={cmd.shortcut} /> : null}
                 </button>
               </li>
             ))
           )}
         </ul>
+
+        {filteredAll.length > MAX_RENDERED_RESULTS && (
+          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-1 text-right text-[10px] text-[var(--text-muted)]">
+            Showing top {MAX_RENDERED_RESULTS} of {filteredAll.length} matches — keep typing to
+            narrow.
+          </div>
+        )}
       </div>
     </div>
   );

@@ -13,6 +13,7 @@
 use async_trait::async_trait;
 use cairn_core::{CairnError, CairnResult, CredentialKind, CredentialProvider, SecretString};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_KEYRING_SERVICE: &str = "dev.cairn.desktop";
 
@@ -110,27 +111,32 @@ impl KeyringSlotStore for OsKeyringBackend<'_> {
 }
 
 /// Resolve a secret from `store`, transparently reassembling `<account>:chunk:0..N` when chunked.
+///
+/// All intermediate secret buffers are wrapped in `Zeroizing<String>` so partial reads or
+/// errors never leave plaintext secrets unzeroized on the heap.
 pub fn resolve_secret_chunked(
     store: &impl KeyringSlotStore,
     account: &str,
 ) -> CairnResult<Option<SecretString>> {
-    let Some(primary) = store.get_slot(account)? else {
+    let Some(primary_raw) = store.get_slot(account)? else {
         return Ok(None);
     };
+    let mut primary = Zeroizing::new(primary_raw);
     if let Some(chunk_count) = parse_chunk_manifest(&primary) {
-        let mut assembled = String::new();
+        let mut assembled = Zeroizing::new(String::new());
         for idx in 0..chunk_count {
             let chunk_key = chunk_account_key(account, idx);
-            let Some(chunk) = store.get_slot(&chunk_key)? else {
+            let Some(chunk_raw) = store.get_slot(&chunk_key)? else {
                 return Err(CairnError::storage(format!(
                     "keyring secret `{account}` is missing chunk {idx} of {chunk_count}"
                 )));
             };
+            let chunk = Zeroizing::new(chunk_raw);
             assembled.push_str(&chunk);
         }
-        return Ok(Some(SecretString::new(assembled)));
+        return Ok(Some(SecretString::new(std::mem::take(&mut *assembled))));
     }
-    Ok(Some(SecretString::new(primary)))
+    Ok(Some(SecretString::new(std::mem::take(&mut *primary))))
 }
 
 /// Store a secret in `store`, splitting across `<account>:chunk:0..N` whenever
@@ -147,6 +153,7 @@ pub fn store_secret_chunked(
         .get_slot(account)
         .ok()
         .flatten()
+        .map(Zeroizing::new)
         .and_then(|v| parse_chunk_manifest(&v))
         .unwrap_or(0);
 
@@ -190,6 +197,7 @@ pub fn delete_secret_chunked(store: &mut impl KeyringSlotStore, account: &str) -
         .get_slot(account)
         .ok()
         .flatten()
+        .map(Zeroizing::new)
         .and_then(|v| parse_chunk_manifest(&v))
         .unwrap_or(0);
 

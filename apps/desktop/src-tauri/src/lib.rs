@@ -14,7 +14,7 @@ use tauri::Manager;
 pub use crate::state::ensure_rustls_crypto_provider;
 use crate::state::AppState;
 use crate::updater::{
-    default_enterprise_policy_path, load_enterprise_policy_fail_closed, should_initialize_updater,
+    load_effective_enterprise_policy_fail_closed, should_initialize_updater,
     EffectiveSecurityPolicy,
 };
 
@@ -50,7 +50,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None => Store::open_in_memory()?,
             };
             let settings = store.settings().get().unwrap_or_default();
-            let enterprise = load_enterprise_policy_fail_closed(&default_enterprise_policy_path());
+            let enterprise = load_effective_enterprise_policy_fail_closed(None);
             let effective = EffectiveSecurityPolicy::resolve(&settings, enterprise.as_ref());
 
             let updater_pubkey = app
@@ -81,6 +81,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::get_sqlite_path_hints,
             commands::connect_postgres,
             commands::connect_mysql,
+            commands::connect_clickhouse,
+            commands::connect_bigquery,
+            commands::connect_libsql,
+            commands::connect_cassandra,
+            commands::connect_sql_server,
             commands::connect_spanner_sidecar,
             commands::disconnect_source,
             commands::introspect_schema,
@@ -126,6 +131,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::trust_known_host,
             commands::remove_known_host,
             commands::connect_mongodb,
+            commands::connect_elasticsearch,
+            commands::connect_dynamodb,
+            commands::connect_couchdb,
+            commands::connect_memcached,
             commands::list_document_databases,
             commands::list_collections,
             commands::execute_document_find,
@@ -144,6 +153,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::update_kv_ttl,
             commands::delete_kv_keys,
             commands::execute_kv_command,
+            commands::get_table_info,
+            commands::get_statement_at_cursor,
+            commands::build_ddl_sql,
+            commands::diff_table_schemas,
+            commands::export_sql_dump_to_file,
+            commands::export_profiles_json,
+            commands::import_profiles_json,
+            commands::test_connection,
         ]);
 
     builder.run(tauri::generate_context!())?;

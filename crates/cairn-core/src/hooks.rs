@@ -259,7 +259,14 @@ const KV_DANGEROUS_COMMANDS: &[&str] = &[
     "REPLICAOF",
     "EVAL",
     "EVALSHA",
+    "EVAL_RO",
+    "EVALSHA_RO",
     "FCALL",
+    "FCALL_RO",
+    "FUNCTION",
+    "MODULE",
+    "SAVE",
+    "FAILOVER",
     "SCRIPT",
     "ACL",
     "SWAPDB",
@@ -268,6 +275,8 @@ const KV_DANGEROUS_COMMANDS: &[&str] = &[
     "BGSAVE",
     "BGREWRITEAOF",
 ];
+
+const MEMCACHED_READ_ONLY_COMMANDS: &[&str] = &["GET", "GETS", "STATS", "VERSION"];
 
 /// Default open-source `PreExecutionPolicy` enforcing Read-Only mode, Production safeguards,
 /// destructive SQL/Document checks, and Redis/Valkey `KEYS *` / flush guards.
@@ -379,7 +388,7 @@ impl DefaultSafetyPolicy {
         PolicyDecision::Allow
     }
 
-    fn evaluate_kv(ctx: &ExecutionContext, command: &[String]) -> PolicyDecision {
+    fn evaluate_kv(ctx: &ExecutionContext, engine: EngineId, command: &[String]) -> PolicyDecision {
         let Some(first) = command.first() else {
             return PolicyDecision::Deny {
                 reason: "Empty Key-Value command".to_string(),
@@ -390,6 +399,40 @@ impl DefaultSafetyPolicy {
             return PolicyDecision::Deny {
                 reason: "Empty Key-Value command".to_string(),
             };
+        }
+
+        if engine == EngineId::Memcached {
+            let subcmd = command.get(1).map(|s| s.trim().to_ascii_uppercase());
+            let is_read = if cmd == "LRU_CRAWLER" {
+                subcmd.as_deref() == Some("METADUMP")
+            } else {
+                MEMCACHED_READ_ONLY_COMMANDS.contains(&cmd.as_str())
+            };
+            let display_cmd = match (cmd.as_str(), subcmd.as_deref()) {
+                ("LRU_CRAWLER", Some(sub)) if !sub.is_empty() => format!("{cmd} {sub}"),
+                _ => cmd.clone(),
+            };
+            if ctx.read_only && !is_read {
+                return PolicyDecision::Deny {
+                    reason: format!("Read-only mode blocks Memcached command `{display_cmd}`"),
+                };
+            }
+            if cmd == "FLUSH_ALL" && !ctx.confirmed_dangerous {
+                return PolicyDecision::RequireConfirmation {
+                    reason: format!(
+                        "Dangerous Memcached command `FLUSH_ALL` on {} environment requires explicit confirmation",
+                        ctx.environment.as_str()
+                    ),
+                };
+            }
+            if ctx.environment.is_production() && !is_read && !ctx.confirmed_dangerous {
+                return PolicyDecision::RequireConfirmation {
+                    reason: format!(
+                        "Mutating Memcached command `{display_cmd}` on Production environment requires explicit confirmation"
+                    ),
+                };
+            }
+            return PolicyDecision::Allow;
         }
 
         // Structurally guard KEYS even in read-only mode because KEYS blocks production Redis/Valkey.
@@ -507,8 +550,10 @@ impl PreExecutionPolicy for DefaultSafetyPolicy {
                 ..
             } => Self::evaluate_document(context, database, collection, *operation, *empty_filter),
             ExecutionIntent::KeyValueCommand {
-                context, command, ..
-            } => Self::evaluate_kv(context, command),
+                context,
+                engine,
+                command,
+            } => Self::evaluate_kv(context, *engine, command),
         };
         Ok(decision)
     }

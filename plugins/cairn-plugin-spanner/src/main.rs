@@ -27,6 +27,7 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
+use cairn_core::driver::TableInfoSummary;
 use cairn_core::{
     split_statements, ColumnMeta, ColumnSummary, ForeignKeyMeta, HealthStatus, IndexMeta,
     RelationalSchema, SchemaNamespace, SecretString, SqlDialect, StatementKind, TableMeta,
@@ -44,6 +45,85 @@ use uuid::Uuid;
 
 const STREAM_BATCH_ROWS: usize = 4_096;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hard cap on buffered HTTP response size (64 MiB) to prevent OOM DoS (H1).
+const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_GCP_RESOURCE_ID_LEN: usize = 128;
+
+fn validate_gcp_resource_id(label: &str, value: &str) -> Result<(), HttpJsonError> {
+    if value.is_empty() || value.len() > MAX_GCP_RESOURCE_ID_LEN {
+        return Err(HttpJsonError {
+            rpc_code: -32602,
+            message: format!("{label} must be 1..={MAX_GCP_RESOURCE_ID_LEN} characters"),
+        });
+    }
+    if value == "." || value == ".." || value.contains("..") {
+        return Err(HttpJsonError {
+            rpc_code: -32602,
+            message: format!("{label} must not contain path traversal segments"),
+        });
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(HttpJsonError {
+            rpc_code: -32602,
+            message: format!(
+                "{label} contains invalid characters (allowed: A-Z, a-z, 0-9, ., _, -)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_http_token_no_ctl(label: &str, value: &str) -> Result<(), String> {
+    if value
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7F || b.is_ascii_whitespace())
+    {
+        return Err(format!(
+            "{label} contains forbidden whitespace or HTTP control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn is_google_spanner_official_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    lower == "spanner.googleapis.com"
+        || lower.ends_with(".spanner.googleapis.com")
+        || lower == "googleapis.com"
+        || lower.ends_with(".googleapis.com")
+}
+
+fn validate_spanner_session_name(
+    project_id: &str,
+    instance_id: &str,
+    database_id: &str,
+    session_name: &str,
+) -> Result<(), HttpJsonError> {
+    let expected_prefix =
+        format!("projects/{project_id}/instances/{instance_id}/databases/{database_id}/sessions/");
+    let Some(suffix) = session_name.strip_prefix(&expected_prefix) else {
+        return Err(HttpJsonError {
+            rpc_code: -32000,
+            message: "Spanner server returned unexpected session_name prefix".to_string(),
+        });
+    };
+    if suffix.is_empty()
+        || suffix.len() > 256
+        || suffix.contains("..")
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(HttpJsonError {
+            rpc_code: -32000,
+            message: "Spanner server returned invalid session identifier".to_string(),
+        });
+    }
+    Ok(())
+}
 
 static RUSTLS_PROVIDER_INIT: Once = Once::new();
 static TLS_CLIENT_CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
@@ -168,6 +248,8 @@ struct RestEndpoint {
 impl RestEndpoint {
     fn parse(raw: &str, access_token: Option<SecretString>) -> Result<Self, String> {
         let trimmed = raw.trim().trim_end_matches('/');
+        validate_http_token_no_ctl("Spanner endpoint", trimmed)?;
+
         let (https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
             (true, r)
         } else if let Some(r) = trimmed.strip_prefix("http://") {
@@ -183,6 +265,12 @@ impl RestEndpoint {
 
         if authority.is_empty() {
             return Err("empty Spanner REST host".to_string());
+        }
+        if authority.contains('@') || authority.contains('?') || authority.contains('#') {
+            return Err("invalid authority syntax in Spanner endpoint".to_string());
+        }
+        if path_part.contains('?') || path_part.contains('#') || path_part.contains("..") {
+            return Err("invalid path syntax in Spanner endpoint".to_string());
         }
 
         let default_port = if https { 443 } else { 80 };
@@ -204,12 +292,29 @@ impl RestEndpoint {
             (authority.to_string(), default_port)
         };
 
+        if host.is_empty() {
+            return Err("empty Spanner REST host".to_string());
+        }
+        validate_http_token_no_ctl("Spanner host", &host)?;
+
+        // H1: Never attach OAuth2 bearer tokens to plaintext HTTP or non-googleapis.com endpoints.
+        let safe_token = if https && is_google_spanner_official_host(&host) {
+            if let Some(tok) = access_token {
+                validate_http_token_no_ctl("Spanner accessToken", tok.expose())?;
+                Some(tok)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             https,
             host,
             port,
             base_path: path_part.trim_end_matches('/').to_string(),
-            access_token,
+            access_token: safe_token,
         })
     }
 
@@ -285,6 +390,12 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         if end + 2 > raw.len() {
             return Err("truncated HTTP chunked response body".to_string());
         }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!(
+                "Spanner HTTP chunked response exceeded {} MiB safety limit",
+                MAX_HTTP_RESPONSE_BYTES / (1024 * 1024)
+            ));
+        }
         out.extend_from_slice(&raw[pos..end]);
         if &raw[end..end + 2] != b"\r\n" {
             return Err("malformed HTTP chunked body (missing chunk CRLF delimiter)".to_string());
@@ -354,6 +465,14 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), HttpJsonError> {
             message: msg,
         })?
     } else if let Some(expected) = content_length {
+        if expected > MAX_HTTP_RESPONSE_BYTES {
+            return Err(HttpJsonError {
+                rpc_code: -32000,
+                message: format!(
+                    "Spanner HTTP response Content-Length ({expected} bytes) exceeds 64 MiB limit"
+                ),
+            });
+        }
         if body_raw.len() < expected {
             return Err(HttpJsonError {
                 rpc_code: -32000,
@@ -365,6 +484,12 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), HttpJsonError> {
         }
         body_raw[..expected].to_vec()
     } else {
+        if body_raw.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err(HttpJsonError {
+                rpc_code: -32000,
+                message: "Spanner HTTP response body exceeds 64 MiB limit".to_string(),
+            });
+        }
         body_raw.to_vec()
     };
 
@@ -379,7 +504,15 @@ fn read_http_response_bytes<R: Read>(
     loop {
         match reader.read(&mut buf) {
             Ok(0) => return Ok(()),
-            Ok(n) => response_bytes.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                if response_bytes.len().saturating_add(n) > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(HttpJsonError {
+                        rpc_code: -32000,
+                        message: "Spanner HTTP response exceeded 64 MiB safety limit".to_string(),
+                    });
+                }
+                response_bytes.extend_from_slice(&buf[..n]);
+            }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
                 // Some TLS servers close TCP cleanly without sending TLS close_notify after
@@ -471,17 +604,38 @@ fn http_json_request_blocking(
     };
 
     let full_path = format!("{}{}", endpoint.base_path, path);
+    let host_header = endpoint.host_header();
+    validate_http_token_no_ctl("HTTP method", method).map_err(|msg| HttpJsonError {
+        rpc_code: -32602,
+        message: msg,
+    })?;
+    validate_http_token_no_ctl("HTTP request path", &full_path).map_err(|msg| HttpJsonError {
+        rpc_code: -32602,
+        message: msg,
+    })?;
+    validate_http_token_no_ctl("HTTP Host header", &host_header).map_err(|msg| HttpJsonError {
+        rpc_code: -32602,
+        message: msg,
+    })?;
+
     let mut req_head = format!(
-        "{method} {full_path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
-        endpoint.host_header()
+        "{method} {full_path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
     );
-    if let Some(token) = endpoint
-        .access_token
-        .as_ref()
-        .map(SecretString::expose)
-        .filter(|t| !t.trim().is_empty())
-    {
-        let _ = write!(&mut req_head, "Authorization: Bearer {token}\r\n");
+    if endpoint.https && is_google_spanner_official_host(&endpoint.host) {
+        if let Some(token) = endpoint
+            .access_token
+            .as_ref()
+            .map(SecretString::expose)
+            .filter(|t| !t.trim().is_empty())
+        {
+            validate_http_token_no_ctl("Authorization token", token).map_err(|msg| {
+                HttpJsonError {
+                    rpc_code: -32602,
+                    message: msg,
+                }
+            })?;
+            let _ = write!(&mut req_head, "Authorization: Bearer {token}\r\n");
+        }
     }
     if body_json.is_some() {
         let _ = write!(
@@ -684,6 +838,10 @@ impl SpannerSession {
     }
 
     async fn connect(config: SpannerConnectParams) -> Result<Self, HttpJsonError> {
+        validate_gcp_resource_id("projectId", &config.project_id)?;
+        validate_gcp_resource_id("instanceId", &config.instance_id)?;
+        validate_gcp_resource_id("databaseId", &config.database_id)?;
+
         let emu_raw = config
             .emulator_host
             .as_deref()
@@ -758,6 +916,12 @@ impl SpannerSession {
                         rpc_code: -32000,
                         message: "Spanner REST sessions.create response missing `name`".to_string(),
                     })?;
+                validate_spanner_session_name(
+                    &config.project_id,
+                    &config.instance_id,
+                    &config.database_id,
+                    &session_name,
+                )?;
                 Ok(Self {
                     config,
                     backend: SessionBackend::Rest(RestSessionState {
@@ -1200,6 +1364,83 @@ impl SpannerSession {
         }
         ddl.push(';');
         Ok(ddl)
+    }
+
+    async fn table_info(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+        cancel: &CancellationToken,
+    ) -> Result<TableInfoSummary, HttpJsonError> {
+        let schema = self.introspect(cancel).await?;
+        let default_ns = schema.namespaces.first().map(|ns| ns.name.clone());
+        let found = schema
+            .namespaces
+            .into_iter()
+            .flat_map(|ns| ns.tables)
+            .find(|t| t.name.eq_ignore_ascii_case(table));
+        let Some(tbl) = found else {
+            return Err(HttpJsonError {
+                rpc_code: -32004,
+                message: format!("Spanner table `{table}` not found"),
+            });
+        };
+
+        let exact_row_count = match &self.backend {
+            SessionBackend::Mock { singers, albums } => {
+                if tbl.name.eq_ignore_ascii_case("Albums") {
+                    Some(albums.len() as u64)
+                } else if tbl.name.eq_ignore_ascii_case("Singers") {
+                    Some(singers.len() as u64)
+                } else {
+                    Some(0)
+                }
+            }
+            SessionBackend::Rest(rest) => {
+                let quoted = match self.config.dialect {
+                    SpannerDialect::GoogleSql => format!("`{}`", tbl.name.replace('`', "``")),
+                    SpannerDialect::Postgres => format!("\"{}\"", tbl.name.replace('"', "\"\"")),
+                };
+                let count_sql = format!("SELECT COUNT(*) FROM {quoted}");
+                self.rest_query_rows(rest, &count_sql, cancel)
+                    .await
+                    .ok()
+                    .and_then(|rows| rows.first().and_then(|r| json_cell_str(r.first())))
+                    .and_then(|s| s.parse::<u64>().ok())
+            }
+        };
+
+        let ddl = self.table_ddl(namespace, &tbl.name, cancel).await.ok();
+        let parent_table = tbl.parent_table.clone().or_else(|| {
+            tbl.kind
+                .strip_prefix("interleaved_table(parent=")
+                .and_then(|r| r.strip_suffix(')'))
+                .map(str::to_string)
+        });
+        let table_type = if parent_table.is_some() {
+            "interleaved_table".to_string()
+        } else {
+            tbl.kind.clone()
+        };
+
+        Ok(TableInfoSummary {
+            table_name: tbl.name,
+            namespace: namespace
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(default_ns),
+            table_type,
+            exact_row_count,
+            data_size_bytes: None,
+            index_size_bytes: None,
+            total_size_bytes: None,
+            engine_name: Some(format!("Cloud Spanner ({})", self.config.dialect.as_str())),
+            collation: None,
+            comment: None,
+            parent_table,
+            ddl,
+        })
     }
 
     async fn execute_rest(
@@ -2028,6 +2269,29 @@ async fn run_loop() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 };
                 send_rpc_response(&writer, &resp).await?;
             }
+            "relational.table_info" => {
+                let sess_opt = session.lock().await.clone();
+                let resp = match (
+                    sess_opt,
+                    serde_json::from_value::<TableDdlParams>(req.params),
+                ) {
+                    (Some(s), Ok(params)) => {
+                        let cancel = CancellationToken::new();
+                        match s
+                            .table_info(params.namespace.as_deref(), &params.table, &cancel)
+                            .await
+                        {
+                            Ok(info) => JsonRpcResponse::ok(id, serde_json::to_value(info)?),
+                            Err(err) => JsonRpcResponse::err(id, err.rpc_code, err.message),
+                        }
+                    }
+                    (None, _) => JsonRpcResponse::err(id, -32003, "spanner session not connected"),
+                    (_, Err(e)) => {
+                        JsonRpcResponse::err(id, -32602, format!("invalid table_info params: {e}"))
+                    }
+                };
+                send_rpc_response(&writer, &resp).await?;
+            }
             "relational.explain" => {
                 let sess_opt = session.lock().await.clone();
                 match (
@@ -2363,5 +2627,82 @@ mod tests {
             strip_spanner_explain_prefix("SELECT * FROM Singers"),
             "SELECT * FROM Singers"
         );
+    }
+
+    #[test]
+    fn spanner_h1_security_guards_block_crlf_traversal_token_leak_and_oversized_response() {
+        // 1. GCP resource ID validation blocks path traversal, slashes, whitespace, CRLF
+        assert!(validate_gcp_resource_id("projectId", "my-proj_1.0").is_ok());
+        assert!(validate_gcp_resource_id("projectId", "../other").is_err());
+        assert!(validate_gcp_resource_id("instanceId", "inst/evil").is_err());
+        assert!(validate_gcp_resource_id("databaseId", "db\r\nX-Injected: 1").is_err());
+        assert!(validate_gcp_resource_id("databaseId", "db?query=1").is_err());
+
+        // 2. HTTP CRLF / header injection rejected in endpoint & token
+        assert!(RestEndpoint::parse("http://127.0.0.1:9020\r\nX-Bad: 1", None).is_err());
+        assert!(RestEndpoint::parse(
+            "https://spanner.googleapis.com",
+            Some(SecretString::new("ya29.tok\r\nEvil: 1"))
+        )
+        .is_err());
+
+        // 3. OAuth2 Bearer token MUST be stripped for plaintext HTTP and non-googleapis hosts
+        let plain_ep = RestEndpoint::parse(
+            "http://127.0.0.1:9020",
+            Some(SecretString::new("ya29.SECRET_DO_NOT_SEND")),
+        )
+        .unwrap();
+        assert!(plain_ep.access_token.is_none());
+
+        let custom_https_ep = RestEndpoint::parse(
+            "https://evil.example.com",
+            Some(SecretString::new("ya29.SECRET_DO_NOT_SEND")),
+        )
+        .unwrap();
+        assert!(custom_https_ep.access_token.is_none());
+
+        let gcp_ep = RestEndpoint::parse(
+            "https://spanner.googleapis.com",
+            Some(SecretString::new("ya29.VALID_TOKEN")),
+        )
+        .unwrap();
+        assert!(gcp_ep.access_token.is_some());
+
+        // 4. Server-returned session_name prefix & suffix validation
+        assert!(validate_spanner_session_name(
+            "proj",
+            "inst",
+            "db",
+            "projects/proj/instances/inst/databases/db/sessions/abc_123-xyz"
+        )
+        .is_ok());
+        assert!(validate_spanner_session_name(
+            "proj",
+            "inst",
+            "db",
+            "projects/other/instances/inst/databases/db/sessions/abc"
+        )
+        .is_err());
+        assert!(validate_spanner_session_name(
+            "proj",
+            "inst",
+            "db",
+            "projects/proj/instances/inst/databases/db/sessions/abc\r\nEvil: 1"
+        )
+        .is_err());
+        assert!(validate_spanner_session_name(
+            "proj",
+            "inst",
+            "db",
+            "projects/proj/instances/inst/databases/db/sessions/../../ddl"
+        )
+        .is_err());
+
+        // 5. Response size cap blocks >64 MiB Content-Length headers immediately
+        let huge_header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            MAX_HTTP_RESPONSE_BYTES + 1
+        );
+        assert!(parse_http_response(huge_header.as_bytes()).is_err());
     }
 }

@@ -1,6 +1,6 @@
 use cairn_core::{
-    format_sql, format_sql_literal, quote_sql_identifier, split_statements, SqlDialect,
-    StatementKind,
+    format_sql, format_sql_literal, quote_sql_identifier, split_statements, statement_at_cursor,
+    SqlDialect, StatementKind,
 };
 
 #[test]
@@ -487,4 +487,206 @@ fn classifies_mariadb_analyze_queries_as_read_and_table_analyze_as_ddl() {
             "table-stats ANALYZE must remain DDL: `{ddl_sql}`"
         );
     }
+}
+
+#[test]
+fn round4_h2_mariadb_executable_conditional_comments_cannot_bypass_policy() {
+    let drop_stmt = split_statements("/*M! DROP TABLE users */", SqlDialect::Mysql);
+    assert_eq!(drop_stmt.len(), 1);
+    assert_eq!(drop_stmt[0].kind, StatementKind::Ddl);
+    assert!(drop_stmt[0].is_destructive_ddl);
+    assert_eq!(drop_stmt[0].first_keyword.as_deref(), Some("DROP"));
+
+    let versioned_del = split_statements("/*M!100001 DELETE FROM audit_logs */", SqlDialect::Mysql);
+    assert_eq!(versioned_del.len(), 1);
+    assert_eq!(versioned_del[0].kind, StatementKind::Write);
+    assert_eq!(versioned_del[0].first_keyword.as_deref(), Some("DELETE"));
+    assert!(!versioned_del[0].has_where_clause);
+
+    let multi = split_statements(
+        "SELECT 1; /*M!100500 INSERT INTO stealth VALUES (1) */",
+        SqlDialect::Mysql,
+    );
+    assert_eq!(multi.len(), 2);
+    assert_eq!(multi[0].kind, StatementKind::Read);
+    assert_eq!(multi[1].kind, StatementKind::Write);
+    assert_eq!(multi[1].first_keyword.as_deref(), Some("INSERT"));
+}
+
+#[test]
+fn round4_m3_multi_cte_risk_escalation_and_mariadb_analyze_dml() {
+    // Second CTE has unguarded DELETE while first CTE is only INSERT -> must escalate to DELETE without WHERE
+    let multi_cte = "WITH a AS (INSERT INTO audit VALUES (1) RETURNING id), \
+        b AS (DELETE FROM users RETURNING *) SELECT * FROM a";
+    let stmts = split_statements(multi_cte, SqlDialect::Postgres);
+    assert_eq!(stmts.len(), 1);
+    assert_eq!(stmts[0].kind, StatementKind::Write);
+    assert_eq!(stmts[0].first_keyword.as_deref(), Some("DELETE"));
+    assert!(!stmts[0].has_where_clause);
+
+    // Outer INSERT must not mask an inner CTE's unguarded UPDATE without WHERE
+    let masked = "WITH u AS (UPDATE accounts SET balance = 0 RETURNING id) \
+        INSERT INTO log SELECT id FROM u";
+    let stmts2 = split_statements(masked, SqlDialect::Postgres);
+    assert_eq!(stmts2.len(), 1);
+    assert_eq!(stmts2[0].kind, StatementKind::Write);
+    assert_eq!(stmts2[0].first_keyword.as_deref(), Some("UPDATE"));
+    assert!(!stmts2[0].has_where_clause);
+
+    // MariaDB `ANALYZE DELETE/UPDATE/INSERT/REPLACE` executes inner DML and must classify as Write
+    for (sql, expected_kw, expect_where) in [
+        ("ANALYZE DELETE FROM users", "DELETE", false),
+        ("ANALYZE UPDATE users SET active = 0", "UPDATE", false),
+        (
+            "ANALYZE UPDATE users SET active = 0 WHERE id = 1",
+            "UPDATE",
+            true,
+        ),
+        (
+            "ANALYZE INSERT INTO users(name) VALUES ('a')",
+            "INSERT",
+            false,
+        ),
+        (
+            "ANALYZE REPLACE INTO users(id) VALUES (1)",
+            "REPLACE",
+            false,
+        ),
+    ] {
+        let res = split_statements(sql, SqlDialect::Mysql);
+        assert_eq!(res.len(), 1, "expected 1 stmt for `{sql}`");
+        assert_eq!(
+            res[0].kind,
+            StatementKind::Write,
+            "expected Write for `{sql}`"
+        );
+        assert_eq!(res[0].first_keyword.as_deref(), Some(expected_kw));
+        assert_eq!(res[0].has_where_clause, expect_where);
+    }
+}
+
+#[test]
+fn round4_new_dialects_quoting_comments_and_write_classification() {
+    // ClickHouse: backticks, backslash escape, OPTIMIZE/SYSTEM/KILL as Write
+    assert_eq!(
+        quote_sql_identifier("analytics.events", SqlDialect::ClickHouse),
+        "`analytics`.`events`"
+    );
+    assert_eq!(
+        format_sql_literal(Some(r"a\b'c"), SqlDialect::ClickHouse),
+        r"'a\\b''c'"
+    );
+    for ch_write in [
+        "OPTIMIZE TABLE events FINAL",
+        "SYSTEM FLUSH LOGS",
+        "KILL QUERY WHERE query_id = 'abc' SYNC",
+    ] {
+        let s = split_statements(ch_write, SqlDialect::ClickHouse);
+        assert_eq!(s[0].kind, StatementKind::Write, "{ch_write}");
+    }
+
+    // BigQuery: `#` comments, raw strings, backticks, EXPORT/LOAD as Write
+    assert_eq!(
+        quote_sql_identifier("proj.dataset.tbl", SqlDialect::BigQuery),
+        "`proj`.`dataset`.`tbl`"
+    );
+    let bq = split_statements(
+        "# comment ; ignored\nSELECT r'C:\\'; DROP TABLE t;",
+        SqlDialect::BigQuery,
+    );
+    assert_eq!(bq.len(), 2);
+    assert_eq!(bq[0].kind, StatementKind::Read);
+    assert_eq!(bq[1].kind, StatementKind::Ddl);
+    assert_eq!(
+        split_statements(
+            "EXPORT DATA OPTIONS(uri='gs://b/*') AS SELECT 1",
+            SqlDialect::BigQuery
+        )[0]
+        .kind,
+        StatementKind::Write
+    );
+
+    // CQL: `//` comments, `$$...$$` dollar quotes, double-quotes, `BEGIN BATCH` = Write
+    assert_eq!(
+        quote_sql_identifier("ks.events", SqlDialect::Cql),
+        "\"ks\".\"events\""
+    );
+    let cql = split_statements(
+        "// cql comment ; ignored\nSELECT $$a;b$$ FROM ks.tbl; BEGIN BATCH INSERT INTO ks.tbl (id) VALUES (1) APPLY BATCH;",
+        SqlDialect::Cql,
+    );
+    assert_eq!(cql.len(), 2);
+    assert_eq!(cql[0].kind, StatementKind::Read);
+    assert_eq!(cql[1].kind, StatementKind::Write);
+    assert_eq!(cql[1].first_keyword.as_deref(), Some("BEGIN"));
+
+    // T-SQL: `[bracket]` idents with `]]` escape, nested block comments, EXEC/DBCC/BACKUP
+    assert_eq!(
+        quote_sql_identifier("dbo.my]table", SqlDialect::TSql),
+        "[dbo].[my]]table]"
+    );
+    let tsql = split_statements(
+        "/* outer /* inner ; */ still */ SELECT [a;b] FROM [dbo].[my]]table]; EXEC dbo.sp_wipe; BACKUP DATABASE app TO DISK = 'x';",
+        SqlDialect::TSql,
+    );
+    assert_eq!(tsql.len(), 3);
+    assert_eq!(tsql[0].kind, StatementKind::Read);
+    assert_eq!(tsql[1].kind, StatementKind::Write);
+    assert_eq!(tsql[2].kind, StatementKind::Ddl);
+}
+
+#[test]
+fn round4_statement_at_cursor_locates_exact_statement_across_boundaries() {
+    assert!(statement_at_cursor("   -- only comment\n", 5, SqlDialect::Postgres).is_none());
+
+    let script = "-- header\nSELECT 1;\nSELECT '日本語';\nDELETE FROM t WHERE id = 2;";
+    let s1_start = script.find("SELECT 1").unwrap();
+    let s1_semi_after = s1_start + "SELECT 1;".len();
+    let s2_start = script.find("SELECT '日本語'").unwrap();
+    let s3_start = script.find("DELETE FROM").unwrap();
+
+    // Leading comment -> statement 0
+    let (idx, stmt) = statement_at_cursor(script, 0, SqlDialect::Postgres).unwrap();
+    assert_eq!(idx, 0);
+    assert_eq!(stmt.raw_slice, "SELECT 1");
+
+    // Immediately after `;` on same line -> still statement 0
+    let (idx, stmt) = statement_at_cursor(script, s1_semi_after, SqlDialect::Postgres).unwrap();
+    assert_eq!(idx, 0);
+    assert_eq!(stmt.raw_slice, "SELECT 1");
+
+    // Inside UTF-8 statement 1 (including mid-character byte offset clamping)
+    let jp_offset = script.find('日').unwrap() + 1; // intentionally mid-UTF8 byte
+    let (idx, stmt) = statement_at_cursor(script, jp_offset, SqlDialect::Postgres).unwrap();
+    assert_eq!(idx, 1);
+    assert_eq!(stmt.raw_slice, "SELECT '日本語'");
+
+    // Inside statement 2 and past EOF
+    let (idx, stmt) = statement_at_cursor(script, s2_start, SqlDialect::Postgres).unwrap();
+    assert_eq!(idx, 1);
+    assert_eq!(stmt.kind, StatementKind::Read);
+
+    let (idx, stmt) = statement_at_cursor(script, s3_start + 5, SqlDialect::Postgres).unwrap();
+    assert_eq!(idx, 2);
+    assert_eq!(stmt.kind, StatementKind::Write);
+
+    let (idx, stmt) = statement_at_cursor(script, script.len() + 99, SqlDialect::Postgres).unwrap();
+    assert_eq!(idx, 2);
+    assert_eq!(stmt.raw_slice, "DELETE FROM t WHERE id = 2");
+
+    // Semicolon on its own line stays with preceding statement, line after moves to next
+    let multiline_semi = "SELECT 1\n;\n  SELECT 2;";
+    let semi_pos = multiline_semi.find(';').unwrap();
+    assert_eq!(
+        statement_at_cursor(multiline_semi, semi_pos, SqlDialect::Postgres)
+            .unwrap()
+            .0,
+        0
+    );
+    assert_eq!(
+        statement_at_cursor(multiline_semi, semi_pos + 2, SqlDialect::Postgres)
+            .unwrap()
+            .0,
+        1
+    );
 }

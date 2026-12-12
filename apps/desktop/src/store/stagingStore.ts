@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 import type { EngineId } from "../ipc/tauriClient";
+import { isTransactionalSqlEngine } from "../utils/engineCatalog";
 import {
   formatSqlLiteral,
   quoteQualifiedTableName,
@@ -45,10 +46,15 @@ export interface StagingState {
   inserts: StagedRowInsert[];
   deletes: Record<string, StagedRowDelete>;
 
+  /** Switch active table target; clears pending edits when switching to a different table (P0 safety). */
   setTableName(name: string): void;
+  /** Explicit user override inside StagingDiffModal preserving current pending edits. */
+  renameTargetTable(name: string): void;
   stageCellEdit(edit: StagedCellUpdate): void;
   revertCellEdit(rowKey: string, column: string): void;
   stageRowInsert(values: Record<string, string | null>): void;
+  /** Sequel Ace Duplicate Row: stage a new insert row prefilled from an existing row, clearing PK columns. */
+  duplicateRowAsInsert(rowValues: Record<string, string | null>, pkColumns?: string[]): void;
   updateRowInsertCell(tempId: string, column: string, value: string | null): void;
   removeRowInsert(tempId: string): void;
   toggleRowDelete(del: StagedRowDelete): void;
@@ -96,7 +102,8 @@ export function generateStagedTransactionSql(
   }
 
   const tableIdent = quoteQualifiedTableName(tableName, engine, spannerDialect);
-  const stmts: string[] = ["BEGIN;"];
+  const wrapTx = isTransactionalSqlEngine(engine);
+  const stmts: string[] = wrapTx ? ["BEGIN;"] : [];
 
   // Group cell updates by rowKey so each modified row produces one atomic UPDATE statement.
   const byRow = new Map<string, StagedCellUpdate[]>();
@@ -154,7 +161,9 @@ export function generateStagedTransactionSql(
     stmts.push(`DELETE FROM ${tableIdent} WHERE ${whereClause};`);
   }
 
-  stmts.push("COMMIT;");
+  if (wrapTx) {
+    stmts.push("COMMIT;");
+  }
   return stmts.join("\n");
 }
 
@@ -175,6 +184,22 @@ export function createStagingStore() {
     deletes: {},
 
     setTableName(tableName) {
+      const normalized = tableName.trim() || "untitled_table";
+      set((state) => {
+        if (state.tableName === normalized) {
+          return state;
+        }
+        // P0 safety (#133): switching target table MUST clear pending staged edits from the prior table.
+        return {
+          tableName: normalized,
+          updates: {},
+          inserts: [],
+          deletes: {},
+        };
+      });
+    },
+
+    renameTargetTable(tableName) {
       set({ tableName: tableName.trim() || "untitled_table" });
     },
 
@@ -185,7 +210,19 @@ export function createStagingStore() {
         if (edit.nextValue === edit.originalValue) {
           delete next[cellKey];
         } else {
-          next[cellKey] = edit;
+          // Anchor pkValues to original pre-edit row key if an earlier edit on this row already recorded it.
+          const existingRowEdit = Object.values(state.updates).find(
+            (u) => u.rowKey === edit.rowKey,
+          );
+          const anchored: StagedCellUpdate = existingRowEdit
+            ? {
+                ...edit,
+                pkColumn: existingRowEdit.pkColumn,
+                pkValue: existingRowEdit.pkValue,
+                ...(existingRowEdit.pkValues ? { pkValues: existingRowEdit.pkValues } : {}),
+              }
+            : edit;
+          next[cellKey] = anchored;
         }
         return { updates: next };
       });
@@ -208,6 +245,15 @@ export function createStagingStore() {
       set((state) => ({
         inserts: [...state.inserts, { tempId, values: { ...values } }],
       }));
+    },
+
+    duplicateRowAsInsert(rowValues, pkColumns = []) {
+      const pkSet = new Set(pkColumns.map((c) => c.toLowerCase()));
+      const cloned: Record<string, string | null> = {};
+      for (const [col, val] of Object.entries(rowValues)) {
+        cloned[col] = pkSet.has(col.toLowerCase()) ? null : val;
+      }
+      get().stageRowInsert(cloned);
     },
 
     updateRowInsertCell(tempId, column, value) {

@@ -30,6 +30,12 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Frontend dependency advisory report (pnpm audit --audit-level=high)
+        shell: bash
+        run: |
+          # Report High/Critical npm advisories (including build-time dev deps such as picomatch)
+          # without failing offline/frozen-lockfile CI while upstream fixes are pending.
+          pnpm audit --audit-level=high || echo "::warning::pnpm audit reported high/critical advisory in pnpm-lock.yaml; review dev/prod impact"
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build

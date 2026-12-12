@@ -45,7 +45,7 @@ function MetricSparkline({ samples }: { samples: number[] }) {
     <svg width={width} height={height} className="overflow-visible">
       <polyline
         fill="none"
-        stroke="#10b981"
+        stroke="var(--accent)"
         strokeWidth="2"
         strokeLinecap="round"
         strokeLinejoin="round"
@@ -72,6 +72,8 @@ export function ServerMonitorModal({
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const onRefreshRef = useRef(onRefresh);
   onRefreshRef.current = onRefresh;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const [autoRefresh, setAutoRefresh] = useState(false);
   const [confirmKillId, setConfirmKillId] = useState<string | null>(null);
@@ -84,17 +86,27 @@ export function ServerMonitorModal({
   }, [connectionId]);
 
   useEffect(() => {
-    if (open) {
-      previouslyFocusedRef.current =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      setConfirmKillId(null);
-      if (connected) {
-        void onRefreshRef.current();
+    if (!open) {
+      if (previouslyFocusedRef.current) {
+        previouslyFocusedRef.current.focus();
+        previouslyFocusedRef.current = null;
       }
-    } else if (previouslyFocusedRef.current) {
-      previouslyFocusedRef.current.focus();
-      previouslyFocusedRef.current = null;
+      return;
     }
+    previouslyFocusedRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setConfirmKillId(null);
+    if (connected) {
+      void onRefreshRef.current();
+    }
+    const onWinKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onWinKey);
+    return () => window.removeEventListener("keydown", onWinKey);
   }, [open, connected]);
 
   useEffect(() => {

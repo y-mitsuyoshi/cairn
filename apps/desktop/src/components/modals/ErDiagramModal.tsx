@@ -66,6 +66,8 @@ export function ErDiagramModal({
   const canvasInnerRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -81,18 +83,28 @@ export function ErDiagramModal({
   }, []);
 
   useEffect(() => {
-    if (open) {
-      previouslyFocusedRef.current =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      setSearch("");
-      setSelectedId(null);
-      setZoom(1);
-      setPan({ x: 24, y: 24 });
-      setOffsets({});
-    } else if (previouslyFocusedRef.current) {
-      previouslyFocusedRef.current.focus();
-      previouslyFocusedRef.current = null;
+    if (!open) {
+      if (previouslyFocusedRef.current) {
+        previouslyFocusedRef.current.focus();
+        previouslyFocusedRef.current = null;
+      }
+      return;
     }
+    previouslyFocusedRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setSearch("");
+    setSelectedId(null);
+    setZoom(1);
+    setPan({ x: 24, y: 24 });
+    setOffsets({});
+    const onWinKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onWinKey);
+    return () => window.removeEventListener("keydown", onWinKey);
   }, [open]);
 
   const baseLayout = useMemo(() => {
@@ -350,15 +362,24 @@ export function ErDiagramModal({
     }
     const vbWidth = Math.max(400, maxX - minX);
     const vbHeight = Math.max(300, maxY - minY);
+    const isDark =
+      typeof document === "undefined" || document.documentElement.classList.contains("dark");
+    const svgBg = isDark ? "#151412" : "#F7F4EE";
+    const cardFill = isDark ? "#1E1C19" : "#FFFFFF";
+    const cardStroke = isDark ? "#4A433B" : "#CFC7B8";
+    const titleColor = isDark ? "#E27B52" : "#C25934";
+    const textColor = isDark ? "#F2EEE7" : "#1F1C18";
+    const fkStroke = isDark ? "#E27B52" : "#C25934";
+    const intlvStroke = isDark ? "#C48BB2" : "#7D4B6E";
     const svgLines: string[] = [
       `<svg xmlns="http://www.w3.org/2000/svg" width="${vbWidth}" height="${vbHeight}" viewBox="${minX} ${minY} ${vbWidth} ${vbHeight}">`,
-      `<rect x="${minX}" y="${minY}" width="${vbWidth}" height="${vbHeight}" fill="#0f172a"/>`,
+      `<rect x="${minX}" y="${minY}" width="${vbWidth}" height="${vbHeight}" fill="${svgBg}"/>`,
     ];
     for (const edge of baseLayout.edges) {
       const from = nodeMap.get(edge.fromId);
       const to = nodeMap.get(edge.toId);
       if (!from || !to) continue;
-      const stroke = edge.kind === "interleave" ? "#a78bfa" : "#10b981";
+      const stroke = edge.kind === "interleave" ? intlvStroke : fkStroke;
       const dash = edge.kind === "interleave" ? ' stroke-dasharray="6 4"' : "";
       if (edge.fromId === edge.toId) {
         const rx = from.x + from.width;
@@ -381,14 +402,14 @@ export function ErDiagramModal({
     }
     for (const node of nodes) {
       svgLines.push(
-        `<rect x="${node.x}" y="${node.y}" width="${node.width}" height="${node.height}" rx="6" fill="#1e293b" stroke="#475569"/>`,
-        `<text x="${node.x + 10}" y="${node.y + 22}" fill="#34d399" font-family="monospace" font-size="12" font-weight="bold">${escapeXml(node.qualifiedName)}</text>`,
+        `<rect x="${node.x}" y="${node.y}" width="${node.width}" height="${node.height}" rx="8" fill="${cardFill}" stroke="${cardStroke}"/>`,
+        `<text x="${node.x + 10}" y="${node.y + 22}" fill="${titleColor}" font-family="monospace" font-size="12" font-weight="bold">${escapeXml(node.qualifiedName)}</text>`,
       );
       node.table.columns.slice(0, MAX_VISIBLE_COLS).forEach((col, idx) => {
         const y = node.y + CARD_HEADER_H + (idx + 1) * CARD_ROW_H - 6;
         const prefix = col.is_primary_key ? "PK " : "";
         svgLines.push(
-          `<text x="${node.x + 10}" y="${y}" fill="#e2e8f0" font-family="monospace" font-size="11">${escapeXml(`${prefix}${col.name}: ${col.data_type}`)}</text>`,
+          `<text x="${node.x + 10}" y="${y}" fill="${textColor}" font-family="monospace" font-size="11">${escapeXml(`${prefix}${col.name}: ${col.data_type}`)}</text>`,
         );
       });
     }
@@ -555,7 +576,7 @@ export function ErDiagramModal({
 
         {/* Interactive Canvas */}
         <div
-          className="relative min-h-0 flex-1 cursor-grab overflow-auto bg-slate-100 active:cursor-grabbing dark:bg-slate-950"
+          className="cairn-dot-grid relative min-h-0 flex-1 cursor-grab overflow-auto active:cursor-grabbing"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget || e.target === canvasInnerRef.current) {
               startCanvasPan(e.clientX, e.clientY);

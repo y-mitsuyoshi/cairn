@@ -1,5 +1,13 @@
-import type { EngineId, ParamBindValue, QueryParamSpec, RelationalSchema, TableMeta } from "../ipc/tauriClient";
+import type {
+  ColumnMeta,
+  EngineId,
+  ParamBindValue,
+  QueryParamSpec,
+  RelationalSchema,
+  TableMeta,
+} from "../ipc/tauriClient";
 import { formatSqlLiteral, quoteQualifiedTableName, quoteSqlIdentifier } from "./exportData";
+import { sanitizeUriPassword } from "./uriUtils";
 
 export type SpannerDialectKind = "google_sql" | "postgres";
 
@@ -28,10 +36,13 @@ export type VisualFilterOperator =
   | "<"
   | "<="
   | "LIKE"
+  | "NOT LIKE"
   | "ILIKE"
   | "IS NULL"
   | "IS NOT NULL"
   | "IN";
+
+export type VisualFilterCombinator = "AND" | "OR";
 
 export interface VisualFilterChip {
   id: string;
@@ -51,6 +62,7 @@ export interface VisualBrowseSqlOptions {
   engine: EngineId;
   spannerDialect?: SpannerDialectKind | undefined;
   filters: VisualFilterChip[];
+  combinator?: VisualFilterCombinator | undefined;
   sorts: VisualSortChip[];
   limit?: number | undefined;
 }
@@ -61,18 +73,39 @@ export function engineToSqlDialect(
 ): string {
   switch (engine) {
     case "postgres":
+    case "cockroach_db":
+    case "redshift":
       return "postgres";
     case "mysql":
     case "maria_db":
     case "ti_db":
       return "mysql";
     case "sqlite":
+    case "libsql":
       return "sqlite";
+    case "sql_server":
+      return "t_sql";
+    case "click_house":
+      return "click_house";
+    case "big_query":
+      return "big_query";
+    case "cassandra":
+      return "cql";
     case "cloud_spanner":
       return spannerDialect === "postgres" ? "postgres" : "spanner_google_sql";
     default:
       return "ansi";
   }
+}
+
+function supportsNativeIlike(engine: EngineId, spannerDialect?: SpannerDialectKind): boolean {
+  if (engine === "postgres" || engine === "cockroach_db" || engine === "redshift") {
+    return true;
+  }
+  if (engine === "cloud_spanner" && spannerDialect === "postgres") {
+    return true;
+  }
+  return false;
 }
 
 export function findTableMeta(
@@ -215,31 +248,53 @@ export function compareGridCellValues(va: string | null, vb: string | null): num
   return va.localeCompare(vb);
 }
 
-/** Build a dialect-safe SELECT query from visual WHERE filters & ORDER BY chips. */
+/** Build a dialect-safe SELECT query from visual WHERE filters (AND/OR) & ORDER BY chips. */
 export function buildVisualBrowseSql(opts: VisualBrowseSqlOptions): string {
-  const { tableName, engine, spannerDialect, filters, sorts, limit = 200 } = opts;
+  const {
+    tableName,
+    engine,
+    spannerDialect,
+    filters,
+    combinator = "AND",
+    sorts,
+    limit = 200,
+  } = opts;
   const tableIdent = quoteQualifiedTableName(tableName, engine, spannerDialect);
   const parts: string[] = [`SELECT * FROM ${tableIdent}`];
 
-  const validFilters = filters.filter((f) => f.column.trim().length > 0);
-  if (validFilters.length > 0) {
-    const clauses = validFilters.map((f) => {
-      const col = quoteSqlIdentifier(f.column, engine, spannerDialect);
-      if (f.operator === "IS NULL" || f.operator === "IS NOT NULL") {
-        return `${col} ${f.operator}`;
+  const clauses: string[] = [];
+  for (const f of filters) {
+    if (!f.column.trim()) continue;
+    const col = quoteSqlIdentifier(f.column, engine, spannerDialect);
+    if (f.operator === "IS NULL" || f.operator === "IS NOT NULL") {
+      clauses.push(`${col} ${f.operator}`);
+      continue;
+    }
+    if (f.operator === "IN") {
+      const items = f.value
+        .split(",")
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0)
+        .map((item) => formatSqlLiteral(item, engine, spannerDialect));
+      // Never emit invalid empty `IN ()` predicate
+      if (items.length === 0) {
+        continue;
       }
-      if (f.operator === "IN") {
-        const items = f.value
-          .split(",")
-          .map((item) => item.trim())
-          .filter((item) => item.length > 0)
-          .map((item) => formatSqlLiteral(item, engine, spannerDialect));
-        const listExpr = items.length > 0 ? items.join(", ") : "''";
-        return `${col} IN (${listExpr})`;
-      }
-      return `${col} ${f.operator} ${formatSqlLiteral(f.value, engine, spannerDialect)}`;
-    });
-    parts.push(`WHERE ${clauses.join(" AND ")}`);
+      clauses.push(`${col} IN (${items.join(", ")})`);
+      continue;
+    }
+    if (f.operator === "ILIKE" && !supportsNativeIlike(engine, spannerDialect)) {
+      clauses.push(`LOWER(${col}) LIKE LOWER(${formatSqlLiteral(f.value, engine, spannerDialect)})`);
+      continue;
+    }
+    clauses.push(`${col} ${f.operator} ${formatSqlLiteral(f.value, engine, spannerDialect)}`);
+  }
+
+  if (clauses.length > 0) {
+    const joined = clauses.join(` ${combinator} `);
+    parts.push(
+      combinator === "OR" && clauses.length > 1 ? `WHERE (${joined})` : `WHERE ${joined}`,
+    );
   }
 
   const validSorts = sorts.filter((s) => s.column.trim().length > 0);
@@ -252,6 +307,406 @@ export function buildVisualBrowseSql(opts: VisualBrowseSqlOptions): string {
 
   parts.push(`LIMIT ${Math.max(1, Math.min(limit, 100_000))};`);
   return parts.join(" ");
+}
+
+/**
+ * Security (H3): Redact embedded secrets, credentials, tokens, and URI passwords before writing
+ * SQL or commands into `localStorage` or the in-memory Activity Console ring buffer.
+ */
+export function redactSqlForClientStorage(raw: string): string {
+  if (!raw) return raw;
+  let out = raw;
+  // Redact URI credentials (including passwords containing `/`, `?`, `#`)
+  out = out.replace(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'<>]+/g, (uri) => sanitizeUriPassword(uri));
+  // Redact SQL DDL / auth clauses: IDENTIFIED BY '...', PASSWORD '...', PASSWORD = '...'
+  out = out.replace(
+    /\b(IDENTIFIED\s+BY|PASSWORD|SECRET|API_KEY|ACCESS_TOKEN|TOKEN|PRIVATE_KEY|PASSPHRASE)\b(\s*(?:=|:)?\s*)('(?:''|[^'])*'|"(?:""|[^"])*"|\S+)/gi,
+    (_m, kw: string, sep: string) => `${kw}${sep}'[REDACTED]'`,
+  );
+  // Redact Bearer tokens
+  out = out.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]");
+  return out;
+}
+
+/**
+ * Security (H3): Redact sensitive Redis / KV CLI arguments (`AUTH`, `ACL SETUSER`, `CONFIG SET requirepass`)
+ * before displaying in CLI output or logging to the Activity Console.
+ */
+export function redactKvCommandForDisplay(args: string[]): string {
+  if (args.length === 0) return "";
+  const cmd = (args[0] ?? "").toUpperCase();
+  const safe = [...args];
+  if (cmd === "AUTH") {
+    // AUTH password  OR  AUTH username password
+    if (safe.length === 2) {
+      safe[1] = "[REDACTED]";
+    } else if (safe.length >= 3) {
+      safe[2] = "[REDACTED]";
+    }
+  } else if (cmd === "ACL" && (safe[1] ?? "").toUpperCase() === "SETUSER") {
+    for (let i = 3; i < safe.length; i += 1) {
+      const tok = safe[i] ?? "";
+      if (tok.startsWith(">") || tok.startsWith("<") || tok.startsWith("#")) {
+        safe[i] = `${tok[0]}[REDACTED]`;
+      }
+    }
+  } else if (cmd === "CONFIG" && (safe[1] ?? "").toUpperCase() === "SET") {
+    const param = (safe[2] ?? "").toLowerCase();
+    if ((param.includes("pass") || param.includes("secret") || param.includes("auth")) && safe.length >= 4) {
+      safe[3] = "[REDACTED]";
+    }
+  }
+  return safe
+    .map((arg) => (/\s/.test(arg) ? JSON.stringify(arg) : arg))
+    .join(" ");
+}
+
+export interface ExtractedStatement {
+  sql: string;
+  startOffset: number;
+  endOffset: number;
+  statementIndex: number;
+}
+
+/**
+ * Quote/comment/dollar-quote aware SQL statement extractor at a given cursor offset.
+ * Used as a fast local fallback when backend `get_statement_at_cursor` IPC is unavailable.
+ */
+export function extractStatementAtOffset(sql: string, offset: number): ExtractedStatement | null {
+  if (!sql.trim()) return null;
+  const spans: Array<{ start: number; end: number }> = [];
+  let stmtStart = 0;
+  let i = 0;
+  const len = sql.length;
+
+  while (i < len) {
+    const ch = sql[i] ?? "";
+    const next = sql[i + 1] ?? "";
+    if (ch === "-" && next === "-") {
+      while (i < len && sql[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < len && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
+      i = Math.min(len, i + 2);
+      continue;
+    }
+    if (ch === "$") {
+      const m = /^\$[A-Za-z_0-9]*\$/.exec(sql.slice(i));
+      if (m) {
+        const close = sql.indexOf(m[0], i + m[0].length);
+        if (close !== -1) {
+          i = close + m[0].length;
+          continue;
+        }
+      }
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const quote = ch;
+      i += 1;
+      while (i < len) {
+        if (sql[i] === "\\" && quote !== '"') {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === ";") {
+      spans.push({ start: stmtStart, end: i + 1 });
+      stmtStart = i + 1;
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  if (stmtStart < len) {
+    spans.push({ start: stmtStart, end: len });
+  }
+
+  const nonEmpty = spans
+    .map((s) => {
+      const raw = sql.slice(s.start, s.end);
+      const trimmed = raw.trim();
+      const lead = raw.indexOf(trimmed);
+      return {
+        sql: trimmed,
+        startOffset: s.start + (lead >= 0 ? lead : 0),
+        endOffset: s.start + (lead >= 0 ? lead : 0) + trimmed.length,
+      };
+    })
+    .filter((s) => s.sql.length > 0);
+
+  if (nonEmpty.length === 0) return null;
+
+  const clamped = Math.max(0, Math.min(offset, len));
+  for (let idx = 0; idx < nonEmpty.length; idx += 1) {
+    const item = nonEmpty[idx]!;
+    if (clamped >= item.startOffset && clamped <= item.endOffset) {
+      return { ...item, statementIndex: idx };
+    }
+  }
+  // If cursor is in trailing whitespace after a statement, pick the nearest preceding statement.
+  for (let idx = nonEmpty.length - 1; idx >= 0; idx -= 1) {
+    const item = nonEmpty[idx]!;
+    if (clamped >= item.startOffset) {
+      return { ...item, statementIndex: idx };
+    }
+  }
+  const first = nonEmpty[0]!;
+  return { ...first, statementIndex: 0 };
+}
+
+export interface DdlColumnDraft {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  isPrimaryKey: boolean;
+  defaultExpr?: string | null;
+}
+
+export type LocalDdlOperation =
+  | {
+      kind: "create_table";
+      namespace?: string | null;
+      table: string;
+      columns: DdlColumnDraft[];
+    }
+  | {
+      kind: "add_column";
+      namespace?: string | null;
+      table: string;
+      column: DdlColumnDraft;
+    }
+  | {
+      kind: "drop_column";
+      namespace?: string | null;
+      table: string;
+      columnName: string;
+    }
+  | {
+      kind: "create_index";
+      namespace?: string | null;
+      table: string;
+      indexName: string;
+      columns: string[];
+      unique?: boolean;
+    }
+  | {
+      kind: "drop_index";
+      namespace?: string | null;
+      table?: string | null;
+      indexName: string;
+    }
+  | {
+      kind: "truncate_table";
+      namespace?: string | null;
+      table: string;
+    }
+  | {
+      kind: "drop_table";
+      namespace?: string | null;
+      table: string;
+    };
+
+/** Dialect-safe DDL builder fallback (never auto-executes; produces SQL preview for user review). */
+export function buildDdlSqlLocal(
+  op: LocalDdlOperation,
+  engine: EngineId,
+  spannerDialect?: SpannerDialectKind,
+): string {
+  const qualify = (ns: string | null | undefined, tbl: string) =>
+    quoteQualifiedTableName(
+      ns && ns !== "main" && ns !== "public" ? `${ns}.${tbl}` : tbl,
+      engine,
+      spannerDialect,
+    );
+
+  if (op.kind === "create_table") {
+    const tblIdent = qualify(op.namespace, op.table);
+    const pkCols = op.columns.filter((c) => c.isPrimaryKey).map((c) => c.name);
+    const colLines = op.columns.map((c) => {
+      const colIdent = quoteSqlIdentifier(c.name, engine, spannerDialect);
+      const parts = [colIdent, c.dataType.trim() || "TEXT"];
+      if (!c.nullable) parts.push("NOT NULL");
+      if (c.defaultExpr && c.defaultExpr.trim()) parts.push(`DEFAULT ${c.defaultExpr.trim()}`);
+      return `  ${parts.join(" ")}`;
+    });
+    if (pkCols.length > 0) {
+      const pkList = pkCols.map((c) => quoteSqlIdentifier(c, engine, spannerDialect)).join(", ");
+      colLines.push(`  PRIMARY KEY (${pkList})`);
+    }
+    return `CREATE TABLE ${tblIdent} (\n${colLines.join(",\n")}\n);`;
+  }
+
+  if (op.kind === "add_column") {
+    const tblIdent = qualify(op.namespace, op.table);
+    const colIdent = quoteSqlIdentifier(op.column.name, engine, spannerDialect);
+    const parts = [colIdent, op.column.dataType.trim() || "TEXT"];
+    if (!op.column.nullable) parts.push("NOT NULL");
+    if (op.column.defaultExpr && op.column.defaultExpr.trim()) {
+      parts.push(`DEFAULT ${op.column.defaultExpr.trim()}`);
+    }
+    return `ALTER TABLE ${tblIdent} ADD COLUMN ${parts.join(" ")};`;
+  }
+
+  if (op.kind === "drop_column") {
+    const tblIdent = qualify(op.namespace, op.table);
+    const colIdent = quoteSqlIdentifier(op.columnName, engine, spannerDialect);
+    return `ALTER TABLE ${tblIdent} DROP COLUMN ${colIdent};`;
+  }
+
+  if (op.kind === "create_index") {
+    const tblIdent = qualify(op.namespace, op.table);
+    const idxIdent = quoteSqlIdentifier(op.indexName, engine, spannerDialect);
+    const cols = op.columns.map((c) => quoteSqlIdentifier(c, engine, spannerDialect)).join(", ");
+    return `CREATE ${op.unique ? "UNIQUE " : ""}INDEX ${idxIdent} ON ${tblIdent} (${cols});`;
+  }
+
+  if (op.kind === "drop_index") {
+    const idxIdent = quoteSqlIdentifier(op.indexName, engine, spannerDialect);
+    if (
+      (engine === "mysql" || engine === "maria_db" || engine === "ti_db" || engine === "sql_server") &&
+      op.table
+    ) {
+      return `DROP INDEX ${idxIdent} ON ${qualify(op.namespace, op.table)};`;
+    }
+    return `DROP INDEX ${idxIdent};`;
+  }
+
+  if (op.kind === "truncate_table") {
+    const tblIdent = qualify(op.namespace, op.table);
+    if (engine === "sqlite" || engine === "libsql") {
+      return `DELETE FROM ${tblIdent};`;
+    }
+    return `TRUNCATE TABLE ${tblIdent};`;
+  }
+
+  const tblIdent = qualify(op.namespace, op.table);
+  return `DROP TABLE ${tblIdent};`;
+}
+
+export interface SchemaColumnDiff {
+  columnName: string;
+  kind: "added" | "removed" | "changed" | "unchanged";
+  left?: ColumnMeta;
+  right?: ColumnMeta;
+  changes: string[];
+}
+
+export interface LocalTableSchemaDiff {
+  columns: SchemaColumnDiff[];
+  migrationSql: string[];
+}
+
+/** Client-side table schema comparator & migration DDL generator (DataGrip Schema Diff). */
+export function diffTableSchemasLocal(
+  source: TableMeta,
+  target: TableMeta,
+  engine: EngineId,
+  targetNamespace?: string | null,
+  spannerDialect?: SpannerDialectKind,
+): LocalTableSchemaDiff {
+  const srcMap = new Map(source.columns.map((c) => [c.name.toLowerCase(), c]));
+  const tgtMap = new Map(target.columns.map((c) => [c.name.toLowerCase(), c]));
+  const columns: SchemaColumnDiff[] = [];
+  const migrationSql: string[] = [];
+
+  for (const srcCol of source.columns) {
+    const tgtCol = tgtMap.get(srcCol.name.toLowerCase());
+    if (!tgtCol) {
+      columns.push({
+        columnName: srcCol.name,
+        kind: "added",
+        left: srcCol,
+        changes: ["Missing in target"],
+      });
+      migrationSql.push(
+        buildDdlSqlLocal(
+          {
+            kind: "add_column",
+            namespace: targetNamespace ?? null,
+            table: target.name,
+            column: {
+              name: srcCol.name,
+              dataType: srcCol.data_type,
+              nullable: srcCol.nullable,
+              isPrimaryKey: srcCol.is_primary_key,
+              defaultExpr: srcCol.default_expr,
+            },
+          },
+          engine,
+          spannerDialect,
+        ),
+      );
+    } else {
+      const changes: string[] = [];
+      if (srcCol.data_type.toLowerCase() !== tgtCol.data_type.toLowerCase()) {
+        changes.push(`type: ${tgtCol.data_type} → ${srcCol.data_type}`);
+      }
+      if (srcCol.nullable !== tgtCol.nullable) {
+        changes.push(`nullable: ${String(tgtCol.nullable)} → ${String(srcCol.nullable)}`);
+      }
+      if ((srcCol.default_expr ?? "") !== (tgtCol.default_expr ?? "")) {
+        changes.push(`default: ${tgtCol.default_expr ?? "NULL"} → ${srcCol.default_expr ?? "NULL"}`);
+      }
+      columns.push({
+        columnName: srcCol.name,
+        kind: changes.length > 0 ? "changed" : "unchanged",
+        left: srcCol,
+        right: tgtCol,
+        changes,
+      });
+      if (changes.length > 0) {
+        const tblIdent = quoteQualifiedTableName(
+          targetNamespace && targetNamespace !== "main" && targetNamespace !== "public"
+            ? `${targetNamespace}.${target.name}`
+            : target.name,
+          engine,
+          spannerDialect,
+        );
+        const colIdent = quoteSqlIdentifier(srcCol.name, engine, spannerDialect);
+        migrationSql.push(
+          `-- Review column change (${changes.join(", ")})\nALTER TABLE ${tblIdent} ALTER COLUMN ${colIdent} TYPE ${srcCol.data_type};`,
+        );
+      }
+    }
+  }
+
+  for (const tgtCol of target.columns) {
+    if (!srcMap.has(tgtCol.name.toLowerCase())) {
+      columns.push({
+        columnName: tgtCol.name,
+        kind: "removed",
+        right: tgtCol,
+        changes: ["Only in target"],
+      });
+      migrationSql.push(
+        buildDdlSqlLocal(
+          {
+            kind: "drop_column",
+            namespace: targetNamespace ?? null,
+            table: target.name,
+            columnName: tgtCol.name,
+          },
+          engine,
+          spannerDialect,
+        ),
+      );
+    }
+  }
+
+  return { columns, migrationSql };
 }
 
 /**
@@ -534,9 +989,7 @@ export function fallbackFormatSql(sql: string): string {
   let out = sql.trim().replace(/\s+/g, " ");
   for (const clause of majorClauses) {
     const re = new RegExp(`\\b${clause.replace(/ /g, "\\s+")}\\b`, "gi");
-    out = out.replace(re, (_m, offset: number) =>
-      offset === 0 ? clause : `\n${clause}`,
-    );
+    out = out.replace(re, (_m, offset: number) => (offset === 0 ? clause : `\n${clause}`));
   }
   return out.replace(/\n+/g, "\n").trim();
 }

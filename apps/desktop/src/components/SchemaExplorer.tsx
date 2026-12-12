@@ -1,23 +1,43 @@
 import { memo, useMemo, useState } from "react";
 
+import { useI18n } from "../i18n";
 import type { EngineId, RelationalSchema, TableMeta } from "../ipc/tauriClient";
 import { useToastStore } from "../store/toastStore";
 import { quoteQualifiedTableName } from "../utils/exportData";
 import type { SpannerDialectKind } from "../utils/sqlUtils";
+import {
+  IconChevronDown,
+  IconChevronRight,
+  IconColumns,
+  IconCopy,
+  IconKey,
+  IconLink,
+  IconPlay,
+  IconPlus,
+  IconRefresh,
+  IconSearch,
+  IconTable,
+  IconUpload,
+  IconView,
+} from "./ui/Icons";
 
 export interface SchemaExplorerProps {
   connected: boolean;
   engine: EngineId;
   spannerDialect?: SpannerDialectKind | undefined;
   schema: RelationalSchema | null;
+  activeTableName?: string | null | undefined;
+  readOnly?: boolean | undefined;
   isRefreshing?: boolean | undefined;
   widthPx?: number | undefined;
   collapsed?: boolean | undefined;
   onToggleCollapse?: (() => void) | undefined;
   onRefresh: (forceInvalidate: boolean) => void;
   onPreviewTable: (qualifiedName: string, previewSql: string) => void;
+  onInspectStructure?: ((namespace: string, table: string) => void) | undefined;
   onInspectDdl?: ((namespace: string, table: string) => void) | undefined;
   onOpenErDiagram?: (() => void) | undefined;
+  onCreateTable?: (() => void) | undefined;
   onOpenImport?: ((namespace: string, table: string) => void) | undefined;
   onLaunchDemo?: (() => void) | undefined;
 }
@@ -27,17 +47,22 @@ export const SchemaExplorer = memo(function SchemaExplorer({
   engine,
   spannerDialect,
   schema,
+  activeTableName,
+  readOnly = false,
   isRefreshing = false,
-  widthPx = 248,
+  widthPx = 252,
   collapsed = false,
   onToggleCollapse,
   onRefresh,
   onPreviewTable,
+  onInspectStructure,
   onInspectDdl,
   onOpenErDiagram,
+  onCreateTable,
   onOpenImport,
   onLaunchDemo,
 }: SchemaExplorerProps) {
+  const { t } = useI18n();
   const [search, setSearch] = useState("");
   const [collapsedNs, setCollapsedNs] = useState<Record<string, boolean>>({});
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
@@ -50,10 +75,10 @@ export const SchemaExplorer = memo(function SchemaExplorer({
       .map((ns) => ({
         ...ns,
         tables: ns.tables.filter(
-          (t) =>
-            t.name.toLowerCase().includes(q) ||
+          (tbl) =>
+            tbl.name.toLowerCase().includes(q) ||
             ns.name.toLowerCase().includes(q) ||
-            t.columns.some((c) => c.name.toLowerCase().includes(q)),
+            tbl.columns.some((c) => c.name.toLowerCase().includes(q)),
         ),
       }))
       .filter((ns) => ns.tables.length > 0);
@@ -61,15 +86,15 @@ export const SchemaExplorer = memo(function SchemaExplorer({
 
   if (collapsed) {
     return (
-      <aside className="flex w-9 shrink-0 flex-col items-center border-r border-slate-200 bg-slate-50 py-2 text-xs dark:border-slate-800 dark:bg-slate-900/50">
+      <aside className="flex w-9 shrink-0 flex-col items-center border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] py-2 text-xs">
         <button
           type="button"
           aria-label="Expand schema sidebar"
           title="Expand Schema Explorer"
           onClick={onToggleCollapse}
-          className="rounded border border-slate-300 bg-white px-1.5 py-1 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+          className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
-          ▸
+          <IconChevronRight size={13} />
         </button>
       </aside>
     );
@@ -87,53 +112,77 @@ export const SchemaExplorer = memo(function SchemaExplorer({
     return qualify ? `${nsName}.${tableName}` : tableName;
   };
 
-  const renderTable = (nsName: string, t: TableMeta) => {
-    const key = `${nsName}.${t.name}`;
+  const renderTable = (nsName: string, tbl: TableMeta) => {
+    const key = `${nsName}.${tbl.name}`;
     const isExpanded = Boolean(expandedTables[key]) || Boolean(search.trim());
-    const qualified = buildQualified(nsName, t.name);
+    const qualified = buildQualified(nsName, tbl.name);
     const quoted = quoteQualifiedTableName(qualified, engine, spannerDialect);
     const previewSql = `SELECT * FROM ${quoted} LIMIT 100;`;
-    const isView = t.kind.toLowerCase().includes("view");
-    const foreignKeys = t.foreign_keys ?? [];
+    const isView = tbl.kind.toLowerCase().includes("view");
+    const foreignKeys = tbl.foreign_keys ?? [];
+    const isActive =
+      activeTableName?.toLowerCase() === tbl.name.toLowerCase() ||
+      activeTableName?.toLowerCase() === qualified.toLowerCase();
 
     return (
       <li
         key={key}
-        className="rounded border border-transparent hover:border-slate-200 dark:hover:border-slate-800"
+        className={`rounded-lg border transition ${
+          isActive
+            ? "border-[var(--accent)]/40 bg-[var(--accent-soft)]/50"
+            : "border-transparent hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]/50"
+        }`}
       >
-        <div className="group flex items-center justify-between gap-1 px-1 py-0.5">
+        <div className="group flex items-center justify-between gap-1 px-1.5 py-1">
           <button
             type="button"
             onClick={() => setExpandedTables((prev) => ({ ...prev, [key]: !prev[key] }))}
             onDoubleClick={() => onPreviewTable(qualified, previewSql)}
-            className="flex min-w-0 flex-1 items-center gap-1 text-left font-mono text-slate-800 hover:text-emerald-600 dark:text-slate-200 dark:hover:text-emerald-300"
-            title={`${qualified} (${t.kind}) — double-click to preview`}
+            className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-mono text-[12px] text-[var(--text-primary)] hover:text-[var(--accent)]"
+            title={`${qualified} (${tbl.kind}) — double-click to preview`}
           >
-            <span className="text-[10px] text-slate-400">{isExpanded ? "▾" : "▸"}</span>
-            <span className="truncate">{t.name}</span>
+            <span className="shrink-0 text-[var(--text-muted)]">
+              {isExpanded ? <IconChevronDown size={11} /> : <IconChevronRight size={11} />}
+            </span>
+            <span className="shrink-0 text-[var(--text-muted)]">
+              {isView ? <IconView size={12} /> : <IconTable size={12} />}
+            </span>
+            <span className="truncate">{tbl.name}</span>
             {isView ? (
-              <span className="shrink-0 rounded bg-sky-500/15 px-1 text-[9px] font-semibold uppercase text-sky-700 dark:text-sky-300">
+              <span className="shrink-0 rounded bg-[var(--status-info-soft)] px-1 text-[9px] font-semibold uppercase text-[var(--status-info)]">
                 VIEW
               </span>
             ) : null}
           </button>
-          <div className="flex shrink-0 items-center gap-0.5 opacity-80 group-hover:opacity-100">
+
+          <div className="flex shrink-0 items-center gap-0.5 opacity-80 transition group-hover:opacity-100">
             <button
               type="button"
-              aria-label={`Preview ${t.name}`}
-              title="Preview top 100 rows"
+              aria-label={`Preview ${tbl.name}`}
+              title={t("schema.preview")}
               onClick={() => onPreviewTable(qualified, previewSql)}
-              className="rounded px-1 py-0.5 text-[10px] text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+              className="rounded p-1 text-[var(--accent)] hover:bg-[var(--accent-soft)]"
             >
-              ▶
+              <IconPlay size={11} />
             </button>
+            {onInspectStructure ? (
+              <button
+                type="button"
+                aria-label={`Structure for ${tbl.name}`}
+                title={t("schema.structure")}
+                onClick={() => onInspectStructure(nsName, tbl.name)}
+                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <IconColumns size={11} />
+              </button>
+            ) : null}
             {onInspectDdl ? (
               <button
                 type="button"
-                aria-label={`DDL for ${t.name}`}
-                title="View table DDL"
-                onClick={() => onInspectDdl(nsName, t.name)}
-                className="rounded px-1 py-0.5 text-[10px] text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
+                aria-label={`DDL for ${tbl.name}`}
+                title={t("schema.ddl")}
+                onClick={() => onInspectDdl(nsName, tbl.name)}
+                className="rounded px-1 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 DDL
               </button>
@@ -141,46 +190,50 @@ export const SchemaExplorer = memo(function SchemaExplorer({
             {onOpenImport && !isView ? (
               <button
                 type="button"
-                aria-label={`Import into ${t.name}`}
-                title="Import CSV/JSON into table"
-                onClick={() => onOpenImport(nsName, t.name)}
-                className="rounded px-1 py-0.5 text-[10px] text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
+                aria-label={`Import into ${tbl.name}`}
+                title={t("schema.import")}
+                onClick={() => onOpenImport(nsName, tbl.name)}
+                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                ⤒
+                <IconUpload size={11} />
               </button>
             ) : null}
             <button
               type="button"
-              aria-label={`Copy ${t.name}`}
-              title="Copy identifier"
+              aria-label={`Copy ${tbl.name}`}
+              title={t("schema.copyName")}
               onClick={() => copyName(qualified)}
-              className="rounded px-1 py-0.5 text-[10px] text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
+              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              ⧉
+              <IconCopy size={11} />
             </button>
           </div>
         </div>
 
-        {t.parent_table ? (
-          <div className="pl-5 text-[10px] text-violet-600 dark:text-violet-300">
-            ↳ interleaved in <span className="font-mono">{t.parent_table}</span>
+        {tbl.parent_table ? (
+          <div className="pl-6 pb-0.5 text-[10px] text-[var(--tag-plum)]">
+            ↳ interleaved in <span className="font-mono">{tbl.parent_table}</span>
           </div>
         ) : null}
 
         {isExpanded ? (
-          <div className="space-y-1 pb-1 pl-4 text-[11px]">
-            <ul className="space-y-0.5 text-slate-600 dark:text-slate-400">
-              {t.columns.map((c) => (
-                <li key={c.name} className="flex items-center justify-between gap-1 truncate pr-1">
+          <div className="space-y-1.5 pb-1.5 pl-5 pr-1.5 text-[11px]">
+            <ul className="space-y-0.5 text-[var(--text-secondary)]">
+              {tbl.columns.map((c) => (
+                <li key={c.name} className="flex items-center justify-between gap-1 truncate">
                   <span className="flex min-w-0 items-center gap-1 truncate font-mono">
                     {c.is_primary_key ? (
-                      <span className="shrink-0 rounded bg-amber-500/20 px-1 text-[9px] font-bold text-amber-700 dark:text-amber-300">
+                      <span
+                        title="Primary Key"
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[var(--env-staging-soft)] px-1 text-[9px] font-semibold text-[var(--env-staging)]"
+                      >
+                        <IconKey size={9} />
                         PK
                       </span>
                     ) : null}
-                    <span className="truncate text-slate-700 dark:text-slate-300">{c.name}</span>
+                    <span className="truncate text-[var(--text-primary)]">{c.name}</span>
                   </span>
-                  <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                  <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
                     {c.data_type}
                     {!c.nullable ? " NN" : ""}
                   </span>
@@ -189,31 +242,32 @@ export const SchemaExplorer = memo(function SchemaExplorer({
             </ul>
 
             {foreignKeys.length > 0 ? (
-              <div className="border-t border-slate-200 pt-1 dark:border-slate-800/80">
-                <div className="text-[9px] font-semibold uppercase tracking-wide text-slate-500">
-                  Foreign Keys
+              <div className="border-t border-[var(--border-subtle)] pt-1">
+                <div className="flex items-center gap-1 text-[9px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                  <IconLink size={10} />
+                  {t("schema.foreignKeys")}
                 </div>
-                <ul className="space-y-0.5 font-mono text-[10px] text-sky-700 dark:text-sky-300">
+                <ul className="mt-0.5 space-y-0.5 font-mono text-[10px] text-[var(--status-info)]">
                   {foreignKeys.map((fk) => (
                     <li
                       key={fk.name}
                       className="truncate"
                       title={`${fk.name}: (${fk.columns.join(", ")}) -> ${fk.referenced_table}(${fk.referenced_columns.join(", ")})`}
                     >
-                      FK ({fk.columns.join(",")}) → {fk.referenced_table}
+                      ({fk.columns.join(",")}) → {fk.referenced_table}
                     </li>
                   ))}
                 </ul>
               </div>
             ) : null}
 
-            {t.indexes.length > 0 ? (
-              <div className="border-t border-slate-200 pt-1 dark:border-slate-800/80">
-                <div className="text-[9px] font-semibold uppercase tracking-wide text-slate-500">
-                  Indexes
+            {tbl.indexes.length > 0 ? (
+              <div className="border-t border-[var(--border-subtle)] pt-1">
+                <div className="text-[9px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                  {t("schema.indexes")}
                 </div>
-                <ul className="space-y-0.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                  {t.indexes.map((ix) => (
+                <ul className="mt-0.5 space-y-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                  {tbl.indexes.map((ix) => (
                     <li
                       key={ix.name}
                       className="truncate"
@@ -235,20 +289,32 @@ export const SchemaExplorer = memo(function SchemaExplorer({
   return (
     <aside
       style={{ width: `${widthPx}px` }}
-      className="flex shrink-0 flex-col border-r border-slate-200 bg-slate-50 text-xs dark:border-slate-800 dark:bg-slate-900/50"
+      className="flex shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs"
     >
-      <div className="flex items-center justify-between gap-1 border-b border-slate-200 px-2.5 py-2 dark:border-slate-800">
-        <h2 className="truncate font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-          Schema Explorer
+      <div className="flex items-center justify-between gap-1 border-b border-[var(--border-subtle)] px-2.5 py-2">
+        <h2 className="truncate text-[11px] font-semibold tracking-wider text-[var(--text-secondary)] uppercase">
+          {t("schema.title")}
         </h2>
         <div className="flex shrink-0 items-center gap-1">
+          {onCreateTable && connected && !readOnly ? (
+            <button
+              type="button"
+              aria-label="Create table"
+              title={t("tools.createTable")}
+              onClick={onCreateTable}
+              className="inline-flex items-center gap-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              <IconPlus size={10} />
+              <span>Table</span>
+            </button>
+          ) : null}
           {onOpenErDiagram && connected ? (
             <button
               type="button"
               aria-label="Open ER Diagram"
-              title="Visual ER Diagram"
+              title={t("tools.erDiagram")}
               onClick={onOpenErDiagram}
-              className="rounded border border-emerald-600/40 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-900/60"
+              className="rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:opacity-90"
             >
               ER
             </button>
@@ -256,11 +322,12 @@ export const SchemaExplorer = memo(function SchemaExplorer({
           <button
             type="button"
             aria-label="Refresh schema"
+            title={t("schema.refresh")}
             disabled={!connected || isRefreshing}
             onClick={() => onRefresh(true)}
-            className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+            className="flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
           >
-            {isRefreshing ? "..." : "Refresh"}
+            <IconRefresh size={11} className={isRefreshing ? "animate-spin" : ""} />
           </button>
           {onToggleCollapse ? (
             <button
@@ -268,68 +335,76 @@ export const SchemaExplorer = memo(function SchemaExplorer({
               aria-label="Collapse schema sidebar"
               title="Collapse sidebar"
               onClick={onToggleCollapse}
-              className="rounded border border-slate-300 bg-white px-1 py-0.5 text-[10px] text-slate-600 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-400 dark:hover:bg-slate-800"
+              className="flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              ◂
+              <IconChevronRight size={11} className="rotate-180" />
             </button>
           ) : null}
         </div>
       </div>
 
       {connected ? (
-        <div className="border-b border-slate-200 px-2.5 py-1.5 dark:border-slate-800">
-          <input
-            type="text"
-            aria-label="Filter schema"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Filter tables or columns..."
-            className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
-          />
+        <div className="border-b border-[var(--border-subtle)] px-2.5 py-2">
+          <div className="relative">
+            <IconSearch
+              size={12}
+              className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-[var(--text-muted)]"
+            />
+            <input
+              type="text"
+              aria-label="Filter schema"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={t("schema.filter")}
+              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] py-1 pr-2 pl-6 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+            />
+          </div>
         </div>
       ) : null}
 
       <div className="min-h-0 flex-1 overflow-auto p-2.5">
         {!connected ? (
-          <div className="space-y-2">
-            <p className="text-slate-500">Not connected.</p>
+          <div className="space-y-3 rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3 text-center">
+            <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+              {t("schema.empty")}
+            </p>
             {onLaunchDemo ? (
               <button
                 type="button"
                 onClick={onLaunchDemo}
-                className="w-full rounded border border-emerald-600/50 bg-emerald-50 px-2.5 py-1.5 text-center text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-200 dark:hover:bg-emerald-900/60"
+                className="w-full rounded-lg bg-[var(--accent-solid)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--accent-fg)] transition hover:bg-[var(--accent-solid-hover)]"
               >
-                Try Demo DB (SQLite)
+                {t("schema.tryDemo")}
               </button>
             ) : null}
           </div>
         ) : !schema || filteredNamespaces.every((ns) => ns.tables.length === 0) ? (
-          <p className="text-slate-500">
+          <p className="py-4 text-center text-[11px] text-[var(--text-muted)]">
             {search.trim() ? "No matching schema objects." : "No tables in schema."}
           </p>
         ) : (
           filteredNamespaces.map((ns) => {
             const isCollapsed = Boolean(collapsedNs[ns.name]);
             return (
-              <div key={ns.name} className="mb-2.5">
+              <div key={ns.name} className="mb-3">
                 <button
                   type="button"
                   onClick={() =>
                     setCollapsedNs((prev) => ({ ...prev, [ns.name]: !prev[ns.name] }))
                   }
-                  className="mb-1 flex w-full items-center justify-between font-mono font-semibold text-emerald-700 hover:text-emerald-600 dark:text-emerald-400"
+                  className="mb-1 flex w-full items-center justify-between rounded-md px-1 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent)] hover:bg-[var(--bg-hover)]"
                 >
-                  <span className="truncate">
-                    {isCollapsed ? "▸ " : "▾ "}
-                    {ns.name}
+                  <span className="flex min-w-0 items-center gap-1 truncate">
+                    {isCollapsed ? <IconChevronRight size={11} /> : <IconChevronDown size={11} />}
+                    <span className="truncate">{ns.name}</span>
                   </span>
-                  <span className="rounded bg-slate-200 px-1 text-[10px] font-normal text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                  <span className="tabular-nums rounded-full bg-[var(--bg-elevated)] px-1.5 py-0.2 text-[10px] font-normal text-[var(--text-secondary)]">
                     {ns.tables.length}
                   </span>
                 </button>
                 {!isCollapsed ? (
-                  <ul className="space-y-0.5 pl-1">
-                    {ns.tables.map((t) => renderTable(ns.name, t))}
+                  <ul className="space-y-0.5 pl-0.5">
+                    {ns.tables.map((tbl) => renderTable(ns.name, tbl))}
                   </ul>
                 ) : null}
               </div>

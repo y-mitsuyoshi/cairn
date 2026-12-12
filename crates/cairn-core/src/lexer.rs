@@ -82,13 +82,30 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
     let mut tokens = Vec::new();
     let mut i = 0usize;
 
-    let hash_line_comment = matches!(dialect, SqlDialect::Mysql | SqlDialect::SpannerGoogleSql);
-    let backslash_escape = matches!(dialect, SqlDialect::Mysql | SqlDialect::SpannerGoogleSql);
-    let nested_block_comments = matches!(dialect, SqlDialect::Postgres | SqlDialect::Ansi);
+    let hash_line_comment = matches!(
+        dialect,
+        SqlDialect::Mysql | SqlDialect::SpannerGoogleSql | SqlDialect::BigQuery
+    );
+    let slash_slash_line_comment = matches!(dialect, SqlDialect::Cql);
+    let backslash_escape = matches!(
+        dialect,
+        SqlDialect::Mysql
+            | SqlDialect::SpannerGoogleSql
+            | SqlDialect::ClickHouse
+            | SqlDialect::BigQuery
+    );
+    let nested_block_comments = matches!(
+        dialect,
+        SqlDialect::Postgres | SqlDialect::Ansi | SqlDialect::TSql
+    );
     let mysql_conditional_comment = matches!(dialect, SqlDialect::Mysql);
-    let dollar_quotes_enabled = matches!(dialect, SqlDialect::Postgres | SqlDialect::Ansi);
+    let dollar_quotes_enabled = matches!(
+        dialect,
+        SqlDialect::Postgres | SqlDialect::Ansi | SqlDialect::Cql
+    );
     let postgres_escape_strings = matches!(dialect, SqlDialect::Postgres);
-    let spanner_google_sql = matches!(dialect, SqlDialect::SpannerGoogleSql);
+    let google_sql_strings = matches!(dialect, SqlDialect::SpannerGoogleSql | SqlDialect::BigQuery);
+    let tsql_brackets = matches!(dialect, SqlDialect::TSql);
 
     let mut in_mysql_cond_comment = false;
 
@@ -135,7 +152,7 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             continue;
         }
 
-        // 4. MySQL / Spanner GoogleSQL `# ...` line comment
+        // 4. MySQL / Spanner / BigQuery GoogleSQL `# ...` line comment
         if hash_line_comment && b == b'#' {
             i += 1;
             while i < len && bytes[i] != b'\n' {
@@ -149,16 +166,39 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             continue;
         }
 
-        // 5. Block comment `/* ... */` (nested ONLY for Postgres/Ansi; MySQL `/*!...*/` executes inner SQL)
+        // 4b. CQL `// ...` line comment
+        if slash_slash_line_comment && b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            tokens.push(SqlToken {
+                kind: SqlTokenKind::LineComment,
+                start,
+                end: i,
+            });
+            continue;
+        }
+
+        // 5. Block comment `/* ... */` (nested for Postgres/Ansi/TSql; MySQL `/*!...*/` and
+        //    MariaDB `/*M!...*/` conditional comments execute inner SQL)
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            if mysql_conditional_comment
-                && !in_mysql_cond_comment
-                && i + 2 < len
-                && bytes[i + 2] == b'!'
-            {
-                // MySQL conditional execution comment `/*!` or `/*!50000`: emit opening marker
-                // and lex inner contents as real executable SQL tokens.
-                i += 3;
+            let cond_prefix_len = if mysql_conditional_comment && !in_mysql_cond_comment {
+                if i + 2 < len && bytes[i + 2] == b'!' {
+                    Some(3usize)
+                } else if i + 3 < len && bytes[i + 2] == b'M' && bytes[i + 3] == b'!' {
+                    Some(4usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(prefix_len) = cond_prefix_len {
+                // MySQL `/*!` / `/*!50000` and MariaDB `/*M!` / `/*M!100001` conditional
+                // execution comment: emit opening marker and lex inner SQL tokens normally.
+                i += prefix_len;
                 while i < len && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
@@ -193,10 +233,10 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             continue;
         }
 
-        // 6. Spanner GoogleSQL raw & bytes-prefixed string literals (`r'...'`, `R"..."`,
+        // 6. Spanner / BigQuery GoogleSQL raw & bytes-prefixed string literals (`r'...'`, `R"..."`,
         //    `r'''...'''`, `r"""..."""`, `rb'...'`, `br'...'`, `b'...'`, `B"..."`).
         //    Raw strings do NOT treat `\` as a quote escape so `r'C:\'; DROP TABLE t;` splits safely.
-        if spanner_google_sql {
+        if google_sql_strings {
             if let Some((prefix_len, is_raw)) = match_spanner_string_prefix(bytes, i) {
                 let q_pos = i + prefix_len;
                 let quote = bytes[q_pos];
@@ -226,8 +266,8 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             continue;
         }
 
-        // 8. Spanner GoogleSQL triple-quoted strings `'''...'''` and `"""..."""`
-        if spanner_google_sql
+        // 8. Spanner / BigQuery GoogleSQL triple-quoted strings `'''...'''` and `"""..."""`
+        if google_sql_strings
             && (b == b'\'' || b == b'"')
             && i + 2 < len
             && bytes[i + 1] == b
@@ -280,6 +320,28 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             }
             tokens.push(SqlToken {
                 kind: SqlTokenKind::BacktickIdent,
+                start,
+                end: i,
+            });
+            continue;
+        }
+
+        // 11b. T-SQL bracket-quoted identifier `[...]` (with `]]` escape)
+        if tsql_brackets && b == b'[' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b']' {
+                    if i + 1 < len && bytes[i + 1] == b']' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(SqlToken {
+                kind: SqlTokenKind::DoubleQuotedIdent,
                 start,
                 end: i,
             });
@@ -551,22 +613,93 @@ fn parse_dollar_tag_end(bytes: &[u8], pos: usize) -> Option<usize> {
 
 /// Split a SQL script into individual classified statements, ignoring comments/whitespace-only segments.
 pub fn split_statements(sql: &str, dialect: SqlDialect) -> Vec<SqlStatement> {
+    split_statements_with_terminators(sql, dialect)
+        .into_iter()
+        .map(|(stmt, _)| stmt)
+        .collect()
+}
+
+/// Locate the 0-based statement index and classified `SqlStatement` at `byte_offset`.
+///
+/// Supports DataGrip-style "Execute Current Statement (`Cmd/Ctrl + Enter`)" cleanly across
+/// multi-statement scripts, inline comments, and trailing semicolons. Returns `None` for
+/// empty or comment-only scripts.
+pub fn statement_at_cursor(
+    sql: &str,
+    byte_offset: usize,
+    dialect: SqlDialect,
+) -> Option<(usize, SqlStatement)> {
+    let entries = split_statements_with_terminators(sql, dialect);
+    if entries.is_empty() {
+        return None;
+    }
+
+    let mut cursor = byte_offset.min(sql.len());
+    while cursor > 0 && !sql.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+
+    // 1. Direct hit within a statement's byte span (inclusive of both bounds).
+    for (idx, (stmt, _)) in entries.iter().enumerate() {
+        if cursor >= stmt.start_byte && cursor <= stmt.end_byte {
+            return Some((idx, stmt.clone()));
+        }
+    }
+
+    // 2. Cursor is in leading whitespace/comments before the first statement.
+    if cursor < entries[0].0.start_byte {
+        return Some((0, entries[0].0.clone()));
+    }
+
+    // 3. Cursor lies between `entries[idx]` and `entries[idx + 1]`:
+    //    - Before or immediately on/after `prev`'s terminating `;`: select `prev`.
+    //    - Past `;` on a subsequent line (after `\n`): select `next`.
+    //    - Past `;` on the same line: select `prev`.
+    for idx in 0..entries.len().saturating_sub(1) {
+        let (prev, prev_semi_end) = &entries[idx];
+        let (next, _) = &entries[idx + 1];
+        if cursor > prev.end_byte && cursor < next.start_byte {
+            if let Some(semi_end) = *prev_semi_end {
+                if cursor <= semi_end {
+                    return Some((idx, prev.clone()));
+                }
+                if sql[semi_end..cursor].contains('\n') {
+                    return Some((idx + 1, next.clone()));
+                }
+                return Some((idx, prev.clone()));
+            }
+            if sql[prev.end_byte..cursor].contains('\n') {
+                return Some((idx + 1, next.clone()));
+            }
+            return Some((idx, prev.clone()));
+        }
+    }
+
+    // 4. Cursor is in trailing whitespace, semicolon, or comments after the last statement.
+    let last_idx = entries.len() - 1;
+    Some((last_idx, entries[last_idx].0.clone()))
+}
+
+fn split_statements_with_terminators(
+    sql: &str,
+    dialect: SqlDialect,
+) -> Vec<(SqlStatement, Option<usize>)> {
     let tokens = lex_sql(sql, dialect);
     let mut statements = Vec::new();
     let mut seg_start_tok = 0usize;
 
     for (idx, tok) in tokens.iter().enumerate() {
         if tok.kind == SqlTokenKind::Semicolon {
-            if let Some(stmt) = build_statement(sql, &tokens[seg_start_tok..idx]) {
-                statements.push(stmt);
+            if let Some(stmt) = build_statement(sql, &tokens[seg_start_tok..idx], dialect) {
+                statements.push((stmt, Some(tok.end)));
             }
             seg_start_tok = idx + 1;
         }
     }
 
     if seg_start_tok < tokens.len() {
-        if let Some(stmt) = build_statement(sql, &tokens[seg_start_tok..]) {
-            statements.push(stmt);
+        if let Some(stmt) = build_statement(sql, &tokens[seg_start_tok..], dialect) {
+            statements.push((stmt, None));
         }
     }
 
@@ -584,7 +717,7 @@ fn is_trivia(kind: SqlTokenKind) -> bool {
     )
 }
 
-fn build_statement(sql: &str, slice: &[SqlToken]) -> Option<SqlStatement> {
+fn build_statement(sql: &str, slice: &[SqlToken], dialect: SqlDialect) -> Option<SqlStatement> {
     let first_non_trivia = slice.iter().position(|t| !is_trivia(t.kind))?;
     let last_non_trivia = slice.iter().rposition(|t| !is_trivia(t.kind))?;
 
@@ -641,7 +774,7 @@ fn build_statement(sql: &str, slice: &[SqlToken]) -> Option<SqlStatement> {
         .collect();
 
     let (kind, first_keyword, has_where_clause, is_destructive_ddl) =
-        classify_statement(sql, &significant);
+        classify_statement(sql, &significant, dialect);
 
     Some(SqlStatement {
         raw_slice,
@@ -657,6 +790,7 @@ fn build_statement(sql: &str, slice: &[SqlToken]) -> Option<SqlStatement> {
 fn classify_statement(
     sql: &str,
     tokens: &[&SqlToken],
+    dialect: SqlDialect,
 ) -> (StatementKind, Option<String>, bool, bool) {
     // Skip balanced leading parentheses so `(SELECT 1) UNION (SELECT 2)` classifies as `Read`.
     let lead_idx = tokens
@@ -675,13 +809,13 @@ fn classify_statement(
     let tail = &tokens[lead_idx..];
 
     // Resolve main verb if statement starts with `WITH [RECURSIVE] ...`, `EXPLAIN ...`, or
-    // MariaDB query-plan `ANALYZE [FORMAT=JSON] SELECT/WITH ...`.
+    // MariaDB query-plan `ANALYZE [FORMAT=JSON] SELECT/WITH/DML ...`.
     let (effective_start, effective_end, effective_kw) = if first_kw == "WITH" {
         find_cte_main_verb(sql, tail).unwrap_or((0usize, tail.len(), first_kw.clone()))
     } else if first_kw == "EXPLAIN" {
         classify_explain(sql, tail)
     } else if first_kw == "ANALYZE" {
-        classify_analyze(sql, tail)
+        classify_analyze(sql, tail, dialect)
     } else {
         (0usize, tail.len(), first_kw.clone())
     };
@@ -706,9 +840,39 @@ fn classify_statement(
         }
         "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "GRANT" | "REVOKE" | "VACUUM"
         | "REINDEX" | "ANALYZE" | "ATTACH" | "DETACH" => StatementKind::Ddl,
-        "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "END" => {
+        "BEGIN" => {
+            // CQL `BEGIN BATCH ... APPLY BATCH` is a mutating batch write, not a SQL transaction.
+            if dialect == SqlDialect::Cql {
+                StatementKind::Write
+            } else {
+                StatementKind::Transaction
+            }
+        }
+        "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "END" => {
             StatementKind::Transaction
         }
+        "APPLY" if dialect == SqlDialect::Cql => StatementKind::Write,
+        "OPTIMIZE" | "SYSTEM" | "EXCHANGE" | "MOVE" | "SYNC" | "UNDROP"
+            if dialect == SqlDialect::ClickHouse =>
+        {
+            StatementKind::Write
+        }
+        "KILL"
+            if matches!(
+                dialect,
+                SqlDialect::ClickHouse | SqlDialect::TSql | SqlDialect::Mysql
+            ) =>
+        {
+            StatementKind::Write
+        }
+        "EXPORT" | "LOAD" if dialect == SqlDialect::BigQuery => StatementKind::Write,
+        "EXEC" | "EXECUTE" | "DBCC" | "BULK" | "WRITETEXT" | "UPDATETEXT" | "READTEXT"
+        | "SHUTDOWN" | "RECONFIGURE"
+            if dialect == SqlDialect::TSql =>
+        {
+            StatementKind::Write
+        }
+        "BACKUP" | "RESTORE" if dialect == SqlDialect::TSql => StatementKind::Ddl,
         _ => StatementKind::Unknown,
     };
 
@@ -727,20 +891,58 @@ fn is_dml_write_verb(word: &str) -> bool {
     matches!(word, "INSERT" | "UPDATE" | "DELETE" | "MERGE")
 }
 
+/// Risk rank for selecting the highest-risk mutating clause across ALL CTE bodies and the
+/// outer statement:
+/// - `3`: unguarded `DELETE` or `UPDATE` without a top-level `WHERE` clause
+/// - `2`: guarded `DELETE` or `UPDATE` with a top-level `WHERE` clause
+/// - `1`: any other DML write (`INSERT`, `MERGE`, etc.)
+fn cte_write_risk(sql: &str, tokens: &[&SqlToken], start: usize, end: usize, verb: &str) -> u8 {
+    let slice = &tokens[start..end.min(tokens.len())];
+    if matches!(verb, "DELETE" | "UPDATE") {
+        if has_top_level_keyword(sql, slice, "WHERE") {
+            2
+        } else {
+            3
+        }
+    } else {
+        1
+    }
+}
+
+fn select_highest_risk_write(
+    sql: &str,
+    tokens: &[&SqlToken],
+    candidates: Vec<(usize, usize, String)>,
+) -> Option<(usize, usize, String)> {
+    let mut best: Option<(u8, usize, usize, String)> = None;
+    for (start, end, verb) in candidates {
+        let risk = cte_write_risk(sql, tokens, start, end, &verb);
+        let replace = match best.as_ref() {
+            None => true,
+            Some((best_risk, _, _, _)) => risk > *best_risk,
+        };
+        if replace {
+            best = Some((risk, start, end, verb));
+        }
+    }
+    best.map(|(_, start, end, verb)| (start, end, verb))
+}
+
 /// For `WITH [RECURSIVE] cte [(cols)] AS [NOT] [MATERIALIZED] (...) [, ...] <main_verb>`,
-/// locates the effective verb and its token range `(start, end, verb)`.
+/// locates the highest-risk effective verb and its token range `(start, end, verb)`.
 ///
-/// Scans at ANY nesting depth inside CTE bodies so nested PostgreSQL data-modifying CTEs
-/// (`WITH a AS (WITH b AS (DELETE FROM t RETURNING *) SELECT * FROM b) SELECT * FROM a`)
-/// are classified by the write verb and cannot bypass Read-Only or Production guards.
+/// Scans ALL CTE bodies at ANY nesting depth so multi-CTE statements such as
+/// `WITH a AS (INSERT INTO log VALUES (1)), b AS (DELETE FROM users RETURNING *) SELECT * FROM a`
+/// escalate to the unguarded `DELETE` (propagating `has_where_clause = false`) rather than
+/// stopping at the first CTE or hiding behind a lower-risk outer verb.
 fn find_cte_main_verb(sql: &str, tokens: &[&SqlToken]) -> Option<(usize, usize, String)> {
     let mut depth = 0usize;
     let mut expect_cte_body = false;
     let mut in_cte_body = false;
     let mut saw_cte_body = false;
 
-    let mut mutating_cte: Option<(usize, usize, String)> = None;
-    let mut active_write: Option<(usize, usize, String)> = None; // (idx, start_depth, verb)
+    let mut mutating_ctes: Vec<(usize, usize, String)> = Vec::new();
+    let mut active_writes: Vec<(usize, usize, String)> = Vec::new(); // (idx, start_depth, verb)
 
     for (idx, tok) in tokens.iter().enumerate().skip(1) {
         match tok.kind {
@@ -748,25 +950,25 @@ fn find_cte_main_verb(sql: &str, tokens: &[&SqlToken]) -> Option<(usize, usize, 
                 if depth == 0 && expect_cte_body {
                     in_cte_body = true;
                     expect_cte_body = false;
-                    active_write = None;
+                    active_writes.clear();
                 }
                 depth += 1;
             }
             SqlTokenKind::RParen => {
-                if let Some((write_idx, write_depth, write_verb)) = active_write.as_ref() {
-                    if depth == *write_depth && mutating_cte.is_none() {
-                        mutating_cte = Some((*write_idx, idx, write_verb.clone()));
-                        active_write = None;
+                while active_writes
+                    .last()
+                    .is_some_and(|(_, write_depth, _)| *write_depth == depth)
+                {
+                    if let Some((write_idx, _, write_verb)) = active_writes.pop() {
+                        mutating_ctes.push((write_idx, idx, write_verb));
                     }
                 }
                 depth = depth.saturating_sub(1);
                 if depth == 0 && in_cte_body {
                     in_cte_body = false;
                     saw_cte_body = true;
-                    if let Some((write_idx, _write_depth, write_verb)) = active_write.take() {
-                        if mutating_cte.is_none() {
-                            mutating_cte = Some((write_idx, idx, write_verb));
-                        }
+                    for (write_idx, _, write_verb) in active_writes.drain(..) {
+                        mutating_ctes.push((write_idx, idx, write_verb));
                     }
                 }
             }
@@ -795,24 +997,26 @@ fn find_cte_main_verb(sql: &str, tokens: &[&SqlToken]) -> Option<(usize, usize, 
                         )
                     {
                         if is_dml_write_verb(&word) {
-                            return Some((idx, tokens.len(), word));
+                            mutating_ctes.push((idx, tokens.len(), word));
+                            return select_highest_risk_write(sql, tokens, mutating_ctes);
                         }
-                        if let Some(cte_write) = mutating_cte {
-                            return Some(cte_write);
+                        if !mutating_ctes.is_empty() {
+                            return select_highest_risk_write(sql, tokens, mutating_ctes);
                         }
                         return Some((idx, tokens.len(), word));
                     }
                 } else if in_cte_body
-                    && active_write.is_none()
-                    && mutating_cte.is_none()
                     && is_dml_write_verb(&word)
+                    && active_writes
+                        .last()
+                        .is_none_or(|(_, write_depth, _)| *write_depth < depth)
                 {
                     let prev_kind = tokens.get(idx.saturating_sub(1)).map(|t| t.kind);
                     let starts_after_paren = prev_kind == Some(SqlTokenKind::LParen);
                     let starts_after_nested_cte = prev_kind == Some(SqlTokenKind::RParen)
                         && is_dml_continuation(sql, tokens, idx, &word);
                     if starts_after_paren || starts_after_nested_cte {
-                        active_write = Some((idx, depth, word));
+                        active_writes.push((idx, depth, word));
                     }
                 }
             }
@@ -820,7 +1024,10 @@ fn find_cte_main_verb(sql: &str, tokens: &[&SqlToken]) -> Option<(usize, usize, 
         }
     }
 
-    mutating_cte
+    for (write_idx, _, write_verb) in active_writes {
+        mutating_ctes.push((write_idx, tokens.len(), write_verb));
+    }
+    select_highest_risk_write(sql, tokens, mutating_ctes)
 }
 
 fn is_dml_continuation(sql: &str, tokens: &[&SqlToken], idx: usize, verb: &str) -> bool {
@@ -924,9 +1131,13 @@ fn classify_explain(sql: &str, tokens: &[&SqlToken]) -> (usize, usize, String) {
 }
 
 /// Classifies `ANALYZE ...`, distinguishing MariaDB query-plan analysis (`ANALYZE SELECT ...`,
-/// `ANALYZE WITH ...`, `ANALYZE FORMAT=JSON SELECT/WITH ...`) from table statistics DDL
-/// (`ANALYZE TABLE ...`, `ANALYZE <ident>`, `ANALYZE VERBOSE ...`).
-fn classify_analyze(sql: &str, tokens: &[&SqlToken]) -> (usize, usize, String) {
+/// `ANALYZE WITH ...`, `ANALYZE DELETE/UPDATE/INSERT/REPLACE ...`, `ANALYZE FORMAT=JSON ...`)
+/// from table statistics DDL (`ANALYZE TABLE ...`, `ANALYZE <ident>`, `ANALYZE VERBOSE ...`).
+fn classify_analyze(
+    sql: &str,
+    tokens: &[&SqlToken],
+    dialect: SqlDialect,
+) -> (usize, usize, String) {
     let mut idx = 1usize;
     let mut saw_format = false;
 
@@ -965,6 +1176,11 @@ fn classify_analyze(sql: &str, tokens: &[&SqlToken]) -> (usize, usize, String) {
             return (idx + rel_start, idx + rel_end, verb);
         }
         return (idx, tokens.len(), "UNKNOWN".to_string());
+    }
+    if dialect == SqlDialect::Mysql
+        && matches!(word.as_str(), "DELETE" | "UPDATE" | "INSERT" | "REPLACE")
+    {
+        return (idx, tokens.len(), word);
     }
     if saw_format {
         return (idx, tokens.len(), word);
@@ -1021,7 +1237,11 @@ fn extract_unquoted_ident(sql: &str, tok: &SqlToken) -> String {
     let raw = &sql[tok.start..tok.end];
     match tok.kind {
         SqlTokenKind::DoubleQuotedIdent if raw.len() >= 2 => {
-            raw[1..raw.len() - 1].replace("\"\"", "\"")
+            if raw.starts_with('[') && raw.ends_with(']') {
+                raw[1..raw.len() - 1].replace("]]", "]")
+            } else {
+                raw[1..raw.len() - 1].replace("\"\"", "\"")
+            }
         }
         SqlTokenKind::BacktickIdent if raw.len() >= 2 => raw[1..raw.len() - 1].replace("``", "`"),
         _ => raw.to_string(),
@@ -1047,15 +1267,18 @@ fn has_top_level_keyword(sql: &str, tokens: &[&SqlToken], target: &str) -> bool 
 
 /// Safely quote a SQL identifier (or dot-qualified `schema.table` name) for the target dialect.
 ///
-/// Uses backticks for MySQL/MariaDB/TiDB and Spanner GoogleSQL, and double-quotes for
-/// PostgreSQL, SQLite, and ANSI SQL. Strips embedded NUL bytes.
+/// Uses backticks for MySQL/MariaDB/TiDB, Spanner GoogleSQL, ClickHouse, and BigQuery;
+/// square brackets `[...]` for T-SQL; and double-quotes for PostgreSQL, SQLite, CQL, and ANSI SQL.
+/// Strips embedded NUL bytes.
 pub fn quote_sql_identifier(ident: &str, dialect: SqlDialect) -> String {
     let cleaned = ident.replace('\0', "");
-    let use_backtick = matches!(dialect, SqlDialect::Mysql | SqlDialect::SpannerGoogleSql);
-    let quote_segment = |segment: &str| {
-        if use_backtick {
-            format!("`{}`", segment.replace('`', "``"))
-        } else {
+    let quote_segment = |segment: &str| match dialect {
+        SqlDialect::Mysql
+        | SqlDialect::SpannerGoogleSql
+        | SqlDialect::ClickHouse
+        | SqlDialect::BigQuery => format!("`{}`", segment.replace('`', "``")),
+        SqlDialect::TSql => format!("[{}]", segment.replace(']', "]]")),
+        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::Ansi | SqlDialect::Cql => {
             format!("\"{}\"", segment.replace('"', "\"\""))
         }
     };
@@ -1073,14 +1296,20 @@ pub fn quote_sql_identifier(ident: &str, dialect: SqlDialect) -> String {
 
 /// Format an optional string value as a dialect-safe SQL literal (or `NULL`).
 ///
-/// Escapes `'` as `''`, escapes `\` as `\\` for MySQL/MariaDB/TiDB and Spanner GoogleSQL
-/// (preventing backslash-escape SQL injection), and strips embedded NUL bytes.
+/// Escapes `'` as `''`, escapes `\` as `\\` for dialects supporting backslash escapes
+/// (MySQL/MariaDB/TiDB, Spanner GoogleSQL, ClickHouse, BigQuery), and strips embedded NUL bytes.
 pub fn format_sql_literal(value: Option<&str>, dialect: SqlDialect) -> String {
     let Some(raw) = value else {
         return "NULL".to_string();
     };
     let stripped = raw.replace('\0', "");
-    let escaped = if matches!(dialect, SqlDialect::Mysql | SqlDialect::SpannerGoogleSql) {
+    let escaped = if matches!(
+        dialect,
+        SqlDialect::Mysql
+            | SqlDialect::SpannerGoogleSql
+            | SqlDialect::ClickHouse
+            | SqlDialect::BigQuery
+    ) {
         stripped.replace('\\', "\\\\").replace('\'', "''")
     } else {
         stripped.replace('\'', "''")

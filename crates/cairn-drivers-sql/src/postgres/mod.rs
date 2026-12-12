@@ -10,12 +10,12 @@
 //! - Streaming cursor (`query_raw`) spilling 4,096-row Arrow `RecordBatch` chunks to `0600` disk files.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, StringBuilder,
@@ -23,6 +23,8 @@ use arrow_array::builder::{
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
+use cairn_core::driver::TableInfoSummary;
+use cairn_core::explain::parse_text_explain_plan;
 use cairn_core::{
     default_spill_dir, now_epoch_ms, parse_postgres_explain_json, ArrowPageHandle, ArrowPageWriter,
     CairnError, CairnResult, ColumnMeta, ColumnSummary, DataSourceDriver, EngineId,
@@ -39,7 +41,7 @@ use tokio_postgres::{CancelToken, Client, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 use uuid::Uuid;
 
-use crate::ssh::SshTunnelHandle;
+use crate::ssh::{SshTunnelHandle, DEFAULT_CONNECT_TIMEOUT};
 use crate::tls::{build_rustls_config, ensure_rustls_ring_provider, TlsConfig};
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
@@ -78,14 +80,57 @@ pub struct PgMetricsRaw {
     pub deadlocks: i64,
 }
 
+/// PostgreSQL wire-protocol engine flavor (PostgreSQL, CockroachDB, or Amazon Redshift).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgFlavor {
+    Postgres,
+    CockroachDb,
+    Redshift,
+}
+
+impl PgFlavor {
+    pub fn engine_id(self) -> EngineId {
+        match self {
+            Self::Postgres => EngineId::Postgres,
+            Self::CockroachDb => EngineId::CockroachDb,
+            Self::Redshift => EngineId::Redshift,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Postgres => "PostgreSQL",
+            Self::CockroachDb => "CockroachDB",
+            Self::Redshift => "Amazon Redshift",
+        }
+    }
+}
+
+/// Detect `PgFlavor` from the requested `EngineId` and `SELECT version()` banner string.
+pub fn detect_pg_flavor(requested: EngineId, server_version: &str) -> PgFlavor {
+    let lower = server_version.to_ascii_lowercase();
+    if requested == EngineId::CockroachDb || lower.contains("cockroachdb") {
+        PgFlavor::CockroachDb
+    } else if requested == EngineId::Redshift || lower.contains("redshift") {
+        PgFlavor::Redshift
+    } else {
+        PgFlavor::Postgres
+    }
+}
+
+fn quote_pg_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
 /// SQL command applied immediately on session connect when Read-Only mode is enabled.
 pub const POSTGRES_READ_ONLY_SQL: &str = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY";
 /// SQL command applied when dynamically disabling Read-Only mode on a session.
 pub const POSTGRES_READ_WRITE_SQL: &str = "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE";
 
-/// Connection parameters for PostgreSQL.
+/// Connection parameters for PostgreSQL / CockroachDB / Amazon Redshift.
 #[derive(Clone)]
 pub struct PostgresConnectOptions {
+    pub engine: EngineId,
     pub host: String,
     pub port: u16,
     pub database: String,
@@ -94,6 +139,24 @@ pub struct PostgresConnectOptions {
     pub read_only: bool,
     pub tls: TlsConfig,
     pub spill_dir: Option<PathBuf>,
+    pub connect_timeout: Option<Duration>,
+}
+
+impl fmt::Debug for PostgresConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresConnectOptions")
+            .field("engine", &self.engine)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("spill_dir", &self.spill_dir)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
 }
 
 fn make_rustls_stream_connect(
@@ -118,6 +181,10 @@ async fn open_pg_client(
     read_only: bool,
 ) -> CairnResult<OpenedPgClient> {
     let tls_hostname = opts.host.clone();
+    let connect_timeout = opts
+        .connect_timeout
+        .filter(|d| !d.is_zero())
+        .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
 
     let mut pg_cfg = tokio_postgres::Config::new();
     pg_cfg.host(&opts.host);
@@ -128,57 +195,71 @@ async fn open_pg_client(
         pg_cfg.password(pw.expose());
     }
     pg_cfg.application_name("cairn");
+    pg_cfg.connect_timeout(connect_timeout);
 
-    let (client, conn_task, tls_for_cancel) = if let Some(local_addr) = tunnel_local_addr {
-        let tcp = TcpStream::connect(local_addr).await.map_err(|e| {
-            CairnError::network(format!(
-                "failed to connect to SSH tunnel loopback {local_addr}: {e}"
-            ))
-        })?;
-        if opts.tls.enabled {
+    let connect_fut = async {
+        let (client, conn_task, tls_for_cancel) = if let Some(local_addr) = tunnel_local_addr {
+            let tcp = TcpStream::connect(local_addr).await.map_err(|e| {
+                CairnError::network(format!(
+                    "failed to connect to SSH tunnel loopback {local_addr}: {e}"
+                ))
+            })?;
+            if opts.tls.enabled {
+                let rustls_cfg = build_rustls_config(&opts.tls)?;
+                let tls_connect = make_rustls_stream_connect(rustls_cfg.clone(), &tls_hostname);
+                let (client, connection) = pg_cfg
+                    .connect_raw(tcp, tls_connect)
+                    .await
+                    .map_err(map_pg_error)?;
+                let task = tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                (client, task, Some(rustls_cfg))
+            } else {
+                let (client, connection) =
+                    pg_cfg.connect_raw(tcp, NoTls).await.map_err(map_pg_error)?;
+                let task = tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                (client, task, None)
+            }
+        } else if opts.tls.enabled {
             let rustls_cfg = build_rustls_config(&opts.tls)?;
-            let tls_connect = make_rustls_stream_connect(rustls_cfg.clone(), &tls_hostname);
-            let (client, connection) = pg_cfg
-                .connect_raw(tcp, tls_connect)
-                .await
-                .map_err(map_pg_error)?;
+            let tls_connector = MakeRustlsConnect::new(rustls_cfg.clone());
+            let (client, connection) = pg_cfg.connect(tls_connector).await.map_err(map_pg_error)?;
             let task = tokio::spawn(async move {
                 let _ = connection.await;
             });
             (client, task, Some(rustls_cfg))
         } else {
-            let (client, connection) =
-                pg_cfg.connect_raw(tcp, NoTls).await.map_err(map_pg_error)?;
+            let (client, connection) = pg_cfg.connect(NoTls).await.map_err(map_pg_error)?;
             let task = tokio::spawn(async move {
                 let _ = connection.await;
             });
             (client, task, None)
+        };
+
+        if read_only {
+            client
+                .batch_execute(POSTGRES_READ_ONLY_SQL)
+                .await
+                .map_err(map_pg_error)?;
         }
-    } else if opts.tls.enabled {
-        let rustls_cfg = build_rustls_config(&opts.tls)?;
-        let tls_connector = MakeRustlsConnect::new(rustls_cfg.clone());
-        let (client, connection) = pg_cfg.connect(tls_connector).await.map_err(map_pg_error)?;
-        let task = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        (client, task, Some(rustls_cfg))
-    } else {
-        let (client, connection) = pg_cfg.connect(NoTls).await.map_err(map_pg_error)?;
-        let task = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        (client, task, None)
+
+        let cancel_token = client.cancel_token();
+        Ok((Arc::new(client), cancel_token, conn_task, tls_for_cancel))
     };
 
-    if read_only {
-        client
-            .batch_execute(POSTGRES_READ_ONLY_SQL)
-            .await
-            .map_err(map_pg_error)?;
-    }
-
-    let cancel_token = client.cancel_token();
-    Ok((Arc::new(client), cancel_token, conn_task, tls_for_cancel))
+    tokio::time::timeout(connect_timeout, connect_fut)
+        .await
+        .map_err(|_| {
+            CairnError::timeout(format!(
+                "PostgreSQL connection to {}:{} timed out after {}s",
+                opts.host,
+                opts.port,
+                connect_timeout.as_secs()
+            ))
+        })?
 }
 
 fn update_tx_state_from_sql(in_tx: &AtomicBool, sql: &str) {
@@ -212,8 +293,10 @@ fn update_tx_state_from_sql(in_tx: &AtomicBool, sql: &str) {
     }
 }
 
-/// Pure-Rust async PostgreSQL driver with transparent reconnect and SSH tunnel persistence.
+/// Pure-Rust async PostgreSQL / CockroachDB / Amazon Redshift driver with transparent
+/// reconnect and SSH tunnel persistence.
 pub struct PostgresDriver {
+    flavor: PgFlavor,
     conn_state: AsyncRwLock<PgConnState>,
     opts: AsyncRwLock<PostgresConnectOptions>,
     tls_for_cancel: Option<rustls::ClientConfig>,
@@ -227,7 +310,7 @@ pub struct PostgresDriver {
 }
 
 impl PostgresDriver {
-    /// Connect to PostgreSQL directly or via an active `SshTunnelHandle`.
+    /// Connect to PostgreSQL, CockroachDB, or Amazon Redshift directly or via an active `SshTunnelHandle`.
     ///
     /// When connecting over an SSH tunnel with TLS enabled, TCP connects to the loopback
     /// tunnel endpoint while `rustls` validates SNI and server certificates against `opts.host`.
@@ -241,11 +324,25 @@ impl PostgresDriver {
         let tls_hostname = opts.host.clone();
         let spill_dir = opts.spill_dir.clone().unwrap_or_else(default_spill_dir);
         let initial_ro = opts.read_only;
+        let connect_timeout = opts
+            .connect_timeout
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
 
         let (client, cancel_token, conn_task, tls_for_cancel) =
             open_pg_client(&opts, tunnel_local_addr, initial_ro).await?;
 
+        let version_banner: String =
+            match tokio::time::timeout(connect_timeout, client.query_one("SELECT version()", &[]))
+                .await
+            {
+                Ok(Ok(row)) => row.try_get::<_, String>(0).unwrap_or_default(),
+                _ => String::new(),
+            };
+        let flavor = detect_pg_flavor(opts.engine, &version_banner);
+
         Ok(Self {
+            flavor,
             conn_state: AsyncRwLock::new(PgConnState {
                 client,
                 cancel_token,
@@ -261,6 +358,10 @@ impl PostgresDriver {
             read_only: Arc::new(AtomicBool::new(initial_ro)),
             in_transaction: AtomicBool::new(false),
         })
+    }
+
+    pub fn flavor(&self) -> PgFlavor {
+        self.flavor
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -336,12 +437,28 @@ impl PostgresDriver {
         Ok(())
     }
 
-    /// List non-template PostgreSQL databases visible on the server (`pg_database`).
+    /// List non-template databases visible on the server (flavor-aware for CockroachDB).
     pub async fn list_databases_impl(&self, ctx: &ExecutionContext) -> CairnResult<Vec<String>> {
         if ctx.cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
         let (client, _) = self.ensure_client().await?;
+        if self.flavor == PgFlavor::CockroachDb {
+            let rows = client
+                .query("SHOW DATABASES", &[])
+                .await
+                .map_err(map_pg_error)?;
+            let mut names = Vec::with_capacity(rows.len());
+            for row in rows {
+                if let Ok(name) = row.try_get::<_, String>(0) {
+                    if name != "system" {
+                        names.push(name);
+                    }
+                }
+            }
+            names.sort();
+            return Ok(names);
+        }
         let rows = client
             .query(
                 "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname",
@@ -384,7 +501,7 @@ impl PostgresDriver {
         Ok(())
     }
 
-    /// Inspect active PostgreSQL sessions via `pg_stat_activity`.
+    /// Inspect active server queries (flavor-aware across PostgreSQL, CockroachDB, Redshift).
     pub async fn fetch_processes_raw(
         &self,
         ctx: &ExecutionContext,
@@ -393,6 +510,68 @@ impl PostgresDriver {
             return Err(CairnError::Cancelled);
         }
         let (client, _) = self.ensure_client().await?;
+        if self.flavor == PgFlavor::CockroachDb {
+            let rows = client
+                .query(
+                    "SELECT query_id::text, COALESCE(user_name, ''), COALESCE(node_id::text, ''), \
+                            '', 'query', COALESCE(phase, 'running'), 0::bigint, COALESCE(query, '') \
+                     FROM [SHOW CLUSTER QUERIES] \
+                     LIMIT 200",
+                    &[],
+                )
+                .await
+                .map_err(map_pg_error)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let qid: String = row.try_get(0).unwrap_or_default();
+                let user_s: String = row.try_get(1).unwrap_or_default();
+                let node_s: String = row.try_get(2).unwrap_or_default();
+                let state_s: String = row.try_get(5).unwrap_or_default();
+                let query_s: String = row.try_get(7).unwrap_or_default();
+                out.push((
+                    qid,
+                    (!user_s.is_empty()).then_some(user_s),
+                    (!node_s.is_empty()).then(|| format!("node-{node_s}")),
+                    None,
+                    Some("query".to_string()),
+                    (!state_s.is_empty()).then_some(state_s),
+                    None,
+                    (!query_s.is_empty()).then(|| cairn_core::Redactor::redact(&query_s)),
+                ));
+            }
+            return Ok(out);
+        }
+        if self.flavor == PgFlavor::Redshift {
+            let rows = client
+                .query(
+                    "SELECT pid::text, COALESCE(user_name, ''), '', '', 'query', 'running', \
+                            COALESCE((duration / 1000)::bigint, 0), COALESCE(text, '') \
+                     FROM stv_inflight \
+                     ORDER BY starttime ASC \
+                     LIMIT 200",
+                    &[],
+                )
+                .await
+                .map_err(map_pg_error)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let pid: String = row.try_get(0).unwrap_or_default();
+                let user_s: String = row.try_get(1).unwrap_or_default();
+                let dur_i64: i64 = row.try_get(6).unwrap_or(0);
+                let query_s: String = row.try_get(7).unwrap_or_default();
+                out.push((
+                    pid,
+                    (!user_s.is_empty()).then_some(user_s),
+                    None,
+                    None,
+                    Some("query".to_string()),
+                    Some("running".to_string()),
+                    u64::try_from(dur_i64).ok(),
+                    (!query_s.is_empty()).then(|| cairn_core::Redactor::redact(&query_s)),
+                ));
+            }
+            return Ok(out);
+        }
         let rows = client
             .query(
                 "SELECT pid::text, \
@@ -437,7 +616,7 @@ impl PostgresDriver {
         Ok(out)
     }
 
-    /// Cancel an active PostgreSQL backend query safely via `pg_cancel_backend($1)`.
+    /// Cancel an active server query safely (PG `pg_cancel_backend`, CRDB `CANCEL QUERY`, Redshift `CANCEL`).
     pub async fn kill_process_impl(
         &self,
         ctx: &ExecutionContext,
@@ -447,20 +626,57 @@ impl PostgresDriver {
             return Err(CairnError::Cancelled);
         }
         if self.is_read_only() || ctx.read_only {
-            return Err(CairnError::read_only_violation(
-                "PostgreSQL pg_cancel_backend is blocked in read-only mode",
-            ));
+            return Err(CairnError::read_only_violation(format!(
+                "{} query cancellation is blocked in read-only mode",
+                self.flavor.display_name()
+            )));
         }
-        let pid = process_id.trim().parse::<i32>().map_err(|_| {
-            CairnError::invalid_input(format!("invalid PostgreSQL backend pid `{process_id}`"))
-        })?;
         let (client, _) = self.ensure_client().await?;
-        let row = client
-            .query_one("SELECT pg_cancel_backend($1)", &[&pid])
-            .await
-            .map_err(map_pg_error)?;
-        let cancelled: bool = row.try_get(0).unwrap_or(false);
-        Ok(cancelled)
+        match self.flavor {
+            PgFlavor::CockroachDb => {
+                let qid = process_id.trim();
+                if qid.is_empty()
+                    || qid.len() > 128
+                    || !qid
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    return Err(CairnError::invalid_input(format!(
+                        "invalid CockroachDB query id `{process_id}`"
+                    )));
+                }
+                client
+                    .batch_execute(&format!("CANCEL QUERY '{qid}'"))
+                    .await
+                    .map_err(map_pg_error)?;
+                Ok(true)
+            }
+            PgFlavor::Redshift => {
+                let pid = process_id.trim().parse::<i32>().map_err(|_| {
+                    CairnError::invalid_input(format!(
+                        "invalid Redshift process pid `{process_id}`"
+                    ))
+                })?;
+                client
+                    .batch_execute(&format!("CANCEL {pid}"))
+                    .await
+                    .map_err(map_pg_error)?;
+                Ok(true)
+            }
+            PgFlavor::Postgres => {
+                let pid = process_id.trim().parse::<i32>().map_err(|_| {
+                    CairnError::invalid_input(format!(
+                        "invalid PostgreSQL backend pid `{process_id}`"
+                    ))
+                })?;
+                let row = client
+                    .query_one("SELECT pg_cancel_backend($1)", &[&pid])
+                    .await
+                    .map_err(map_pg_error)?;
+                let cancelled: bool = row.try_get(0).unwrap_or(false);
+                Ok(cancelled)
+            }
+        }
     }
 
     /// Collect live PostgreSQL database size, connections, transactions, and cache hit ratio.
@@ -530,7 +746,7 @@ impl PostgresDriver {
         Ok(chunks.join("\n"))
     }
 
-    /// Reconstruct DDL for a PostgreSQL table, view, or materialized view.
+    /// Reconstruct DDL for a PostgreSQL, CockroachDB, or Amazon Redshift table/view.
     pub async fn fetch_table_ddl(
         &self,
         namespace: Option<&str>,
@@ -541,6 +757,36 @@ impl PostgresDriver {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("public");
+        let qualified = format!("{}.{}", quote_pg_ident(schema_name), quote_pg_ident(table));
+
+        if self.flavor == PgFlavor::CockroachDb {
+            let row = client
+                .query_opt(&format!("SHOW CREATE TABLE {qualified}"), &[])
+                .await
+                .map_err(map_pg_error)?;
+            let Some(r) = row else {
+                return Err(CairnError::not_found(format!(
+                    "CockroachDB relation `{schema_name}.{table}` not found"
+                )));
+            };
+            let ddl: String = r.try_get(1).map_err(map_pg_error)?;
+            return Ok(ddl);
+        }
+
+        if self.flavor == PgFlavor::Redshift {
+            let row = client
+                .query_opt(&format!("SHOW TABLE {qualified}"), &[])
+                .await
+                .map_err(map_pg_error)?;
+            if let Some(r) = row {
+                if let Ok(ddl) = r.try_get::<_, String>(0) {
+                    return Ok(ddl);
+                }
+            }
+            return Err(CairnError::not_found(format!(
+                "Redshift relation `{schema_name}.{table}` not found"
+            )));
+        }
 
         let rel_row = client
             .query_opt(
@@ -563,12 +809,6 @@ impl PostgresDriver {
 
         let relkind: String = row.try_get(0).map_err(map_pg_error)?;
         let viewdef: Option<String> = row.try_get(1).map_err(map_pg_error)?;
-
-        let qualified = format!(
-            "\"{}\".\"{}\"",
-            schema_name.replace('"', "\"\""),
-            table.replace('"', "\"\"")
-        );
 
         if relkind == "v" {
             let def = viewdef.unwrap_or_default();
@@ -1661,7 +1901,7 @@ pub fn map_pg_error(err: tokio_postgres::Error) -> CairnError {
 #[async_trait]
 impl DataSourceDriver for PostgresDriver {
     fn engine_id(&self) -> EngineId {
-        EngineId::Postgres
+        self.flavor.engine_id()
     }
 
     fn supported_paradigms(&self) -> &'static [Paradigm] {
@@ -1736,6 +1976,12 @@ impl RelationalDriver for PostgresDriver {
         }
 
         let (client, _) = self.ensure_client().await?;
+        if self.flavor == PgFlavor::CockroachDb {
+            return introspect_cockroach_schema(&client).await;
+        }
+        if self.flavor == PgFlavor::Redshift {
+            return introspect_redshift_schema(&client).await;
+        }
 
         // Query tables, partitioned tables, views, and materialized views uniformly via pg_class.
         let table_rows = client
@@ -2080,6 +2326,92 @@ impl RelationalDriver for PostgresDriver {
     }
 
     async fn server_metrics(&self, ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        if self.flavor == PgFlavor::CockroachDb {
+            let (client, _) = self.ensure_client().await?;
+            let rows = client
+                .query(
+                    "SELECT node_id::text, COALESCE(component, ''), COALESCE(field, ''), COALESCE(value, '') \
+                     FROM crdb_internal.node_runtime_info \
+                     LIMIT 50",
+                    &[],
+                )
+                .await
+                .unwrap_or_default();
+            let mut metrics = Vec::with_capacity(rows.len());
+            for row in rows {
+                let node_id: String = row.try_get(0).unwrap_or_default();
+                let comp: String = row.try_get(1).unwrap_or_default();
+                let field: String = row.try_get(2).unwrap_or_default();
+                let val: String = row.try_get(3).unwrap_or_default();
+                if field.is_empty() {
+                    continue;
+                }
+                metrics.push(ServerMetricItem {
+                    key: format!("node_{node_id}_{field}"),
+                    label: format!("Node {node_id} {comp} {field}").trim().to_string(),
+                    value: val,
+                    unit: None,
+                    category: "cluster".to_string(),
+                });
+            }
+            return Ok(ServerMetricsSnapshot {
+                engine: EngineId::CockroachDb,
+                summary: format!("CockroachDB ({} runtime metrics)", metrics.len()),
+                metrics,
+                collected_at_ms: now_epoch_ms(),
+            });
+        }
+        if self.flavor == PgFlavor::Redshift {
+            let (client, _) = self.ensure_client().await?;
+            let row_opt = client
+                .query_opt(
+                    "SELECT COALESCE(SUM(used), 0)::bigint, \
+                            COALESCE(SUM(capacity), 0)::bigint, \
+                            COUNT(DISTINCT slice)::bigint \
+                     FROM stv_partitions",
+                    &[],
+                )
+                .await
+                .ok()
+                .flatten();
+            let mut metrics = Vec::new();
+            if let Some(row) = row_opt {
+                let used_mb: i64 = row.try_get(0).unwrap_or(0);
+                let cap_mb: i64 = row.try_get(1).unwrap_or(0);
+                let slices: i64 = row.try_get(2).unwrap_or(0);
+                metrics.push(ServerMetricItem {
+                    key: "disk_used_mb".to_string(),
+                    label: "Cluster Disk Used".to_string(),
+                    value: used_mb.to_string(),
+                    unit: Some("MiB".to_string()),
+                    category: "storage".to_string(),
+                });
+                metrics.push(ServerMetricItem {
+                    key: "disk_capacity_mb".to_string(),
+                    label: "Cluster Disk Capacity".to_string(),
+                    value: cap_mb.to_string(),
+                    unit: Some("MiB".to_string()),
+                    category: "storage".to_string(),
+                });
+                metrics.push(ServerMetricItem {
+                    key: "slices".to_string(),
+                    label: "Compute Slices".to_string(),
+                    value: slices.to_string(),
+                    unit: None,
+                    category: "cluster".to_string(),
+                });
+            }
+            return Ok(ServerMetricsSnapshot {
+                engine: EngineId::Redshift,
+                summary: "Amazon Redshift Cluster Metrics".to_string(),
+                metrics,
+                collected_at_ms: now_epoch_ms(),
+            });
+        }
+
         let raw = self.fetch_pg_metrics_raw(ctx).await?;
         let total_blks = raw.blks_hit.saturating_add(raw.blks_read);
         let cache_hit_pct = if total_blks > 0 {
@@ -2151,7 +2483,438 @@ impl RelationalDriver for PostgresDriver {
         sql: &str,
         analyze: bool,
     ) -> CairnResult<ExplainPlanResult> {
-        let raw_json = self.fetch_explain_json_raw(ctx, sql, analyze).await?;
-        parse_postgres_explain_json(&raw_json, analyze)
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let cleaned = crate::strip_leading_explain_prefix(sql);
+        match self.flavor {
+            PgFlavor::Postgres => {
+                let raw_json = self.fetch_explain_json_raw(ctx, sql, analyze).await?;
+                parse_postgres_explain_json(&raw_json, analyze)
+            }
+            PgFlavor::CockroachDb => {
+                let explain_sql = if analyze {
+                    format!("EXPLAIN ANALYZE (VERBOSE) {cleaned}")
+                } else {
+                    format!("EXPLAIN (VERBOSE) {cleaned}")
+                };
+                let (client, _) = self.ensure_client().await?;
+                let rows = client
+                    .query(&explain_sql, &[])
+                    .await
+                    .map_err(map_pg_error)?;
+                let mut lines = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let cell: RawTextCell = row.try_get(0).map_err(map_pg_error)?;
+                    lines.push(cell.0);
+                }
+                Ok(parse_text_explain_plan(
+                    &lines.join("\n"),
+                    EngineId::CockroachDb,
+                    SqlDialect::Postgres,
+                    analyze,
+                ))
+            }
+            PgFlavor::Redshift => {
+                // Amazon Redshift only supports non-executing `EXPLAIN` (no `EXPLAIN ANALYZE`).
+                let explain_sql = format!("EXPLAIN {cleaned}");
+                let (client, _) = self.ensure_client().await?;
+                let rows = client
+                    .query(&explain_sql, &[])
+                    .await
+                    .map_err(map_pg_error)?;
+                let mut lines = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let cell: RawTextCell = row.try_get(0).map_err(map_pg_error)?;
+                    lines.push(cell.0);
+                }
+                Ok(parse_text_explain_plan(
+                    &lines.join("\n"),
+                    EngineId::Redshift,
+                    SqlDialect::Postgres,
+                    false,
+                ))
+            }
+        }
     }
+
+    async fn get_table_info(
+        &self,
+        ctx: &ExecutionContext,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> CairnResult<TableInfoSummary> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let (client, _) = self.ensure_client().await?;
+        let schema_name = namespace
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("public");
+        let qualified = format!("{}.{}", quote_pg_ident(schema_name), quote_pg_ident(table));
+        let ddl = self.fetch_table_ddl(Some(schema_name), table).await.ok();
+
+        let exact_row_count = client
+            .query_one(&format!("SELECT COUNT(*) FROM {qualified}"), &[])
+            .await
+            .ok()
+            .and_then(|r| r.try_get::<_, i64>(0).ok())
+            .and_then(|v| u64::try_from(v).ok());
+
+        match self.flavor {
+            PgFlavor::Postgres => {
+                let meta_row = client
+                    .query_opt(
+                        "SELECT c.relkind::text, \
+                                pg_relation_size(c.oid)::bigint, \
+                                pg_indexes_size(c.oid)::bigint, \
+                                pg_total_relation_size(c.oid)::bigint, \
+                                obj_description(c.oid, 'pg_class') \
+                         FROM pg_class c \
+                         JOIN pg_namespace ns ON ns.oid = c.relnamespace \
+                         WHERE ns.nspname = $1 AND c.relname = $2 \
+                         LIMIT 1",
+                        &[&schema_name, &table],
+                    )
+                    .await
+                    .map_err(map_pg_error)?;
+                let Some(row) = meta_row else {
+                    return Err(CairnError::not_found(format!(
+                        "PostgreSQL relation `{schema_name}.{table}` not found"
+                    )));
+                };
+                let relkind: String = row.try_get(0).unwrap_or_else(|_| "r".to_string());
+                let table_type = match relkind.as_str() {
+                    "v" => "view",
+                    "m" => "materialized_view",
+                    "f" => "foreign_table",
+                    _ => "table",
+                }
+                .to_string();
+                let data_size_bytes = row
+                    .try_get::<_, i64>(1)
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok());
+                let index_size_bytes = row
+                    .try_get::<_, i64>(2)
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok());
+                let total_size_bytes = row
+                    .try_get::<_, i64>(3)
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok());
+                let comment: Option<String> = row.try_get(4).ok().flatten();
+
+                Ok(TableInfoSummary {
+                    table_name: table.to_string(),
+                    namespace: Some(schema_name.to_string()),
+                    table_type,
+                    exact_row_count,
+                    data_size_bytes,
+                    index_size_bytes,
+                    total_size_bytes,
+                    engine_name: Some("PostgreSQL".to_string()),
+                    collation: None,
+                    comment,
+                    parent_table: None,
+                    ddl,
+                })
+            }
+            PgFlavor::CockroachDb => Ok(TableInfoSummary {
+                table_name: table.to_string(),
+                namespace: Some(schema_name.to_string()),
+                table_type: "table".to_string(),
+                exact_row_count,
+                data_size_bytes: None,
+                index_size_bytes: None,
+                total_size_bytes: None,
+                engine_name: Some("CockroachDB".to_string()),
+                collation: None,
+                comment: None,
+                parent_table: None,
+                ddl,
+            }),
+            PgFlavor::Redshift => {
+                let size_bytes = client
+                    .query_opt(
+                        "SELECT size::bigint FROM svv_table_info WHERE schema = $1 AND \"table\" = $2 LIMIT 1",
+                        &[&schema_name, &table],
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.try_get::<_, i64>(0).ok())
+                    .and_then(|mb| u64::try_from(mb).ok())
+                    .map(|mb| mb.saturating_mul(1024 * 1024));
+
+                Ok(TableInfoSummary {
+                    table_name: table.to_string(),
+                    namespace: Some(schema_name.to_string()),
+                    table_type: "table".to_string(),
+                    exact_row_count,
+                    data_size_bytes: size_bytes,
+                    index_size_bytes: None,
+                    total_size_bytes: size_bytes,
+                    engine_name: Some("Amazon Redshift".to_string()),
+                    collation: None,
+                    comment: None,
+                    parent_table: None,
+                    ddl,
+                })
+            }
+        }
+    }
+}
+
+async fn introspect_cockroach_schema(client: &Client) -> CairnResult<RelationalSchema> {
+    let table_rows = client
+        .query(
+            "SELECT table_schema, table_name, table_type \
+             FROM information_schema.tables \
+             WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension') \
+               AND table_schema NOT LIKE 'pg_toast%' \
+             ORDER BY table_schema, table_name",
+            &[],
+        )
+        .await
+        .map_err(map_pg_error)?;
+
+    let col_rows = client
+        .query(
+            "SELECT table_schema, table_name, column_name, data_type, is_nullable, column_default \
+             FROM information_schema.columns \
+             WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension') \
+               AND table_schema NOT LIKE 'pg_toast%' \
+             ORDER BY table_schema, table_name, ordinal_position",
+            &[],
+        )
+        .await
+        .map_err(map_pg_error)?;
+
+    let pk_rows = client
+        .query(
+            "SELECT kcu.table_schema, kcu.table_name, kcu.column_name \
+             FROM information_schema.table_constraints tc \
+             JOIN information_schema.key_column_usage kcu \
+               ON tc.constraint_name = kcu.constraint_name \
+              AND tc.table_schema = kcu.table_schema \
+              AND tc.table_name = kcu.table_name \
+             WHERE tc.constraint_type = 'PRIMARY KEY' \
+               AND tc.table_schema NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension')",
+            &[],
+        )
+        .await
+        .unwrap_or_default();
+
+    let fk_rows = client
+        .query(
+            "SELECT kcu.table_schema, kcu.table_name, kcu.constraint_name, \
+                    ccu.table_schema, ccu.table_name, kcu.column_name, ccu.column_name \
+             FROM information_schema.table_constraints tc \
+             JOIN information_schema.key_column_usage kcu \
+               ON tc.constraint_name = kcu.constraint_name \
+              AND tc.table_schema = kcu.table_schema \
+             JOIN information_schema.constraint_column_usage ccu \
+               ON ccu.constraint_name = tc.constraint_name \
+              AND ccu.table_schema = tc.table_schema \
+             WHERE tc.constraint_type = 'FOREIGN KEY' \
+               AND tc.table_schema NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension') \
+             ORDER BY kcu.table_schema, kcu.table_name, kcu.constraint_name, kcu.ordinal_position",
+            &[],
+        )
+        .await
+        .unwrap_or_default();
+
+    build_info_schema_relational(table_rows, col_rows, pk_rows, fk_rows)
+}
+
+async fn introspect_redshift_schema(client: &Client) -> CairnResult<RelationalSchema> {
+    let table_rows = match client
+        .query(
+            "SELECT table_schema, table_name, table_type \
+             FROM svv_tables \
+             WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
+             ORDER BY table_schema, table_name",
+            &[],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(_) => client
+            .query(
+                "SELECT table_schema, table_name, table_type \
+                 FROM information_schema.tables \
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
+                 ORDER BY table_schema, table_name",
+                &[],
+            )
+            .await
+            .map_err(map_pg_error)?,
+    };
+
+    let col_rows = match client
+        .query(
+            "SELECT table_schema, table_name, column_name, data_type, is_nullable, column_default \
+             FROM svv_columns \
+             WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
+             ORDER BY table_schema, table_name, ordinal_position",
+            &[],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(_) => client
+            .query(
+                "SELECT table_schema, table_name, column_name, data_type, is_nullable, column_default \
+                 FROM information_schema.columns \
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
+                 ORDER BY table_schema, table_name, ordinal_position",
+                &[],
+            )
+            .await
+            .map_err(map_pg_error)?,
+    };
+
+    let pk_rows = client
+        .query(
+            "SELECT kcu.table_schema, kcu.table_name, kcu.column_name \
+             FROM information_schema.table_constraints tc \
+             JOIN information_schema.key_column_usage kcu \
+               ON tc.constraint_name = kcu.constraint_name \
+              AND tc.table_schema = kcu.table_schema \
+              AND tc.table_name = kcu.table_name \
+             WHERE tc.constraint_type = 'PRIMARY KEY' \
+               AND tc.table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_internal')",
+            &[],
+        )
+        .await
+        .unwrap_or_default();
+
+    let fk_rows = client
+        .query(
+            "SELECT kcu.table_schema, kcu.table_name, kcu.constraint_name, \
+                    ccu.table_schema, ccu.table_name, kcu.column_name, ccu.column_name \
+             FROM information_schema.table_constraints tc \
+             JOIN information_schema.key_column_usage kcu \
+               ON tc.constraint_name = kcu.constraint_name \
+              AND tc.table_schema = kcu.table_schema \
+             JOIN information_schema.constraint_column_usage ccu \
+               ON ccu.constraint_name = tc.constraint_name \
+              AND ccu.table_schema = tc.table_schema \
+             WHERE tc.constraint_type = 'FOREIGN KEY' \
+               AND tc.table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
+             ORDER BY kcu.table_schema, kcu.table_name, kcu.constraint_name, kcu.ordinal_position",
+            &[],
+        )
+        .await
+        .unwrap_or_default();
+
+    build_info_schema_relational(table_rows, col_rows, pk_rows, fk_rows)
+}
+
+fn build_info_schema_relational(
+    table_rows: Vec<Row>,
+    col_rows: Vec<Row>,
+    pk_rows: Vec<Row>,
+    fk_rows: Vec<Row>,
+) -> CairnResult<RelationalSchema> {
+    let mut pk_set: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for r in pk_rows {
+        let ns: String = r.try_get(0).unwrap_or_default();
+        let tbl: String = r.try_get(1).unwrap_or_default();
+        let col: String = r.try_get(2).unwrap_or_default();
+        pk_set.entry((ns, tbl)).or_default().push(col);
+    }
+
+    let mut cols_by_table: HashMap<(String, String), Vec<ColumnMeta>> = HashMap::new();
+    for r in col_rows {
+        let ns: String = r.try_get(0).map_err(map_pg_error)?;
+        let tbl: String = r.try_get(1).map_err(map_pg_error)?;
+        let cname: String = r.try_get(2).map_err(map_pg_error)?;
+        let dtype: String = r.try_get(3).map_err(map_pg_error)?;
+        let is_null: String = r.try_get(4).unwrap_or_else(|_| "YES".to_string());
+        let default_expr: Option<String> = r.try_get(5).ok().flatten();
+        let key = (ns, tbl);
+        let is_primary_key = pk_set
+            .get(&key)
+            .is_some_and(|pks| pks.iter().any(|p| p == &cname));
+        cols_by_table.entry(key).or_default().push(ColumnMeta {
+            name: cname,
+            data_type: dtype,
+            nullable: is_null.eq_ignore_ascii_case("YES"),
+            is_primary_key,
+            default_expr,
+        });
+    }
+
+    let mut fk_by_table: FkGroupMap = HashMap::new();
+    for r in fk_rows {
+        let ns: String = r.try_get(0).unwrap_or_default();
+        let tbl: String = r.try_get(1).unwrap_or_default();
+        let con_name: String = r.try_get(2).unwrap_or_default();
+        let ref_ns: String = r.try_get(3).unwrap_or_default();
+        let ref_tbl: String = r.try_get(4).unwrap_or_default();
+        let src_col: String = r.try_get(5).unwrap_or_default();
+        let ref_col: String = r.try_get(6).unwrap_or_default();
+        let qualified_ref = if ref_ns == ns {
+            ref_tbl
+        } else {
+            format!("{ref_ns}.{ref_tbl}")
+        };
+        let entry = fk_by_table
+            .entry((ns, tbl))
+            .or_default()
+            .entry(con_name)
+            .or_insert_with(|| (qualified_ref, Vec::new(), Vec::new()));
+        entry.1.push(src_col);
+        entry.2.push(ref_col);
+    }
+
+    let mut namespaces_map: HashMap<String, Vec<TableMeta>> = HashMap::new();
+    for r in table_rows {
+        let ns: String = r.try_get(0).map_err(map_pg_error)?;
+        let tbl: String = r.try_get(1).map_err(map_pg_error)?;
+        let raw_type: String = r.try_get(2).unwrap_or_else(|_| "BASE TABLE".to_string());
+        let key = (ns.clone(), tbl.clone());
+        let columns = cols_by_table.remove(&key).unwrap_or_default();
+        let foreign_keys: Vec<ForeignKeyMeta> = fk_by_table
+            .remove(&key)
+            .map(|m| {
+                m.into_iter()
+                    .map(
+                        |(name, (referenced_table, columns, referenced_columns))| ForeignKeyMeta {
+                            name,
+                            columns,
+                            referenced_table,
+                            referenced_columns,
+                        },
+                    )
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let kind = if raw_type.to_ascii_uppercase().contains("VIEW") {
+            "view".to_string()
+        } else {
+            "table".to_string()
+        };
+
+        namespaces_map.entry(ns).or_default().push(TableMeta {
+            name: tbl,
+            kind,
+            columns,
+            indexes: Vec::new(),
+            foreign_keys,
+            parent_table: None,
+        });
+    }
+
+    let mut namespaces: Vec<SchemaNamespace> = namespaces_map
+        .into_iter()
+        .map(|(name, tables)| SchemaNamespace { name, tables })
+        .collect();
+    namespaces.sort_by(|a, b| a.name.cmp(&b.name));
+
+    Ok(RelationalSchema { namespaces })
 }

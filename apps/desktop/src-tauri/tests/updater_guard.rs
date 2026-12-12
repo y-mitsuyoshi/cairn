@@ -154,6 +154,7 @@ fn should_initialize_updater_requires_online_policy_and_valid_pubkey() {
             force_air_gapped: false,
             disable_updater: true,
             enforce_read_only_production: false,
+            forbid_invalid_tls_certs: false,
             require_signed_version: true,
         }),
     );

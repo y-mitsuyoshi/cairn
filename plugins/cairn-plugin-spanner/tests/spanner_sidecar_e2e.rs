@@ -259,10 +259,20 @@ async fn spanner_sidecar_preserves_zero_row_schema_supports_cancel_ddl_and_read_
         "expected Cancelled, got: {cancelled_res:?}"
     );
 
-    // 3. Session remains healthy after cancel; DDL & dynamic set_read_only work cleanly
+    // 3. Session remains healthy after cancel; DDL, table_info & dynamic set_read_only work cleanly
     let ddl = rel.get_table_ddl(&ctx, None, "Albums").await.unwrap();
     assert!(ddl.contains("CREATE TABLE `Albums`"));
     assert!(ddl.contains("INTERLEAVE IN PARENT `Singers`"));
+
+    let info = rel.get_table_info(&ctx, None, "Albums").await.unwrap();
+    assert_eq!(info.table_name, "Albums");
+    assert_eq!(info.exact_row_count, Some(2));
+    assert_eq!(info.parent_table.as_deref(), Some("Singers"));
+    assert!(info
+        .ddl
+        .as_deref()
+        .unwrap_or("")
+        .contains("INTERLEAVE IN PARENT `Singers`"));
 
     rel.set_read_only(false).await.unwrap();
     let rw_ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);

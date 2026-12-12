@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 
 import type { EngineId, RelationalSchema } from "../../ipc/tauriClient";
 import type { ExecuteSqlTextResult } from "../../store/sessionStore";
 import { useStagingStore } from "../../store/stagingStore";
 import { useToastStore } from "../../store/toastStore";
 import { type SpannerDialectKind, listSchemaTableNames } from "../../utils/sqlUtils";
+import { IconCopy } from "../ui/Icons";
+import { ModalShell } from "../ui/ModalShell";
 
 interface StagingDiffModalProps {
   open: boolean;
@@ -26,7 +28,8 @@ export function StagingDiffModal({
   onCommitSql,
 }: StagingDiffModalProps) {
   const tableName = useStagingStore((s) => s.tableName);
-  const setTableName = useStagingStore((s) => s.setTableName);
+  // Use renameTargetTable (NOT setTableName) so explicit target override preserves staged edits!
+  const renameTargetTable = useStagingStore((s) => s.renameTargetTable);
   const updates = useStagingStore((s) => s.updates);
   const inserts = useStagingStore((s) => s.inserts);
   const deletes = useStagingStore((s) => s.deletes);
@@ -35,43 +38,17 @@ export function StagingDiffModal({
 
   const [isCommitting, setIsCommitting] = useState(false);
   const [commitError, setCommitError] = useState<string | null>(null);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
-  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    if (!open) {
-      setCommitError(null);
-      setIsCommitting(false);
-      if (previouslyFocusedRef.current) {
-        previouslyFocusedRef.current.focus();
-        previouslyFocusedRef.current = null;
-      }
-      return;
-    }
-    previouslyFocusedRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    requestAnimationFrame(() => closeBtnRef.current?.focus());
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onCloseRef.current();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open]);
-
-  if (!open) {
-    return null;
-  }
 
   const sqlPreview = buildTransactionSql(engine, spannerDialect);
   const totalChanges =
     Object.keys(updates).length + inserts.length + Object.keys(deletes).length;
   const schemaTables = listSchemaTableNames(schema);
+
+  const handleClose = () => {
+    setCommitError(null);
+    setIsCommitting(false);
+    onClose();
+  };
 
   const handleCommit = async () => {
     if (readOnly || !sqlPreview || isCommitting) {
@@ -83,10 +60,10 @@ export function StagingDiffModal({
       const outcome = await onCommitSql(sqlPreview);
       if (!outcome || outcome.ok) {
         clearAll();
-        onClose();
+        handleClose();
         useToastStore.getState().pushToast("Staged transaction committed", "success");
       } else if (outcome.needsConfirmation) {
-        onClose();
+        handleClose();
       } else {
         setCommitError(outcome.error ?? "Transaction failed; staged edits were preserved.");
       }
@@ -98,98 +75,23 @@ export function StagingDiffModal({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Staged SQL Diff Preview"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-6 backdrop-blur-xs dark:bg-slate-950/80"
-      onClick={onClose}
-      onKeyDown={(e) => {
-        if (e.key === "Tab" && dialogRef.current) {
-          const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
-            'input, select, button:not([disabled]), [tabindex]:not([tabindex="-1"])',
-          );
-          if (focusables.length > 0) {
-            const first = focusables[0];
-            const last = focusables[focusables.length - 1];
-            if (e.shiftKey && document.activeElement === first) {
-              e.preventDefault();
-              last?.focus();
-            } else if (!e.shiftKey && document.activeElement === last) {
-              e.preventDefault();
-              first?.focus();
-            }
-          }
-        }
-      }}
-    >
-      <div
-        ref={dialogRef}
-        className="flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Staged Changes &amp; SQL Diff Preview ({totalChanges})
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Executes atomically without overwriting your active SQL editor. Staged edits are
-              preserved if commit fails or requires confirmation.
-            </p>
-          </div>
-          <button
-            ref={closeBtnRef}
-            type="button"
-            onClick={onClose}
-            className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
-          >
-            Close
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60">
-          <label className="flex items-center gap-1.5 text-slate-600 dark:text-slate-400">
-            <span>Target Table:</span>
-            <input
-              type="text"
-              aria-label="Staging target table"
-              list="cairn-staging-tables"
-              value={tableName}
-              onChange={(e) => setTableName(e.target.value)}
-              className="w-52 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-            />
-            <datalist id="cairn-staging-tables">
-              {schemaTables.map((name) => (
-                <option key={name} value={name} />
-              ))}
-            </datalist>
-          </label>
-          <span className="ml-auto font-mono text-[11px] text-slate-500">
-            {Object.keys(updates).length} update · {inserts.length} insert ·{" "}
-            {Object.keys(deletes).length} delete
-          </span>
-        </div>
-
-        {commitError ? (
-          <div className="border-b border-red-500/40 bg-red-50 px-4 py-2 font-mono text-xs text-red-800 dark:bg-red-950/50 dark:text-red-200">
-            {commitError}
-          </div>
-        ) : null}
-
-        <pre className="min-h-40 flex-1 overflow-auto bg-slate-100 p-4 font-mono text-xs leading-relaxed text-slate-900 dark:bg-slate-950 dark:text-emerald-300">
-          {sqlPreview || "-- No staged changes."}
-        </pre>
-
-        <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-4 py-3 text-xs dark:border-slate-800 dark:bg-slate-900">
+    <ModalShell
+      open={open}
+      onClose={handleClose}
+      title={`Staged Changes & SQL Diff Preview (${totalChanges})`}
+      subtitle="Executes atomically without overwriting your active SQL editor. Staged edits are preserved if commit fails or requires confirmation."
+      maxWidthClass="max-w-2xl"
+      ariaLabel="Staged SQL Diff Preview"
+      footer={
+        <>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => {
                 clearAll();
-                onClose();
+                handleClose();
               }}
-              className="rounded border border-slate-300 bg-white px-3 py-1.5 text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
             >
               Discard All
             </button>
@@ -202,14 +104,15 @@ export function StagingDiffModal({
                 }
                 useToastStore.getState().pushToast("Copied staged SQL diff", "info", 2000);
               }}
-              className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-40"
             >
+              <IconCopy size={12} />
               Copy SQL
             </button>
           </div>
           <div className="flex items-center gap-2">
             {readOnly ? (
-              <span className="text-amber-700 dark:text-amber-300">
+              <span className="text-[11px] text-[var(--env-staging)]">
                 Read-Only mode prevents committing changes.
               </span>
             ) : null}
@@ -217,13 +120,48 @@ export function StagingDiffModal({
               type="button"
               disabled={readOnly || !sqlPreview || isCommitting}
               onClick={() => void handleCommit()}
-              className="rounded bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+              className="rounded-lg bg-[var(--accent-solid)] px-4 py-1.5 text-xs font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
             >
               {isCommitting ? "Committing..." : "Commit Transaction"}
             </button>
           </div>
+        </>
+      }
+    >
+      <div className="flex flex-col">
+        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-2 text-xs">
+          <label className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+            <span>Target Table:</span>
+            <input
+              type="text"
+              aria-label="Staging target table"
+              list="cairn-staging-tables"
+              value={tableName}
+              onChange={(e) => renameTargetTable(e.target.value)}
+              className="w-52 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-xs text-[var(--text-primary)]"
+            />
+            <datalist id="cairn-staging-tables">
+              {schemaTables.map((name) => (
+                <option key={name} value={name} />
+              ))}
+            </datalist>
+          </label>
+          <span className="ml-auto font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+            {Object.keys(updates).length} update · {inserts.length} insert ·{" "}
+            {Object.keys(deletes).length} delete
+          </span>
         </div>
+
+        {commitError ? (
+          <div className="border-b border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] px-4 py-2 font-mono text-xs text-[var(--env-prod)]">
+            {commitError}
+          </div>
+        ) : null}
+
+        <pre className="min-h-44 overflow-auto bg-[var(--bg-canvas)] p-4 font-mono text-xs leading-relaxed text-[var(--text-primary)]">
+          {sqlPreview || "-- No staged changes."}
+        </pre>
       </div>
-    </div>
+    </ModalShell>
   );
 }

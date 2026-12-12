@@ -4,14 +4,27 @@ import type { SpannerDialectKind } from "./sqlUtils";
 
 export type ExportFormat = "csv" | "json" | "ndjson" | "sql";
 
+/** Warn users before attempting to copy huge result buffers to the clipboard. */
+export const COPY_ROW_WARN_LIMIT = 10_000;
+
 function usesBacktickQuoting(engine: EngineId, spannerDialect?: SpannerDialectKind): boolean {
-  if (engine === "mysql" || engine === "maria_db" || engine === "ti_db") {
+  if (
+    engine === "mysql" ||
+    engine === "maria_db" ||
+    engine === "ti_db" ||
+    engine === "click_house" ||
+    engine === "big_query"
+  ) {
     return true;
   }
   if (engine === "cloud_spanner" && spannerDialect !== "postgres") {
     return true;
   }
   return false;
+}
+
+function usesBracketQuoting(engine: EngineId): boolean {
+  return engine === "sql_server";
 }
 
 function usesBackslashEscapes(
@@ -31,6 +44,9 @@ export function quoteSqlIdentifier(
   spannerDialect?: SpannerDialectKind,
 ): string {
   const clean = ident.replace(/\0/g, "");
+  if (usesBracketQuoting(engine)) {
+    return `[${clean.replace(/]/g, "]]")}]`;
+  }
   if (usesBacktickQuoting(engine, spannerDialect)) {
     return `\`${clean.replace(/`/g, "``")}\``;
   }
@@ -59,7 +75,7 @@ export function quoteQualifiedTableName(
 
 /**
  * Escape a cell value as a safe SQL literal (or `NULL`).
- * Strips NUL bytes and escapes backslashes for MySQL/MariaDB/TiDB/Spanner GoogleSQL.
+ * Strips NUL bytes and escapes backslashes for MySQL/MariaDB/TiDB/ClickHouse/BigQuery/Spanner GoogleSQL.
  */
 export function formatSqlLiteral(
   value: string | null,
@@ -77,21 +93,37 @@ export function formatSqlLiteral(
   return `'${safe}'`;
 }
 
-function escapeCsvCell(value: string | null, formulaGuard = false): string {
+/**
+ * Neutralize spreadsheet CSV/TSV formula injection (M7).
+ * Guards leading `=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, as well as leading whitespace
+ * followed by a formula trigger character (e.g. `"  =SUM(A1)"` or `"\n=1+1"`).
+ */
+export function guardSpreadsheetFormula(value: string): string {
+  if (/^[=+\-@\t\r\n]/.test(value)) {
+    return `'${value}`;
+  }
+  const trimmed = value.trimStart();
+  if (trimmed.length > 0 && /^[=+\-@]/.test(trimmed)) {
+    return `'${value}`;
+  }
+  return value;
+}
+
+function escapeCsvCell(value: string | null, formulaGuard = true): string {
   if (value === null) {
     return "";
   }
-  let out = value;
-  if (formulaGuard && /^[=+\-@\t\r]/.test(out)) {
-    out = `'${out}`;
-  }
+  const out = formulaGuard ? guardSpreadsheetFormula(value) : value;
   if (out.includes(",") || out.includes('"') || out.includes("\n") || out.includes("\r")) {
     return `"${out.replace(/"/g, '""')}"`;
   }
   return out;
 }
 
-/** Export decoded Arrow result page to CSV (RFC 4180), JSON, NDJSON, or SQL INSERT script. */
+/**
+ * Export decoded Arrow result page to CSV (RFC 4180), JSON, NDJSON, or SQL INSERT script.
+ * Security (M7): `csvFormulaGuard` defaults to `true`.
+ */
 export function exportArrowPage(
   page: DecodedArrowPage,
   format: ExportFormat,
@@ -103,7 +135,7 @@ export function exportArrowPage(
   },
 ): string {
   const cols = page.columns.map((c) => c.name);
-  const formulaGuard = Boolean(options?.csvFormulaGuard);
+  const formulaGuard = options?.csvFormulaGuard ?? true;
 
   if (format === "csv") {
     const lines: string[] = [cols.map((c) => escapeCsvCell(c, formulaGuard)).join(",")];
@@ -154,11 +186,77 @@ export function exportArrowPage(
     .join("\n");
 }
 
-/** Export MongoDB Extended JSON documents to JSON, NDJSON, or flattened CSV. */
+/** DataGrip Copy As: TSV with spreadsheet formula guard (defaults ON). */
+export function formatAsTsv(
+  columns: string[],
+  rows: (string | null)[][],
+  formulaGuard = true,
+): string {
+  const cleanCell = (v: string | null): string => {
+    if (v === null) return "";
+    const guarded = formulaGuard ? guardSpreadsheetFormula(v) : v;
+    return guarded.replace(/\t/g, " ").replace(/\r?\n/g, " ");
+  };
+  const lines = [columns.map((c) => cleanCell(c)).join("\t")];
+  for (const row of rows) {
+    lines.push(columns.map((_, idx) => cleanCell(row[idx] ?? null)).join("\t"));
+  }
+  return lines.join("\n");
+}
+
+/** DataGrip Copy As: GitHub-Flavored Markdown table with pipe & newline escaping. */
+export function formatAsMarkdownTable(columns: string[], rows: (string | null)[][]): string {
+  const escMd = (v: string | null): string => {
+    if (v === null) return "NULL";
+    return v.replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
+  };
+  const header = `| ${columns.map((c) => escMd(c)).join(" | ")} |`;
+  const sep = `| ${columns.map(() => "---").join(" | ")} |`;
+  const body = rows.map((row) => `| ${columns.map((_, idx) => escMd(row[idx] ?? null)).join(" | ")} |`);
+  return [header, sep, ...body].join("\n");
+}
+
+const PURE_NUMERIC_LITERAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+
+/** DataGrip Copy As: deduplicated SQL `IN (...)` list with unquoted numbers and NULL warning count. */
+export function formatAsSqlInClause(
+  values: (string | null)[],
+  engine: EngineId = "postgres",
+  spannerDialect?: SpannerDialectKind,
+): { sql: string; valueCount: number; skippedNulls: number } {
+  const seen = new Set<string>();
+  const literals: string[] = [];
+  let skippedNulls = 0;
+
+  for (const raw of values) {
+    if (raw === null) {
+      skippedNulls += 1;
+      continue;
+    }
+    if (seen.has(raw)) {
+      continue;
+    }
+    seen.add(raw);
+    const trimmed = raw.trim();
+    if (PURE_NUMERIC_LITERAL_RE.test(trimmed) && trimmed.length <= 18) {
+      literals.push(trimmed);
+    } else {
+      literals.push(formatSqlLiteral(raw, engine, spannerDialect));
+    }
+  }
+
+  return {
+    sql: `IN (${literals.join(", ")})`,
+    valueCount: literals.length,
+    skippedNulls,
+  };
+}
+
+/** Export MongoDB / Document Extended JSON documents to JSON, NDJSON, or flattened CSV. */
 export function exportDocuments(
   docs: Record<string, unknown>[],
   format: "json" | "ndjson" | "csv",
-  csvFormulaGuard = false,
+  csvFormulaGuard = true,
 ): string {
   if (format === "json") {
     return JSON.stringify(docs, null, 2);

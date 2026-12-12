@@ -178,9 +178,9 @@ describe("Round 2 Pro UI/UX Components & P0 Regression Suite", () => {
     expect(headerBadges).not.toContain("TLS");
     expect(headerBadges).not.toContain("SSH");
 
-    // Open Profiles & Config -> profile button must be disabled while connected
+    // Open Connections modal -> profile button must be disabled while connected
     const cfgBtn = Array.from(container.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Profiles & Config"),
+      b.textContent?.includes("Connections"),
     );
     await act(async () => {
       cfgBtn!.click();

@@ -13,10 +13,11 @@
 //!   spilling 4,096-row Arrow `RecordBatch` chunks to `0600` disk files.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arrow_array::builder::{
     BinaryBuilder, Float64Builder, Int64Builder, StringBuilder, UInt64Builder,
@@ -24,6 +25,7 @@ use arrow_array::builder::{
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
+use cairn_core::driver::TableInfoSummary;
 use cairn_core::{
     default_spill_dir, now_epoch_ms, parse_mysql_explain_json, parse_mysql_explain_tree,
     ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnMeta, ColumnSummary,
@@ -38,8 +40,9 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{ClientIdentity, Conn, OptsBuilder, Pool, Row, SslOpts, Value};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
-use crate::ssh::SshTunnelHandle;
+use crate::ssh::{SshTunnelHandle, DEFAULT_CONNECT_TIMEOUT};
 use crate::tls::{ensure_rustls_ring_provider, TlsConfig};
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
@@ -111,6 +114,7 @@ impl TidbCapabilities {
 }
 
 /// Connection parameters for MySQL / MariaDB / TiDB.
+#[derive(Clone)]
 pub struct MysqlConnectOptions {
     pub engine: EngineId,
     pub host: String,
@@ -121,6 +125,24 @@ pub struct MysqlConnectOptions {
     pub read_only: bool,
     pub tls: TlsConfig,
     pub spill_dir: Option<PathBuf>,
+    pub connect_timeout: Option<Duration>,
+}
+
+impl fmt::Debug for MysqlConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MysqlConnectOptions")
+            .field("engine", &self.engine)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("spill_dir", &self.spill_dir)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
 }
 
 fn quote_mysql_ident(ident: &str) -> String {
@@ -201,14 +223,27 @@ pub fn extract_mysql_use_database(sql: &str) -> Option<String> {
     }
 }
 
-/// Build validated `mysql_async::SslOpts` from `TlsConfig`, preserving CA chain verification
-/// when connecting over an authenticated SSH loopback tunnel.
-pub fn build_mysql_ssl_opts(tls: &TlsConfig, via_ssh_tunnel: bool) -> CairnResult<SslOpts> {
+/// Build validated `mysql_async::SslOpts` from `TlsConfig`.
+///
+/// When connecting over an SSH loopback tunnel (`tunnel_target_host = Some(real_host)`),
+/// certificate chain AND hostname verification remain strictly enforced against `real_host`
+/// via `with_danger_tls_hostname_override` (matching PostgreSQL SNI verification) unless
+/// `tls.accept_invalid_certs` is explicitly enabled.
+pub fn build_mysql_ssl_opts(
+    tls: &TlsConfig,
+    tunnel_target_host: Option<&str>,
+) -> CairnResult<SslOpts> {
     let mut ssl = SslOpts::default().with_danger_accept_invalid_certs(tls.accept_invalid_certs);
-    if via_ssh_tunnel && !tls.accept_invalid_certs {
-        // When tunneling to 127.0.0.1:<ephemeral>, keep CA chain verification active while
-        // bypassing the loopback hostname mismatch (SSH bastion host key is already verified).
-        ssl = ssl.with_danger_skip_domain_validation(true);
+    if let Some(real_host) = tunnel_target_host {
+        if !tls.accept_invalid_certs {
+            let trimmed = real_host.trim();
+            if trimmed.is_empty() {
+                return Err(CairnError::tls(
+                    "MySQL TLS over SSH tunnel requires a non-empty target hostname",
+                ));
+            }
+            ssl = ssl.with_danger_tls_hostname_override(Some(trimmed.to_string()));
+        }
     }
     if let Some(ca_pem) = &tls.ca_cert_pem {
         if !ca_pem.contains("BEGIN CERTIFICATE") {
@@ -261,30 +296,51 @@ impl MysqlDriver {
             Some(t) => ("127.0.0.1".to_string(), t.local_addr().port()),
             None => (opts.host.clone(), opts.port),
         };
+        let connect_timeout = opts
+            .connect_timeout
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
 
+        let pw_zero = opts
+            .password
+            .as_ref()
+            .map(|p| Zeroizing::new(p.expose().to_string()));
         let mut builder = OptsBuilder::default()
             .ip_or_hostname(effective_host)
             .tcp_port(effective_port)
             .user(Some(opts.username.clone()))
-            .pass(opts.password.as_ref().map(|p| p.expose().to_string()))
+            .pass(pw_zero.as_deref().map(String::as_str))
             .db_name(opts.database.clone());
 
         if opts.tls.enabled {
-            let ssl = build_mysql_ssl_opts(&opts.tls, via_ssh)?;
+            let tunnel_target = via_ssh.then_some(opts.host.as_str());
+            let ssl = build_mysql_ssl_opts(&opts.tls, tunnel_target)?;
             builder = builder.ssl_opts(ssl);
         }
 
         let pool = Pool::new(builder);
-        let mut conn = pool.get_conn().await.map_err(map_mysql_error)?;
-        let version: String = conn
-            .query_first("SELECT VERSION()")
+        let mut conn = tokio::time::timeout(connect_timeout, pool.get_conn())
             .await
-            .map_err(map_mysql_error)?
-            .unwrap_or_default();
+            .map_err(|_| {
+                CairnError::timeout(format!(
+                    "MySQL connection to {}:{} timed out after {}s",
+                    opts.host,
+                    opts.port,
+                    connect_timeout.as_secs()
+                ))
+            })?
+            .map_err(map_mysql_error)?;
+        let version: String =
+            tokio::time::timeout(connect_timeout, conn.query_first("SELECT VERSION()"))
+                .await
+                .map_err(|_| CairnError::timeout("MySQL version handshake timed out"))?
+                .map_err(map_mysql_error)?
+                .unwrap_or_default();
 
         if opts.read_only {
-            conn.query_drop(MYSQL_READ_ONLY_SQL)
+            tokio::time::timeout(connect_timeout, conn.query_drop(MYSQL_READ_ONLY_SQL))
                 .await
+                .map_err(|_| CairnError::timeout("MySQL read-only initialization timed out"))?
                 .map_err(map_mysql_error)?;
         }
 
@@ -1447,5 +1503,116 @@ impl RelationalDriver for MysqlDriver {
         } else {
             Ok(parse_mysql_explain_tree(&raw, self.engine, analyze))
         }
+    }
+
+    async fn get_table_info(
+        &self,
+        ctx: &ExecutionContext,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> CairnResult<TableInfoSummary> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
+        let resolved_ns = match namespace
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.active_database())
+        {
+            Some(db) => Some(db),
+            None => conn
+                .query_first::<Option<String>, _>("SELECT DATABASE()")
+                .await
+                .ok()
+                .flatten()
+                .flatten()
+                .filter(|s| !s.trim().is_empty()),
+        };
+
+        type InfoRow = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<u64>,
+            Option<u64>,
+            Option<String>,
+        );
+        let info_row: Option<InfoRow> = if let Some(ref db) = resolved_ns {
+            conn.exec_first(
+                "SELECT TABLE_TYPE, ENGINE, TABLE_COLLATION, DATA_LENGTH, INDEX_LENGTH, TABLE_COMMENT \
+                 FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                 LIMIT 1",
+                (db, table),
+            )
+            .await
+            .map_err(map_mysql_error)?
+        } else {
+            conn.exec_first(
+                "SELECT TABLE_TYPE, ENGINE, TABLE_COLLATION, DATA_LENGTH, INDEX_LENGTH, TABLE_COMMENT \
+                 FROM information_schema.TABLES \
+                 WHERE TABLE_NAME = ? \
+                 LIMIT 1",
+                (table,),
+            )
+            .await
+            .map_err(map_mysql_error)?
+        };
+
+        let Some((raw_type, engine_name, collation, data_size_bytes, index_size_bytes, comment)) =
+            info_row
+        else {
+            return Err(CairnError::not_found(format!(
+                "MySQL table or view `{table}` not found"
+            )));
+        };
+
+        let table_type = if raw_type
+            .as_deref()
+            .is_some_and(|t| t.to_ascii_uppercase().contains("VIEW"))
+        {
+            "view".to_string()
+        } else {
+            "table".to_string()
+        };
+
+        let target = match resolved_ns.as_deref() {
+            Some(db) => format!("{}.{}", quote_mysql_ident(db), quote_mysql_ident(table)),
+            None => quote_mysql_ident(table),
+        };
+        let exact_row_count: Option<u64> = conn
+            .query_first(format!("SELECT COUNT(*) FROM {target}"))
+            .await
+            .ok()
+            .flatten();
+
+        let total_size_bytes = match (data_size_bytes, index_size_bytes) {
+            (Some(d), Some(i)) => Some(d.saturating_add(i)),
+            (Some(d), None) => Some(d),
+            (None, Some(i)) => Some(i),
+            (None, None) => None,
+        };
+
+        let ddl = self
+            .fetch_table_ddl(resolved_ns.as_deref(), table)
+            .await
+            .ok();
+
+        Ok(TableInfoSummary {
+            table_name: table.to_string(),
+            namespace: resolved_ns,
+            table_type,
+            exact_row_count,
+            data_size_bytes,
+            index_size_bytes,
+            total_size_bytes,
+            engine_name: engine_name.filter(|s| !s.trim().is_empty()),
+            collation: collation.filter(|s| !s.trim().is_empty()),
+            comment: comment.filter(|s| !s.trim().is_empty()),
+            parent_table: None,
+            ddl,
+        })
     }
 }

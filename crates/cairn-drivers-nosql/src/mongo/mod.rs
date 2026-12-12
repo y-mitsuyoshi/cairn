@@ -44,6 +44,9 @@ const INSERT_BATCH_CHUNK_SIZE: usize = 1_000;
 /// Default `maxTimeMS` applied when caller omits an explicit timeout.
 pub const DEFAULT_MONGO_MAX_TIME_MS: u64 = 30_000;
 
+/// Default connect / server-selection timeout applied when caller omits `connect_timeout_ms`.
+pub const DEFAULT_MONGO_CONNECT_TIMEOUT_MS: u64 = 15_000;
+
 /// Connection configuration for MongoDB.
 ///
 /// Implements a custom redacted `Debug` so inline URI credentials are never exposed in logs.
@@ -55,6 +58,7 @@ pub struct MongoConnectOptions {
     pub prefer_secondary_read: bool,
     pub tls_enabled: bool,
     pub default_max_time_ms: Option<u64>,
+    pub connect_timeout_ms: Option<u64>,
     pub spill_dir: Option<PathBuf>,
 }
 
@@ -67,20 +71,42 @@ impl fmt::Debug for MongoConnectOptions {
             .field("prefer_secondary_read", &self.prefer_secondary_read)
             .field("tls_enabled", &self.tls_enabled)
             .field("default_max_time_ms", &self.default_max_time_ms)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
             .field("spill_dir", &self.spill_dir)
             .finish()
     }
 }
 
 /// Build validated `mongodb::options::ClientOptions` from `MongoConnectOptions`,
-/// ensuring `tls_enabled` enforces Pure Rust `rustls` TLS without erasing URI TLS settings.
+/// ensuring `tls_enabled` enforces Pure Rust `rustls` TLS without erasing URI TLS settings
+/// and enforcing a bounded connect/server-selection timeout (default 15s).
 pub async fn build_mongo_client_options(opts: &MongoConnectOptions) -> CairnResult<ClientOptions> {
     ensure_rustls_ring_provider();
 
-    let mut client_opts = ClientOptions::parse(&opts.connection_uri)
-        .await
-        .map_err(map_mongo_error)?;
+    let connect_timeout = Duration::from_millis(
+        opts.connect_timeout_ms
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_MONGO_CONNECT_TIMEOUT_MS),
+    );
+
+    let mut client_opts =
+        tokio::time::timeout(connect_timeout, ClientOptions::parse(&opts.connection_uri))
+            .await
+            .map_err(|_| {
+                CairnError::timeout(format!(
+                    "MongoDB connection setup timed out after {} ms",
+                    connect_timeout.as_millis()
+                ))
+            })?
+            .map_err(map_mongo_error)?;
     client_opts.app_name = Some("cairn".to_string());
+
+    if client_opts.connect_timeout.is_none() || opts.connect_timeout_ms.is_some() {
+        client_opts.connect_timeout = Some(connect_timeout);
+    }
+    if client_opts.server_selection_timeout.is_none() || opts.connect_timeout_ms.is_some() {
+        client_opts.server_selection_timeout = Some(connect_timeout);
+    }
 
     if opts.tls_enabled && !matches!(client_opts.tls, Some(Tls::Enabled(_))) {
         client_opts.tls = Some(Tls::Enabled(TlsOptions::builder().build()));

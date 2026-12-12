@@ -10,43 +10,56 @@ use std::time::{Duration, Instant};
 use arrow_array::{RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use cairn_core::{
-    all_credential_kinds, bind_query_params, extract_query_params, format_sql,
-    format_typed_sql_literal, lex_sql, parse_import_json_documents, parse_import_rows,
-    preview_import_text, quote_sql_identifier, split_statements, ArrowPageWriter, AuditOutcome,
-    CairnError, CairnResult, CollectionMeta, ColumnStats, ColumnSummary, ConnectionConfig,
-    CredentialKind, DataSourceDriver, DocumentOpKind, DocumentQuerySpec, EngineId, EnvironmentTag,
-    ExecutionContext, ExecutionIntent, ExplainPlanResult, ExportFormat, ExportOptions,
-    HealthStatus, ImportFormat, ImportPreview, KvCommandOutcome, KvScanPage, KvTopology,
-    KvValueEntry, KvValueType, ParamBindValue, PolicyDecision, QueryParamSpec, QueryResultMeta,
-    RedactedAuditEvent, Redactor, RelationalExecutionOutcome, RelationalSchema, SecretString,
+    all_credential_kinds, bind_query_params, default_spill_dir, ensure_spill_dir,
+    extract_query_params, format_sql, format_typed_sql_literal, lex_sql,
+    parse_import_json_documents, parse_import_rows, preview_import_text, quote_sql_identifier,
+    split_statements, statement_at_cursor, ArrowPageWriter, AuditOutcome, CairnError, CairnResult,
+    CollectionMeta, ColumnStats, ColumnSummary, ConnectionConfig, CredentialKind, DataSourceDriver,
+    DdlAction, DocumentOpKind, DocumentQuerySpec, EngineId, EnvironmentTag, ExecutionContext,
+    ExecutionIntent, ExplainPlanResult, ExportFormat, ExportOptions, HealthStatus, ImportFormat,
+    ImportPreview, KvCommandOutcome, KvScanPage, KvTopology, KvValueEntry, KvValueType,
+    ParamBindValue, PolicyDecision, QueryParamSpec, QueryResultMeta, RedactedAuditEvent, Redactor,
+    RelationalExecutionOutcome, RelationalSchema, SchemaDiffResult, SecretString,
     ServerMetricsSnapshot, ServerProcessEntry, SqlDialect, SqlStatement, SqlToken, SqlTokenKind,
-    MAX_IMPORT_BYTES,
+    TableInfoSummary, TableMeta, MAX_IMPORT_BYTES,
 };
 use cairn_drivers_nosql::{
-    build_prefix_tree, MongoConnectOptions, MongoDriver, PrefixTreeNode, RedisConnectOptions,
-    RedisDriver, RedisTopologyConfig,
+    build_prefix_tree, CouchDbAuth, CouchDbConnectOptions, CouchDbDriver, DynamoDbConnectOptions,
+    DynamoDbDriver, ElasticsearchAuth, ElasticsearchConnectOptions, ElasticsearchDriver,
+    MemcachedConnectOptions, MemcachedDriver, MongoConnectOptions, MongoDriver, PrefixTreeNode,
+    RedisConnectOptions, RedisDriver, RedisTopologyConfig,
 };
 use cairn_drivers_sql::{
-    HostKeyVerifier, MysqlConnectOptions, MysqlDriver, PostgresConnectOptions, PostgresDriver,
-    SqliteDriver, SshAuth, SshTunnelConfig, SshTunnelHandle, TlsConfig,
+    BigQueryConnectOptions, BigQueryDriver, CassandraConnectOptions, CassandraDriver,
+    ClickHouseConnectOptions, ClickHouseDriver, HostKeyVerifier, LibsqlConnectOptions,
+    LibsqlDriver, MssqlConnectOptions, MssqlDriver, MysqlConnectOptions, MysqlDriver,
+    PostgresConnectOptions, PostgresDriver, SqliteDriver, SshAuth, SshTunnelConfig,
+    SshTunnelHandle, TlsConfig,
 };
 use cairn_plugin_host::{PluginManifest, SidecarDriver};
 use cairn_store::{
-    AppSettings, HistoryEntry, HostKeyCheckResult, KnownHostEntry, SavedQuery, Store,
-    DEFAULT_SCHEMA_CACHE_TTL_SECS, MAX_HISTORY_ENTRIES,
+    AppSettings, HistoryEntry, HostKeyCheckResult, ImportProfilesResult, KnownHostEntry,
+    SavedQuery, Store, DEFAULT_SCHEMA_CACHE_TTL_SECS, MAX_HISTORY_ENTRIES,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 use tauri_plugin_updater::UpdaterExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::demo::{
     connect_demo_sqlite_impl, get_sqlite_path_hints_impl, normalize_sqlite_path, user_home_dir,
     ConnectDemoSqliteRequest, ConnectDemoSqliteResponse, SqlitePathHintsResponse,
 };
 use crate::state::{ActiveConnection, AppState};
-use crate::updater::{evaluate_update_check_preflight, EffectiveSecurityPolicy, UpdateCheckStatus};
+use crate::updater::{
+    evaluate_update_check_preflight, is_symlink_or_reparse_point,
+    load_effective_enterprise_policy_fail_closed, EffectiveSecurityPolicy, UpdateCheckStatus,
+};
+
+/// Optional build-time SHA-256 digest of the bundled `cairn-plugin-spanner` sidecar binary.
+const BUNDLED_SPANNER_SHA256: Option<&str> = option_env!("CAIRN_BUNDLED_SPANNER_SHA256");
 
 /// Upper bound on inline string exports returned over IPC to prevent host/WebView OOM.
 pub const MAX_INLINE_EXPORT_BYTES: usize = 50 * 1024 * 1024;
@@ -173,6 +186,8 @@ pub struct ConnectSqliteRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ConnectPostgresRequest {
     pub profile_id: Option<Uuid>,
+    #[serde(default)]
+    pub engine: Option<EngineId>,
     pub host: String,
     pub port: Option<u16>,
     pub database: String,
@@ -182,12 +197,15 @@ pub struct ConnectPostgresRequest {
     pub read_only: Option<bool>,
     pub tls: Option<TlsConfig>,
     pub ssh: Option<SshConnectInput>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
 }
 
 impl fmt::Debug for ConnectPostgresRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectPostgresRequest")
             .field("profile_id", &self.profile_id)
+            .field("engine", &self.engine)
             .field("host", &self.host)
             .field("port", &self.port)
             .field("database", &self.database)
@@ -197,6 +215,7 @@ impl fmt::Debug for ConnectPostgresRequest {
             .field("read_only", &self.read_only)
             .field("tls", &self.tls)
             .field("ssh", &self.ssh)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
             .finish()
     }
 }
@@ -215,6 +234,8 @@ pub struct ConnectMysqlRequest {
     pub read_only: Option<bool>,
     pub tls: Option<TlsConfig>,
     pub ssh: Option<SshConnectInput>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
 }
 
 impl fmt::Debug for ConnectMysqlRequest {
@@ -231,6 +252,193 @@ impl fmt::Debug for ConnectMysqlRequest {
             .field("read_only", &self.read_only)
             .field("tls", &self.tls)
             .field("ssh", &self.ssh)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectClickhouseRequest {
+    pub profile_id: Option<Uuid>,
+    pub host: String,
+    pub port: Option<u16>,
+    pub database: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    pub ssh: Option<SshConnectInput>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub io_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectClickhouseRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectClickhouseRequest")
+            .field("profile_id", &self.profile_id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("username", &self.username)
+            .field("password", &redacted_opt(&self.password))
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("ssh", &self.ssh)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("io_timeout_ms", &self.io_timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectBigqueryRequest {
+    pub profile_id: Option<Uuid>,
+    pub project_id: String,
+    pub dataset: Option<String>,
+    pub location: Option<String>,
+    pub access_token: Option<String>,
+    pub endpoint_url: Option<String>,
+    pub maximum_bytes_billed: Option<u64>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub io_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectBigqueryRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectBigqueryRequest")
+            .field("profile_id", &self.profile_id)
+            .field("project_id", &self.project_id)
+            .field("dataset", &self.dataset)
+            .field("location", &self.location)
+            .field("access_token", &redacted_opt(&self.access_token))
+            .field(
+                "endpoint_url",
+                &self.endpoint_url.as_deref().map(Redactor::redact),
+            )
+            .field("maximum_bytes_billed", &self.maximum_bytes_billed)
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("io_timeout_ms", &self.io_timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectLibsqlRequest {
+    pub profile_id: Option<Uuid>,
+    pub url: String,
+    pub auth_token: Option<String>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub io_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectLibsqlRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectLibsqlRequest")
+            .field("profile_id", &self.profile_id)
+            .field("url", &Redactor::redact(&self.url))
+            .field("auth_token", &redacted_opt(&self.auth_token))
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("io_timeout_ms", &self.io_timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectCassandraRequest {
+    pub profile_id: Option<Uuid>,
+    pub host: String,
+    pub port: Option<u16>,
+    pub keyspace: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub consistency: Option<String>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    pub ssh: Option<SshConnectInput>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectCassandraRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectCassandraRequest")
+            .field("profile_id", &self.profile_id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("keyspace", &self.keyspace)
+            .field("username", &self.username)
+            .field("password", &redacted_opt(&self.password))
+            .field("consistency", &self.consistency)
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("ssh", &self.ssh)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectSqlServerRequest {
+    pub profile_id: Option<Uuid>,
+    pub host: String,
+    pub port: Option<u16>,
+    pub database: Option<String>,
+    pub username: String,
+    pub password: Option<String>,
+    pub access_token: Option<String>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub tls_strict_tds8: Option<bool>,
+    pub ssh: Option<SshConnectInput>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectSqlServerRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectSqlServerRequest")
+            .field("profile_id", &self.profile_id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("username", &self.username)
+            .field("password", &redacted_opt(&self.password))
+            .field("access_token", &redacted_opt(&self.access_token))
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("tls_strict_tds8", &self.tls_strict_tds8)
+            .field("ssh", &self.ssh)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
             .finish()
     }
 }
@@ -317,6 +525,37 @@ pub struct ExportToFileResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExportSqlDumpResponse {
+    pub path: String,
+    pub tables_exported: u64,
+    pub rows_exported: u64,
+    pub bytes_written: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatementAtCursorResponse {
+    pub sql: String,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub statement_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildDdlSqlResponse {
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportProfilesJsonResponse {
+    pub json: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportExecutionResponse {
     pub rows_imported: u64,
     pub batches_executed: u64,
@@ -377,6 +616,8 @@ pub struct ConnectMongodbRequest {
     pub default_max_time_ms: Option<u64>,
     #[serde(default)]
     pub tls_enabled: bool,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
 }
 
 impl fmt::Debug for ConnectMongodbRequest {
@@ -390,6 +631,7 @@ impl fmt::Debug for ConnectMongodbRequest {
             .field("prefer_secondary_read", &self.prefer_secondary_read)
             .field("default_max_time_ms", &self.default_max_time_ms)
             .field("tls_enabled", &self.tls_enabled)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
             .finish()
     }
 }
@@ -398,10 +640,13 @@ impl fmt::Debug for ConnectMongodbRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ConnectRedisRequest {
     pub profile_id: Option<Uuid>,
+    #[serde(default)]
     pub engine: Option<EngineId>,
     pub topology: RedisTopologyConfig,
     pub environment: Option<EnvironmentTag>,
     pub read_only: Option<bool>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
 }
 
 impl fmt::Debug for ConnectRedisRequest {
@@ -412,8 +657,231 @@ impl fmt::Debug for ConnectRedisRequest {
             .field("topology", &self.topology)
             .field("environment", &self.environment)
             .field("read_only", &self.read_only)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
             .finish()
     }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectElasticsearchRequest {
+    pub profile_id: Option<Uuid>,
+    pub endpoint_url: String,
+    #[serde(default)]
+    pub auth_mode: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub api_key: Option<String>,
+    pub bearer_token: Option<String>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub io_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectElasticsearchRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectElasticsearchRequest")
+            .field("profile_id", &self.profile_id)
+            .field("endpoint_url", &Redactor::redact(&self.endpoint_url))
+            .field("auth_mode", &self.auth_mode)
+            .field("username", &self.username)
+            .field("password", &redacted_opt(&self.password))
+            .field("api_key", &redacted_opt(&self.api_key))
+            .field("bearer_token", &redacted_opt(&self.bearer_token))
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("io_timeout_ms", &self.io_timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectDynamodbRequest {
+    pub profile_id: Option<Uuid>,
+    pub region: String,
+    pub access_key_id: String,
+    pub secret_access_key: Option<String>,
+    pub session_token: Option<String>,
+    pub endpoint_url: Option<String>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub io_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectDynamodbRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectDynamodbRequest")
+            .field("profile_id", &self.profile_id)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &redacted_opt(&self.secret_access_key))
+            .field("session_token", &redacted_opt(&self.session_token))
+            .field(
+                "endpoint_url",
+                &self.endpoint_url.as_deref().map(Redactor::redact),
+            )
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("io_timeout_ms", &self.io_timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectCouchdbRequest {
+    pub profile_id: Option<Uuid>,
+    pub endpoint_url: String,
+    pub default_database: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub bearer_token: Option<String>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub io_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectCouchdbRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectCouchdbRequest")
+            .field("profile_id", &self.profile_id)
+            .field("endpoint_url", &Redactor::redact(&self.endpoint_url))
+            .field("default_database", &self.default_database)
+            .field("username", &self.username)
+            .field("password", &redacted_opt(&self.password))
+            .field("bearer_token", &redacted_opt(&self.bearer_token))
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("io_timeout_ms", &self.io_timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectMemcachedRequest {
+    pub profile_id: Option<Uuid>,
+    pub host: String,
+    pub port: Option<u16>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub io_timeout_ms: Option<u64>,
+}
+
+/// Internally-tagged dry-run connection test payload supporting all 20 engines.
+#[derive(Clone, Deserialize)]
+#[serde(tag = "engine", rename_all = "snake_case")]
+pub enum TestConnectionRequest {
+    Sqlite(ConnectSqliteRequest),
+    Postgres(ConnectPostgresRequest),
+    CockroachDb(ConnectPostgresRequest),
+    Redshift(ConnectPostgresRequest),
+    Mysql(ConnectMysqlRequest),
+    MariaDb(ConnectMysqlRequest),
+    TiDb(ConnectMysqlRequest),
+    CloudSpanner(ConnectSpannerSidecarRequest),
+    ClickHouse(ConnectClickhouseRequest),
+    BigQuery(ConnectBigqueryRequest),
+    Libsql(ConnectLibsqlRequest),
+    Cassandra(ConnectCassandraRequest),
+    SqlServer(ConnectSqlServerRequest),
+    MongoDb(ConnectMongodbRequest),
+    Elasticsearch(ConnectElasticsearchRequest),
+    DynamoDb(ConnectDynamodbRequest),
+    CouchDb(ConnectCouchdbRequest),
+    Redis(ConnectRedisRequest),
+    Valkey(ConnectRedisRequest),
+    Memcached(ConnectMemcachedRequest),
+}
+
+impl TestConnectionRequest {
+    pub fn engine_id(&self) -> EngineId {
+        match self {
+            Self::Sqlite(_) => EngineId::Sqlite,
+            Self::Postgres(_) => EngineId::Postgres,
+            Self::CockroachDb(_) => EngineId::CockroachDb,
+            Self::Redshift(_) => EngineId::Redshift,
+            Self::Mysql(_) => EngineId::Mysql,
+            Self::MariaDb(_) => EngineId::MariaDb,
+            Self::TiDb(_) => EngineId::TiDb,
+            Self::CloudSpanner(_) => EngineId::CloudSpanner,
+            Self::ClickHouse(_) => EngineId::ClickHouse,
+            Self::BigQuery(_) => EngineId::BigQuery,
+            Self::Libsql(_) => EngineId::Libsql,
+            Self::Cassandra(_) => EngineId::Cassandra,
+            Self::SqlServer(_) => EngineId::SqlServer,
+            Self::MongoDb(_) => EngineId::MongoDb,
+            Self::Elasticsearch(_) => EngineId::Elasticsearch,
+            Self::DynamoDb(_) => EngineId::DynamoDb,
+            Self::CouchDb(_) => EngineId::CouchDb,
+            Self::Redis(_) => EngineId::Redis,
+            Self::Valkey(_) => EngineId::Valkey,
+            Self::Memcached(_) => EngineId::Memcached,
+        }
+    }
+}
+
+impl fmt::Debug for TestConnectionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite(r) => f.debug_tuple("Sqlite").field(r).finish(),
+            Self::Postgres(r) => f.debug_tuple("Postgres").field(r).finish(),
+            Self::CockroachDb(r) => f.debug_tuple("CockroachDb").field(r).finish(),
+            Self::Redshift(r) => f.debug_tuple("Redshift").field(r).finish(),
+            Self::Mysql(r) => f.debug_tuple("Mysql").field(r).finish(),
+            Self::MariaDb(r) => f.debug_tuple("MariaDb").field(r).finish(),
+            Self::TiDb(r) => f.debug_tuple("TiDb").field(r).finish(),
+            Self::CloudSpanner(r) => f.debug_tuple("CloudSpanner").field(r).finish(),
+            Self::ClickHouse(r) => f.debug_tuple("ClickHouse").field(r).finish(),
+            Self::BigQuery(r) => f.debug_tuple("BigQuery").field(r).finish(),
+            Self::Libsql(r) => f.debug_tuple("Libsql").field(r).finish(),
+            Self::Cassandra(r) => f.debug_tuple("Cassandra").field(r).finish(),
+            Self::SqlServer(r) => f.debug_tuple("SqlServer").field(r).finish(),
+            Self::MongoDb(r) => f.debug_tuple("MongoDb").field(r).finish(),
+            Self::Elasticsearch(r) => f.debug_tuple("Elasticsearch").field(r).finish(),
+            Self::DynamoDb(r) => f.debug_tuple("DynamoDb").field(r).finish(),
+            Self::CouchDb(r) => f.debug_tuple("CouchDb").field(r).finish(),
+            Self::Redis(r) => f.debug_tuple("Redis").field(r).finish(),
+            Self::Valkey(r) => f.debug_tuple("Valkey").field(r).finish(),
+            Self::Memcached(r) => f.debug_tuple("Memcached").field(r).finish(),
+        }
+    }
+}
+
+/// Redacted result returned by dry-run `test_connection` (never mutates active tabs/connections).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestConnectionResponse {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub server_version: Option<String>,
+    pub engine: EngineId,
+    pub tls_active: bool,
+    pub ssh_active: bool,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -591,9 +1059,8 @@ async fn resolve_effective_security_policy_async(
     let policy_path_override = state.enterprise_policy_path.clone();
     tokio::task::spawn_blocking(move || {
         let settings = store.settings().get()?;
-        let path =
-            policy_path_override.unwrap_or_else(crate::updater::default_enterprise_policy_path);
-        let enterprise = crate::updater::load_enterprise_policy_fail_closed(&path);
+        let enterprise =
+            load_effective_enterprise_policy_fail_closed(policy_path_override.as_deref());
         Ok(EffectiveSecurityPolicy::resolve(
             &settings,
             enterprise.as_ref(),
@@ -603,12 +1070,383 @@ async fn resolve_effective_security_policy_async(
     .map_err(|e| CairnError::internal(format!("security policy worker task failed: {e}")))?
 }
 
+/// Extract normalized `(host_lowercase, Option<port>, Option<scheme_lowercase>)` from a bare
+/// host, `host:port`, `[ipv6]:port`, or URI (`scheme://[userinfo@]host[:port]/...`).
+fn extract_host_port_from_endpoint(raw: &str) -> Option<(String, Option<u16>, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let (scheme, after_scheme) = if let Some(sep) = trimmed.find("://") {
+        (
+            Some(trimmed[..sep].to_ascii_lowercase()),
+            &trimmed[sep + 3..],
+        )
+    } else {
+        (None, trimmed)
+    };
+
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let mut authority = &after_scheme[..auth_end];
+    if let Some(at_pos) = authority.rfind('@') {
+        authority = &authority[at_pos + 1..];
+    }
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
+
+    if let Some(rest) = authority.strip_prefix('[') {
+        let close_idx = rest.find(']')?;
+        let host = rest[..close_idx].to_ascii_lowercase();
+        let after = &rest[close_idx + 1..];
+        let port = if after.is_empty() {
+            None
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            Some(port_str.parse::<u16>().ok()?)
+        };
+        return Some((host, port, scheme));
+    }
+
+    let colon_count = authority.bytes().filter(|&b| b == b':').count();
+    if colon_count == 1 {
+        let (h, p) = authority.split_once(':')?;
+        let port = p.parse::<u16>().ok()?;
+        return Some((h.to_ascii_lowercase(), Some(port), scheme));
+    }
+
+    Some((authority.to_ascii_lowercase(), None, scheme))
+}
+
+/// Extract all `(host_lowercase, Option<port>)` pairs from a single endpoint or comma-separated
+/// seed list (e.g., MongoDB replica set URI or Redis cluster nodes).
+fn extract_endpoints_from_str(raw: &str, fallback_port: Option<u16>) -> Vec<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Some(sep) = trimmed.find("://") {
+        let after = &trimmed[sep + 3..];
+        let auth_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        let mut auth = &after[..auth_end];
+        if let Some(at_pos) = auth.rfind('@') {
+            auth = &auth[at_pos + 1..];
+        }
+        if auth.contains(',') {
+            let mut out = Vec::new();
+            for part in auth.split(',') {
+                if let Some((h, p, _)) = extract_host_port_from_endpoint(part) {
+                    out.push((h, p.or(fallback_port)));
+                }
+            }
+            return out;
+        }
+    } else if trimmed.contains(',') {
+        let mut out = Vec::new();
+        for part in trimmed.split(',') {
+            if let Some((h, p, _)) = extract_host_port_from_endpoint(part) {
+                out.push((h, p.or(fallback_port)));
+            }
+        }
+        return out;
+    }
+
+    extract_host_port_from_endpoint(trimmed)
+        .map(|(h, p, _)| vec![(h, p.or(fallback_port))])
+        .unwrap_or_default()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    h.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_endpoint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("mock://") {
+        return true;
+    }
+    let endpoints = extract_endpoints_from_str(trimmed, None);
+    !endpoints.is_empty() && endpoints.iter().all(|(h, _)| is_loopback_host(h))
+}
+
+/// Returns `true` ONLY when an endpoint is omitted (official default) or uses `https://`
+/// pointing strictly to `*.googleapis.com` without userinfo or control chars.
+pub fn is_trusted_googleapis_endpoint(endpoint: Option<&str>) -> bool {
+    let Some(raw) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let Some(sep) = raw.find("://") else {
+        return false;
+    };
+    if !raw[..sep].eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let after = &raw[sep + 3..];
+    let auth_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let auth = &after[..auth_end];
+    if auth.contains('@') {
+        return false;
+    }
+    let Some((host, _port, _scheme)) = extract_host_port_from_endpoint(raw) else {
+        return false;
+    };
+    host == "googleapis.com" || host.ends_with(".googleapis.com")
+}
+
+fn enforce_air_gap_for_endpoint(
+    effective_policy: &EffectiveSecurityPolicy,
+    endpoint_opt: Option<&str>,
+    engine_label: &str,
+) -> CairnResult<()> {
+    if !effective_policy.air_gapped {
+        return Ok(());
+    }
+    let allowed = endpoint_opt.is_some_and(is_loopback_endpoint);
+    if !allowed {
+        return Err(CairnError::policy_denied(format!(
+            "Air-Gapped mode blocks external-network {engine_label} connections (only loopback endpoints are allowed)"
+        )));
+    }
+    Ok(())
+}
+
+/// Enforce EnterprisePolicy `forbid_invalid_tls_certs` and permanently audit any connection
+/// attempting `accept_invalid_certs = true` (M5).
+async fn enforce_and_audit_tls_policy(
+    state: &AppState,
+    profile_id: Uuid,
+    environment: EnvironmentTag,
+    read_only: bool,
+    engine: EngineId,
+    effective_policy: &EffectiveSecurityPolicy,
+    accept_invalid_certs: bool,
+) -> CairnResult<()> {
+    if !accept_invalid_certs {
+        return Ok(());
+    }
+    let ctx = ExecutionContext::new(profile_id, environment, read_only);
+    if effective_policy.forbid_invalid_tls_certs {
+        let _ = state
+            .audit
+            .record(RedactedAuditEvent::new(
+                &ctx,
+                engine,
+                "CONNECT tls.accept_invalid_certs=true",
+                AuditOutcome::Denied,
+                0,
+                None,
+                Some("TLS_CERT_VERIFICATION_REQUIRED".to_string()),
+            ))
+            .await;
+        return Err(CairnError::policy_denied(
+            "Enterprise security policy forbids disabling TLS certificate verification (acceptInvalidCerts)",
+        ));
+    }
+
+    let _ = state
+        .audit
+        .record(RedactedAuditEvent::new(
+            &ctx,
+            engine,
+            "CONNECT tls.accept_invalid_certs=true (certificate verification bypassed)",
+            AuditOutcome::Succeeded,
+            0,
+            None,
+            None,
+        ))
+        .await;
+    Ok(())
+}
+
+fn extract_saved_profile_endpoints(profile: &ConnectionConfig) -> Vec<(String, Option<u16>)> {
+    let mut allowed = Vec::new();
+    if let Some(host) = profile.host.as_deref() {
+        allowed.extend(extract_endpoints_from_str(host, profile.port));
+    }
+    if let Some(raw_extra) = profile.extra_options_json.as_deref() {
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(raw_extra)
+        {
+            for key in [
+                "connectionUri",
+                "endpointUrl",
+                "emulatorHost",
+                "url",
+                "host",
+                "clusterNodes",
+                "sentinelNodes",
+                "nodes",
+                "hosts",
+            ] {
+                match map.get(key) {
+                    Some(serde_json::Value::String(s)) => {
+                        allowed.extend(extract_endpoints_from_str(s, profile.port));
+                    }
+                    Some(serde_json::Value::Array(arr)) => {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                allowed.extend(extract_endpoints_from_str(s, profile.port));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    allowed
+}
+
+fn extract_saved_ssh_pin(profile: &ConnectionConfig) -> (Option<String>, Option<u16>) {
+    let Some(raw_extra) = profile.extra_options_json.as_deref() else {
+        return (None, None);
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw_extra)
+    else {
+        return (None, None);
+    };
+    let host = map
+        .get("sshHost")
+        .or_else(|| map.get("ssh_host"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let port = map
+        .get("sshPort")
+        .or_else(|| map.get("ssh_port"))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok());
+    (host, port)
+}
+
+/// Verify H4 profile host/port/TLS/SSH pinning before permitting any OS Keychain credential lookup.
+///
+/// Returns `Ok(true)` when the saved profile matches the target and Keychain lookup is permitted,
+/// `Ok(false)` when no saved profile exists for `profile_id` (caller MUST NOT resolve Keychain),
+/// or `Err(PolicyDenied)` when target host, port, TLS posture, or SSH bastion deviates from the
+/// saved profile (blocking cross-profile credential relay and TLS downgrade exfiltration).
+pub async fn verify_profile_pinning_for_keychain(
+    state: &AppState,
+    profile_id: Uuid,
+    target_endpoints: &[(String, Option<u16>)],
+    target_tls_enabled: bool,
+    target_ssh_host: Option<&str>,
+    target_ssh_port: Option<u16>,
+    using_ssh_keychain: bool,
+) -> CairnResult<bool> {
+    let saved_opt = run_store_blocking(state.store.clone(), move |store| {
+        store.profiles().get(profile_id)
+    })
+    .await?;
+
+    let Some(saved) = saved_opt else {
+        return Ok(false);
+    };
+
+    if saved.tls_enabled && !target_tls_enabled {
+        return Err(CairnError::policy_denied(
+            "Keychain credential lookup denied: cannot downgrade TLS (saved profile requires tlsEnabled=true)",
+        ));
+    }
+
+    let allowed = extract_saved_profile_endpoints(&saved);
+    if !allowed.is_empty() {
+        if target_endpoints.is_empty() {
+            return Err(CairnError::policy_denied(
+                "Keychain credential lookup denied: target host is required for pinned profile",
+            ));
+        }
+        for (req_host, req_port) in target_endpoints {
+            let matched = allowed.iter().any(|(saved_host, saved_port)| {
+                saved_host.eq_ignore_ascii_case(req_host)
+                    && match (saved_port, req_port) {
+                        (Some(sp), Some(rp)) => sp == rp,
+                        _ => true,
+                    }
+            });
+            if !matched {
+                return Err(CairnError::policy_denied(
+                    "Keychain credential lookup denied: target host or port does not match saved profile",
+                ));
+            }
+        }
+    } else if !target_endpoints.is_empty() {
+        // Profile has no explicit host (e.g. default cloud endpoint for Spanner/BigQuery/DynamoDB):
+        // only allow official cloud endpoints, never an attacker-controlled override host.
+        let cloud_ok = target_endpoints.iter().all(|(h, _)| {
+            h.eq_ignore_ascii_case("googleapis.com")
+                || h.to_ascii_lowercase().ends_with(".googleapis.com")
+                || h.eq_ignore_ascii_case("amazonaws.com")
+                || h.to_ascii_lowercase().ends_with(".amazonaws.com")
+        });
+        if !cloud_ok {
+            return Err(CairnError::policy_denied(
+                "Keychain credential lookup denied: target host does not match saved cloud profile",
+            ));
+        }
+    }
+
+    if using_ssh_keychain {
+        let (saved_ssh_host, saved_ssh_port) = extract_saved_ssh_pin(&saved);
+        if !saved.ssh_enabled && saved_ssh_host.is_none() {
+            return Err(CairnError::policy_denied(
+                "Keychain SSH credential lookup denied: saved profile does not have SSH enabled",
+            ));
+        }
+        if let Some(expected_host) = saved_ssh_host {
+            let actual_host = target_ssh_host
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if actual_host != expected_host {
+                return Err(CairnError::policy_denied(
+                    "Keychain SSH credential lookup denied: SSH host does not match saved profile",
+                ));
+            }
+            if let (Some(sp), Some(rp)) = (saved_ssh_port, target_ssh_port) {
+                if sp != rp {
+                    return Err(CairnError::policy_denied(
+                        "Keychain SSH credential lookup denied: SSH port does not match saved profile",
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(true)
+}
+
 fn resolve_sql_dialect(raw: Option<&str>) -> SqlDialect {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("postgres" | "postgresql") => SqlDialect::Postgres,
+        Some("postgres" | "postgresql" | "cockroach_db" | "cockroachdb" | "redshift") => {
+            SqlDialect::Postgres
+        }
         Some("mysql" | "maria_db" | "mariadb" | "ti_db" | "tidb") => SqlDialect::Mysql,
-        Some("sqlite") => SqlDialect::Sqlite,
+        Some("sqlite" | "libsql" | "turso") => SqlDialect::Sqlite,
         Some("spanner_google_sql" | "cloud_spanner" | "google_sql") => SqlDialect::SpannerGoogleSql,
+        Some("click_house" | "clickhouse") => SqlDialect::ClickHouse,
+        Some("big_query" | "bigquery") => SqlDialect::BigQuery,
+        Some("cql" | "cassandra" | "scylladb") => SqlDialect::Cql,
+        Some("t_sql" | "tsql" | "sql_server" | "mssql") => SqlDialect::TSql,
         _ => SqlDialect::Ansi,
     }
 }
@@ -669,50 +1507,87 @@ fn format_host_port(host: &str, port: Option<u16>) -> CairnResult<String> {
     }
 }
 
-async fn resolve_password(
+async fn resolve_password_pinned(
     state: &AppState,
-    profile_id: Uuid,
+    profile_id: Option<Uuid>,
     inline: Option<String>,
     kind: CredentialKind,
+    keychain_allowed: bool,
 ) -> CairnResult<Option<SecretString>> {
     if let Some(pw) = inline.filter(|s| !s.is_empty()) {
         return Ok(Some(SecretString::new(pw)));
     }
-    state.credentials.resolve_secret(profile_id, kind).await
+    if !keychain_allowed {
+        return Ok(None);
+    }
+    let Some(pid) = profile_id else {
+        return Ok(None);
+    };
+    state.credentials.resolve_secret(pid, kind).await
 }
 
 async fn maybe_open_ssh_tunnel(
     state: &AppState,
-    profile_id: Uuid,
+    req_profile_id: Option<Uuid>,
     ssh_opt: Option<SshConnectInput>,
     target_host: &str,
     target_port: u16,
+    target_tls_enabled: bool,
 ) -> CairnResult<Option<SshTunnelHandle>> {
     let Some(ssh) = ssh_opt else {
         return Ok(None);
     };
 
-    let auth = if let Some(key_pem) = resolve_password(
+    let needs_ssh_keychain = req_profile_id.is_some()
+        && (ssh.private_key_pem.as_deref().is_none_or(str::is_empty)
+            || ssh.passphrase.as_deref().is_none_or(str::is_empty))
+        && ssh.password.as_deref().is_none_or(str::is_empty);
+
+    let ssh_keychain_allowed = if let Some(pid) = req_profile_id.filter(|_| needs_ssh_keychain) {
+        let endpoints = extract_endpoints_from_str(target_host, Some(target_port));
+        verify_profile_pinning_for_keychain(
+            state,
+            pid,
+            &endpoints,
+            target_tls_enabled,
+            Some(&ssh.ssh_host),
+            ssh.ssh_port,
+            true,
+        )
+        .await?
+    } else {
+        false
+    };
+
+    let auth = if let Some(key_pem) = resolve_password_pinned(
         state,
-        profile_id,
+        req_profile_id,
         ssh.private_key_pem,
         CredentialKind::SshPrivateKey,
+        ssh_keychain_allowed,
     )
     .await?
     {
-        let passphrase = resolve_password(
+        let passphrase = resolve_password_pinned(
             state,
-            profile_id,
+            req_profile_id,
             ssh.passphrase,
             CredentialKind::SshPassphrase,
+            ssh_keychain_allowed,
         )
         .await?;
         SshAuth::PrivateKeyPem {
             key_pem,
             passphrase,
         }
-    } else if let Some(pw) =
-        resolve_password(state, profile_id, ssh.password, CredentialKind::SshPassword).await?
+    } else if let Some(pw) = resolve_password_pinned(
+        state,
+        req_profile_id,
+        ssh.password,
+        CredentialKind::SshPassword,
+        ssh_keychain_allowed,
+    )
+    .await?
     {
         SshAuth::Password(pw)
     } else {
@@ -994,10 +1869,68 @@ async fn evaluate_and_audit_kv_policy(
     }
 }
 
-pub async fn connect_sqlite_impl(
+/// Resolve a canonicalized-best-effort path for internal metadata DB protection (L1).
+fn resolve_comparable_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Returns `true` when `candidate` points to cairn's internal `<data_dir>/cairn.sqlite`
+/// (or its `-wal`/`-shm` sidecars) so user SQL connections can never tamper with app settings,
+/// SSH known hosts, or audit history (L1).
+pub fn is_internal_cairn_store_path(candidate: &Path, data_dir: &Path) -> bool {
+    let cmp_candidate = resolve_comparable_path(candidate);
+    for fname in ["cairn.sqlite", "cairn.sqlite-wal", "cairn.sqlite-shm"] {
+        let protected = resolve_comparable_path(&data_dir.join(fname));
+        #[cfg(windows)]
+        {
+            if cmp_candidate
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&protected.to_string_lossy())
+            {
+                return true;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if cmp_candidate == protected {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct BuiltDriver {
+    driver: Arc<dyn DataSourceDriver>,
+    profile_id: Uuid,
+    environment: EnvironmentTag,
+    read_only: bool,
+    tls_active: bool,
+    ssh_active: bool,
+}
+
+fn clamp_timeout(ms: Option<u64>, override_cap: Option<Duration>) -> Option<Duration> {
+    let requested = ms.map(Duration::from_millis);
+    match (requested, override_cap) {
+        (Some(req), Some(cap)) => Some(req.min(cap)),
+        (Some(req), None) => Some(req),
+        (None, Some(cap)) => Some(cap),
+        (None, None) => None,
+    }
+}
+
+async fn build_sqlite_driver(
     state: &AppState,
     req: ConnectSqliteRequest,
-) -> CairnResult<ConnectResponse> {
+) -> CairnResult<BuiltDriver> {
     let environment = req.environment.unwrap_or(EnvironmentTag::Development);
     let (read_only, _policy) =
         resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
@@ -1007,69 +1940,227 @@ pub async fn connect_sqlite_impl(
     let normalized = req.file_path.as_deref().map(normalize_sqlite_path);
     let driver = match normalized.as_deref() {
         None | Some("") | Some(":memory:") => SqliteDriver::open_in_memory(read_only, spill_dir)?,
-        Some(path) => SqliteDriver::open_file(path, read_only, spill_dir)?,
+        Some(path) => {
+            let path_buf = PathBuf::from(path);
+            let data_dir = state.resolve_data_dir();
+            if is_internal_cairn_store_path(&path_buf, &data_dir) {
+                return Err(CairnError::policy_denied(
+                    "opening cairn's internal metadata database (`cairn.sqlite`) as a user connection is forbidden",
+                ));
+            }
+            if let Some(parent) = path_buf.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if !parent.exists() {
+                    return Err(CairnError::invalid_input(format!(
+                        "parent directory `{}` does not exist; create the folder first or choose an existing directory",
+                        parent.display()
+                    )));
+                }
+            }
+            tokio::task::spawn_blocking(move || {
+                SqliteDriver::open_file(&path_buf, read_only, spill_dir)
+            })
+            .await
+            .map_err(|e| CairnError::internal(format!("SQLite open worker task failed: {e}")))??
+        }
     };
 
-    register_connection(state, profile_id, environment, read_only, Arc::new(driver)).await
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active: false,
+        ssh_active: false,
+    })
 }
 
-pub async fn connect_postgres_impl(
+pub async fn connect_sqlite_impl(
+    state: &AppState,
+    req: ConnectSqliteRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_sqlite_driver(state, req).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_postgres_driver(
     state: &AppState,
     req: ConnectPostgresRequest,
-) -> CairnResult<ConnectResponse> {
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
     let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, _policy) =
+    let (read_only, effective_policy) =
         resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
-    let port = req.port.unwrap_or(5432);
+    let engine = match req.engine.unwrap_or(EngineId::Postgres) {
+        EngineId::Postgres | EngineId::CockroachDb | EngineId::Redshift => {
+            req.engine.unwrap_or(EngineId::Postgres)
+        }
+        other => {
+            return Err(CairnError::invalid_input(format!(
+                "connect_postgres supports postgres, cockroach_db, or redshift (got {other:?})"
+            )));
+        }
+    };
+    let default_port = match engine {
+        EngineId::CockroachDb => 26257,
+        EngineId::Redshift => 5439,
+        _ => 5432,
+    };
+    let port = req.port.unwrap_or(default_port);
+    let tls = req.tls.unwrap_or_else(|| {
+        let mut cfg = TlsConfig::default();
+        if engine == EngineId::Redshift {
+            cfg.enabled = true;
+        }
+        cfg
+    });
 
-    let password = resolve_password(
+    enforce_and_audit_tls_policy(
         state,
         profile_id,
-        req.password,
-        CredentialKind::DatabasePassword,
+        environment,
+        read_only,
+        engine,
+        &effective_policy,
+        tls.accept_invalid_certs,
     )
     .await?;
-    let tunnel = maybe_open_ssh_tunnel(state, profile_id, req.ssh, &req.host, port).await?;
+
+    let needs_db_keychain =
+        req.profile_id.is_some() && req.password.as_deref().is_none_or(str::is_empty);
+    let db_keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_db_keychain) {
+        let endpoints = extract_endpoints_from_str(&req.host, Some(port));
+        verify_profile_pinning_for_keychain(
+            state,
+            pid,
+            &endpoints,
+            tls.enabled,
+            req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
+            req.ssh.as_ref().and_then(|s| s.ssh_port),
+            false,
+        )
+        .await?
+    } else {
+        false
+    };
+
+    let password = resolve_password_pinned(
+        state,
+        req.profile_id,
+        req.password,
+        CredentialKind::DatabasePassword,
+        db_keychain_allowed,
+    )
+    .await?;
+    let tls_active = tls.enabled;
+    let ssh_active = req.ssh.is_some();
+    let tunnel =
+        maybe_open_ssh_tunnel(state, req.profile_id, req.ssh, &req.host, port, tls.enabled).await?;
 
     let driver = PostgresDriver::connect(
         PostgresConnectOptions {
+            engine,
             host: req.host,
             port,
             database: req.database,
             username: req.username,
             password,
             read_only,
-            tls: req.tls.unwrap_or_default(),
+            tls,
             spill_dir: Some(state.spill_dir.clone()),
+            connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
         },
         tunnel,
     )
     .await?;
 
-    register_connection(state, profile_id, environment, read_only, Arc::new(driver)).await
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active,
+        ssh_active,
+    })
 }
 
-pub async fn connect_mysql_impl(
+pub async fn connect_postgres_impl(
+    state: &AppState,
+    req: ConnectPostgresRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_postgres_driver(state, req, None).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_mysql_driver(
     state: &AppState,
     req: ConnectMysqlRequest,
-) -> CairnResult<ConnectResponse> {
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
     let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, _policy) =
+    let (read_only, effective_policy) =
         resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let engine = req.engine.unwrap_or(EngineId::Mysql);
     let default_port = if engine == EngineId::TiDb { 4000 } else { 3306 };
     let port = req.port.unwrap_or(default_port);
+    let tls = req.tls.unwrap_or_default();
 
-    let password = resolve_password(
+    enforce_and_audit_tls_policy(
         state,
         profile_id,
-        req.password,
-        CredentialKind::DatabasePassword,
+        environment,
+        read_only,
+        engine,
+        &effective_policy,
+        tls.accept_invalid_certs,
     )
     .await?;
-    let tunnel = maybe_open_ssh_tunnel(state, profile_id, req.ssh, &req.host, port).await?;
+
+    let needs_db_keychain =
+        req.profile_id.is_some() && req.password.as_deref().is_none_or(str::is_empty);
+    let db_keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_db_keychain) {
+        let endpoints = extract_endpoints_from_str(&req.host, Some(port));
+        verify_profile_pinning_for_keychain(
+            state,
+            pid,
+            &endpoints,
+            tls.enabled,
+            req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
+            req.ssh.as_ref().and_then(|s| s.ssh_port),
+            false,
+        )
+        .await?
+    } else {
+        false
+    };
+
+    let password = resolve_password_pinned(
+        state,
+        req.profile_id,
+        req.password,
+        CredentialKind::DatabasePassword,
+        db_keychain_allowed,
+    )
+    .await?;
+    let tls_active = tls.enabled;
+    let ssh_active = req.ssh.is_some();
+    let tunnel =
+        maybe_open_ssh_tunnel(state, req.profile_id, req.ssh, &req.host, port, tls.enabled).await?;
 
     let driver = MysqlDriver::connect(
         MysqlConnectOptions {
@@ -1080,17 +2171,567 @@ pub async fn connect_mysql_impl(
             username: req.username,
             password,
             read_only,
-            tls: req.tls.unwrap_or_default(),
+            tls,
             spill_dir: Some(state.spill_dir.clone()),
+            connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
         },
         tunnel,
     )
     .await?;
 
-    register_connection(state, profile_id, environment, read_only, Arc::new(driver)).await
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active,
+        ssh_active,
+    })
 }
 
-fn host_target_triples() -> &'static [&'static str] {
+pub async fn connect_mysql_impl(
+    state: &AppState,
+    req: ConnectMysqlRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_mysql_driver(state, req, None).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_clickhouse_driver(
+    state: &AppState,
+    req: ConnectClickhouseRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let (read_only, effective_policy) =
+        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let tls = req.tls.unwrap_or_default();
+    let port = req.port.unwrap_or(if tls.enabled { 8443 } else { 8123 });
+
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::ClickHouse,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let needs_db_keychain =
+        req.profile_id.is_some() && req.password.as_deref().is_none_or(str::is_empty);
+    let db_keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_db_keychain) {
+        if !tls.enabled && !is_loopback_host(&req.host) && req.ssh.is_none() {
+            return Err(CairnError::policy_denied(
+                "refusing to transmit OS Keychain ClickHouse credentials over plaintext HTTP to a non-loopback host (enable TLS or SSH tunnel)",
+            ));
+        }
+        let endpoints = extract_endpoints_from_str(&req.host, Some(port));
+        verify_profile_pinning_for_keychain(
+            state,
+            pid,
+            &endpoints,
+            tls.enabled,
+            req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
+            req.ssh.as_ref().and_then(|s| s.ssh_port),
+            false,
+        )
+        .await?
+    } else {
+        false
+    };
+
+    let password = resolve_password_pinned(
+        state,
+        req.profile_id,
+        req.password,
+        CredentialKind::DatabasePassword,
+        db_keychain_allowed,
+    )
+    .await?;
+    let tls_active = tls.enabled;
+    let ssh_active = req.ssh.is_some();
+    let tunnel =
+        maybe_open_ssh_tunnel(state, req.profile_id, req.ssh, &req.host, port, tls.enabled).await?;
+
+    let driver = ClickHouseDriver::connect(
+        ClickHouseConnectOptions {
+            host: req.host,
+            port,
+            database: req.database,
+            username: req
+                .username
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| "default".to_string()),
+            password,
+            read_only,
+            tls,
+            spill_dir: Some(state.spill_dir.clone()),
+            connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
+            io_timeout: clamp_timeout(req.io_timeout_ms, timeout_cap),
+        },
+        tunnel,
+    )
+    .await?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active,
+        ssh_active,
+    })
+}
+
+pub async fn connect_clickhouse_impl(
+    state: &AppState,
+    req: ConnectClickhouseRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_clickhouse_driver(state, req, None).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_bigquery_driver(
+    state: &AppState,
+    req: ConnectBigqueryRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let (read_only, effective_policy) =
+        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let tls = req.tls.unwrap_or_else(|| TlsConfig {
+        enabled: true,
+        ..TlsConfig::default()
+    });
+
+    enforce_air_gap_for_endpoint(
+        &effective_policy,
+        req.endpoint_url.as_deref(),
+        "Google BigQuery",
+    )?;
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::BigQuery,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let is_local = req
+        .endpoint_url
+        .as_deref()
+        .is_some_and(is_loopback_endpoint);
+    let trusted_gcp = is_trusted_googleapis_endpoint(req.endpoint_url.as_deref());
+    let has_inline_token = req.access_token.as_deref().is_some_and(|s| !s.is_empty());
+
+    if has_inline_token && !trusted_gcp && !is_local {
+        return Err(CairnError::policy_denied(
+            "refusing to transmit Google BigQuery OAuth2 access token to untrusted or plaintext endpoint",
+        ));
+    }
+
+    let access_token = if has_inline_token {
+        req.access_token
+            .filter(|s| !s.is_empty())
+            .map(SecretString::new)
+    } else if let Some(pid) = req.profile_id {
+        if is_local {
+            None
+        } else if !trusted_gcp {
+            return Err(CairnError::policy_denied(
+                "refusing to forward OS Keychain CloudCredential to plaintext or non-googleapis.com BigQuery endpoint",
+            ));
+        } else {
+            let endpoints = req
+                .endpoint_url
+                .as_deref()
+                .map(|ep| extract_endpoints_from_str(ep, None))
+                .unwrap_or_default();
+            let keychain_allowed = verify_profile_pinning_for_keychain(
+                state, pid, &endpoints, true, None, None, false,
+            )
+            .await?;
+            resolve_password_pinned(
+                state,
+                Some(pid),
+                None,
+                CredentialKind::CloudCredential,
+                keychain_allowed,
+            )
+            .await?
+        }
+    } else {
+        None
+    };
+
+    let tls_active = !is_local
+        || req
+            .endpoint_url
+            .as_deref()
+            .is_some_and(|u| u.trim().to_ascii_lowercase().starts_with("https://"));
+    let driver = BigQueryDriver::connect(BigQueryConnectOptions {
+        project_id: req.project_id,
+        dataset: req.dataset,
+        location: req.location,
+        access_token,
+        endpoint_url: req.endpoint_url,
+        maximum_bytes_billed: req.maximum_bytes_billed,
+        read_only,
+        tls,
+        spill_dir: Some(state.spill_dir.clone()),
+        connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
+        io_timeout: clamp_timeout(req.io_timeout_ms, timeout_cap),
+    })
+    .await?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_bigquery_impl(
+    state: &AppState,
+    req: ConnectBigqueryRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_bigquery_driver(state, req, None).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_libsql_driver(
+    state: &AppState,
+    req: ConnectLibsqlRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let (read_only, effective_policy) =
+        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let url_lower = req.url.trim().to_ascii_lowercase();
+    let is_https = url_lower.starts_with("https://") || url_lower.starts_with("libsql://");
+    let is_local = is_loopback_endpoint(&req.url);
+    let tls = req.tls.unwrap_or_else(|| TlsConfig {
+        enabled: is_https,
+        ..TlsConfig::default()
+    });
+
+    enforce_air_gap_for_endpoint(&effective_policy, Some(&req.url), "LibSQL / Turso")?;
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::Libsql,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let needs_token_keychain =
+        req.profile_id.is_some() && req.auth_token.as_deref().is_none_or(str::is_empty);
+    let keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_token_keychain) {
+        if !is_https && !is_local {
+            return Err(CairnError::policy_denied(
+                "refusing to transmit OS Keychain LibSQL API token over plaintext HTTP to a non-loopback host",
+            ));
+        }
+        let endpoints = extract_endpoints_from_str(&req.url, None);
+        verify_profile_pinning_for_keychain(state, pid, &endpoints, is_https, None, None, false)
+            .await?
+    } else {
+        false
+    };
+
+    let auth_token = resolve_password_pinned(
+        state,
+        req.profile_id,
+        req.auth_token,
+        CredentialKind::ApiToken,
+        keychain_allowed,
+    )
+    .await?;
+
+    let driver = LibsqlDriver::connect(LibsqlConnectOptions {
+        url: req.url,
+        auth_token,
+        read_only,
+        tls,
+        spill_dir: Some(state.spill_dir.clone()),
+        connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
+        io_timeout: clamp_timeout(req.io_timeout_ms, timeout_cap),
+    })
+    .await?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active: is_https,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_libsql_impl(
+    state: &AppState,
+    req: ConnectLibsqlRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_libsql_driver(state, req, None).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_cassandra_driver(
+    state: &AppState,
+    req: ConnectCassandraRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let (read_only, effective_policy) =
+        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let port = req.port.unwrap_or(9042);
+    let tls = req.tls.unwrap_or_default();
+
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::Cassandra,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let needs_db_keychain =
+        req.profile_id.is_some() && req.password.as_deref().is_none_or(str::is_empty);
+    let db_keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_db_keychain) {
+        let endpoints = extract_endpoints_from_str(&req.host, Some(port));
+        verify_profile_pinning_for_keychain(
+            state,
+            pid,
+            &endpoints,
+            tls.enabled,
+            req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
+            req.ssh.as_ref().and_then(|s| s.ssh_port),
+            false,
+        )
+        .await?
+    } else {
+        false
+    };
+
+    let password = resolve_password_pinned(
+        state,
+        req.profile_id,
+        req.password,
+        CredentialKind::DatabasePassword,
+        db_keychain_allowed,
+    )
+    .await?;
+    let tls_active = tls.enabled;
+    let ssh_active = req.ssh.is_some();
+    let tunnel =
+        maybe_open_ssh_tunnel(state, req.profile_id, req.ssh, &req.host, port, tls.enabled).await?;
+
+    let driver = CassandraDriver::connect(
+        CassandraConnectOptions {
+            host: req.host,
+            port,
+            keyspace: req.keyspace,
+            username: req.username,
+            password,
+            consistency: req.consistency,
+            read_only,
+            tls,
+            spill_dir: Some(state.spill_dir.clone()),
+            connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
+        },
+        tunnel,
+    )
+    .await?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active,
+        ssh_active,
+    })
+}
+
+pub async fn connect_cassandra_impl(
+    state: &AppState,
+    req: ConnectCassandraRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_cassandra_driver(state, req, None).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_sql_server_driver(
+    state: &AppState,
+    req: ConnectSqlServerRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let (read_only, effective_policy) =
+        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let port = req.port.unwrap_or(1433);
+    let tls = req.tls.unwrap_or_default();
+
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::SqlServer,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let needs_pw = req.profile_id.is_some()
+        && req.password.as_deref().is_none_or(str::is_empty)
+        && req.access_token.as_deref().is_none_or(str::is_empty);
+    let keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_pw) {
+        let endpoints = extract_endpoints_from_str(&req.host, Some(port));
+        verify_profile_pinning_for_keychain(
+            state,
+            pid,
+            &endpoints,
+            tls.enabled,
+            req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
+            req.ssh.as_ref().and_then(|s| s.ssh_port),
+            false,
+        )
+        .await?
+    } else {
+        false
+    };
+
+    let password = resolve_password_pinned(
+        state,
+        req.profile_id,
+        req.password,
+        CredentialKind::DatabasePassword,
+        keychain_allowed,
+    )
+    .await?;
+    let access_token = if password.is_none() {
+        resolve_password_pinned(
+            state,
+            req.profile_id,
+            req.access_token,
+            CredentialKind::CloudCredential,
+            keychain_allowed,
+        )
+        .await?
+    } else {
+        req.access_token
+            .filter(|s| !s.is_empty())
+            .map(SecretString::new)
+    };
+    let tls_active = tls.enabled;
+    let ssh_active = req.ssh.is_some();
+    let tunnel =
+        maybe_open_ssh_tunnel(state, req.profile_id, req.ssh, &req.host, port, tls.enabled).await?;
+
+    let driver = MssqlDriver::connect(
+        MssqlConnectOptions {
+            host: req.host,
+            port,
+            database: req
+                .database
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or_else(|| "master".to_string()),
+            username: req.username,
+            password,
+            access_token,
+            read_only,
+            tls,
+            tls_strict_tds8: req.tls_strict_tds8.unwrap_or(false),
+            spill_dir: Some(state.spill_dir.clone()),
+            connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
+        },
+        tunnel,
+    )
+    .await?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active,
+        ssh_active,
+    })
+}
+
+pub async fn connect_sql_server_impl(
+    state: &AppState,
+    req: ConnectSqlServerRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_sql_server_driver(state, req, None).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+/// Exact host target triples permitted for bundled `cairn-plugin-spanner` sidecar resolution.
+pub fn bundled_spanner_target_triples() -> &'static [&'static str] {
     match (std::env::consts::ARCH, std::env::consts::OS) {
         ("x86_64", "linux") => &["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"],
         ("aarch64", "linux") => &["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"],
@@ -1102,54 +2743,66 @@ fn host_target_triples() -> &'static [&'static str] {
     }
 }
 
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| !is_symlink_or_reparse_point(&meta) && meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
 fn find_tripled_sidecar_in_dir(dir: &Path) -> Option<PathBuf> {
     let exe_suffix = std::env::consts::EXE_SUFFIX;
     if let Some(triple) = option_env!("TAURI_ENV_TARGET_TRIPLE") {
         let candidate = dir.join(format!("cairn-plugin-spanner-{triple}{exe_suffix}"));
-        if candidate.is_file() {
+        if is_regular_non_symlink_file(&candidate) {
             return Some(candidate);
         }
     }
-    for triple in host_target_triples() {
+    for triple in bundled_spanner_target_triples() {
         let candidate = dir.join(format!("cairn-plugin-spanner-{triple}{exe_suffix}"));
-        if candidate.is_file() {
+        if is_regular_non_symlink_file(&candidate) {
             return Some(candidate);
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        let mut matches: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .filter(|p| {
-                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                    return false;
-                };
-                if !name.starts_with("cairn-plugin-spanner-") {
-                    return false;
-                }
-                if !exe_suffix.is_empty() {
-                    name.ends_with(exe_suffix)
-                } else {
-                    !name.ends_with(".d") && !name.ends_with(".pdb")
-                }
-            })
-            .collect();
-        matches.sort();
-        if let Some(first) = matches.into_iter().next() {
-            return Some(first);
         }
     }
     None
 }
 
+/// Resolve the mandatory expected SHA-256 digest for the Spanner sidecar binary (M2).
+///
+/// In release builds (`allow_dev_overrides == false`), when `build.rs` embedded a build-time
+/// SHA-256 digest of the bundled sidecar, it is pinned and enforced regardless of IPC input.
+pub fn resolve_expected_spanner_sha256(
+    ipc_sha256: Option<String>,
+    bundled_sha256: Option<&str>,
+    allow_dev_overrides: bool,
+) -> CairnResult<Option<String>> {
+    let pinned = bundled_sha256.map(str::trim).filter(|s| !s.is_empty());
+    let supplied = ipc_sha256
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if !allow_dev_overrides {
+        if let Some(build_digest) = pinned {
+            if let Some(ipc_digest) = supplied.as_deref() {
+                if !ipc_digest.eq_ignore_ascii_case(build_digest) {
+                    return Err(CairnError::policy_denied(
+                        "supplied sidecar SHA-256 does not match build-pinned cairn-plugin-spanner digest",
+                    ));
+                }
+            }
+            return Ok(Some(build_digest.to_string()));
+        }
+    }
+    Ok(supplied)
+}
+
 /// Strictly resolve the `cairn-plugin-spanner` sidecar binary path.
 ///
-/// Security boundary:
+/// Security boundary (M2):
+/// - Matches ONLY exact bundled filenames (no wildcard `cairn-plugin-spanner-*` prefix scan).
+/// - Rejects symlinks and Windows NTFS reparse points via `symlink_metadata`.
 /// - When `allow_dev_overrides` is `false` (release builds), arbitrary `explicit` `binary_path`
 ///   values from WebView IPC are strictly rejected with `CairnError::PolicyDenied`, and only
-///   the bundled sidecar sibling beside `current_exe()` is permitted (no parent-dir or
-///   compile-time `CARGO_MANIFEST_DIR` probing).
+///   the bundled sidecar sibling beside `current_exe()` is permitted.
 pub fn resolve_spanner_sidecar_binary_strict(
     explicit: Option<&str>,
     allow_dev_overrides: bool,
@@ -1162,7 +2815,15 @@ pub fn resolve_spanner_sidecar_binary_strict(
                 "custom sidecar binary paths from IPC are disabled in release builds; use the bundled cairn-plugin-spanner sidecar",
             ));
         }
-        return Ok(PathBuf::from(path));
+        let pb = PathBuf::from(path);
+        if let Ok(meta) = std::fs::symlink_metadata(&pb) {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(CairnError::policy_denied(
+                    "refusing to launch symlinked sidecar binary",
+                ));
+            }
+        }
+        return Ok(pb);
     }
 
     let exe_suffix = std::env::consts::EXE_SUFFIX;
@@ -1170,7 +2831,7 @@ pub fn resolve_spanner_sidecar_binary_strict(
 
     if let Some(dir) = exe_dir {
         let direct = dir.join(&plain_name);
-        if direct.is_file() {
+        if is_regular_non_symlink_file(&direct) {
             return Ok(direct);
         }
 
@@ -1181,7 +2842,7 @@ pub fn resolve_spanner_sidecar_binary_strict(
         if allow_dev_overrides {
             if let Some(parent) = dir.parent() {
                 let parent_direct = parent.join(&plain_name);
-                if parent_direct.is_file() {
+                if is_regular_non_symlink_file(&parent_direct) {
                     return Ok(parent_direct);
                 }
                 if let Some(parent_tripled) = find_tripled_sidecar_in_dir(parent) {
@@ -1197,7 +2858,7 @@ pub fn resolve_spanner_sidecar_binary_strict(
                 return Ok(staged_tripled);
             }
             let staged_plain = binaries_dir.join(&plain_name);
-            if staged_plain.is_file() {
+            if is_regular_non_symlink_file(&staged_plain) {
                 return Ok(staged_plain);
             }
         }
@@ -1449,10 +3110,14 @@ pub fn is_local_spanner_emulator(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-pub async fn connect_spanner_sidecar_impl(
+fn clamp_timeout_ms(ms: Option<u64>, override_cap: Option<Duration>) -> Option<u64> {
+    clamp_timeout(ms, override_cap).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+async fn build_spanner_driver(
     state: &AppState,
     req: ConnectSpannerSidecarRequest,
-) -> CairnResult<ConnectResponse> {
+) -> CairnResult<BuiltDriver> {
     let environment = req.environment.unwrap_or(EnvironmentTag::Development);
     let (read_only, effective_policy) =
         resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
@@ -1466,20 +3131,63 @@ pub async fn connect_spanner_sidecar_impl(
             "Air-Gapped mode blocks launching external-network sidecar plugin `cairn-plugin-spanner` (only loopback or mock:// emulators are allowed)",
         ));
     }
-    let binary_path = resolve_spanner_sidecar_binary(req.binary_path.as_deref())?;
 
-    let resolved_access_token = resolve_password(
-        state,
-        profile_id,
-        req.access_token,
-        CredentialKind::CloudCredential,
-    )
-    .await?;
+    let trusted_gcp = is_trusted_googleapis_endpoint(req.emulator_host.as_deref());
+    let has_inline_token = req.access_token.as_deref().is_some_and(|s| !s.is_empty());
+
+    // H1: Never transmit OAuth2 access tokens over plaintext http:// or to untrusted non-googleapis.com hosts.
+    if has_inline_token && !trusted_gcp && !is_local_emulator {
+        return Err(CairnError::policy_denied(
+            "refusing to transmit Cloud Spanner OAuth2 access token to untrusted or plaintext endpoint",
+        ));
+    }
+
+    let resolved_access_token = if has_inline_token {
+        req.access_token
+            .filter(|s| !s.is_empty())
+            .map(SecretString::new)
+    } else if let Some(pid) = req.profile_id {
+        if is_local_emulator {
+            // Local/mock Spanner emulators never need OS Keychain GCP OAuth2 credentials.
+            None
+        } else if !trusted_gcp {
+            return Err(CairnError::policy_denied(
+                "refusing to forward OS Keychain CloudCredential to plaintext or non-googleapis.com Spanner endpoint",
+            ));
+        } else {
+            let endpoints = req
+                .emulator_host
+                .as_deref()
+                .map(|eh| extract_endpoints_from_str(eh, None))
+                .unwrap_or_default();
+            let keychain_allowed = verify_profile_pinning_for_keychain(
+                state, pid, &endpoints, true, None, None, false,
+            )
+            .await?;
+            resolve_password_pinned(
+                state,
+                Some(pid),
+                None,
+                CredentialKind::CloudCredential,
+                keychain_allowed,
+            )
+            .await?
+        }
+    } else {
+        None
+    };
+
+    let binary_path = resolve_spanner_sidecar_binary(req.binary_path.as_deref())?;
+    let expected_sha256 = resolve_expected_spanner_sha256(
+        req.expected_sha256,
+        BUNDLED_SPANNER_SHA256,
+        cfg!(any(debug_assertions, test)),
+    )?;
 
     let manifest = PluginManifest {
         plugin_id: "cairn-plugin-spanner".to_string(),
         binary_path,
-        expected_sha256: req.expected_sha256,
+        expected_sha256,
         engine: EngineId::CloudSpanner,
         requires_external_network: !is_local_emulator,
     };
@@ -1488,6 +3196,12 @@ pub async fn connect_spanner_sidecar_impl(
         Some("postgres") => SqlDialect::Postgres,
         _ => SqlDialect::SpannerGoogleSql,
     };
+
+    let tls_active = !is_local_emulator
+        || req
+            .emulator_host
+            .as_deref()
+            .is_some_and(|u| u.trim().to_ascii_lowercase().starts_with("https://"));
 
     let mut connect_params = serde_json::json!({
         "projectId": req.project_id,
@@ -1500,10 +3214,11 @@ pub async fn connect_spanner_sidecar_impl(
         "readTimestampRfc3339": req.read_timestamp_rfc3339,
     });
     if let Some(token) = resolved_access_token.as_ref() {
+        let token_copy = Zeroizing::new(token.expose().to_string());
         if let Some(obj) = connect_params.as_object_mut() {
             obj.insert(
                 "accessToken".to_string(),
-                serde_json::Value::String(token.expose().to_string()),
+                serde_json::Value::String((*token_copy).clone()),
             );
         }
     }
@@ -1517,7 +3232,29 @@ pub async fn connect_spanner_sidecar_impl(
     )
     .await?;
 
-    register_connection(state, profile_id, environment, read_only, Arc::new(driver)).await
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_spanner_sidecar_impl(
+    state: &AppState,
+    req: ConnectSpannerSidecarRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_spanner_driver(state, req).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
 }
 
 pub async fn disconnect_source_impl(state: &AppState, connection_id: Uuid) -> CairnResult<()> {
@@ -1607,6 +3344,194 @@ pub async fn get_table_ddl_impl(
         .get_table_ddl(&ctx, namespace.as_deref(), trimmed_table)
         .await?;
     Ok(TableDdlResponse { ddl })
+}
+
+pub async fn get_table_info_impl(
+    state: &AppState,
+    connection_id: Uuid,
+    namespace: Option<String>,
+    table: String,
+) -> CairnResult<TableInfoSummary> {
+    let (ns_opt, resolved_table) = split_qualified_table_name(namespace.as_deref(), &table);
+    if resolved_table.is_empty() {
+        return Err(CairnError::invalid_input("table name must not be empty"));
+    }
+    let (driver, profile_id, environment, read_only) =
+        lookup_connection(state, connection_id).await?;
+    let rel = driver
+        .relational()
+        .ok_or_else(|| CairnError::invalid_input("driver does not support relational paradigm"))?;
+    let ctx = ExecutionContext::new(profile_id, environment, read_only);
+
+    match rel
+        .get_table_info(&ctx, ns_opt.as_deref(), &resolved_table)
+        .await
+    {
+        Ok(summary) => Ok(summary),
+        Err(CairnError::Unsupported(_)) => {
+            let ddl = rel
+                .get_table_ddl(&ctx, ns_opt.as_deref(), &resolved_table)
+                .await
+                .ok();
+            let mut table_type = "TABLE".to_string();
+            let mut resolved_ns = ns_opt.clone();
+            let mut parent_table = None;
+            if let Ok(schema) = rel.introspect_schema(&ctx).await {
+                let target_lower = resolved_table.to_ascii_lowercase();
+                for ns in &schema.namespaces {
+                    let ns_matches = ns_opt
+                        .as_deref()
+                        .is_none_or(|want| ns.name.eq_ignore_ascii_case(want));
+                    if !ns_matches {
+                        continue;
+                    }
+                    if let Some(t) = ns
+                        .tables
+                        .iter()
+                        .find(|t| t.name.to_ascii_lowercase() == target_lower)
+                    {
+                        table_type = t.kind.clone();
+                        resolved_ns = Some(ns.name.clone());
+                        parent_table = t.parent_table.clone();
+                        break;
+                    }
+                }
+            }
+            Ok(TableInfoSummary {
+                table_name: resolved_table,
+                namespace: resolved_ns,
+                table_type,
+                exact_row_count: None,
+                data_size_bytes: None,
+                index_size_bytes: None,
+                total_size_bytes: None,
+                engine_name: Some(format!("{:?}", driver.engine_id())),
+                collation: None,
+                comment: None,
+                parent_table,
+                ddl,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub fn get_statement_at_cursor_impl(
+    sql: &str,
+    byte_offset: usize,
+    dialect: Option<&str>,
+) -> Option<StatementAtCursorResponse> {
+    let resolved = resolve_sql_dialect(dialect);
+    let (statement_index, stmt) = statement_at_cursor(sql, byte_offset, resolved)?;
+    Some(StatementAtCursorResponse {
+        sql: stmt.raw_slice,
+        start_byte: stmt.start_byte,
+        end_byte: stmt.end_byte,
+        statement_index,
+    })
+}
+
+/// Pure read-only DDL SQL preview generator (NEVER executes SQL; execution MUST route through
+/// `execute_sql` so `PreExecutionPolicy`, Read-Only, Production confirmation, and `AuditSink` apply).
+pub fn build_ddl_sql_impl(
+    action: &DdlAction,
+    dialect: Option<&str>,
+) -> CairnResult<BuildDdlSqlResponse> {
+    let resolved = resolve_sql_dialect(dialect);
+    let sql = cairn_core::build_ddl_sql(action, resolved)?;
+    Ok(BuildDdlSqlResponse { sql })
+}
+
+/// Pure read-only table schema comparison and migration SQL preview generator (NEVER executes SQL).
+pub fn diff_table_schemas_impl(
+    source_table: &TableMeta,
+    target_table: &TableMeta,
+    dialect: Option<&str>,
+) -> CairnResult<SchemaDiffResult> {
+    let resolved = resolve_sql_dialect(dialect);
+    cairn_core::diff_table_schemas(source_table, target_table, resolved)
+}
+
+/// Export all saved connection profiles as strictly non-secret JSON (never reads OS Keychain).
+pub async fn export_profiles_json_impl(
+    state: &AppState,
+) -> CairnResult<ExportProfilesJsonResponse> {
+    let started = Instant::now();
+    let (json, count) = run_store_blocking(state.store.clone(), |store| {
+        let profiles = store.profiles().list()?;
+        let count = profiles.len();
+        let json = store.profiles().export_profiles_json()?;
+        Ok((json, count))
+    })
+    .await?;
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let ctx = ExecutionContext::new(Uuid::nil(), EnvironmentTag::Development, true);
+    let _ = state
+        .audit
+        .record(RedactedAuditEvent::new(
+            &ctx,
+            EngineId::Sqlite,
+            &format!("EXPORT_PROFILES_JSON (count={count})"),
+            AuditOutcome::Succeeded,
+            elapsed_ms,
+            Some(count as u64),
+            None,
+        ))
+        .await;
+
+    Ok(ExportProfilesJsonResponse { json, count })
+}
+
+/// Import strictly validated non-secret connection profiles from JSON (strips unsafe TLS/SSH flags,
+/// rejects secrets/prototype-pollution keys, regenerates conflicting IDs, and records audit event).
+pub async fn import_profiles_json_impl(
+    state: &AppState,
+    raw_json: String,
+) -> CairnResult<ImportProfilesResult> {
+    let started = Instant::now();
+    let res = run_store_blocking(state.store.clone(), move |store| {
+        store.profiles().import_profiles_json(&raw_json)
+    })
+    .await;
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let ctx = ExecutionContext::new(Uuid::nil(), EnvironmentTag::Development, false);
+    match res {
+        Ok(result) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    EngineId::Sqlite,
+                    &format!(
+                        "IMPORT_PROFILES_JSON (imported={}, skipped={})",
+                        result.imported_count, result.skipped_count
+                    ),
+                    AuditOutcome::Succeeded,
+                    elapsed_ms,
+                    Some(result.imported_count as u64),
+                    None,
+                ))
+                .await;
+            Ok(result)
+        }
+        Err(err) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    EngineId::Sqlite,
+                    "IMPORT_PROFILES_JSON",
+                    AuditOutcome::Failed,
+                    elapsed_ms,
+                    None,
+                    Some(err.code().to_string()),
+                ))
+                .await;
+            Err(err)
+        }
+    }
 }
 
 pub async fn ping_connection_impl(
@@ -1955,6 +3880,7 @@ pub fn sanitize_export_filename(raw: &str) -> CairnResult<String> {
 
 /// Resolve the default user export directory (`<home>/Downloads/cairn-exports` or `<home>/cairn-exports`),
 /// preferring `USERPROFILE` on Windows so Git Bash/MSYS2 `HOME` never redirects native exports.
+/// Falls back to a UID-scoped subdirectory inside `default_spill_dir()` (never shared `/tmp/cairn-exports`).
 pub fn default_export_dir() -> PathBuf {
     if let Some(home_dir) = user_home_dir() {
         let downloads = home_dir.join("Downloads");
@@ -1963,7 +3889,7 @@ pub fn default_export_dir() -> PathBuf {
         }
         return home_dir.join("cairn-exports");
     }
-    std::env::temp_dir().join("cairn-exports")
+    default_spill_dir().join("exports")
 }
 
 fn create_private_temp_file(path: &Path) -> io::Result<std::fs::File> {
@@ -1977,10 +3903,36 @@ fn create_private_temp_file(path: &Path) -> io::Result<std::fs::File> {
     opts.open(path)
 }
 
+fn reject_symlink_export_dest(dest_path: &Path) -> CairnResult<()> {
+    match std::fs::symlink_metadata(dest_path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) {
+                return Err(CairnError::policy_denied(format!(
+                    "refusing to overwrite symlink or reparse point `{}`",
+                    dest_path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(CairnError::invalid_input(format!(
+                    "export destination `{}` exists and is not a regular file",
+                    dest_path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CairnError::io(err)),
+    }
+}
+
 fn finalize_atomic_export(tmp_path: &Path, dest_path: &Path) -> CairnResult<()> {
+    if let Err(err) = reject_symlink_export_dest(dest_path) {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(err);
+    }
     #[cfg(windows)]
     {
-        if dest_path.exists() {
+        if std::fs::symlink_metadata(dest_path).is_ok() {
             let _ = std::fs::remove_file(dest_path);
         }
     }
@@ -2171,8 +4123,18 @@ pub async fn explain_sql_structured_impl(
         ));
     }
 
-    // SQLite only runs read-only `EXPLAIN QUERY PLAN` and never executes the query.
-    let use_analyze = analyze.unwrap_or(false) && engine != EngineId::Sqlite;
+    // Engines whose EXPLAIN never executes the query (read-only plan or dryRun only).
+    let use_analyze = analyze.unwrap_or(false)
+        && !matches!(
+            engine,
+            EngineId::Sqlite
+                | EngineId::Libsql
+                | EngineId::Redshift
+                | EngineId::BigQuery
+                | EngineId::ClickHouse
+                | EngineId::SqlServer
+                | EngineId::Cassandra
+        );
     let req_id = request_id.unwrap_or_else(Uuid::new_v4);
     let cancel_token = CancellationToken::new();
     let mut ctx = ExecutionContext::new(profile_id, environment, read_only)
@@ -2294,7 +4256,10 @@ pub async fn explain_sql_impl(
     let target_sql = strip_leading_explain_clause(&statements[0].raw_slice, dialect);
     let use_analyze = analyze.unwrap_or(false);
 
-    if engine == EngineId::CloudSpanner {
+    if matches!(
+        engine,
+        EngineId::CloudSpanner | EngineId::BigQuery | EngineId::SqlServer | EngineId::Cassandra
+    ) {
         let req_id = request_id.unwrap_or_else(Uuid::new_v4);
         let started = Instant::now();
         let plan = explain_sql_structured_impl(
@@ -2367,7 +4332,14 @@ pub async fn explain_sql_impl(
     }
 
     if use_analyze
-        && engine != EngineId::Sqlite
+        && !matches!(
+            engine,
+            EngineId::Sqlite
+                | EngineId::Libsql
+                | EngineId::Redshift
+                | EngineId::BigQuery
+                | EngineId::ClickHouse
+        )
         && environment.is_production()
         && !confirmed_dangerous.unwrap_or(false)
     {
@@ -2393,6 +4365,14 @@ pub async fn explain_sql_impl(
 
     let explain_sql = match (engine, dialect) {
         (_, SqlDialect::Sqlite) => format!("EXPLAIN QUERY PLAN {target_sql}"),
+        (EngineId::Redshift, _) => format!("EXPLAIN {target_sql}"),
+        (EngineId::CockroachDb, _) => {
+            if use_analyze {
+                format!("EXPLAIN ANALYZE {target_sql}")
+            } else {
+                format!("EXPLAIN (VERBOSE) {target_sql}")
+            }
+        }
         (_, SqlDialect::Postgres) => {
             if use_analyze {
                 format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) {target_sql}")
@@ -2414,7 +4394,15 @@ pub async fn explain_sql_impl(
                 format!("EXPLAIN {target_sql}")
             }
         }
-        (_, SqlDialect::SpannerGoogleSql | SqlDialect::Ansi) => format!("EXPLAIN {target_sql}"),
+        (
+            _,
+            SqlDialect::ClickHouse
+            | SqlDialect::BigQuery
+            | SqlDialect::Cql
+            | SqlDialect::TSql
+            | SqlDialect::SpannerGoogleSql
+            | SqlDialect::Ansi,
+        ) => format!("EXPLAIN {target_sql}"),
     };
 
     execute_sql_impl(
@@ -2659,13 +4647,10 @@ fn stream_to_atomic_file<F>(
 where
     F: FnOnce(&mut io::BufWriter<std::fs::File>) -> CairnResult<cairn_core::ExportSummary>,
 {
-    let dir_display = target_dir.display();
-    std::fs::create_dir_all(target_dir).map_err(|e| {
-        let msg = format!("failed to create export directory `{dir_display}`: {e}");
-        CairnError::io(io::Error::new(e.kind(), msg))
-    })?;
+    ensure_spill_dir(target_dir)?;
 
     let dest_path = target_dir.join(safe_name);
+    reject_symlink_export_dest(&dest_path)?;
     let tmp_path = target_dir.join(format!(".{safe_name}.{}.tmp", Uuid::new_v4().simple()));
     let tmp_display = tmp_path.display();
     let file = create_private_temp_file(&tmp_path).map_err(|e| {
@@ -2766,7 +4751,7 @@ pub async fn export_result_to_path_impl(
     let opts = ExportOptions {
         table_name,
         dialect: dialect.as_deref().map(|d| resolve_sql_dialect(Some(d))),
-        csv_formula_guard: csv_formula_guard.unwrap_or(false),
+        csv_formula_guard: csv_formula_guard.unwrap_or(true),
     };
     let dir_owned = target_dir.to_path_buf();
     let name_for_task = safe_name.clone();
@@ -2849,6 +4834,315 @@ pub async fn export_result_to_file_impl(
     .await
 }
 
+/// Stream a Sequel Ace-style SQL dump (`CREATE TABLE` DDL + batched `INSERT INTO` rows) for
+/// selected tables or the entire schema directly into a `0600` atomic file in O(1) RAM.
+#[allow(clippy::too_many_arguments)]
+pub async fn export_sql_dump_to_path_impl(
+    state: &AppState,
+    connection_id: Uuid,
+    tables: Option<Vec<String>>,
+    include_data: Option<bool>,
+    target_dir: &Path,
+    file_name: String,
+    request_id: Option<Uuid>,
+) -> CairnResult<ExportSqlDumpResponse> {
+    let safe_name = sanitize_export_filename(&file_name)?;
+    let (driver, profile_id, environment, read_only) =
+        lookup_connection(state, connection_id).await?;
+    let rel = driver
+        .relational()
+        .ok_or_else(|| CairnError::invalid_input("driver does not support relational paradigm"))?;
+    let engine = driver.engine_id();
+    let dialect = rel.dialect();
+    let dump_data = include_data.unwrap_or(true);
+
+    let req_id = request_id.unwrap_or_else(Uuid::new_v4);
+    let cancel = CancellationToken::new();
+    let mut ctx = ExecutionContext::new(profile_id, environment, read_only)
+        .with_cancellation_token(cancel.clone());
+    ctx.request_id = req_id;
+    state
+        .register_cancel(req_id, connection_id, cancel.clone())
+        .await;
+
+    let started = Instant::now();
+    let schema = match rel.introspect_schema(&ctx).await {
+        Ok(s) => s,
+        Err(err) => {
+            state.remove_cancel(req_id).await;
+            return Err(err);
+        }
+    };
+
+    let targets: Vec<(Option<String>, String)> = match tables.filter(|t| !t.is_empty()) {
+        Some(requested) => {
+            let mut out = Vec::new();
+            for raw in requested {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let (ns_opt, tbl) = split_qualified_table_name(None, trimmed);
+                let resolved_ns = ns_opt.or_else(|| {
+                    schema.namespaces.iter().find_map(|ns| {
+                        ns.tables
+                            .iter()
+                            .any(|t| t.name.eq_ignore_ascii_case(&tbl))
+                            .then(|| {
+                                (!ns.name.eq_ignore_ascii_case("main")
+                                    && !ns.name.eq_ignore_ascii_case("default")
+                                    && !ns.name.is_empty())
+                                .then(|| ns.name.clone())
+                            })
+                            .flatten()
+                    })
+                });
+                out.push((resolved_ns, tbl));
+            }
+            out
+        }
+        None => schema
+            .namespaces
+            .iter()
+            .flat_map(|ns| {
+                let ns_opt = (!ns.name.eq_ignore_ascii_case("main")
+                    && !ns.name.eq_ignore_ascii_case("default")
+                    && !ns.name.is_empty())
+                .then(|| ns.name.clone());
+                ns.tables.iter().filter_map(move |t| {
+                    if t.kind.eq_ignore_ascii_case("VIEW") {
+                        None
+                    } else {
+                        Some((ns_opt.clone(), t.name.clone()))
+                    }
+                })
+            })
+            .collect(),
+    };
+
+    if targets.is_empty() {
+        state.remove_cancel(req_id).await;
+        return Err(CairnError::invalid_input(
+            "no tables available to export in SQL dump",
+        ));
+    }
+
+    let dir_owned = target_dir.to_path_buf();
+    let dest_path = dir_owned.join(&safe_name);
+    let tmp_path = dir_owned.join(format!(".{safe_name}.{}.tmp", Uuid::new_v4().simple()));
+
+    let header = format!("-- cairn SQL Dump\n-- Engine: {engine:?}\n-- Dialect: {dialect:?}\n\n");
+    let init_dir = dir_owned.clone();
+    let init_dest = dest_path.clone();
+    let init_tmp = tmp_path.clone();
+    let init_header = header.clone();
+    let init_res = tokio::task::spawn_blocking(
+        move || -> CairnResult<(io::BufWriter<std::fs::File>, u64)> {
+            ensure_spill_dir(&init_dir)?;
+            reject_symlink_export_dest(&init_dest)?;
+            let file = create_private_temp_file(&init_tmp).map_err(|e| {
+                let msg = format!(
+                    "failed to create temporary SQL dump file `{}`: {e}",
+                    init_tmp.display()
+                );
+                CairnError::io(io::Error::new(e.kind(), msg))
+            })?;
+            let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
+            writer
+                .write_all(init_header.as_bytes())
+                .map_err(CairnError::io)?;
+            Ok((writer, init_header.len() as u64))
+        },
+    )
+    .await
+    .map_err(|e| CairnError::internal(format!("sql dump init task failed: {e}")))?;
+
+    let (mut writer_opt, mut bytes_written) = match init_res {
+        Ok((w, b)) => (Some(w), b),
+        Err(err) => {
+            state.remove_cancel(req_id).await;
+            return Err(err);
+        }
+    };
+
+    let mut tables_exported: u64 = 0;
+    let mut rows_exported: u64 = 0;
+
+    let dump_res: CairnResult<()> = async {
+        for (ns_opt, table_name) in &targets {
+            if cancel.is_cancelled() {
+                return Err(CairnError::Cancelled);
+            }
+            let qualified_display = match ns_opt.as_deref() {
+                Some(ns) => format!("{ns}.{table_name}"),
+                None => table_name.clone(),
+            };
+            let ddl_text = match rel.get_table_ddl(&ctx, ns_opt.as_deref(), table_name).await {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        format!("-- DDL unavailable for {qualified_display}\n")
+                    } else if trimmed.ends_with(';') {
+                        format!("{trimmed}\n")
+                    } else {
+                        format!("{trimmed};\n")
+                    }
+                }
+                Err(_) => format!("-- DDL unavailable for {qualified_display}\n"),
+            };
+
+            let section = format!("-- Table: {qualified_display}\n{ddl_text}\n");
+            let mut w = writer_opt
+                .take()
+                .ok_or_else(|| CairnError::internal("SQL dump writer unavailable"))?;
+            let (w_back, written) = tokio::task::spawn_blocking(move || -> CairnResult<(io::BufWriter<std::fs::File>, u64)> {
+                w.write_all(section.as_bytes()).map_err(CairnError::io)?;
+                Ok((w, section.len() as u64))
+            })
+            .await
+            .map_err(|e| CairnError::internal(format!("sql dump DDL write failed: {e}")))??;
+            writer_opt = Some(w_back);
+            bytes_written = bytes_written.saturating_add(written);
+
+            if dump_data {
+                let qualified_ident = match ns_opt.as_deref() {
+                    Some(ns) => format!(
+                        "{}.{}",
+                        quote_sql_identifier(ns, dialect),
+                        quote_sql_identifier(table_name, dialect)
+                    ),
+                    None => quote_sql_identifier(table_name, dialect),
+                };
+                let select_sql = format!("SELECT * FROM {qualified_ident}");
+                let outcome = rel.execute_query(&ctx, &select_sql).await?;
+                if let RelationalExecutionOutcome::ResultSet { handle, .. } = outcome {
+                    let mut w = writer_opt
+                        .take()
+                        .ok_or_else(|| CairnError::internal("SQL dump writer unavailable"))?;
+                    let opts = ExportOptions {
+                        table_name: Some(table_name.clone()),
+                        dialect: Some(dialect),
+                        csv_formula_guard: false,
+                    };
+                    let cancel_bg = cancel.clone();
+                    let (w_back, summary) = tokio::task::spawn_blocking(move || -> CairnResult<(io::BufWriter<std::fs::File>, cairn_core::ExportSummary)> {
+                        let summary =
+                            handle.export_to_writer(ExportFormat::Sql, &opts, &mut w, &cancel_bg)?;
+                        w.write_all(b"\n").map_err(CairnError::io)?;
+                        Ok((w, summary))
+                    })
+                    .await
+                    .map_err(|e| CairnError::internal(format!("sql dump rows write failed: {e}")))??;
+                    writer_opt = Some(w_back);
+                    rows_exported = rows_exported.saturating_add(summary.rows_exported);
+                    bytes_written = bytes_written
+                        .saturating_add(summary.bytes_written)
+                        .saturating_add(1);
+                }
+            }
+
+            tables_exported = tables_exported.saturating_add(1);
+        }
+
+        let w = writer_opt
+            .take()
+            .ok_or_else(|| CairnError::internal("SQL dump writer unavailable"))?;
+        let tmp_fin = tmp_path.clone();
+        let dest_fin = dest_path.clone();
+        tokio::task::spawn_blocking(move || -> CairnResult<()> {
+            let inner = w.into_inner().map_err(|err| {
+                let io_err = err.into_error();
+                CairnError::io(io::Error::new(
+                    io_err.kind(),
+                    format!("failed to flush SQL dump file: {io_err}"),
+                ))
+            })?;
+            inner.sync_data().map_err(CairnError::io)?;
+            drop(inner);
+            finalize_atomic_export(&tmp_fin, &dest_fin)
+        })
+        .await
+        .map_err(|e| CairnError::internal(format!("sql dump finalize task failed: {e}")))??;
+
+        Ok(())
+    }
+    .await;
+
+    if dump_res.is_err() {
+        drop(writer_opt);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    state.remove_cancel(req_id).await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let audit_cmd =
+        format!("EXPORT_SQL_DUMP {safe_name} (tables={tables_exported}, data={dump_data})");
+
+    match dump_res {
+        Ok(()) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    AuditOutcome::Succeeded,
+                    elapsed_ms,
+                    Some(rows_exported),
+                    None,
+                ))
+                .await;
+            Ok(ExportSqlDumpResponse {
+                path: dest_path.to_string_lossy().into_owned(),
+                tables_exported,
+                rows_exported,
+                bytes_written,
+            })
+        }
+        Err(err) => {
+            let outcome = if matches!(err, CairnError::Cancelled) {
+                AuditOutcome::Cancelled
+            } else {
+                AuditOutcome::Failed
+            };
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    outcome,
+                    elapsed_ms,
+                    None,
+                    Some(err.code().to_string()),
+                ))
+                .await;
+            Err(err)
+        }
+    }
+}
+
+pub async fn export_sql_dump_to_file_impl(
+    state: &AppState,
+    connection_id: Uuid,
+    tables: Option<Vec<String>>,
+    include_data: Option<bool>,
+    file_name: String,
+    request_id: Option<Uuid>,
+) -> CairnResult<ExportSqlDumpResponse> {
+    let target_dir = default_export_dir();
+    export_sql_dump_to_path_impl(
+        state,
+        connection_id,
+        tables,
+        include_data,
+        &target_dir,
+        file_name,
+        request_id,
+    )
+    .await
+}
+
 pub async fn export_result_session_impl(
     state: &AppState,
     result_id: Uuid,
@@ -2865,14 +5159,18 @@ pub async fn export_result_session_impl(
             .ok_or_else(|| CairnError::not_found("result session not found"))?
     };
 
+    let (_owner_conn, profile_id, env, ro, engine) =
+        resolve_session_audit_meta(state, result_id).await;
+    let ctx = ExecutionContext::new(profile_id, env, ro);
     let opts = ExportOptions {
         table_name,
         dialect: dialect.as_deref().map(|d| resolve_sql_dialect(Some(d))),
-        csv_formula_guard: csv_formula_guard.unwrap_or(false),
+        csv_formula_guard: csv_formula_guard.unwrap_or(true),
     };
     let cancel = CancellationToken::new();
+    let started = Instant::now();
 
-    tokio::task::spawn_blocking(move || {
+    let res = tokio::task::spawn_blocking(move || -> CairnResult<ExportSessionResponse> {
         let mut writer = BoundedVecWriter::new(MAX_INLINE_EXPORT_BYTES);
         let summary = handle.export_to_writer(format, &opts, &mut writer, &cancel)?;
         let content = writer.into_utf8()?;
@@ -2883,7 +5181,42 @@ pub async fn export_result_session_impl(
         })
     })
     .await
-    .map_err(|e| CairnError::internal(format!("arrow export task failed: {e}")))?
+    .map_err(|e| CairnError::internal(format!("arrow export task failed: {e}")))?;
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let audit_cmd = format!("EXPORT_RESULT_INLINE {format:?}");
+    match res {
+        Ok(resp) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    AuditOutcome::Succeeded,
+                    elapsed_ms,
+                    Some(resp.rows_exported),
+                    None,
+                ))
+                .await;
+            Ok(resp)
+        }
+        Err(err) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    AuditOutcome::Failed,
+                    elapsed_ms,
+                    None,
+                    Some(err.code().to_string()),
+                ))
+                .await;
+            Err(err)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2921,7 +5254,7 @@ pub async fn export_ndjson_to_path_impl(
     let opts = ExportOptions {
         table_name,
         dialect: dialect.as_deref().map(|d| resolve_sql_dialect(Some(d))),
-        csv_formula_guard: csv_formula_guard.unwrap_or(false),
+        csv_formula_guard: csv_formula_guard.unwrap_or(true),
     };
     let dir_owned = target_dir.to_path_buf();
     let name_for_task = safe_name.clone();
@@ -3020,14 +5353,18 @@ pub async fn export_ndjson_session_impl(
             .ok_or_else(|| CairnError::not_found("document result session not found"))?
     };
 
+    let (_owner_conn, profile_id, env, ro, engine) =
+        resolve_session_audit_meta(state, result_id).await;
+    let ctx = ExecutionContext::new(profile_id, env, ro);
     let opts = ExportOptions {
         table_name,
         dialect: dialect.as_deref().map(|d| resolve_sql_dialect(Some(d))),
-        csv_formula_guard: csv_formula_guard.unwrap_or(false),
+        csv_formula_guard: csv_formula_guard.unwrap_or(true),
     };
     let cancel = CancellationToken::new();
+    let started = Instant::now();
 
-    tokio::task::spawn_blocking(move || {
+    let res = tokio::task::spawn_blocking(move || -> CairnResult<ExportSessionResponse> {
         let mut writer = BoundedVecWriter::new(MAX_INLINE_EXPORT_BYTES);
         let summary = handle.export_to_writer(format, &opts, &mut writer, &cancel)?;
         let content = writer.into_utf8()?;
@@ -3038,7 +5375,42 @@ pub async fn export_ndjson_session_impl(
         })
     })
     .await
-    .map_err(|e| CairnError::internal(format!("ndjson export task failed: {e}")))?
+    .map_err(|e| CairnError::internal(format!("ndjson export task failed: {e}")))?;
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let audit_cmd = format!("EXPORT_NDJSON_INLINE {format:?}");
+    match res {
+        Ok(resp) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    AuditOutcome::Succeeded,
+                    elapsed_ms,
+                    Some(resp.rows_exported),
+                    None,
+                ))
+                .await;
+            Ok(resp)
+        }
+        Err(err) => {
+            let _ = state
+                .audit
+                .record(RedactedAuditEvent::new(
+                    &ctx,
+                    engine,
+                    &audit_cmd,
+                    AuditOutcome::Failed,
+                    elapsed_ms,
+                    None,
+                    Some(err.code().to_string()),
+                ))
+                .await;
+            Err(err)
+        }
+    }
 }
 
 pub async fn cancel_query_impl(state: &AppState, request_id: Uuid) -> CairnResult<()> {
@@ -3323,7 +5695,14 @@ pub async fn import_data_to_table_impl(
     let effective_batch_size = batch_size
         .unwrap_or(DEFAULT_IMPORT_BATCH_SIZE)
         .clamp(1, MAX_SQL_IMPORT_BATCH_SIZE);
-    let use_explicit_tx = !matches!(engine, EngineId::CloudSpanner);
+    let use_explicit_tx = !matches!(
+        engine,
+        EngineId::CloudSpanner
+            | EngineId::ClickHouse
+            | EngineId::BigQuery
+            | EngineId::Cassandra
+            | EngineId::Libsql
+    );
 
     state
         .register_cancel(req_id, connection_id, cancel_token)
@@ -3850,48 +6229,548 @@ pub async fn remove_known_host_impl(
     .await
 }
 
-pub async fn connect_mongodb_impl(
+async fn build_mongodb_driver(
     state: &AppState,
     req: ConnectMongodbRequest,
-) -> CairnResult<ConnectResponse> {
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
     let environment = req.environment.unwrap_or(EnvironmentTag::Development);
     let (read_only, _policy) =
         resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
 
+    let effective_tls = req.tls_enabled
+        || req
+            .connection_uri
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("mongodb+srv://")
+        || req.connection_uri.to_ascii_lowercase().contains("tls=true")
+        || req.connection_uri.to_ascii_lowercase().contains("ssl=true");
+
     let connection_uri = if let Some(pid) = req
         .profile_id
         .filter(|_| !uri_has_password(&req.connection_uri))
     {
-        let profile_user = run_store_blocking(state.store.clone(), move |store| {
-            Ok(store.profiles().get(pid)?.and_then(|p| p.username))
-        })
+        let endpoints = extract_endpoints_from_str(&req.connection_uri, None);
+        let keychain_allowed = verify_profile_pinning_for_keychain(
+            state,
+            pid,
+            &endpoints,
+            effective_tls,
+            None,
+            None,
+            false,
+        )
         .await?;
-        let secret = state
-            .credentials
-            .resolve_secret(pid, CredentialKind::DatabasePassword)
+        if keychain_allowed {
+            let profile_user = run_store_blocking(state.store.clone(), move |store| {
+                Ok(store.profiles().get(pid)?.and_then(|p| p.username))
+            })
             .await?;
-        let pw_opt = secret
-            .as_ref()
-            .map(|s| s.expose())
-            .filter(|s| !s.is_empty());
-        inject_uri_credentials(&req.connection_uri, profile_user.as_deref(), pw_opt)
+            let secret = state
+                .credentials
+                .resolve_secret(pid, CredentialKind::DatabasePassword)
+                .await?;
+            let pw_opt = secret
+                .as_ref()
+                .map(|s| s.expose())
+                .filter(|s| !s.is_empty());
+            Zeroizing::new(inject_uri_credentials(
+                &req.connection_uri,
+                profile_user.as_deref(),
+                pw_opt,
+            ))
+        } else {
+            Zeroizing::new(req.connection_uri)
+        }
     } else {
-        req.connection_uri
+        Zeroizing::new(req.connection_uri)
     };
 
     let driver = MongoDriver::connect(MongoConnectOptions {
-        connection_uri,
+        connection_uri: (*connection_uri).clone(),
         default_database: req.default_database,
         read_only,
         prefer_secondary_read: req.prefer_secondary_read.unwrap_or(false),
         tls_enabled: req.tls_enabled,
         default_max_time_ms: req.default_max_time_ms,
+        connect_timeout_ms: clamp_timeout_ms(req.connect_timeout_ms, timeout_cap),
         spill_dir: Some(state.spill_dir.clone()),
     })
     .await?;
 
-    register_connection(state, profile_id, environment, read_only, Arc::new(driver)).await
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active: effective_tls,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_mongodb_impl(
+    state: &AppState,
+    req: ConnectMongodbRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_mongodb_driver(state, req, None).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_elasticsearch_driver(
+    state: &AppState,
+    req: ConnectElasticsearchRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let (read_only, effective_policy) =
+        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let is_https = req
+        .endpoint_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://");
+    let is_local = is_loopback_endpoint(&req.endpoint_url);
+    let tls = req.tls.unwrap_or_else(|| TlsConfig {
+        enabled: is_https,
+        ..TlsConfig::default()
+    });
+
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::Elasticsearch,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let mode = req
+        .auth_mode
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase);
+    let has_inline_secret = req.password.as_deref().is_some_and(|s| !s.is_empty())
+        || req.api_key.as_deref().is_some_and(|s| !s.is_empty())
+        || req.bearer_token.as_deref().is_some_and(|s| !s.is_empty());
+    let wants_auth = !matches!(mode.as_deref(), Some("none"))
+        && (has_inline_secret
+            || mode.is_some()
+            || req
+                .username
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty()));
+
+    let keychain_allowed = if let Some(pid) =
+        req.profile_id.filter(|_| wants_auth && !has_inline_secret)
+    {
+        if !is_https && !is_local {
+            return Err(CairnError::policy_denied(
+                "refusing to transmit OS Keychain Elasticsearch credentials over plaintext HTTP to a non-loopback host",
+            ));
+        }
+        let endpoints = extract_endpoints_from_str(&req.endpoint_url, None);
+        verify_profile_pinning_for_keychain(state, pid, &endpoints, is_https, None, None, false)
+            .await?
+    } else {
+        false
+    };
+
+    let auth = match mode.as_deref() {
+        Some("none") => ElasticsearchAuth::None,
+        Some("api_key") => {
+            let key = resolve_password_pinned(
+                state,
+                req.profile_id,
+                req.api_key,
+                CredentialKind::ApiToken,
+                keychain_allowed,
+            )
+            .await?
+            .ok_or_else(|| CairnError::auth_failed("Elasticsearch API key is required"))?;
+            ElasticsearchAuth::ApiKey(key)
+        }
+        Some("bearer") => {
+            let tok = match resolve_password_pinned(
+                state,
+                req.profile_id,
+                req.bearer_token,
+                CredentialKind::CloudCredential,
+                keychain_allowed,
+            )
+            .await?
+            {
+                Some(t) => t,
+                None => resolve_password_pinned(
+                    state,
+                    req.profile_id,
+                    None,
+                    CredentialKind::ApiToken,
+                    keychain_allowed,
+                )
+                .await?
+                .ok_or_else(|| CairnError::auth_failed("Elasticsearch bearer token is required"))?,
+            };
+            ElasticsearchAuth::Bearer(tok)
+        }
+        Some("basic") => {
+            let user = req
+                .username
+                .filter(|u| !u.trim().is_empty())
+                .ok_or_else(|| {
+                    CairnError::auth_failed("Elasticsearch Basic auth requires username")
+                })?;
+            let pw = resolve_password_pinned(
+                state,
+                req.profile_id,
+                req.password,
+                CredentialKind::DatabasePassword,
+                keychain_allowed,
+            )
+            .await?
+            .unwrap_or_else(|| SecretString::new(String::new()));
+            ElasticsearchAuth::Basic {
+                username: user,
+                password: pw,
+            }
+        }
+        _ => {
+            if let Some(key) = resolve_password_pinned(
+                state,
+                req.profile_id,
+                req.api_key,
+                CredentialKind::ApiToken,
+                keychain_allowed,
+            )
+            .await?
+            {
+                ElasticsearchAuth::ApiKey(key)
+            } else if let Some(tok) = resolve_password_pinned(
+                state,
+                req.profile_id,
+                req.bearer_token,
+                CredentialKind::CloudCredential,
+                keychain_allowed,
+            )
+            .await?
+            {
+                ElasticsearchAuth::Bearer(tok)
+            } else if let Some(user) = req.username.filter(|u| !u.trim().is_empty()) {
+                let pw = resolve_password_pinned(
+                    state,
+                    req.profile_id,
+                    req.password,
+                    CredentialKind::DatabasePassword,
+                    keychain_allowed,
+                )
+                .await?
+                .unwrap_or_else(|| SecretString::new(String::new()));
+                ElasticsearchAuth::Basic {
+                    username: user,
+                    password: pw,
+                }
+            } else {
+                ElasticsearchAuth::None
+            }
+        }
+    };
+
+    let driver = ElasticsearchDriver::connect(ElasticsearchConnectOptions {
+        endpoint_url: req.endpoint_url,
+        auth,
+        tunnel_local_addr: None,
+        tls,
+        read_only,
+        connect_timeout_ms: clamp_timeout_ms(req.connect_timeout_ms, timeout_cap),
+        io_timeout_ms: clamp_timeout_ms(req.io_timeout_ms, timeout_cap),
+        spill_dir: Some(state.spill_dir.clone()),
+    })
+    .await?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active: is_https,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_elasticsearch_impl(
+    state: &AppState,
+    req: ConnectElasticsearchRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_elasticsearch_driver(state, req, None).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_dynamodb_driver(
+    state: &AppState,
+    req: ConnectDynamodbRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let (read_only, effective_policy) =
+        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let is_local = req
+        .endpoint_url
+        .as_deref()
+        .is_some_and(is_loopback_endpoint);
+    let is_https = match req.endpoint_url.as_deref().map(str::trim) {
+        None | Some("") => true,
+        Some(u) => u.to_ascii_lowercase().starts_with("https://"),
+    };
+    let tls = req.tls.unwrap_or_else(|| TlsConfig {
+        enabled: is_https,
+        ..TlsConfig::default()
+    });
+
+    enforce_air_gap_for_endpoint(
+        &effective_policy,
+        req.endpoint_url.as_deref(),
+        "Amazon DynamoDB",
+    )?;
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::DynamoDb,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let needs_keychain =
+        req.profile_id.is_some() && req.secret_access_key.as_deref().is_none_or(str::is_empty);
+    let keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_keychain) {
+        if !is_https && !is_local {
+            return Err(CairnError::policy_denied(
+                "refusing to transmit OS Keychain AWS DynamoDB credentials over plaintext HTTP to a non-loopback host",
+            ));
+        }
+        let endpoints = req
+            .endpoint_url
+            .as_deref()
+            .map(|ep| extract_endpoints_from_str(ep, None))
+            .unwrap_or_default();
+        verify_profile_pinning_for_keychain(state, pid, &endpoints, is_https, None, None, false)
+            .await?
+    } else {
+        false
+    };
+
+    let secret_access_key = match resolve_password_pinned(
+        state,
+        req.profile_id,
+        req.secret_access_key,
+        CredentialKind::CloudCredential,
+        keychain_allowed,
+    )
+    .await?
+    {
+        Some(s) => s,
+        None => resolve_password_pinned(
+            state,
+            req.profile_id,
+            None,
+            CredentialKind::DatabasePassword,
+            keychain_allowed,
+        )
+        .await?
+        .ok_or_else(|| {
+            CairnError::auth_failed(
+                "DynamoDB requires secretAccessKey (provide inline or store in OS Keychain)",
+            )
+        })?,
+    };
+    let session_token = resolve_password_pinned(
+        state,
+        req.profile_id,
+        req.session_token,
+        CredentialKind::ApiToken,
+        keychain_allowed,
+    )
+    .await?;
+
+    let driver = DynamoDbDriver::connect(DynamoDbConnectOptions {
+        region: req.region,
+        access_key_id: req.access_key_id,
+        secret_access_key,
+        session_token,
+        endpoint_url: req.endpoint_url,
+        tunnel_local_addr: None,
+        tls,
+        read_only,
+        connect_timeout_ms: clamp_timeout_ms(req.connect_timeout_ms, timeout_cap),
+        io_timeout_ms: clamp_timeout_ms(req.io_timeout_ms, timeout_cap),
+        spill_dir: Some(state.spill_dir.clone()),
+    })
+    .await?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active: is_https,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_dynamodb_impl(
+    state: &AppState,
+    req: ConnectDynamodbRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_dynamodb_driver(state, req, None).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_couchdb_driver(
+    state: &AppState,
+    req: ConnectCouchdbRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let (read_only, effective_policy) =
+        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let is_https = req
+        .endpoint_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://");
+    let is_local = is_loopback_endpoint(&req.endpoint_url);
+    let tls = req.tls.unwrap_or_else(|| TlsConfig {
+        enabled: is_https,
+        ..TlsConfig::default()
+    });
+
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::CouchDb,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let has_inline_secret = req.password.as_deref().is_some_and(|s| !s.is_empty())
+        || req.bearer_token.as_deref().is_some_and(|s| !s.is_empty());
+    let wants_auth = has_inline_secret
+        || req
+            .username
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+
+    let keychain_allowed = if let Some(pid) =
+        req.profile_id.filter(|_| wants_auth && !has_inline_secret)
+    {
+        if !is_https && !is_local {
+            return Err(CairnError::policy_denied(
+                "refusing to transmit OS Keychain CouchDB credentials over plaintext HTTP to a non-loopback host",
+            ));
+        }
+        let endpoints = extract_endpoints_from_str(&req.endpoint_url, None);
+        verify_profile_pinning_for_keychain(state, pid, &endpoints, is_https, None, None, false)
+            .await?
+    } else {
+        false
+    };
+
+    let auth = if let Some(tok) = resolve_password_pinned(
+        state,
+        req.profile_id,
+        req.bearer_token,
+        CredentialKind::ApiToken,
+        keychain_allowed,
+    )
+    .await?
+    {
+        CouchDbAuth::Bearer(tok)
+    } else if let Some(user) = req.username.filter(|u| !u.trim().is_empty()) {
+        let pw = resolve_password_pinned(
+            state,
+            req.profile_id,
+            req.password,
+            CredentialKind::DatabasePassword,
+            keychain_allowed,
+        )
+        .await?
+        .unwrap_or_else(|| SecretString::new(String::new()));
+        CouchDbAuth::Basic {
+            username: user,
+            password: pw,
+        }
+    } else {
+        CouchDbAuth::None
+    };
+
+    let driver = CouchDbDriver::connect(CouchDbConnectOptions {
+        endpoint_url: req.endpoint_url,
+        default_database: req.default_database,
+        auth,
+        tunnel_local_addr: None,
+        tls,
+        read_only,
+        connect_timeout_ms: clamp_timeout_ms(req.connect_timeout_ms, timeout_cap),
+        io_timeout_ms: clamp_timeout_ms(req.io_timeout_ms, timeout_cap),
+        spill_dir: Some(state.spill_dir.clone()),
+    })
+    .await?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active: is_https,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_couchdb_impl(
+    state: &AppState,
+    req: ConnectCouchdbRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_couchdb_driver(state, req, None).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
 }
 
 pub async fn list_document_databases_impl(
@@ -4155,7 +7034,10 @@ pub async fn insert_document_impl(
 
     let ctx = ExecutionContext::new(profile_id, environment, read_only)
         .with_confirmed_dangerous(confirmed_dangerous.unwrap_or(false));
-    let audit_cmd = format!("db.{database}.{collection}.insertOne({document_json})");
+    let audit_cmd = format!(
+        "db.{database}.{collection}.insertOne(<{} bytes>)",
+        document_json.len()
+    );
 
     evaluate_and_audit_document_policy(
         state,
@@ -4231,7 +7113,11 @@ pub async fn replace_document_impl(
     let ctx = ExecutionContext::new(profile_id, environment, read_only)
         .with_confirmed_dangerous(confirmed_dangerous.unwrap_or(false));
     let empty_filter = is_empty_json_object(&filter_json);
-    let audit_cmd = format!("db.{database}.{collection}.replaceOne({filter_json})");
+    let audit_cmd = format!(
+        "db.{database}.{collection}.replaceOne(<{} bytes filter>, <{} bytes doc>)",
+        filter_json.len(),
+        replacement_json.len()
+    );
 
     evaluate_and_audit_document_policy(
         state,
@@ -4316,7 +7202,10 @@ pub async fn delete_document_impl(
     } else {
         DocumentOpKind::DeleteOne
     };
-    let audit_cmd = format!("db.{database}.{collection}.deleteOne({filter_json})");
+    let audit_cmd = format!(
+        "db.{database}.{collection}.deleteOne(<{} bytes filter>)",
+        filter_json.len()
+    );
 
     evaluate_and_audit_document_policy(
         state,
@@ -4393,34 +7282,94 @@ pub async fn close_ndjson_session_impl(state: &AppState, session_id: Uuid) -> Ca
     Ok(())
 }
 
-pub async fn connect_redis_impl(
+async fn build_redis_driver(
     state: &AppState,
     req: ConnectRedisRequest,
-) -> CairnResult<ConnectResponse> {
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
     let environment = req.environment.unwrap_or(EnvironmentTag::Development);
     let (read_only, _policy) =
         resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
 
     let mut topology = req.topology;
+    let tls_active = match &topology {
+        RedisTopologyConfig::Standalone { url } => {
+            url.trim().to_ascii_lowercase().starts_with("rediss://")
+        }
+        RedisTopologyConfig::Cluster { nodes } => {
+            !nodes.is_empty()
+                && nodes
+                    .iter()
+                    .all(|n| n.trim().to_ascii_lowercase().starts_with("rediss://"))
+        }
+        RedisTopologyConfig::Sentinel { sentinels, .. } => {
+            !sentinels.is_empty()
+                && sentinels
+                    .iter()
+                    .all(|n| n.trim().to_ascii_lowercase().starts_with("rediss://"))
+        }
+    };
+
     if let Some(pid) = req.profile_id {
-        let needs_password = match &topology {
-            RedisTopologyConfig::Standalone { url } => !uri_has_password(url),
-            RedisTopologyConfig::Cluster { nodes } => {
-                nodes.iter().any(|node| !uri_has_password(node))
+        let (needs_password, needs_profile_user, target_endpoints, target_tls) = match &topology {
+            RedisTopologyConfig::Standalone { url } => {
+                let tls = url.trim().to_ascii_lowercase().starts_with("rediss://");
+                (
+                    !uri_has_password(url),
+                    !uri_has_password(url),
+                    extract_endpoints_from_str(url, None),
+                    tls,
+                )
             }
-            RedisTopologyConfig::Sentinel { password, .. } => {
-                password.as_deref().is_none_or(str::is_empty)
+            RedisTopologyConfig::Cluster { nodes } => {
+                let any_no_pw = nodes.iter().any(|node| !uri_has_password(node));
+                let tls = !nodes.is_empty()
+                    && nodes
+                        .iter()
+                        .all(|n| n.trim().to_ascii_lowercase().starts_with("rediss://"));
+                let eps: Vec<(String, Option<u16>)> = nodes
+                    .iter()
+                    .flat_map(|n| extract_endpoints_from_str(n, None))
+                    .collect();
+                (any_no_pw, any_no_pw, eps, tls)
+            }
+            RedisTopologyConfig::Sentinel {
+                sentinels,
+                username,
+                password,
+                ..
+            } => {
+                let tls = !sentinels.is_empty()
+                    && sentinels
+                        .iter()
+                        .all(|n| n.trim().to_ascii_lowercase().starts_with("rediss://"));
+                let eps: Vec<(String, Option<u16>)> = sentinels
+                    .iter()
+                    .flat_map(|n| extract_endpoints_from_str(n, None))
+                    .collect();
+                (
+                    password.as_deref().is_none_or(str::is_empty),
+                    username.as_deref().map(str::trim).is_none_or(str::is_empty),
+                    eps,
+                    tls,
+                )
             }
         };
-        let needs_profile_user = match &topology {
-            RedisTopologyConfig::Standalone { url } => !uri_has_password(url),
-            RedisTopologyConfig::Cluster { nodes } => {
-                nodes.iter().any(|node| !uri_has_password(node))
-            }
-            RedisTopologyConfig::Sentinel { username, .. } => {
-                username.as_deref().map(str::trim).is_none_or(str::is_empty)
-            }
+
+        let keychain_allowed = if needs_password {
+            verify_profile_pinning_for_keychain(
+                state,
+                pid,
+                &target_endpoints,
+                target_tls,
+                None,
+                None,
+                false,
+            )
+            .await?
+        } else {
+            false
         };
 
         let profile_user = if needs_profile_user {
@@ -4431,7 +7380,7 @@ pub async fn connect_redis_impl(
         } else {
             None
         };
-        let secret = if needs_password {
+        let secret = if needs_password && keychain_allowed {
             state
                 .credentials
                 .resolve_secret(pid, CredentialKind::DatabasePassword)
@@ -4446,11 +7395,18 @@ pub async fn connect_redis_impl(
 
         match &mut topology {
             RedisTopologyConfig::Standalone { url } => {
-                *url = inject_uri_credentials(url, profile_user.as_deref(), pw_opt);
+                let injected =
+                    Zeroizing::new(inject_uri_credentials(url, profile_user.as_deref(), pw_opt));
+                *url = (*injected).clone();
             }
             RedisTopologyConfig::Cluster { nodes } => {
                 for node in nodes.iter_mut() {
-                    *node = inject_uri_credentials(node, profile_user.as_deref(), pw_opt);
+                    let injected = Zeroizing::new(inject_uri_credentials(
+                        node,
+                        profile_user.as_deref(),
+                        pw_opt,
+                    ));
+                    *node = (*injected).clone();
                 }
             }
             RedisTopologyConfig::Sentinel {
@@ -4463,7 +7419,8 @@ pub async fn connect_redis_impl(
                 }
                 if password.as_deref().is_none_or(str::is_empty) {
                     if let Some(pw) = pw_opt {
-                        *password = Some(pw.to_string());
+                        let pw_buf = Zeroizing::new(pw.to_string());
+                        *password = Some((*pw_buf).clone());
                     }
                 }
             }
@@ -4474,10 +7431,250 @@ pub async fn connect_redis_impl(
         engine: req.engine.unwrap_or(EngineId::Redis),
         topology,
         read_only,
+        connect_timeout_ms: clamp_timeout_ms(req.connect_timeout_ms, timeout_cap),
     })
     .await?;
 
-    register_connection(state, profile_id, environment, read_only, Arc::new(driver)).await
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_redis_impl(
+    state: &AppState,
+    req: ConnectRedisRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_redis_driver(state, req, None).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_memcached_driver(
+    state: &AppState,
+    req: ConnectMemcachedRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let (read_only, effective_policy) =
+        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let port = req.port.unwrap_or(11211);
+    let tls = req.tls.unwrap_or_default();
+
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::Memcached,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let tls_active = tls.enabled;
+    let driver = MemcachedDriver::connect(MemcachedConnectOptions {
+        host: req.host,
+        port,
+        tunnel_local_addr: None,
+        tls,
+        read_only,
+        connect_timeout_ms: clamp_timeout_ms(req.connect_timeout_ms, timeout_cap),
+        io_timeout_ms: clamp_timeout_ms(req.io_timeout_ms, timeout_cap),
+    })
+    .await?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_memcached_impl(
+    state: &AppState,
+    req: ConnectMemcachedRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = build_memcached_driver(state, req, None).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+/// Dry-run connectivity test for ANY of the 20 supported engines inside a hard 10-second timeout.
+///
+/// Security & Isolation invariants (#136 §2.1):
+/// - Enforces Air-Gapped / `EnterprisePolicy`, H4 Keychain host/port/TLS pinning, M5 TLS audit,
+///   and L1 internal DB protection identically to `connect_*`.
+/// - NEVER registers or mutates `state.connections` (active tabs remain untouched).
+/// - Guarantees RAII teardown (`driver.disconnect()`) on every success/error path and returns
+///   strictly `Redactor::redact`-scrubbed messages.
+pub async fn test_connection_impl(
+    state: &AppState,
+    req: TestConnectionRequest,
+) -> CairnResult<TestConnectionResponse> {
+    const HARD_TIMEOUT: Duration = Duration::from_secs(10);
+    let engine = req.engine_id();
+    let started = Instant::now();
+
+    let build_fut = async move {
+        match req {
+            TestConnectionRequest::Sqlite(r) => build_sqlite_driver(state, r).await,
+            TestConnectionRequest::Postgres(mut r) => {
+                r.engine = Some(EngineId::Postgres);
+                build_postgres_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::CockroachDb(mut r) => {
+                r.engine = Some(EngineId::CockroachDb);
+                build_postgres_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::Redshift(mut r) => {
+                r.engine = Some(EngineId::Redshift);
+                build_postgres_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::Mysql(mut r) => {
+                r.engine = Some(EngineId::Mysql);
+                build_mysql_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::MariaDb(mut r) => {
+                r.engine = Some(EngineId::MariaDb);
+                build_mysql_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::TiDb(mut r) => {
+                r.engine = Some(EngineId::TiDb);
+                build_mysql_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::CloudSpanner(r) => build_spanner_driver(state, r).await,
+            TestConnectionRequest::ClickHouse(r) => {
+                build_clickhouse_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::BigQuery(r) => {
+                build_bigquery_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::Libsql(r) => {
+                build_libsql_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::Cassandra(r) => {
+                build_cassandra_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::SqlServer(r) => {
+                build_sql_server_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::MongoDb(r) => {
+                build_mongodb_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::Elasticsearch(r) => {
+                build_elasticsearch_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::DynamoDb(r) => {
+                build_dynamodb_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::CouchDb(r) => {
+                build_couchdb_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::Redis(mut r) => {
+                r.engine = Some(EngineId::Redis);
+                build_redis_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::Valkey(mut r) => {
+                r.engine = Some(EngineId::Valkey);
+                build_redis_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+            TestConnectionRequest::Memcached(r) => {
+                build_memcached_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
+        }
+    };
+
+    let built = match tokio::time::timeout(HARD_TIMEOUT, build_fut).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(err @ CairnError::PolicyDenied(_))) => return Err(err),
+        Ok(Err(err)) => {
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Ok(TestConnectionResponse {
+                ok: false,
+                latency_ms,
+                server_version: None,
+                engine,
+                tls_active: false,
+                ssh_active: false,
+                message: Redactor::redact(&err.to_string()),
+            });
+        }
+        Err(_) => {
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Ok(TestConnectionResponse {
+                ok: false,
+                latency_ms,
+                server_version: None,
+                engine,
+                tls_active: false,
+                ssh_active: false,
+                message: "Connection test timed out after 10 seconds".to_string(),
+            });
+        }
+    };
+
+    let resolved_engine = built.driver.engine_id();
+    let remaining = HARD_TIMEOUT.saturating_sub(started.elapsed());
+    let ctx = ExecutionContext::new(built.profile_id, built.environment, built.read_only);
+    let ping_res = tokio::time::timeout(remaining, built.driver.ping(&ctx)).await;
+
+    // Guaranteed RAII teardown before returning (never leaks sidecars/tunnels/handles).
+    let _ = tokio::time::timeout(Duration::from_secs(2), built.driver.disconnect()).await;
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    match ping_res {
+        Ok(Ok(health)) => Ok(TestConnectionResponse {
+            ok: health.ok,
+            latency_ms: health.latency_ms.max(latency_ms),
+            server_version: health.server_version.map(|v| Redactor::redact(&v)),
+            engine: resolved_engine,
+            tls_active: built.tls_active,
+            ssh_active: built.ssh_active,
+            message: health
+                .detail
+                .map(|d| Redactor::redact(&d))
+                .unwrap_or_else(|| "Connected successfully".to_string()),
+        }),
+        Ok(Err(err)) => Ok(TestConnectionResponse {
+            ok: false,
+            latency_ms,
+            server_version: None,
+            engine: resolved_engine,
+            tls_active: built.tls_active,
+            ssh_active: built.ssh_active,
+            message: Redactor::redact(&err.to_string()),
+        }),
+        Err(_) => Ok(TestConnectionResponse {
+            ok: false,
+            latency_ms,
+            server_version: None,
+            engine: resolved_engine,
+            tls_active: built.tls_active,
+            ssh_active: built.ssh_active,
+            message: "Connection test ping timed out after 10 seconds".to_string(),
+        }),
+    }
 }
 
 pub async fn scan_kv_keys_impl(
@@ -4845,6 +8042,52 @@ pub async fn connect_mysql(
     req: ConnectMysqlRequest,
 ) -> Result<ConnectResponse, IpcError> {
     connect_mysql_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_clickhouse(
+    state: State<'_, AppState>,
+    req: ConnectClickhouseRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_clickhouse_impl(&state, req)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_bigquery(
+    state: State<'_, AppState>,
+    req: ConnectBigqueryRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_bigquery_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_libsql(
+    state: State<'_, AppState>,
+    req: ConnectLibsqlRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_libsql_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_cassandra(
+    state: State<'_, AppState>,
+    req: ConnectCassandraRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_cassandra_impl(&state, req)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_sql_server(
+    state: State<'_, AppState>,
+    req: ConnectSqlServerRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_sql_server_impl(&state, req)
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -5731,4 +8974,124 @@ pub async fn execute_kv_command(
     execute_kv_command_impl(&state, req)
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_table_info(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+    namespace: Option<String>,
+    table: String,
+) -> Result<TableInfoSummary, IpcError> {
+    get_table_info_impl(&state, connection_id, namespace, table)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn get_statement_at_cursor(
+    sql: String,
+    byte_offset: usize,
+    dialect: Option<String>,
+) -> Option<StatementAtCursorResponse> {
+    get_statement_at_cursor_impl(&sql, byte_offset, dialect.as_deref())
+}
+
+#[tauri::command]
+pub fn build_ddl_sql(
+    action: DdlAction,
+    dialect: Option<String>,
+) -> Result<BuildDdlSqlResponse, IpcError> {
+    build_ddl_sql_impl(&action, dialect.as_deref()).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn diff_table_schemas(
+    source_table: TableMeta,
+    target_table: TableMeta,
+    dialect: Option<String>,
+) -> Result<SchemaDiffResult, IpcError> {
+    diff_table_schemas_impl(&source_table, &target_table, dialect.as_deref()).map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn export_sql_dump_to_file(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+    tables: Option<Vec<String>>,
+    include_data: Option<bool>,
+    file_name: String,
+    request_id: Option<Uuid>,
+) -> Result<ExportSqlDumpResponse, IpcError> {
+    export_sql_dump_to_file_impl(
+        &state,
+        connection_id,
+        tables,
+        include_data,
+        file_name,
+        request_id,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn export_profiles_json(
+    state: State<'_, AppState>,
+) -> Result<ExportProfilesJsonResponse, IpcError> {
+    export_profiles_json_impl(&state).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn import_profiles_json(
+    state: State<'_, AppState>,
+    json: String,
+) -> Result<ImportProfilesResult, IpcError> {
+    import_profiles_json_impl(&state, json)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_elasticsearch(
+    state: State<'_, AppState>,
+    req: ConnectElasticsearchRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_elasticsearch_impl(&state, req)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_dynamodb(
+    state: State<'_, AppState>,
+    req: ConnectDynamodbRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_dynamodb_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_couchdb(
+    state: State<'_, AppState>,
+    req: ConnectCouchdbRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_couchdb_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_memcached(
+    state: State<'_, AppState>,
+    req: ConnectMemcachedRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_memcached_impl(&state, req)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn test_connection(
+    state: State<'_, AppState>,
+    req: TestConnectionRequest,
+) -> Result<TestConnectionResponse, IpcError> {
+    test_connection_impl(&state, req).await.map_err(Into::into)
 }

@@ -17,17 +17,19 @@ use cairn_core::{
     ServerProcessEntry,
 };
 use cairn_desktop_lib::commands::{
-    clear_query_history_impl, close_result_session_impl, compute_column_stats_impl,
-    connect_redis_impl, connect_spanner_sidecar_impl, connect_sqlite_impl, delete_document_impl,
-    delete_kv_keys_impl, delete_profile_impl, delete_query_snippet_impl, disconnect_source_impl,
-    execute_document_aggregate_impl, execute_document_find_impl, execute_kv_command_impl,
-    execute_sql_impl, explain_sql_impl, explain_sql_structured_impl, export_ndjson_session_impl,
-    export_ndjson_to_path_impl, export_result_session_impl, export_result_to_path_impl,
-    extract_sql_params_impl, fetch_arrow_page_impl, fetch_ndjson_page_impl,
-    format_sql_command_impl, get_app_settings_impl, get_cached_schema_impl,
-    get_effective_security_policy_impl, get_kv_value_impl, get_server_metrics_impl,
-    get_table_ddl_impl, import_data_to_table_impl, import_documents_impl, inject_uri_credentials,
-    insert_document_impl, introspect_schema_impl, introspect_sqlite_impl,
+    build_ddl_sql_impl, bundled_spanner_target_triples, clear_query_history_impl,
+    close_result_session_impl, compute_column_stats_impl, connect_redis_impl,
+    connect_spanner_sidecar_impl, connect_sqlite_impl, delete_document_impl, delete_kv_keys_impl,
+    delete_profile_impl, delete_query_snippet_impl, diff_table_schemas_impl,
+    disconnect_source_impl, execute_document_aggregate_impl, execute_document_find_impl,
+    execute_kv_command_impl, execute_sql_impl, explain_sql_impl, explain_sql_structured_impl,
+    export_ndjson_session_impl, export_ndjson_to_path_impl, export_profiles_json_impl,
+    export_result_session_impl, export_result_to_path_impl, extract_sql_params_impl,
+    fetch_arrow_page_impl, fetch_ndjson_page_impl, format_sql_command_impl, get_app_settings_impl,
+    get_cached_schema_impl, get_effective_security_policy_impl, get_kv_value_impl,
+    get_server_metrics_impl, get_statement_at_cursor_impl, get_table_ddl_impl, get_table_info_impl,
+    import_data_to_table_impl, import_documents_impl, import_profiles_json_impl,
+    inject_uri_credentials, insert_document_impl, introspect_schema_impl, introspect_sqlite_impl,
     invalidate_schema_cache_impl, kill_server_process_impl, list_collections_impl,
     list_databases_impl, list_document_databases_impl, list_known_hosts_impl, list_profiles_impl,
     list_query_history_impl, list_saved_queries_impl, list_saved_query_folders_impl,
@@ -35,10 +37,11 @@ use cairn_desktop_lib::commands::{
     preview_import_content_impl, remove_known_host_impl, replace_document_impl,
     resolve_spanner_sidecar_binary, resolve_spanner_sidecar_binary_from_dirs, save_profile_impl,
     save_query_snippet_impl, scan_kv_keys_impl, set_connection_read_only_impl, set_kv_value_impl,
-    split_qualified_table_name, switch_database_impl, trust_known_host_impl,
+    split_qualified_table_name, switch_database_impl, test_connection_impl, trust_known_host_impl,
     update_app_settings_impl, update_kv_ttl_impl, ConnectRedisRequest,
     ConnectSpannerSidecarRequest, ConnectSqliteRequest, ExecuteDocumentAggregateRequest,
     ExecuteDocumentFindRequest, ExecuteKvCommandRequest, ExecuteSqlRequest, SaveProfileRequest,
+    TestConnectionRequest,
 };
 use cairn_desktop_lib::demo::{
     connect_demo_sqlite_impl, get_sqlite_path_hints_impl, normalize_sqlite_path,
@@ -338,6 +341,7 @@ async fn tauri_ipc_app_settings_and_effective_security_policy() {
             air_gapped: true,
             default_page_size: 500,
             theme: "light".to_string(),
+            locale: "en".to_string(),
         },
     )
     .unwrap();
@@ -447,7 +451,8 @@ async fn tauri_ipc_spanner_sidecar_resolution_and_connect() {
 
     let exe_suffix = std::env::consts::EXE_SUFFIX;
     let plain_name = format!("cairn-plugin-spanner{exe_suffix}");
-    let tripled_name = format!("cairn-plugin-spanner-custom-target{exe_suffix}");
+    let host_triple = bundled_spanner_target_triples()[0];
+    let tripled_name = format!("cairn-plugin-spanner-{host_triple}{exe_suffix}");
 
     // Empty dirs -> NotFound
     let missing =
@@ -703,6 +708,7 @@ async fn tauri_ipc_kv_saved_profile_auth_scan_get_and_execute() {
             },
             environment: Some(EnvironmentTag::Production),
             read_only: Some(true),
+            connect_timeout_ms: None,
         },
     )
     .await
@@ -837,6 +843,7 @@ async fn tauri_ipc_saved_profile_percent_encoded_userinfo_is_not_double_encoded(
             },
             environment: Some(EnvironmentTag::Development),
             read_only: Some(true),
+            connect_timeout_ms: None,
         },
     )
     .await
@@ -1520,6 +1527,7 @@ async fn tauri_ipc_kv_routes_through_di_policy_and_audits_mutations() {
             },
             environment: Some(EnvironmentTag::Development),
             read_only: Some(false),
+            connect_timeout_ms: None,
         },
     )
     .await
@@ -2964,4 +2972,238 @@ async fn tauri_ipc_round3_demo_sqlite_path_hints_strict_import_and_param_explain
     disconnect_source_impl(&state, strict_conn.connection_id)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn tauri_ipc_round4_table_info_cursor_ddl_diff_profiles_json_and_locale() {
+    let dir = tempdir().unwrap();
+    let state = AppState::in_memory_for_test(dir.path().join("spill")).unwrap();
+
+    // 1. AppSettings.locale round-trip + invalid locale rejection
+    let initial = get_app_settings_impl(&state).unwrap();
+    assert_eq!(initial.locale, "en");
+    for loc in ["ja", "zh-CN", "es", "en"] {
+        update_app_settings_impl(
+            &state,
+            cairn_store::AppSettings {
+                locale: loc.to_string(),
+                ..initial.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(get_app_settings_impl(&state).unwrap().locale, loc);
+    }
+    assert!(update_app_settings_impl(
+        &state,
+        cairn_store::AppSettings {
+            locale: "xx-INVALID".to_string(),
+            ..initial.clone()
+        },
+    )
+    .is_err());
+
+    // 2. Demo DB table info + Demo Showcase snippet edit preservation on reconnect
+    let demo = connect_demo_sqlite_impl(&state, ConnectDemoSqliteRequest::default())
+        .await
+        .unwrap();
+    let info = get_table_info_impl(
+        &state,
+        demo.connection.connection_id,
+        None,
+        "orders".to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(info.table_name, "orders");
+    assert!(info
+        .ddl
+        .as_deref()
+        .is_some_and(|d| d.contains("CREATE TABLE")));
+
+    let mut snippets = list_saved_queries_impl(
+        &state,
+        Some("Demo Showcase".to_string()),
+        None,
+        None,
+        None,
+        Some(20),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snippets.len(), 5);
+    snippets[0].query_text = "SELECT 'USER_CUSTOMIZED_DEMO_SNIPPET' AS note;".to_string();
+    save_query_snippet_impl(&state, snippets[0].clone())
+        .await
+        .unwrap();
+
+    // Reconnect with reset=false -> preserves user edit!
+    let demo_re = connect_demo_sqlite_impl(&state, ConnectDemoSqliteRequest::default())
+        .await
+        .unwrap();
+    let snippets_after = list_saved_queries_impl(
+        &state,
+        Some("Demo Showcase".to_string()),
+        None,
+        None,
+        None,
+        Some(20),
+    )
+    .await
+    .unwrap();
+    assert!(snippets_after
+        .iter()
+        .any(|q| q.query_text.contains("USER_CUSTOMIZED_DEMO_SNIPPET")));
+    disconnect_source_impl(&state, demo_re.connection.connection_id)
+        .await
+        .unwrap();
+    disconnect_source_impl(&state, demo.connection.connection_id)
+        .await
+        .unwrap();
+
+    // 3. get_statement_at_cursor splits multi-statement SQL accurately
+    let multi_sql = "SELECT 1;\nSELECT * FROM orders WHERE total_amount > 100;\nSELECT 3;";
+    let second_offset = multi_sql.find("orders").unwrap();
+    let cursor_stmt =
+        get_statement_at_cursor_impl(multi_sql, second_offset, Some("sqlite")).unwrap();
+    assert_eq!(cursor_stmt.statement_index, 1);
+    assert!(cursor_stmt.sql.contains("FROM orders"));
+
+    // 4. Pure preview build_ddl_sql & diff_table_schemas
+    let create_ddl = build_ddl_sql_impl(
+        &cairn_core::DdlAction::CreateTable(cairn_core::CreateTableSpec {
+            namespace: None,
+            table_name: "invoices".to_string(),
+            columns: vec![
+                cairn_core::ColumnDefSpec {
+                    name: "id".to_string(),
+                    data_type: "BIGINT".to_string(),
+                    nullable: false,
+                    primary_key: true,
+                    unique: false,
+                    auto_increment: true,
+                    default_value: None,
+                    comment: None,
+                },
+                cairn_core::ColumnDefSpec {
+                    name: "amount".to_string(),
+                    data_type: "NUMERIC(10,2)".to_string(),
+                    nullable: false,
+                    primary_key: false,
+                    unique: false,
+                    auto_increment: false,
+                    default_value: Some("0".to_string()),
+                    comment: None,
+                },
+            ],
+            if_not_exists: true,
+            comment: None,
+        }),
+        Some("postgres"),
+    )
+    .unwrap();
+    assert!(create_ddl.sql.contains("CREATE TABLE IF NOT EXISTS"));
+    assert!(create_ddl.sql.contains("\"invoices\""));
+
+    let src_tbl = cairn_core::TableMeta {
+        name: "users".to_string(),
+        kind: "TABLE".to_string(),
+        columns: vec![cairn_core::ColumnMeta {
+            name: "id".to_string(),
+            data_type: "INTEGER".to_string(),
+            nullable: false,
+            is_primary_key: true,
+            default_expr: None,
+        }],
+        indexes: Vec::new(),
+        foreign_keys: Vec::new(),
+        parent_table: None,
+    };
+    let dst_tbl = cairn_core::TableMeta {
+        name: "users".to_string(),
+        kind: "TABLE".to_string(),
+        columns: vec![
+            src_tbl.columns[0].clone(),
+            cairn_core::ColumnMeta {
+                name: "email".to_string(),
+                data_type: "TEXT".to_string(),
+                nullable: false,
+                is_primary_key: false,
+                default_expr: None,
+            },
+        ],
+        indexes: Vec::new(),
+        foreign_keys: Vec::new(),
+        parent_table: None,
+    };
+    let diff = diff_table_schemas_impl(&src_tbl, &dst_tbl, Some("postgres")).unwrap();
+    assert!(!diff.column_diffs.is_empty());
+    assert!(diff.migration_sql.contains("ADD COLUMN"));
+
+    // 5. Non-secret export_profiles_json & import_profiles_json (never leaks Keychain secrets!)
+    let prof_id = uuid::Uuid::new_v4();
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile: ConnectionConfig {
+                profile_id: prof_id,
+                name: "Analytics PG".to_string(),
+                engine: EngineId::Postgres,
+                environment: EnvironmentTag::Staging,
+                read_only: true,
+                host: Some("analytics.internal".to_string()),
+                port: Some(5432),
+                database: Some("warehouse".to_string()),
+                username: Some("analyst".to_string()),
+                file_path: None,
+                tls_enabled: true,
+                ssh_enabled: false,
+                extra_options_json: Some(
+                    r##"{"color":"#C25934","folder":"Analytics","favorite":true}"##.to_string(),
+                ),
+            },
+            password: Some("NEVER_EXPORT_THIS_SECRET_999".to_string()),
+            secrets: None,
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let exported = export_profiles_json_impl(&state).await.unwrap();
+    assert_eq!(exported.count, 1);
+    assert!(!exported.json.contains("NEVER_EXPORT_THIS_SECRET_999"));
+    assert!(exported.json.contains("Analytics PG"));
+
+    let imported = import_profiles_json_impl(&state, exported.json)
+        .await
+        .unwrap();
+    assert_eq!(imported.imported_count, 1);
+    assert_eq!(list_profiles_impl(&state).unwrap().len(), 2);
+
+    // Audit records both export & import
+    let hist = list_query_history_impl(&state, None, None, Some(50))
+        .await
+        .unwrap();
+    assert!(hist
+        .iter()
+        .any(|h| h.redacted_sql.contains("EXPORT_PROFILES_JSON")));
+    assert!(hist
+        .iter()
+        .any(|h| h.redacted_sql.contains("IMPORT_PROFILES_JSON")));
+
+    // 6. Dry-run test_connection verifies SQLite & serde-tagged JSON payload without mutating state.connections
+    assert!(state.connections.read().await.is_empty());
+    let tc_req: TestConnectionRequest = serde_json::from_str(
+        r#"{"engine":"sqlite","filePath":":memory:","environment":"development","readOnly":true}"#,
+    )
+    .unwrap();
+    let tc_resp = test_connection_impl(&state, tc_req).await.unwrap();
+    assert!(tc_resp.ok);
+    assert_eq!(tc_resp.engine, EngineId::Sqlite);
+    assert!(!tc_resp.tls_active);
+    assert!(!tc_resp.ssh_active);
+    assert!(
+        state.connections.read().await.is_empty(),
+        "test_connection MUST NOT register or mutate state.connections"
+    );
 }

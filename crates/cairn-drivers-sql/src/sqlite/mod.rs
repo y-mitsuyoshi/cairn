@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use cairn_core::driver::TableInfoSummary;
 use cairn_core::{
     default_spill_dir, now_epoch_ms, parse_sqlite_explain_rows, CairnError, CairnResult,
     ColumnMeta, DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult, ForeignKeyMeta,
@@ -311,6 +312,17 @@ impl DataSourceDriver for SqliteDriver {
 
     async fn disconnect(&self) -> CairnResult<()> {
         self.interrupt_handle.interrupt();
+        // Flush and truncate WAL on read-write connections so Windows file deletion/reset
+        // never hits lingering `-wal`/`-shm` handles.
+        if !self.opened_read_only && !self.is_read_only() {
+            let conn = Arc::clone(&self.conn);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(guard) = conn.lock() {
+                    let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                }
+            })
+            .await;
+        }
         Ok(())
     }
 
@@ -708,7 +720,111 @@ impl RelationalDriver for SqliteDriver {
         _analyze: bool,
     ) -> CairnResult<ExplainPlanResult> {
         let rows = self.fetch_explain_query_plan_rows(ctx, sql).await?;
-        // SQLite EXPLAIN QUERY PLAN never executes the statement, so `analyzed` is always false.
+        // SQLite EXPLAIN QUERY PLAN never executes the query, so `analyzed` is always false.
         Ok(parse_sqlite_explain_rows(&rows, false))
+    }
+
+    async fn get_table_info(
+        &self,
+        ctx: &ExecutionContext,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> CairnResult<TableInfoSummary> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let conn = Arc::clone(&self.conn);
+        let schema_name = namespace
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main")
+            .to_string();
+        let table_name = table.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|_| CairnError::internal("sqlite connection mutex poisoned"))?;
+
+            let master_table = if schema_name == "main" {
+                "sqlite_master".to_string()
+            } else {
+                format!("{}.sqlite_master", quote_sqlite_ident(&schema_name))
+            };
+            let meta_sql = format!(
+                "SELECT type, sql FROM {master_table} WHERE name = ?1 AND type IN ('table', 'view') LIMIT 1"
+            );
+            let (table_type, ddl): (String, Option<String>) = guard
+                .query_row(&meta_sql, [&table_name], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => {
+                        CairnError::not_found(format!("SQLite table or view `{table_name}` not found"))
+                    }
+                    other => map_sqlite_error(other),
+                })?;
+
+            let qualified = if schema_name == "main" {
+                quote_sqlite_ident(&table_name)
+            } else {
+                format!(
+                    "{}.{}",
+                    quote_sqlite_ident(&schema_name),
+                    quote_sqlite_ident(&table_name)
+                )
+            };
+            let exact_row_count = guard
+                .query_row(&format!("SELECT COUNT(*) FROM {qualified}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .ok()
+                .and_then(|v| u64::try_from(v).ok());
+
+            let data_size_bytes = guard
+                .query_row(
+                    "SELECT COALESCE(SUM(pgsize), 0) FROM dbstat WHERE name = ?1",
+                    [&table_name],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok()
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|&v| v > 0);
+
+            let index_size_bytes = guard
+                .query_row(
+                    &format!(
+                        "SELECT COALESCE(SUM(pgsize), 0) FROM dbstat \
+                         WHERE name IN (SELECT name FROM {master_table} WHERE type = 'index' AND tbl_name = ?1)"
+                    ),
+                    [&table_name],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok()
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|&v| v > 0);
+
+            let total_size_bytes = match (data_size_bytes, index_size_bytes) {
+                (Some(d), Some(i)) => Some(d.saturating_add(i)),
+                (Some(d), None) => Some(d),
+                (None, Some(i)) => Some(i),
+                (None, None) => None,
+            };
+
+            Ok(TableInfoSummary {
+                table_name,
+                namespace: Some(schema_name),
+                table_type,
+                exact_row_count,
+                data_size_bytes,
+                index_size_bytes,
+                total_size_bytes,
+                engine_name: Some("SQLite".to_string()),
+                collation: None,
+                comment: None,
+                parent_table: None,
+                ddl,
+            })
+        })
+        .await
+        .map_err(|e| CairnError::internal(format!("sqlite get_table_info task failed: {e}")))?
     }
 }

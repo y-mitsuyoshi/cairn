@@ -273,7 +273,8 @@ export function DocumentViewer({
 }: DocumentViewerProps) {
   const [viewMode, setViewMode] = useState<"tree" | "table">("tree");
   const [exportScope, setExportScope] = useState<"page" | "all">("page");
-  const [csvFormulaGuard, setCsvFormulaGuard] = useState(false);
+  // Security (M7): CSV formula guard defaults to ON
+  const [csvFormulaGuard, setCsvFormulaGuard] = useState(true);
   const [insertOpen, setInsertOpen] = useState(false);
   const [insertDraft, setInsertDraft] = useState('{\n  "name": ""\n}');
   const [editingDoc, setEditingDoc] = useState<{

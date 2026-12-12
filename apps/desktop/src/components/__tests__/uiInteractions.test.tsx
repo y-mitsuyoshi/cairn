@@ -143,9 +143,9 @@ describe("Frontend Component Interaction & P0 UI Regression Suite", () => {
     );
     expect(targetBtn?.title).not.toContain("TopSecretPass99");
 
-    // Open Profiles & Config -> click Delete -> must NOT delete until Confirm is clicked
+    // Open Connections modal -> click Delete -> must NOT delete until Confirm is clicked
     const toggleBtn = Array.from(container.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Profiles & Config"),
+      b.textContent?.includes("Connections"),
     );
     await act(async () => {
       toggleBtn!.click();
@@ -323,7 +323,7 @@ describe("Frontend Component Interaction & P0 UI Regression Suite", () => {
 
     expect(container.querySelector(".cm-editor")).not.toBeNull();
     expect(container.querySelector(".cm-lineNumbers")).not.toBeNull();
-    expect(container.innerHTML).toContain("ring-red-500");
+    expect(container.querySelector('[data-production="true"]')).not.toBeNull();
   });
 
   it("supports Aggregation Pipeline validation and JSON Diff editing in DocumentViewer", async () => {

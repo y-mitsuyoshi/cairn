@@ -1,38 +1,173 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* ==========================================================================
+   Warm Cairn Studio Design System (Light + Dark)
+   Inspired by tactile sand-stone / warm obsidian surfaces & terracotta accents
+   ========================================================================== */
+
 :root {
   color-scheme: light;
-  --cairn-bg: #f8fafc;
-  --cairn-surface: #ffffff;
-  --cairn-surface-alt: #f1f5f9;
-  --cairn-border: #cbd5e1;
-  --cairn-fg: #0f172a;
-  --cairn-fg-muted: #475569;
-  --cairn-accent: #059669;
-  --cairn-scrollbar-track: #f1f5f9;
-  --cairn-scrollbar-thumb: #cbd5e1;
+
+  /* Surfaces */
+  --bg-canvas: #f7f4ee;
+  --bg-surface: #ffffff;
+  --bg-elevated: #efece4;
+  --bg-hover: #eae6dc;
+  --bg-editor: #ffffff;
+  --bg-editor-gutter: #f7f4ee;
+  --bg-editor-active: #f5f1e9;
+  --bg-zebra: #faf8f4;
+
+  /* Borders */
+  --border-subtle: #e4dfd4;
+  --border-strong: #cfc7b8;
+
+  /* Text */
+  --text-primary: #1f1c18;
+  --text-secondary: #665f56;
+  --text-muted: #7d756a;
+
+  /* Brand Accent (Terracotta / Warm Amber-Clay) */
+  --accent: #c25934;
+  --accent-hover: #a94a29;
+  --accent-solid: #c25934;
+  --accent-solid-hover: #a94a29;
+  --accent-soft: rgba(194, 89, 52, 0.12);
+  --accent-fg: #fffbf7;
+
+  /* Semantic / Environment */
+  --env-dev: #2f7d57;
+  --env-dev-soft: rgba(47, 125, 87, 0.12);
+  --env-staging: #b7791f;
+  --env-staging-soft: rgba(183, 121, 31, 0.12);
+  --env-prod: #c53b3b;
+  --env-prod-soft: rgba(197, 59, 59, 0.12);
+
+  /* Status */
+  --status-info: #2f6f8f;
+  --status-info-soft: rgba(47, 111, 143, 0.12);
+
+  /* 8 Harmonized Connection Color Tags */
+  --tag-terracotta: #c25934;
+  --tag-sage: #2f7d57;
+  --tag-ocean: #2f6f8f;
+  --tag-ochre: #b7791f;
+  --tag-plum: #7d4b6e;
+  --tag-teal: #2a7a76;
+  --tag-crimson: #c53b3b;
+  --tag-stone: #665f56;
+
+  /* Elevation & Scrollbars */
+  --shadow-popover: 0 12px 30px -8px rgba(31, 28, 24, 0.14), 0 4px 12px -4px rgba(31, 28, 24, 0.08);
+  --shadow-modal: 0 24px 48px -12px rgba(31, 28, 24, 0.22), 0 8px 20px -6px rgba(31, 28, 24, 0.1);
+  --cairn-scrollbar-track: #f1ede5;
+  --cairn-scrollbar-thumb: #d1c9ba;
+  --canvas-dot: rgba(125, 117, 106, 0.22);
+
+  /* Back-compat aliases */
+  --cairn-bg: var(--bg-canvas);
+  --cairn-surface: var(--bg-surface);
+  --cairn-surface-alt: var(--bg-elevated);
+  --cairn-border: var(--border-subtle);
+  --cairn-fg: var(--text-primary);
+  --cairn-fg-muted: var(--text-secondary);
+  --cairn-accent: var(--accent);
+
+  /* Typography */
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont,
+    "Hiragino Sans", "Yu Gothic UI", "Meiryo", "PingFang SC", "Microsoft YaHei",
+    "Noto Sans CJK JP", "Noto Sans CJK SC", sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", "SF Mono", Consolas, ui-monospace, monospace;
 }
 
 .dark {
   color-scheme: dark;
-  --cairn-bg: #020617;
-  --cairn-surface: #0f172a;
-  --cairn-surface-alt: #1e293b;
-  --cairn-border: #1e293b;
-  --cairn-fg: #f1f5f9;
-  --cairn-fg-muted: #94a3b8;
-  --cairn-accent: #10b981;
-  --cairn-scrollbar-track: #020617;
-  --cairn-scrollbar-thumb: #334155;
+
+  /* Surfaces */
+  --bg-canvas: #151412;
+  --bg-surface: #1e1c19;
+  --bg-elevated: #272420;
+  --bg-hover: #2f2b26;
+  --bg-editor: #1a1815;
+  --bg-editor-gutter: #151412;
+  --bg-editor-active: rgba(242, 238, 231, 0.045);
+  --bg-zebra: #1b1916;
+
+  /* Borders */
+  --border-subtle: #35302a;
+  --border-strong: #4a433b;
+
+  /* Text */
+  --text-primary: #f2eee7;
+  --text-secondary: #a8a095;
+  --text-muted: #8b8378;
+
+  /* Brand Accent */
+  --accent: #e27b52;
+  --accent-hover: #eb8d67;
+  --accent-solid: #c85e37;
+  --accent-solid-hover: #d66b43;
+  --accent-soft: rgba(226, 123, 82, 0.15);
+  --accent-fg: #fffbf7;
+
+  /* Semantic / Environment */
+  --env-dev: #5eb384;
+  --env-dev-soft: rgba(94, 179, 132, 0.14);
+  --env-staging: #e0a44b;
+  --env-staging-soft: rgba(224, 164, 75, 0.14);
+  --env-prod: #e86464;
+  --env-prod-soft: rgba(232, 100, 100, 0.16);
+
+  /* Status */
+  --status-info: #62a8c9;
+  --status-info-soft: rgba(98, 168, 201, 0.15);
+
+  /* 8 Harmonized Connection Color Tags */
+  --tag-terracotta: #e27b52;
+  --tag-sage: #5eb384;
+  --tag-ocean: #62a8c9;
+  --tag-ochre: #e0a44b;
+  --tag-plum: #c48bb2;
+  --tag-teal: #5cbab5;
+  --tag-crimson: #e86464;
+  --tag-stone: #a8a095;
+
+  /* Elevation & Scrollbars */
+  --shadow-popover: 0 14px 32px -8px rgba(0, 0, 0, 0.55), 0 4px 12px -4px rgba(0, 0, 0, 0.35);
+  --shadow-modal: 0 28px 56px -12px rgba(0, 0, 0, 0.7), 0 8px 24px -6px rgba(0, 0, 0, 0.45);
+  --cairn-scrollbar-track: #151412;
+  --cairn-scrollbar-thumb: #3f3932;
+  --canvas-dot: rgba(168, 160, 149, 0.16);
+
+  /* Back-compat aliases */
+  --cairn-bg: var(--bg-canvas);
+  --cairn-surface: var(--bg-surface);
+  --cairn-surface-alt: var(--bg-elevated);
+  --cairn-border: var(--border-subtle);
+  --cairn-fg: var(--text-primary);
+  --cairn-fg-muted: var(--text-secondary);
+  --cairn-accent: var(--accent);
 }
 
 html,
 body,
 #root {
   height: 100%;
-  background-color: var(--cairn-bg);
-  color: var(--cairn-fg);
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+code,
+pre,
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 /* Subtle cross-platform scrollbars */
@@ -41,31 +176,61 @@ body,
   scrollbar-color: var(--cairn-scrollbar-thumb) var(--cairn-scrollbar-track);
 }
 
-/* CodeMirror autocomplete tooltip styling for both Dark & Light themes */
+/* Dot-grid surface for ER Diagram canvas */
+.cairn-dot-grid {
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* CodeMirror autocomplete & diagnostic tooltip styling (Light + Dark) */
+.cm-tooltip {
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-popover);
+}
+
 .cm-tooltip.cm-tooltip-autocomplete {
-  border-radius: 6px;
-  border: 1px solid var(--cairn-border);
-  background-color: var(--cairn-surface);
-  color: var(--cairn-fg);
-  box-shadow: 0 10px 25px -5px rgb(0 0 0 / 0.25);
   overflow: hidden;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
 }
 
+.cm-tooltip.cm-tooltip-autocomplete > ul > li {
+  padding: 3px 8px;
+}
+
 .cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected] {
-  background-color: rgb(16 185 129 / 0.22);
-  color: var(--cairn-fg);
+  background-color: var(--accent-soft);
+  color: var(--text-primary);
 }
 
 .cm-tooltip-autocomplete .cm-completionDetail {
   margin-left: 0.5rem;
   font-style: italic;
-  color: var(--cairn-fg-muted);
+  color: var(--text-muted);
 }
 
 .cm-tooltip-autocomplete .cm-completionMatchedText {
-  color: var(--cairn-accent);
+  color: var(--accent);
   text-decoration: none;
   font-weight: 600;
+}
+
+/* Live SQL diagnostic underlines (DataGrip-style inline hints) */
+.cm-sql-diag-error {
+  text-decoration: underline wavy var(--env-prod);
+  text-underline-offset: 3px;
+}
+
+.cm-sql-diag-warning {
+  text-decoration: underline wavy var(--env-staging);
+  text-underline-offset: 3px;
+}
+
+.cm-sql-diag-info {
+  text-decoration: underline dotted var(--status-info);
+  text-underline-offset: 3px;
 }

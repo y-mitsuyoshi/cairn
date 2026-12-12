@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
+use cairn_core::driver::TableInfoSummary;
 use cairn_core::{
     default_spill_dir, parse_spanner_explain_json, ArrowPageHandle, ArrowPageWriter, CairnError,
     CairnResult, ColumnSummary, DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult,
@@ -801,5 +802,29 @@ impl RelationalDriver for SidecarDriver {
         let plan_val = self.fetch_explain_plan_json(ctx, sql, analyze).await?;
         let raw_json = serde_json::to_string(&plan_val)?;
         parse_spanner_explain_json(&raw_json, self.dialect, analyze)
+    }
+
+    async fn get_table_info(
+        &self,
+        ctx: &ExecutionContext,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> CairnResult<TableInfoSummary> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let val = self
+            .rpc_call_with_options(
+                "relational.table_info",
+                serde_json::json!({
+                    "namespace": namespace,
+                    "table": table,
+                }),
+                CONTROL_RPC_TIMEOUT,
+                Some(&ctx.cancel),
+                None,
+            )
+            .await?;
+        Ok(serde_json::from_value(val)?)
     }
 }

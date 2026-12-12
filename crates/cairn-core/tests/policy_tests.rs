@@ -6,9 +6,9 @@ use cairn_core::{
     CredentialKind, CredentialProvider, DefaultSafetyPolicy, DocumentDriver,
     DocumentExecutionOutcome, DocumentOpKind, DocumentQuerySpec, EngineId, EnvironmentTag,
     ExecutionContext, ExecutionIntent, KeyValueDriver, KvCommandOutcome, KvScanPage, KvTopology,
-    KvValueEntry, KvValueType, MemoryCredentialProvider, PolicyDecision, PreExecutionPolicy,
-    Redactor, RelationalDriver, RelationalExecutionOutcome, RelationalSchema, SecretString,
-    SqlDialect,
+    KvValueEntry, KvValueType, MemoryCredentialProvider, Paradigm, PolicyDecision,
+    PreExecutionPolicy, Redactor, RelationalDriver, RelationalExecutionOutcome, RelationalSchema,
+    SecretString, SqlDialect,
 };
 use uuid::Uuid;
 
@@ -773,4 +773,245 @@ async fn policy_allows_safe_redis_diagnostic_subcommands_and_blocks_mutators_in_
             "expected RequireConfirmation for {mutating_cmd:?}"
         );
     }
+}
+
+#[test]
+fn round4_h5_m6_redactor_uri_slashes_pg_prefixed_redis_multipair_and_new_auth_headers() {
+    // H5: URI passwords containing `/`, `?`, `#` must never bypass redaction
+    let tricky_uri =
+        "connect failed: postgres://admin:p/a?s#word@db.prod.internal:5432/app?sslmode=require";
+    let redacted_uri = Redactor::redact(tricky_uri);
+    assert!(!redacted_uri.contains("p/a?s#word"), "{redacted_uri}");
+    assert!(
+        redacted_uri
+            .contains("postgres://admin:[REDACTED]@db.prod.internal:5432/app?sslmode=require"),
+        "{redacted_uri}"
+    );
+    assert!(Redactor::contains_uri_credentials(tricky_uri));
+    assert!(!Redactor::contains_uri_credentials(
+        "https://example.com/path?x=1"
+    ));
+
+    // PEM detection & secret key classifier
+    assert!(Redactor::contains_pem_private_key(
+        "-----BEGIN PRIVATE KEY-----\nMIIE...\n-----END PRIVATE KEY-----"
+    ));
+    assert!(!Redactor::contains_pem_private_key(
+        "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----"
+    ));
+    assert!(Redactor::is_secret_key("X-ClickHouse-Key"));
+    assert!(Redactor::is_secret_key("X-Amz-Security-Token"));
+    assert!(Redactor::is_secret_key("X-Api-Key"));
+    assert!(Redactor::is_secret_key("awsSecretAccessKey"));
+    assert!(!Redactor::is_secret_key("folder"));
+
+    // M6: PostgreSQL prefixed string literals after PASSWORD
+    for sql in [
+        r"ALTER USER alice WITH PASSWORD E'sec\'ret_pg1';",
+        "ALTER USER bob WITH PASSWORD U&'uni_secret_pg2';",
+        "ALTER USER carol WITH PASSWORD N'nat_secret_pg3';",
+    ] {
+        let out = Redactor::redact(sql);
+        assert!(!out.contains("ret_pg1"), "{out}");
+        assert!(!out.contains("uni_secret_pg2"), "{out}");
+        assert!(!out.contains("nat_secret_pg3"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+    }
+
+    // M6: Redis 7+ multi-pair CONFIG SET must redact ALL secret pairs
+    let redis_multi =
+        r#"CONFIG SET maxmemory 1gb requirepass TopSecret1 masterauth TopSecret2 save """#;
+    let r_redis = Redactor::redact(redis_multi);
+    assert!(!r_redis.contains("TopSecret1"), "{r_redis}");
+    assert!(!r_redis.contains("TopSecret2"), "{r_redis}");
+    assert!(
+        r_redis.contains("requirepass [REDACTED] masterauth [REDACTED]"),
+        "{r_redis}"
+    );
+
+    // M6 / #135: ApiKey, AWS4-HMAC-SHA256, X-ClickHouse-Key, X-Amz-Security-Token
+    let headers = concat!(
+        "Authorization: ApiKey es_api_secret_999\n",
+        "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20150830/us-east-1/dynamodb/aws4_request, SignedHeaders=host;x-amz-date, Signature=abcdef123456\n",
+        "X-ClickHouse-Key: ch_key_secret_777\n",
+        "X-Amz-Security-Token: IQoJb3JpZ2luX2VjSecretToken\n",
+        "X-Api-Key: generic_api_key_888"
+    );
+    let r_hdr = Redactor::redact(headers);
+    for leaked in [
+        "es_api_secret_999",
+        "AKIAIOSFODNN7EXAMPLE",
+        "abcdef123456",
+        "ch_key_secret_777",
+        "IQoJb3JpZ2luX2VjSecretToken",
+        "generic_api_key_888",
+    ] {
+        assert!(!r_hdr.contains(leaked), "leaked `{leaked}` in:\n{r_hdr}");
+    }
+}
+
+#[tokio::test]
+async fn round4_m6_kv_dangerous_commands_and_memcached_engine_policy() {
+    let policy = DefaultSafetyPolicy::new();
+    let pid = Uuid::new_v4();
+    let dev_ro = ExecutionContext::new(pid, EnvironmentTag::Development, true);
+    let dev_rw = ExecutionContext::new(pid, EnvironmentTag::Development, false);
+    let prod_rw = ExecutionContext::new(pid, EnvironmentTag::Production, false);
+
+    // New dangerous Redis/Valkey commands must be denied in RO and require confirmation in Dev RW
+    for cmd in [
+        vec!["MODULE", "LOAD", "/tmp/evil.so"],
+        vec!["FUNCTION", "LOAD", "return 1"],
+        vec!["SAVE"],
+        vec!["FAILOVER"],
+        vec!["EVAL_RO", "return 1", "0"],
+        vec!["EVALSHA_RO", "deadbeef", "0"],
+        vec!["FCALL_RO", "myfn", "0"],
+    ] {
+        let command: Vec<String> = cmd.iter().map(|s| s.to_string()).collect();
+        let ro_dec = policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: dev_ro.clone(),
+                engine: EngineId::Redis,
+                command: command.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(ro_dec, PolicyDecision::Deny { .. }), "{cmd:?}");
+
+        let rw_dec = policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: dev_rw.clone(),
+                engine: EngineId::Redis,
+                command,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(rw_dec, PolicyDecision::RequireConfirmation { .. }),
+            "{cmd:?}"
+        );
+    }
+
+    // Memcached read-only allowlist
+    for safe_mc in [
+        vec!["GET", "session:1"],
+        vec!["GETS", "session:1"],
+        vec!["STATS", "items"],
+        vec!["VERSION"],
+        vec!["LRU_CRAWLER", "METADUMP", "all"],
+    ] {
+        let dec = policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: dev_ro.clone(),
+                engine: EngineId::Memcached,
+                command: safe_mc.iter().map(|s| s.to_string()).collect(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(dec, PolicyDecision::Allow, "{safe_mc:?}");
+    }
+
+    // Memcached FLUSH_ALL requires confirmation even in Dev RW and is denied in RO
+    let mc_flush: Vec<String> = vec!["FLUSH_ALL".to_string()];
+    assert!(matches!(
+        policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: dev_ro.clone(),
+                engine: EngineId::Memcached,
+                command: mc_flush.clone(),
+            })
+            .await
+            .unwrap(),
+        PolicyDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: dev_rw.clone(),
+                engine: EngineId::Memcached,
+                command: mc_flush,
+            })
+            .await
+            .unwrap(),
+        PolicyDecision::RequireConfirmation { .. }
+    ));
+
+    // Memcached SET denied in RO, allowed in Dev RW, confirmation in Prod RW
+    let mc_set: Vec<String> = vec!["SET".to_string(), "k".to_string(), "v".to_string()];
+    assert!(matches!(
+        policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: dev_ro,
+                engine: EngineId::Memcached,
+                command: mc_set.clone(),
+            })
+            .await
+            .unwrap(),
+        PolicyDecision::Deny { .. }
+    ));
+    assert_eq!(
+        policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: dev_rw,
+                engine: EngineId::Memcached,
+                command: mc_set.clone(),
+            })
+            .await
+            .unwrap(),
+        PolicyDecision::Allow
+    );
+    assert!(matches!(
+        policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: prod_rw,
+                engine: EngineId::Memcached,
+                command: mc_set,
+            })
+            .await
+            .unwrap(),
+        PolicyDecision::RequireConfirmation { .. }
+    ));
+}
+
+#[tokio::test]
+async fn round4_engine_id_paradigm_dialects_and_default_get_table_info() {
+    assert_eq!(EngineId::CockroachDb.paradigm(), Paradigm::Relational);
+    assert_eq!(
+        EngineId::CockroachDb.default_dialect(),
+        Some(SqlDialect::Postgres)
+    );
+    assert_eq!(
+        EngineId::Redshift.default_dialect(),
+        Some(SqlDialect::Postgres)
+    );
+    assert_eq!(
+        EngineId::ClickHouse.default_dialect(),
+        Some(SqlDialect::ClickHouse)
+    );
+    assert_eq!(
+        EngineId::BigQuery.default_dialect(),
+        Some(SqlDialect::BigQuery)
+    );
+    assert_eq!(EngineId::Libsql.default_dialect(), Some(SqlDialect::Sqlite));
+    assert_eq!(EngineId::Cassandra.default_dialect(), Some(SqlDialect::Cql));
+    assert_eq!(
+        EngineId::SqlServer.default_dialect(),
+        Some(SqlDialect::TSql)
+    );
+    assert_eq!(EngineId::Elasticsearch.paradigm(), Paradigm::Document);
+    assert_eq!(EngineId::DynamoDb.paradigm(), Paradigm::Document);
+    assert_eq!(EngineId::CouchDb.paradigm(), Paradigm::Document);
+    assert_eq!(EngineId::Memcached.paradigm(), Paradigm::KeyValue);
+    assert_eq!(EngineId::Memcached.default_dialect(), None);
+
+    let stub = StubDriver;
+    let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+    assert_eq!(
+        stub.get_table_info(&ctx, None, "orders")
+            .await
+            .unwrap_err()
+            .code(),
+        "UNSUPPORTED"
+    );
 }

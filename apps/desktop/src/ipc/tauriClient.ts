@@ -3,15 +3,26 @@ import { invoke } from "@tauri-apps/api/core";
 import { parseNdjsonSlice } from "../utils/documentUtils";
 
 export type EngineId =
+  | "sqlite"
   | "postgres"
   | "mysql"
   | "maria_db"
   | "ti_db"
-  | "sqlite"
+  | "cockroach_db"
+  | "sql_server"
   | "cloud_spanner"
+  | "click_house"
+  | "big_query"
+  | "redshift"
+  | "libsql"
+  | "cassandra"
   | "mongo_db"
+  | "elasticsearch"
+  | "dynamo_db"
+  | "couch_db"
   | "redis"
-  | "valkey";
+  | "valkey"
+  | "memcached";
 
 export type EnvironmentTag = "development" | "staging" | "production";
 
@@ -68,6 +79,7 @@ export interface SqlitePathHints {
 
 export interface ConnectPostgresRequest {
   profileId?: string;
+  engine?: "postgres" | "cockroach_db" | "redshift" | EngineId;
   host: string;
   port?: number;
   database: string;
@@ -77,6 +89,7 @@ export interface ConnectPostgresRequest {
   readOnly?: boolean;
   tls?: TlsConfig;
   ssh?: SshConnectInput;
+  connectTimeoutMs?: number;
 }
 
 export interface ConnectMysqlRequest {
@@ -91,6 +104,7 @@ export interface ConnectMysqlRequest {
   readOnly?: boolean;
   tls?: TlsConfig;
   ssh?: SshConnectInput;
+  connectTimeoutMs?: number;
 }
 
 export interface ConnectSpannerSidecarRequest {
@@ -109,6 +123,78 @@ export interface ConnectSpannerSidecarRequest {
   emulatorHost?: string;
 }
 
+export interface ConnectClickhouseRequest {
+  profileId?: string;
+  host: string;
+  port?: number;
+  database?: string;
+  username?: string;
+  password?: string;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  ssh?: SshConnectInput;
+  connectTimeoutMs?: number;
+  ioTimeoutMs?: number;
+}
+
+export interface ConnectBigqueryRequest {
+  profileId?: string;
+  projectId: string;
+  dataset?: string;
+  location?: string;
+  endpointUrl?: string;
+  accessToken?: string;
+  maximumBytesBilled?: number;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  connectTimeoutMs?: number;
+  ioTimeoutMs?: number;
+}
+
+export interface ConnectLibsqlRequest {
+  profileId?: string;
+  url: string;
+  authToken?: string;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  connectTimeoutMs?: number;
+  ioTimeoutMs?: number;
+}
+
+export interface ConnectCassandraRequest {
+  profileId?: string;
+  host: string;
+  port?: number;
+  keyspace?: string;
+  username?: string;
+  password?: string;
+  consistency?: string;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  ssh?: SshConnectInput;
+  connectTimeoutMs?: number;
+}
+
+export interface ConnectSqlServerRequest {
+  profileId?: string;
+  host: string;
+  port?: number;
+  database?: string;
+  username: string;
+  password?: string;
+  accessToken?: string;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  tlsStrictTds8?: boolean;
+  ssh?: SshConnectInput;
+  connectTimeoutMs?: number;
+}
+
 export interface ConnectMongodbRequest {
   profileId?: string;
   connectionUri: string;
@@ -118,6 +204,50 @@ export interface ConnectMongodbRequest {
   preferSecondaryRead?: boolean;
   defaultMaxTimeMs?: number;
   tlsEnabled?: boolean;
+  connectTimeoutMs?: number;
+}
+
+export interface ConnectElasticsearchRequest {
+  profileId?: string;
+  endpointUrl: string;
+  authMode?: "none" | "basic" | "api_key" | "bearer";
+  username?: string;
+  password?: string;
+  apiKey?: string;
+  bearerToken?: string;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  connectTimeoutMs?: number;
+  ioTimeoutMs?: number;
+}
+
+export interface ConnectDynamodbRequest {
+  profileId?: string;
+  region: string;
+  endpointUrl?: string;
+  accessKeyId: string;
+  secretAccessKey?: string;
+  sessionToken?: string;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  connectTimeoutMs?: number;
+  ioTimeoutMs?: number;
+}
+
+export interface ConnectCouchdbRequest {
+  profileId?: string;
+  endpointUrl: string;
+  defaultDatabase?: string;
+  username?: string;
+  password?: string;
+  bearerToken?: string;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  connectTimeoutMs?: number;
+  ioTimeoutMs?: number;
 }
 
 export type RedisTopologyConfig =
@@ -137,6 +267,33 @@ export interface ConnectRedisRequest {
   topology: RedisTopologyConfig;
   environment?: EnvironmentTag;
   readOnly?: boolean;
+  connectTimeoutMs?: number;
+}
+
+export interface ConnectMemcachedRequest {
+  profileId?: string;
+  host: string;
+  port?: number;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  connectTimeoutMs?: number;
+  ioTimeoutMs?: number;
+}
+
+/** Internally tagged request accepted by Rust `test_connection({ req })` across all 20 engines. */
+export type TestConnectionRequest = {
+  engine: EngineId;
+} & Record<string, unknown>;
+
+export interface TestConnectionResponse {
+  ok: boolean;
+  latencyMs: number;
+  serverVersion: string | null;
+  engine: EngineId;
+  tlsActive: boolean;
+  sshActive: boolean;
+  message: string;
 }
 
 export interface ConnectionConfig {
@@ -174,6 +331,7 @@ export interface AppSettings {
   air_gapped: boolean;
   default_page_size: number;
   theme: string;
+  locale?: string;
 }
 
 export interface EffectiveSecurityPolicy {
@@ -181,6 +339,7 @@ export interface EffectiveSecurityPolicy {
   updaterEnabled: boolean;
   requireSignedVersion: boolean;
   enforceReadOnlyProduction: boolean;
+  forbidInvalidTlsCerts?: boolean;
   managedByEnterprisePolicy: boolean;
   telemetryEnabled: boolean;
 }
@@ -231,6 +390,77 @@ export interface SchemaNamespace {
 
 export interface RelationalSchema {
   namespaces: SchemaNamespace[];
+}
+
+export interface TableInfoSummary {
+  namespace?: string | null;
+  tableName: string;
+  tableType?: string | null;
+  engineName?: string | null;
+  engine?: string | null;
+  exactRowCount?: number | null;
+  rowCount?: number | null;
+  rowCountIsEstimate?: boolean;
+  dataSizeBytes?: number | null;
+  indexSizeBytes?: number | null;
+  totalSizeBytes?: number | null;
+  collation?: string | null;
+  comment?: string | null;
+  parentTable?: string | null;
+  ddl?: string | null;
+}
+
+export interface StatementAtCursorResponse {
+  sql: string;
+  startByte: number;
+  endByte: number;
+  statementIndex: number;
+}
+
+export interface BuildDdlSqlRequest {
+  action: Record<string, unknown>;
+  dialect?: string;
+}
+
+export interface DiffTableSchemasRequest {
+  sourceTable: TableMeta;
+  targetTable: TableMeta;
+  dialect?: string;
+}
+
+export interface DiffTableSchemasResponse {
+  sourceTable: string;
+  targetTable: string;
+  dialect: string;
+  isIdentical: boolean;
+  migrationSql: string[];
+  warnings?: string[];
+}
+
+export interface ExportSqlDumpRequest {
+  connectionId: string;
+  tables?: string[];
+  includeData?: boolean;
+  fileName: string;
+  requestId?: string;
+}
+
+export interface ExportSqlDumpResponse {
+  path: string;
+  tablesExported: number;
+  rowsExported: number;
+  bytesWritten: number;
+}
+
+export interface ExportProfilesJsonResponse {
+  json: string;
+  count: number;
+}
+
+export interface ImportProfilesJsonResponse {
+  importedCount: number;
+  skippedCount?: number;
+  warnings?: string[];
 }
 
 export interface ColumnSummary {
@@ -768,8 +998,18 @@ export interface CairnIpcClient {
   connectPostgres?(req: ConnectPostgresRequest): Promise<ConnectResponse>;
   connectMysql?(req: ConnectMysqlRequest): Promise<ConnectResponse>;
   connectSpannerSidecar?(req: ConnectSpannerSidecarRequest): Promise<ConnectResponse>;
+  connectClickhouse?(req: ConnectClickhouseRequest): Promise<ConnectResponse>;
+  connectBigquery?(req: ConnectBigqueryRequest): Promise<ConnectResponse>;
+  connectLibsql?(req: ConnectLibsqlRequest): Promise<ConnectResponse>;
+  connectCassandra?(req: ConnectCassandraRequest): Promise<ConnectResponse>;
+  connectSqlServer?(req: ConnectSqlServerRequest): Promise<ConnectResponse>;
   connectMongodb?(req: ConnectMongodbRequest): Promise<ConnectResponse>;
+  connectElasticsearch?(req: ConnectElasticsearchRequest): Promise<ConnectResponse>;
+  connectDynamodb?(req: ConnectDynamodbRequest): Promise<ConnectResponse>;
+  connectCouchdb?(req: ConnectCouchdbRequest): Promise<ConnectResponse>;
   connectRedis?(req: ConnectRedisRequest): Promise<ConnectResponse>;
+  connectMemcached?(req: ConnectMemcachedRequest): Promise<ConnectResponse>;
+  testConnection?(req: TestConnectionRequest): Promise<TestConnectionResponse>;
   disconnectSource(connectionId: string): Promise<void>;
   pingConnection?(connectionId: string): Promise<HealthStatus>;
   setConnectionReadOnly?(connectionId: string, readOnly: boolean): Promise<SetReadOnlyResponse>;
@@ -778,9 +1018,16 @@ export interface CairnIpcClient {
   invalidateSchemaCache?(connectionId: string): Promise<void>;
   getCachedSchema?(profileId: string): Promise<RelationalSchema | null>;
   getTableDdl?(req: GetTableDdlRequest): Promise<GetTableDdlResponse>;
+  getTableInfo?(req: GetTableDdlRequest): Promise<TableInfoSummary>;
+  getStatementAtCursor?(sql: string, byteOffset: number, dialect?: string): Promise<StatementAtCursorResponse | null>;
+  buildDdlSql?(req: BuildDdlSqlRequest): Promise<{ sql: string }>;
+  diffTableSchemas?(req: DiffTableSchemasRequest): Promise<DiffTableSchemasResponse>;
+  exportSqlDumpToFile?(req: ExportSqlDumpRequest): Promise<ExportSqlDumpResponse>;
   saveProfile?(req: SaveProfileRequest): Promise<void>;
   listProfiles?(): Promise<ConnectionConfig[]>;
   deleteProfile?(profileId: string): Promise<boolean>;
+  exportProfilesJson?(): Promise<ExportProfilesJsonResponse>;
+  importProfilesJson?(json: string): Promise<ImportProfilesJsonResponse>;
   getAppSettings?(): Promise<AppSettings>;
   updateAppSettings?(settings: AppSettings): Promise<void>;
   getEffectiveSecurityPolicy?(): Promise<EffectiveSecurityPolicy>;
@@ -870,11 +1117,41 @@ export const tauriIpcClient: CairnIpcClient = {
   connectSpannerSidecar(req) {
     return invoke<ConnectResponse>("connect_spanner_sidecar", { req });
   },
+  connectClickhouse(req) {
+    return invoke<ConnectResponse>("connect_clickhouse", { req });
+  },
+  connectBigquery(req) {
+    return invoke<ConnectResponse>("connect_bigquery", { req });
+  },
+  connectLibsql(req) {
+    return invoke<ConnectResponse>("connect_libsql", { req });
+  },
+  connectCassandra(req) {
+    return invoke<ConnectResponse>("connect_cassandra", { req });
+  },
+  connectSqlServer(req) {
+    return invoke<ConnectResponse>("connect_sql_server", { req });
+  },
   connectMongodb(req) {
     return invoke<ConnectResponse>("connect_mongodb", { req });
   },
+  connectElasticsearch(req) {
+    return invoke<ConnectResponse>("connect_elasticsearch", { req });
+  },
+  connectDynamodb(req) {
+    return invoke<ConnectResponse>("connect_dynamodb", { req });
+  },
+  connectCouchdb(req) {
+    return invoke<ConnectResponse>("connect_couchdb", { req });
+  },
   connectRedis(req) {
     return invoke<ConnectResponse>("connect_redis", { req });
+  },
+  connectMemcached(req) {
+    return invoke<ConnectResponse>("connect_memcached", { req });
+  },
+  testConnection(req) {
+    return invoke<TestConnectionResponse>("test_connection", { req });
   },
   disconnectSource(connectionId) {
     return invoke<void>("disconnect_source", { connectionId });
@@ -904,6 +1181,42 @@ export const tauriIpcClient: CairnIpcClient = {
       table: req.table,
     });
   },
+  getTableInfo(req) {
+    return invoke<TableInfoSummary>("get_table_info", {
+      connectionId: req.connectionId,
+      namespace: req.namespace ?? null,
+      table: req.table,
+    });
+  },
+  getStatementAtCursor(sql, byteOffset, dialect) {
+    return invoke<StatementAtCursorResponse | null>("get_statement_at_cursor", {
+      sql,
+      byteOffset,
+      ...(dialect !== undefined ? { dialect } : {}),
+    });
+  },
+  buildDdlSql(req) {
+    return invoke<{ sql: string }>("build_ddl_sql", {
+      action: req.action,
+      ...(req.dialect !== undefined ? { dialect: req.dialect } : {}),
+    });
+  },
+  diffTableSchemas(req) {
+    return invoke<DiffTableSchemasResponse>("diff_table_schemas", {
+      sourceTable: req.sourceTable,
+      targetTable: req.targetTable,
+      ...(req.dialect !== undefined ? { dialect: req.dialect } : {}),
+    });
+  },
+  exportSqlDumpToFile(req) {
+    return invoke<ExportSqlDumpResponse>("export_sql_dump_to_file", {
+      connectionId: req.connectionId,
+      ...(req.tables !== undefined ? { tables: req.tables } : {}),
+      ...(req.includeData !== undefined ? { includeData: req.includeData } : {}),
+      fileName: req.fileName,
+      ...(req.requestId !== undefined ? { requestId: req.requestId } : {}),
+    });
+  },
   saveProfile(req) {
     return invoke<void>("save_profile", { req });
   },
@@ -912,6 +1225,12 @@ export const tauriIpcClient: CairnIpcClient = {
   },
   deleteProfile(profileId) {
     return invoke<boolean>("delete_profile", { profileId });
+  },
+  exportProfilesJson() {
+    return invoke<ExportProfilesJsonResponse>("export_profiles_json");
+  },
+  importProfilesJson(json) {
+    return invoke<ImportProfilesJsonResponse>("import_profiles_json", { json });
   },
   getAppSettings() {
     return invoke<AppSettings>("get_app_settings");

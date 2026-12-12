@@ -247,7 +247,7 @@ describe("M2 GUI Connection & Paradigm Wiring", () => {
     container.remove();
   });
 
-  it("renders ConnectionBar with all 7 DB paradigms, saved profiles, production header, and enterprise Air-Gapped lock", async () => {
+  it("renders ConnectionBar with all 20 DB engines, saved profiles, production header, and enterprise Air-Gapped lock", async () => {
     const ipc = makeWiringMockIpc();
     ipc.getEffectiveSecurityPolicy = vi.fn(async () => ({
       airGapped: true,
@@ -268,11 +268,33 @@ describe("M2 GUI Connection & Paradigm Wiring", () => {
 
     expect(container.textContent).toContain("cairn");
 
+    // Open Tools popover -> Air-Gapped checkbox is disabled when enterprise-managed
+    const toolsBtn = container.querySelector('button[aria-label="Tools"]') as HTMLButtonElement;
+    expect(toolsBtn).not.toBeNull();
+    await act(async () => {
+      toolsBtn.click();
+    });
+    const airGapCheckbox = container.querySelector(
+      'input[aria-label="Air-Gapped"]',
+    ) as HTMLInputElement;
+    expect(airGapCheckbox.disabled).toBe(true);
+    expect(airGapCheckbox.checked).toBe(true);
+
+    // Open Connections modal -> verify all 20 engines across 4 groups
+    const connTriggerBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Connections"),
+    );
+    await act(async () => {
+      connTriggerBtn!.click();
+    });
+
     const engineSelect = container.querySelector(
       'select[aria-label="Database engine"]',
     ) as HTMLSelectElement;
     expect(engineSelect).not.toBeNull();
-    expect(Array.from(engineSelect.options).map((o) => o.value)).toEqual([
+    const engineValues = Array.from(engineSelect.options).map((o) => o.value);
+    expect(engineValues).toHaveLength(20);
+    for (const expectedEngine of [
       "sqlite",
       "postgres",
       "mysql",
@@ -282,16 +304,22 @@ describe("M2 GUI Connection & Paradigm Wiring", () => {
       "mongo_db",
       "redis",
       "valkey",
-    ]);
+      "cockroach_db",
+      "redshift",
+      "click_house",
+      "big_query",
+      "libsql",
+      "cassandra",
+      "sql_server",
+      "elasticsearch",
+      "dynamo_db",
+      "couch_db",
+      "memcached",
+    ]) {
+      expect(engineValues).toContain(expectedEngine);
+    }
 
-    // Air-Gapped checkbox is disabled when enterprise-managed
-    const airGapCheckbox = container.querySelector(
-      'input[aria-label="Air-Gapped"]',
-    ) as HTMLInputElement;
-    expect(airGapCheckbox.disabled).toBe(true);
-    expect(airGapCheckbox.checked).toBe(true);
-
-    // Switch engine to Cloud Spanner -> configuration drawer opens with Spanner fields
+    // Switch engine to Cloud Spanner -> Spanner fields appear inside Connections modal
     await act(async () => {
       setSelectValue(engineSelect, "cloud_spanner");
     });
@@ -301,7 +329,7 @@ describe("M2 GUI Connection & Paradigm Wiring", () => {
     expect(container.querySelector('select[aria-label="Spanner Dialect"]')).not.toBeNull();
     expect(container.querySelector('input[aria-label="Emulator Host"]')).not.toBeNull();
 
-    // Load saved Staging Postgres profile from drawer
+    // Load saved Staging Postgres profile from Connections modal
     const loadBtn = Array.from(container.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Staging Postgres"),
     );
@@ -312,7 +340,7 @@ describe("M2 GUI Connection & Paradigm Wiring", () => {
     expect(store.getState().engine).toBe("postgres");
     expect(store.getState().host).toBe("pg-staging.internal");
 
-    // Switch environment to production -> red header styling activates
+    // Switch environment to production -> production header attribute activates
     const envSelect = container.querySelector(
       'select[aria-label="Environment tag"]',
     ) as HTMLSelectElement;
@@ -320,7 +348,7 @@ describe("M2 GUI Connection & Paradigm Wiring", () => {
       setSelectValue(envSelect, "production");
     });
     const header = container.querySelector("header");
-    expect(header?.className).toContain("bg-red-950/30");
+    expect(header?.getAttribute("data-env")).toBe("production");
   });
 
   it("wires App Document tab to MongoDB IPC (listCollections, executeDocumentFind, fetchNdjsonPage, Tree/Table switch)", async () => {
@@ -332,7 +360,13 @@ describe("M2 GUI Connection & Paradigm Wiring", () => {
     });
     await flushMicrotasks();
 
-    // Switch engine to MongoDB and connect
+    // Open Connections modal, switch engine to MongoDB, and connect
+    const connTriggerBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Connections"),
+    );
+    await act(async () => {
+      connTriggerBtn!.click();
+    });
     const engineSelect = container.querySelector(
       'select[aria-label="Database engine"]',
     ) as HTMLSelectElement;
@@ -395,6 +429,12 @@ describe("M2 GUI Connection & Paradigm Wiring", () => {
     });
     await flushMicrotasks();
 
+    const connTriggerBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Connections"),
+    );
+    await act(async () => {
+      connTriggerBtn!.click();
+    });
     const engineSelect = container.querySelector(
       'select[aria-label="Database engine"]',
     ) as HTMLSelectElement;

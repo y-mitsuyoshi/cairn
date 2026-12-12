@@ -3,14 +3,47 @@ import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState
 import { ConnectionBar } from "./components/ConnectionBar";
 import { SchemaExplorer } from "./components/SchemaExplorer";
 import { SqlEditor, type SqlEditorHandle } from "./components/SqlEditor";
-import { ToastContainer } from "./components/ToastContainer";
 import { VirtualResultGrid } from "./components/VirtualResultGrid";
 import { WelcomeWorkspace } from "./components/WelcomeWorkspace";
+import { ActivityConsoleDrawer } from "./components/console/ActivityConsoleDrawer";
+import { PendingChangesBar } from "./components/grid/PendingChangesBar";
 import type { PaletteCommand } from "./components/palette/CommandPalette";
-import type { EngineId, ParamBindValue, QueryParamSpec } from "./ipc/tauriClient";
-import { type ActiveParadigm, useSessionStore } from "./store/sessionStore";
+import { TableInfoView } from "./components/table/TableInfoView";
+import { TableRelationsView } from "./components/table/TableRelationsView";
+import { TableStructureView } from "./components/table/TableStructureView";
+import { ErrorBanner } from "./components/ui/ErrorBanner";
+import {
+  IconClose,
+  IconColumns,
+  IconCopy,
+  IconGitCompare,
+  IconPin,
+  IconPlay,
+  IconPlus,
+  IconSearch,
+} from "./components/ui/Icons";
+import { Kbd } from "./components/ui/Kbd";
+import { StatusBar } from "./components/ui/StatusBar";
+import { ToastContainer } from "./components/ui/ToastContainer";
+import { useI18n } from "./i18n";
+import type {
+  EngineId,
+  ParamBindValue,
+  QueryParamSpec,
+  QueryResultMeta,
+  TableMeta,
+} from "./ipc/tauriClient";
+import {
+  type ActiveParadigm,
+  type WorkspaceMode,
+  useSessionStore,
+} from "./store/sessionStore";
 import { useStagingStore } from "./store/stagingStore";
-import { quoteQualifiedTableName } from "./utils/exportData";
+import { useToastStore } from "./store/toastStore";
+import { engineToParadigm, getColorTagCssVar, getEngineMeta } from "./utils/engineCatalog";
+import type { ErrorRecoveryAction } from "./utils/errorDiagnosis";
+import { quoteQualifiedTableName, quoteSqlIdentifier } from "./utils/exportData";
+import { findTableMeta } from "./utils/sqlUtils";
 
 const LazyDocumentViewer = lazy(() =>
   import("./components/document/DocumentViewer").then((m) => ({ default: m.DocumentViewer })),
@@ -62,30 +95,38 @@ const LazySecurityUpdatesModal = lazy(() =>
     default: m.SecurityUpdatesModal,
   })),
 );
+const LazyCreateTableModal = lazy(() =>
+  import("./components/modals/CreateTableModal").then((m) => ({ default: m.CreateTableModal })),
+);
+const LazySchemaDiffModal = lazy(() =>
+  import("./components/modals/SchemaDiffModal").then((m) => ({ default: m.SchemaDiffModal })),
+);
+const LazyDataDiffModal = lazy(() =>
+  import("./components/modals/DataDiffModal").then((m) => ({ default: m.DataDiffModal })),
+);
+const LazyShortcutsModal = lazy(() =>
+  import("./components/modals/ShortcutsModal").then((m) => ({ default: m.ShortcutsModal })),
+);
 
 export interface AppProps {
   store?: typeof useSessionStore | undefined;
 }
 
-const WorkspaceHeaderBar = memo(function WorkspaceHeaderBar({
+/** Row 1 of the Warm Cairn Studio 2-row shell: slim Workspace Tab Strip + Cmd/Ctrl+K trigger. */
+const WorkspaceTabBar = memo(function WorkspaceTabBar({
   store,
   onOpenDiff,
   onOpenPalette,
-  onOpenHistory,
-  onOpenSavedQueries,
 }: {
   store: typeof useSessionStore;
   onOpenDiff: () => void;
   onOpenPalette: () => void;
-  onOpenHistory: () => void;
-  onOpenSavedQueries: () => void;
 }) {
-  const paradigm = store((s) => s.activeParadigm);
+  const { t } = useI18n();
   const tabs = store((s) => s.tabs);
   const activeTabId = store((s) => s.activeTabId);
   const connection = store((s) => s.connection);
   const environment = store((s) => s.environment);
-  const setActiveParadigm = store((s) => s.setActiveParadigm);
   const addTab = store((s) => s.addTab);
   const closeTab = store((s) => s.closeTab);
   const duplicateTab = store((s) => s.duplicateTab);
@@ -111,174 +152,136 @@ const WorkspaceHeaderBar = memo(function WorkspaceHeaderBar({
   };
 
   return (
-    <div className="border-b border-slate-200 bg-slate-100/80 text-xs dark:border-slate-800 dark:bg-slate-900/70">
-      {/* Multi-Tab Workspace Strip */}
-      <div
-        className={`flex items-center gap-1 overflow-x-auto border-b px-2 py-1 ${
-          isProd
-            ? "border-red-500/50 bg-red-100/50 dark:bg-red-950/20"
-            : "border-slate-200 dark:border-slate-800/80"
-        }`}
-      >
-        <div role="tablist" aria-label="Workspace tabs" className="flex items-center gap-1">
-          {tabs.map((tab) => {
-            const isActive = tab.id === activeTabId;
-            const tabIsProd = tab.connection?.environment === "production";
-            const tabConnected = Boolean(tab.connection);
-            return (
-              <div
-                key={tab.id}
-                role="tab"
-                aria-selected={isActive}
-                title={
-                  tab.connection
-                    ? `${tab.title} — ${tab.connection.engine} (${tab.connection.environment})`
-                    : `${tab.title} (double-click to rename)`
-                }
-                className={`group flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] ${
-                  isActive
-                    ? isProd
-                      ? "border-red-500/70 bg-white font-semibold text-red-800 dark:bg-slate-950 dark:text-red-200"
-                      : "border-emerald-500/60 bg-white font-semibold text-emerald-800 dark:bg-slate-950 dark:text-emerald-200"
-                    : "border-transparent text-slate-600 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800"
-                }`}
-              >
-                {renamingTabId === tab.id ? (
-                  <input
-                    type="text"
-                    aria-label="Rename tab"
-                    autoFocus
-                    value={renameDraft}
-                    onChange={(e) => setRenameDraft(e.target.value)}
-                    onBlur={commitRename}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        commitRename();
-                      } else if (e.key === "Escape") {
-                        e.preventDefault();
-                        setRenamingTabId(null);
-                      }
-                    }}
-                    className="w-28 rounded border border-emerald-500 bg-white px-1 py-0 text-[11px] text-slate-900 focus:outline-none dark:bg-slate-950 dark:text-slate-100"
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => switchTab(tab.id)}
-                    onDoubleClick={() => {
-                      setRenamingTabId(tab.id);
-                      setRenameDraft(tab.title);
-                    }}
-                    className="flex max-w-36 items-center gap-1 truncate text-left"
-                  >
-                    {tabConnected ? (
-                      <span
-                        className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
-                          tabIsProd ? "bg-red-500" : "bg-emerald-500"
-                        }`}
-                      />
-                    ) : isProd && isActive ? (
-                      <span className="text-red-500">●</span>
-                    ) : null}
-                    <span className="truncate">{tab.title}</span>
-                  </button>
-                )}
+    <div
+      className={`flex h-9 shrink-0 items-center gap-1 overflow-x-auto border-b px-2.5 text-xs select-none ${
+        isProd
+          ? "border-[var(--env-prod)]/35 bg-[var(--env-prod-soft)]"
+          : "border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
+      }`}
+    >
+      <div role="tablist" aria-label="Workspace tabs" className="flex items-center gap-1">
+        {tabs.map((tab) => {
+          const isActive = tab.id === activeTabId;
+          const tabEnv = tab.connection?.environment;
+          const tabConnected = Boolean(tab.connection);
+          const dotColor = tab.connectedMeta?.colorTag
+            ? getColorTagCssVar(tab.connectedMeta.colorTag)
+            : tabEnv === "production"
+              ? "var(--env-prod)"
+              : tabEnv === "staging"
+                ? "var(--env-staging)"
+                : "var(--env-dev)";
+
+          return (
+            <div
+              key={tab.id}
+              role="tab"
+              aria-selected={isActive}
+              title={
+                tab.connection
+                  ? `${tab.title} — ${getEngineMeta(tab.connection.engine).label} (${tab.connection.environment})`
+                  : `${tab.title} (double-click to rename)`
+              }
+              className={`group flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] transition ${
+                isActive
+                  ? tabEnv === "production"
+                    ? "border-[var(--env-prod)]/50 bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-2xs"
+                    : "border-[var(--border-strong)] bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-2xs"
+                  : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {renamingTabId === tab.id ? (
+                <input
+                  type="text"
+                  aria-label="Rename tab"
+                  autoFocus
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onBlur={commitRename}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitRename();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      setRenamingTabId(null);
+                    }
+                  }}
+                  className="w-28 rounded border border-[var(--accent)] bg-[var(--bg-canvas)] px-1 py-0 text-[11px] text-[var(--text-primary)] focus:outline-none"
+                />
+              ) : (
                 <button
                   type="button"
-                  aria-label={`Duplicate tab ${tab.title}`}
-                  title="Duplicate tab"
-                  onClick={() => duplicateTab(tab.id)}
-                  className="hidden rounded px-0.5 text-[10px] opacity-60 hover:opacity-100 group-hover:inline"
+                  onClick={() => switchTab(tab.id)}
+                  onDoubleClick={() => {
+                    setRenamingTabId(tab.id);
+                    setRenameDraft(tab.title);
+                  }}
+                  className="flex max-w-40 items-center gap-1.5 truncate text-left"
                 >
-                  ⧉
+                  {tabConnected ? (
+                    <span
+                      className="inline-block h-2 w-2 shrink-0 rounded-full"
+                      style={{ backgroundColor: dotColor }}
+                    />
+                  ) : null}
+                  <span className="truncate">{tab.title}</span>
                 </button>
-                {tabs.length > 1 ? (
-                  <button
-                    type="button"
-                    aria-label={`Close tab ${tab.title}`}
-                    title="Close tab (Cmd/Ctrl+W)"
-                    onClick={() => void closeTab(tab.id)}
-                    className="rounded px-0.5 text-[10px] opacity-60 hover:bg-red-500/20 hover:text-red-500 hover:opacity-100"
-                  >
-                    ✕
-                  </button>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-        <button
-          type="button"
-          aria-label="New workspace tab"
-          title="New tab (Cmd/Ctrl+T)"
-          onClick={() => addTab()}
-          className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
-        >
-          + Tab
-        </button>
+              )}
 
-        <div className="ml-auto flex items-center gap-1.5">
-          {updatesCount > 0 ? (
-            <button
-              type="button"
-              onClick={onOpenDiff}
-              className="rounded border border-amber-500/60 bg-amber-100 px-2.5 py-0.5 font-semibold text-amber-900 hover:bg-amber-200 dark:bg-amber-950/60 dark:text-amber-200 dark:hover:bg-amber-900/60"
-            >
-              SQL Diff ({updatesCount})
-            </button>
-          ) : null}
-          <button
-            type="button"
-            onClick={onOpenSavedQueries}
-            title="Saved Queries & Snippets (Cmd/Ctrl+S)"
-            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
-          >
-            Saved
-          </button>
-          <button
-            type="button"
-            onClick={onOpenHistory}
-            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
-          >
-            History
-          </button>
-          <button
-            type="button"
-            onClick={onOpenPalette}
-            className="rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
-          >
-            Cmd/Ctrl + K
-          </button>
-        </div>
+              <button
+                type="button"
+                aria-label={`Duplicate tab ${tab.title}`}
+                title={t("app.duplicateTab")}
+                onClick={() => duplicateTab(tab.id)}
+                className="hidden rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] group-hover:inline-flex"
+              >
+                <IconCopy size={10} />
+              </button>
+              {tabs.length > 1 ? (
+                <button
+                  type="button"
+                  aria-label={`Close tab ${tab.title}`}
+                  title={t("app.closeTab")}
+                  onClick={() => void closeTab(tab.id)}
+                  className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--env-prod-soft)] hover:text-[var(--env-prod)]"
+                >
+                  <IconClose size={10} />
+                </button>
+              ) : null}
+            </div>
+          );
+        })}
       </div>
 
-      {/* Paradigm Switcher */}
-      <div className="flex items-center gap-1 px-3 py-1">
-        {(
-          [
-            ["relational", "Relational SQL"],
-            ["document", "Document (MongoDB)"],
-            ["key_value", "Key-Value (Redis/Valkey)"],
-          ] as const
-        ).map(([id, label]) => (
+      <button
+        type="button"
+        aria-label="New workspace tab"
+        title={`${t("app.newTab")} (Cmd/Ctrl+T)`}
+        onClick={() => addTab()}
+        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      >
+        <IconPlus size={12} />
+      </button>
+
+      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+        {updatesCount > 0 ? (
           <button
-            key={id}
             type="button"
-            onMouseEnter={() => {
-              if (id === "document") void import("./components/document/DocumentViewer");
-              if (id === "key_value") void import("./components/kv/KeyValueBrowser");
-            }}
-            onClick={() => setActiveParadigm(id)}
-            className={`rounded px-2.5 py-1 font-medium ${
-              paradigm === id
-                ? "bg-emerald-600/20 text-emerald-900 dark:bg-emerald-600/25 dark:text-emerald-200"
-                : "text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
-            }`}
+            onClick={onOpenDiff}
+            className="rounded-lg border border-[var(--env-staging)]/50 bg-[var(--env-staging-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--env-staging)] hover:opacity-90"
           >
-            {label}
+            SQL Diff ({updatesCount})
           </button>
-        ))}
+        ) : null}
+        <button
+          type="button"
+          onClick={onOpenPalette}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <IconSearch size={11} />
+          <Kbd shortcut="Mod+K" />
+        </button>
       </div>
     </div>
   );
@@ -300,6 +303,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
     mode: "execute" | "explain" | "explain_analyze",
   ) => void;
 }) {
+  const { t } = useI18n();
   const editorRef = useRef<SqlEditorHandle | null>(null);
   const activeTabId = store((s) => s.activeTabId);
   const connection = store((s) => s.connection);
@@ -315,6 +319,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
   const extractSqlParams = store((s) => s.extractSqlParams);
   const executeQuery = store((s) => s.executeQuery);
   const executeSqlText = store((s) => s.executeSqlText);
+  const runStatementAtCursor = store((s) => s.runStatementAtCursor);
   const formatActiveSql = store((s) => s.formatActiveSql);
   const explainActiveSql = store((s) => s.explainActiveSql);
   const cancelActiveQuery = store((s) => s.cancelActiveQuery);
@@ -347,6 +352,18 @@ const SqlEditorSection = memo(function SqlEditorSection({
     [executeQuery, executeSqlText, extractSqlParams, onPromptParams, store],
   );
 
+  const handleRunCurrent = useCallback(
+    (byteOffset?: number) => {
+      const cur = store.getState();
+      if (!cur.connection || cur.isExecuting || !cur.sql.trim()) {
+        return;
+      }
+      const offset = byteOffset ?? editorRef.current?.getCursorByteOffset() ?? 0;
+      void runStatementAtCursor(offset);
+    },
+    [runStatementAtCursor, store],
+  );
+
   const handleExplain = useCallback(
     (analyze: boolean) => {
       const cur = store.getState();
@@ -366,47 +383,59 @@ const SqlEditorSection = memo(function SqlEditorSection({
 
   return (
     <>
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 bg-slate-100/60 px-3 py-1.5 dark:border-slate-800 dark:bg-slate-900/40">
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5">
         <button
           type="button"
           disabled={!connection || isExecuting}
           onClick={() => handleRun()}
-          className="rounded bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-solid)] px-3 py-1 text-xs font-semibold text-[var(--accent-fg)] transition hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
         >
-          {isExecuting ? "Running..." : "Run SQL (Cmd/Ctrl+Enter)"}
+          <IconPlay size={11} />
+          <span>{isExecuting ? "Running…" : t("editor.run")}</span>
+          <Kbd shortcut="Mod+Enter" className="hidden border-white/25 bg-white/15 text-white sm:inline-flex" />
+        </button>
+        <button
+          type="button"
+          disabled={!connection || !sql.trim() || isExecuting}
+          onClick={() => handleRunCurrent()}
+          title="Execute only the SQL statement under the cursor (Cmd/Ctrl+R)"
+          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+        >
+          <span>{t("editor.runCurrent")}</span>
+          <Kbd shortcut="Mod+R" className="hidden md:inline-flex" />
         </button>
         <button
           type="button"
           disabled={!sql.trim() || isExecuting}
           onClick={() => void formatActiveSql()}
           title="Format SQL according to active engine dialect"
-          className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
         >
-          Format
+          {t("editor.format")}
         </button>
         <button
           type="button"
           disabled={!connection || !sql.trim() || isExecuting}
           onClick={() => handleExplain(false)}
           title="Run visual EXPLAIN query plan"
-          className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
         >
-          EXPLAIN
+          {t("editor.explain")}
         </button>
         <button
           type="button"
           disabled={!connection || !sql.trim() || isExecuting}
           onClick={() => handleExplain(true)}
           title="Run EXPLAIN ANALYZE with actual runtime timings"
-          className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
         >
-          ANALYZE
+          {t("editor.explainAnalyze")}
         </button>
         <button
           type="button"
           onClick={() => editorRef.current?.openFind()}
           title="Find & Replace in SQL (Cmd/Ctrl+F)"
-          className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           Find
         </button>
@@ -414,9 +443,9 @@ const SqlEditorSection = memo(function SqlEditorSection({
           <button
             type="button"
             onClick={() => void cancelActiveQuery()}
-            className="rounded border border-red-500/60 bg-red-100 px-2.5 py-1 text-xs font-medium text-red-800 hover:bg-red-200 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/60"
+            className="rounded-lg border border-[var(--env-prod)]/50 bg-[var(--env-prod-soft)] px-2.5 py-1 text-xs font-medium text-[var(--env-prod)] hover:opacity-90"
           >
-            Cancel
+            {t("editor.cancel")}
           </button>
         ) : null}
       </div>
@@ -433,6 +462,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
         heightPx={heightPx}
         onChange={setSql}
         onExecute={handleRun}
+        onRunCurrent={handleRunCurrent}
         onSaveSnippet={onOpenSavedQueries}
       />
     </>
@@ -443,14 +473,19 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   store,
   onInspectDdl,
   onOpenErDiagram,
+  onOpenCreateTable,
+  onOpenDataDiff,
   onImportTable,
   onOpenSavedQueries,
   onPromptParams,
   onLaunchDemo,
+  onErrorRecoveryAction,
 }: {
   store: typeof useSessionStore;
   onInspectDdl: (namespace: string, table: string) => void;
   onOpenErDiagram: () => void;
+  onOpenCreateTable: () => void;
+  onOpenDataDiff: () => void;
   onImportTable: (namespace: string, table: string) => void;
   onOpenSavedQueries: () => void;
   onPromptParams: (
@@ -459,8 +494,12 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
     mode: "execute" | "explain" | "explain_analyze",
   ) => void;
   onLaunchDemo: () => void;
+  onErrorRecoveryAction: (action: ErrorRecoveryAction) => void;
 }) {
+  const { t } = useI18n();
   const connection = store((s) => s.connection);
+  const connectedMeta = store((s) => s.connectedMeta);
+  const profiles = store((s) => s.profiles);
   const engine = store((s) => s.engine);
   const spannerDialect = store((s) => s.spannerDialect);
   const schema = store((s) => s.schema);
@@ -476,9 +515,24 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   const pageSize = store((s) => s.pageSize);
   const pendingConfirmation = store((s) => s.pendingConfirmation);
   const errorMessage = store((s) => s.errorMessage);
+  const workspaceMode = store((s) => s.workspaceMode);
+  const activeTable = store((s) => s.activeTable);
+  const tableInfo = store((s) => s.tableInfo);
+  const isLoadingTableInfo = store((s) => s.isLoadingTableInfo);
+  const fkNavHistory = store((s) => s.fkNavHistory);
+  const pinnedResults = store((s) => s.pinnedResults);
 
   const refreshSchema = store((s) => s.refreshSchema);
   const setSql = store((s) => s.setSql);
+  const setWorkspaceMode = store((s) => s.setWorkspaceMode);
+  const openTable = store((s) => s.openTable);
+  const loadTableInfo = store((s) => s.loadTableInfo);
+  const pushFkHistory = store((s) => s.pushFkHistory);
+  const popFkHistory = store((s) => s.popFkHistory);
+  const pinCurrentResult = store((s) => s.pinCurrentResult);
+  const unpinResult = store((s) => s.unpinResult);
+  const buildDdlSql = store((s) => s.buildDdlSql);
+  const exportSqlDumpToFile = store((s) => s.exportSqlDumpToFile);
   const executeQuery = store((s) => s.executeQuery);
   const executeSqlText = store((s) => s.executeSqlText);
   const selectResultSet = store((s) => s.selectResultSet);
@@ -489,10 +543,13 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   const exportCurrentResultToFile = store((s) => s.exportCurrentResultToFile);
   const dismissConfirmation = store((s) => s.dismissConfirmation);
   const clearError = store((s) => s.clearError);
+  const addTab = store((s) => s.addTab);
+  const connectInNewTab = store((s) => s.connectInNewTab);
 
   const [editorHeightPx, setEditorHeightPx] = useState(176);
-  const [sidebarWidthPx, setSidebarWidthPx] = useState(256);
+  const [sidebarWidthPx, setSidebarWidthPx] = useState(252);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [activePinId, setActivePinId] = useState<string | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -501,6 +558,46 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
       dragCleanupRef.current = null;
     };
   }, []);
+
+  // Reset active pinned view if the pin is removed or tab changes
+  useEffect(() => {
+    if (activePinId && !pinnedResults.some((p) => p.id === activePinId)) {
+      setActivePinId(null);
+    }
+  }, [activePinId, pinnedResults]);
+
+  const activeEngine = connection?.engine ?? engine;
+  const effectiveRo = connection?.readOnly ?? readOnly;
+
+  // Resolve active TableMeta from schema for Structure / Relations / Table Info modes
+  const resolvedActiveTable = useMemo<{ namespace: string | null; meta: TableMeta } | null>(() => {
+    if (!schema) return null;
+    if (activeTable) {
+      const qual = activeTable.namespace
+        ? `${activeTable.namespace}.${activeTable.name}`
+        : activeTable.name;
+      const found = findTableMeta(schema, qual);
+      if (found) return { namespace: found.namespace || null, meta: found.table };
+    }
+    const stagingName = useStagingStore.getState().tableName;
+    if (stagingName) {
+      const found = findTableMeta(schema, stagingName);
+      if (found) return { namespace: found.namespace || null, meta: found.table };
+    }
+    for (const ns of schema.namespaces) {
+      const first = ns.tables[0];
+      if (first) return { namespace: ns.name || null, meta: first };
+    }
+    return null;
+  }, [activeTable, schema]);
+
+  const activeTableLabel = resolvedActiveTable
+    ? resolvedActiveTable.namespace &&
+      resolvedActiveTable.namespace !== "main" &&
+      resolvedActiveTable.namespace !== "public"
+      ? `${resolvedActiveTable.namespace}.${resolvedActiveTable.meta.name}`
+      : resolvedActiveTable.meta.name
+    : null;
 
   const handleStartSplitDrag = (startY: number) => {
     dragCleanupRef.current?.();
@@ -537,11 +634,53 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
 
   const handlePreviewTable = useCallback(
     (qualifiedName: string, previewSql: string) => {
+      setActivePinId(null);
       useStagingStore.getState().setTableName(qualifiedName);
-      setSql(previewSql);
-      void executeQuery(false);
+      const found = findTableMeta(schema, qualifiedName);
+      if (found) {
+        void openTable(found.namespace || null, found.table.name, "content");
+      } else {
+        setSql(previewSql);
+        void executeQuery(false);
+      }
     },
-    [setSql, executeQuery],
+    [executeQuery, openTable, schema, setSql],
+  );
+
+  const handleInspectStructure = useCallback(
+    (namespace: string, table: string) => {
+      void openTable(namespace || null, table, "structure");
+    },
+    [openTable],
+  );
+
+  const handleSelectMode = useCallback(
+    (nextMode: WorkspaceMode) => {
+      setActivePinId(null);
+      setWorkspaceMode(nextMode);
+      if (nextMode === "info" && resolvedActiveTable) {
+        void loadTableInfo(resolvedActiveTable.namespace, resolvedActiveTable.meta.name);
+      }
+    },
+    [loadTableInfo, resolvedActiveTable, setWorkspaceMode],
+  );
+
+  const handleExecuteDdl = useCallback(
+    async (ddlSql: string): Promise<{ ok: boolean; error?: string }> => {
+      const res = await executeSqlText(ddlSql);
+      if (res.ok) {
+        await refreshSchema(true);
+        if (workspaceMode === "info" && resolvedActiveTable) {
+          void loadTableInfo(resolvedActiveTable.namespace, resolvedActiveTable.meta.name);
+        }
+        return { ok: true };
+      }
+      if (res.needsConfirmation) {
+        return { ok: false, error: "Confirmation required — review the confirmation banner above." };
+      }
+      return { ok: false, error: res.error ?? "Failed to execute DDL statement." };
+    },
+    [executeSqlText, loadTableInfo, refreshSchema, resolvedActiveTable, workspaceMode],
   );
 
   const handleRefreshSchema = useCallback(
@@ -553,27 +692,104 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
 
   const handleRunVisualSql = useCallback(
     (visualSql: string) => {
+      setActivePinId(null);
       setSql(visualSql);
       void executeSqlText(visualSql, { updateEditor: true });
     },
     [setSql, executeSqlText],
   );
 
+  const handleNavigateFk = useCallback(
+    (targetTable: string, fkSql: string, inNewTab: boolean) => {
+      setActivePinId(null);
+      const cur = store.getState();
+      const prevTable = activeTableLabel || useStagingStore.getState().tableName || "Previous";
+      if (inNewTab) {
+        const matchedProfile = connectedMeta?.profileId
+          ? profiles.find((p) => p.profile_id === connectedMeta.profileId)
+          : undefined;
+        if (matchedProfile) {
+          void connectInNewTab(matchedProfile).then(() => {
+            useStagingStore.getState().setTableName(targetTable);
+            void executeSqlText(fkSql, { updateEditor: true });
+          });
+        } else {
+          addTab("relational", targetTable);
+          setSql(fkSql);
+          useToastStore
+            .getState()
+            .pushToast(`Opened query for ${targetTable} in a new tab`, "info", 2500);
+        }
+        return;
+      }
+      pushFkHistory({ tableName: prevTable, label: prevTable, sql: cur.sql });
+      useStagingStore.getState().setTableName(targetTable);
+      void executeSqlText(fkSql, { updateEditor: true });
+    },
+    [
+      activeTableLabel,
+      addTab,
+      connectInNewTab,
+      connectedMeta?.profileId,
+      executeSqlText,
+      profiles,
+      pushFkHistory,
+      setSql,
+      store,
+    ],
+  );
+
+  const handleExportActiveSqlDump = useCallback(() => {
+    const tbl = resolvedActiveTable?.meta.name || useStagingStore.getState().tableName;
+    if (!tbl) {
+      useToastStore.getState().pushToast("Select a table to export a SQL dump.", "warning");
+      return;
+    }
+    void exportSqlDumpToFile(resolvedActiveTable?.namespace ?? null, tbl);
+  }, [exportSqlDumpToFile, resolvedActiveTable]);
+
+  const activePinned = activePinId
+    ? pinnedResults.find((p) => p.id === activePinId) ?? null
+    : null;
+
+  const pinnedMeta = useMemo<QueryResultMeta | null>(() => {
+    if (!activePinned) return null;
+    return {
+      session_id: null,
+      columns: activePinned.pageData.columns.map((c) => ({
+        name: c.name,
+        data_type: c.typeLabel,
+        nullable: true,
+      })),
+      total_rows: activePinned.pageData.rowCount,
+      rows_affected: null,
+      elapsed_ms: 0,
+      is_result_set: true,
+    };
+  }, [activePinned]);
+
+  const showModeBar = Boolean(connection);
+  const showSqlEditor = !showModeBar || workspaceMode === "query";
+
   return (
     <div className="flex min-h-0 flex-1">
       <SchemaExplorer
         connected={Boolean(connection)}
-        engine={connection?.engine ?? engine}
+        engine={activeEngine}
         spannerDialect={spannerDialect}
         schema={schema}
+        activeTableName={activeTableLabel}
+        readOnly={effectiveRo}
         isRefreshing={isRefreshingSchema}
         widthPx={sidebarWidthPx}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
         onRefresh={handleRefreshSchema}
         onPreviewTable={handlePreviewTable}
+        onInspectStructure={handleInspectStructure}
         onInspectDdl={onInspectDdl}
         onOpenErDiagram={onOpenErDiagram}
+        onCreateTable={onOpenCreateTable}
         onOpenImport={onImportTable}
         onLaunchDemo={onLaunchDemo}
       />
@@ -587,35 +803,75 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
             e.preventDefault();
             handleStartSidebarDrag(e.clientX);
           }}
-          className="w-1 cursor-col-resize bg-slate-200/70 transition-colors hover:bg-emerald-500/60 dark:bg-slate-800/80"
+          className="w-1 cursor-col-resize bg-[var(--border-subtle)] transition-colors hover:bg-[var(--accent)]/60"
         />
       ) : null}
 
-      <main className="flex min-w-0 flex-1 flex-col">
-        <SqlEditorSection
-          store={store}
-          heightPx={editorHeightPx}
-          onOpenSavedQueries={onOpenSavedQueries}
-          onPromptParams={onPromptParams}
-        />
+      <main className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+        {/* Sequel Ace Workspace Mode Bar (Content | Structure | Relations | Table Info | Query) */}
+        {showModeBar ? (
+          <div
+            role="tablist"
+            aria-label="Table workspace modes"
+            className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs"
+          >
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  ["content", t("mode.content")],
+                  ["structure", t("mode.structure")],
+                  ["relations", t("mode.relations")],
+                  ["info", t("mode.info")],
+                  ["query", t("mode.query")],
+                ] as const
+              ).map(([modeId, label]) => {
+                const active = workspaceMode === modeId;
+                return (
+                  <button
+                    key={modeId}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => handleSelectMode(modeId)}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                      active
+                        ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
 
-        {/* Draggable vertical split handle */}
-        <div
-          role="separator"
-          aria-orientation="horizontal"
-          aria-label="Resize SQL editor"
-          onMouseDown={(e) => {
-            e.preventDefault();
-            handleStartSplitDrag(e.clientY);
-          }}
-          className="h-1.5 cursor-row-resize bg-slate-200/80 transition-colors hover:bg-emerald-500/60 dark:bg-slate-800/80"
-        />
+            <div className="flex min-w-0 items-center gap-2">
+              {activeTableLabel ? (
+                <span className="inline-flex max-w-48 items-center gap-1 truncate rounded-md bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                  <IconColumns size={11} className="shrink-0 text-[var(--accent)]" />
+                  <span className="truncate">{activeTableLabel}</span>
+                </span>
+              ) : null}
+              {workspaceMode === "content" ? (
+                <button
+                  type="button"
+                  onClick={() => handleSelectMode("query")}
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  Edit SQL
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
 
         {pendingConfirmation ? (
-          <div className="flex items-center justify-between gap-3 border-b border-amber-500/50 bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+          <div className="flex items-center justify-between gap-3 border-b border-[var(--env-staging)]/50 bg-[var(--env-staging-soft)] px-4 py-2 text-xs text-[var(--text-primary)]">
             <div className="min-w-0">
-              <div className="font-medium">{pendingConfirmation.reason}</div>
-              <div className="mt-0.5 truncate font-mono text-[11px] opacity-80">
+              <div className="font-semibold text-[var(--env-staging)]">
+                {pendingConfirmation.reason}
+              </div>
+              <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-secondary)]">
                 {pendingConfirmation.sql}
               </div>
             </div>
@@ -623,85 +879,231 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
               <button
                 type="button"
                 onClick={dismissConfirmation}
-                className="rounded border border-slate-400 px-2.5 py-1 text-slate-700 hover:bg-slate-200 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-800"
+                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
               >
-                Cancel
+                {t("conn.cancel")}
               </button>
               <button
                 type="button"
                 onClick={() => void executeQuery(true)}
-                className="rounded bg-amber-600 px-2.5 py-1 font-semibold text-white hover:bg-amber-500"
+                className="rounded-lg bg-[var(--env-prod)] px-2.5 py-1 font-semibold text-white hover:opacity-90"
               >
-                Confirm &amp; Execute
+                {t("common.confirmExecute")}
               </button>
             </div>
           </div>
         ) : null}
 
         {errorMessage ? (
-          <div className="flex items-center justify-between gap-2 border-b border-red-500/40 bg-red-50 px-4 py-2 font-mono text-xs text-red-800 dark:bg-red-950/40 dark:text-red-200">
-            <span className="break-all">{errorMessage}</span>
-            <button
-              type="button"
-              aria-label="Dismiss error"
-              onClick={clearError}
-              className="shrink-0 rounded px-1.5 py-0.5 hover:bg-red-500/20"
-            >
-              ✕
-            </button>
-          </div>
+          <ErrorBanner
+            message={errorMessage}
+            onDismiss={clearError}
+            onRecoveryAction={onErrorRecoveryAction}
+          />
         ) : null}
 
-        {/* Multi-Statement Result Switcher */}
-        {resultSets.length > 1 ? (
-          <div
-            role="tablist"
-            aria-label="Statement results"
-            className="flex items-center gap-1 overflow-x-auto border-b border-slate-200 bg-slate-100 px-3 py-1 text-[11px] dark:border-slate-800 dark:bg-slate-900/80"
-          >
-            {resultSets.map((rs, idx) => (
-              <button
-                key={rs.statementIndex}
-                type="button"
-                role="tab"
-                aria-selected={idx === activeResultIndex}
-                onClick={() => void selectResultSet(idx)}
-                title={rs.sqlPreview}
-                className={`rounded px-2 py-0.5 font-mono ${
-                  idx === activeResultIndex
-                    ? "bg-emerald-600 text-white"
-                    : "text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
-                }`}
+        {workspaceMode === "structure" && showModeBar ? (
+          <TableStructureView
+            namespace={resolvedActiveTable?.namespace ?? null}
+            table={resolvedActiveTable?.meta ?? null}
+            readOnly={effectiveRo}
+            onBuildDdl={buildDdlSql}
+            onExecuteDdl={handleExecuteDdl}
+          />
+        ) : workspaceMode === "relations" && showModeBar ? (
+          <TableRelationsView
+            namespace={resolvedActiveTable?.namespace ?? null}
+            table={resolvedActiveTable?.meta ?? null}
+            schema={schema}
+            onJumpToTable={(ns, tbl) => void openTable(ns, tbl, "content")}
+            onOpenErDiagram={onOpenErDiagram}
+          />
+        ) : workspaceMode === "info" && showModeBar ? (
+          <TableInfoView
+            namespace={resolvedActiveTable?.namespace ?? null}
+            table={resolvedActiveTable?.meta ?? null}
+            tableInfo={tableInfo}
+            loading={isLoadingTableInfo}
+            readOnly={effectiveRo}
+            onRefresh={() => {
+              if (resolvedActiveTable) {
+                void loadTableInfo(resolvedActiveTable.namespace, resolvedActiveTable.meta.name);
+              }
+            }}
+            onExportSqlDump={handleExportActiveSqlDump}
+            onBuildDdl={buildDdlSql}
+            onExecuteDdl={handleExecuteDdl}
+          />
+        ) : (
+          <>
+            {showSqlEditor ? (
+              <>
+                <SqlEditorSection
+                  store={store}
+                  heightPx={editorHeightPx}
+                  onOpenSavedQueries={onOpenSavedQueries}
+                  onPromptParams={onPromptParams}
+                />
+
+                {/* Draggable vertical split handle */}
+                <div
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label="Resize SQL editor"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    handleStartSplitDrag(e.clientY);
+                  }}
+                  className="h-1.5 shrink-0 cursor-row-resize bg-[var(--border-subtle)] transition-colors hover:bg-[var(--accent)]/60"
+                />
+              </>
+            ) : null}
+
+            {/* Multi-Statement Result Switcher + Pinned Results Strip */}
+            {resultSets.length > 1 || pinnedResults.length > 0 || pageData ? (
+              <div
+                role="tablist"
+                aria-label="Statement results"
+                className="flex shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-1 text-[11px]"
               >
-                Result {idx + 1}{" "}
-                {rs.isResultSet ? `(${rs.totalRows})` : `(${rs.rowsAffected ?? 0} aff)`}
-              </button>
-            ))}
-          </div>
-        ) : null}
+                <div className="flex items-center gap-1">
+                  {resultSets.length > 1 ? (
+                    resultSets.map((rs, idx) => (
+                      <button
+                        key={rs.statementIndex}
+                        type="button"
+                        role="tab"
+                        aria-selected={!activePinId && idx === activeResultIndex}
+                        onClick={() => {
+                          setActivePinId(null);
+                          void selectResultSet(idx);
+                        }}
+                        title={rs.sqlPreview}
+                        className={`rounded-md px-2 py-0.5 font-mono transition ${
+                          !activePinId && idx === activeResultIndex
+                            ? "bg-[var(--accent-solid)] text-[var(--accent-fg)]"
+                            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                        }`}
+                      >
+                        Result {idx + 1}{" "}
+                        {rs.isResultSet ? `(${rs.totalRows})` : `(${rs.rowsAffected ?? 0} aff)`}
+                      </button>
+                    ))
+                  ) : pageData ? (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={!activePinId}
+                      onClick={() => setActivePinId(null)}
+                      className={`rounded-md px-2 py-0.5 font-mono transition ${
+                        !activePinId
+                          ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                      }`}
+                    >
+                      Live Result ({resultMeta?.total_rows.toLocaleString() ?? pageData.rowCount})
+                    </button>
+                  ) : null}
 
-        <VirtualResultGrid
-          meta={resultMeta}
-          pageData={pageData}
-          pageCache={pageCache}
-          pageOffset={pageOffset}
-          pageSize={pageSize}
-          engine={connection?.engine ?? engine}
-          spannerDialect={spannerDialect}
-          schema={schema}
-          readOnly={connection?.readOnly ?? readOnly}
-          isLoading={isLoadingPage}
-          onPageChange={(offset) => void loadPage(offset)}
-          onFetchCachePage={(pIdx) => fetchPageIntoCache(pIdx)}
-          onComputeColumnStats={(colIdx) => computeColumnStats(colIdx)}
-          onRunVisualSql={handleRunVisualSql}
-          onExportRequest={(fmt, scope, guard) =>
-            void exportCurrentResult(fmt, scope, { csvFormulaGuard: guard })
-          }
-          onExportToFile={(fmt, fileName, guard) =>
-            void exportCurrentResultToFile(fmt, fileName, { csvFormulaGuard: guard })
-          }
-        />
+                  {pinnedResults.map((pin) => {
+                    const selected = activePinId === pin.id;
+                    return (
+                      <div
+                        key={pin.id}
+                        className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono ${
+                          selected
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setActivePinId(pin.id)}
+                          title={pin.sqlPreview}
+                          className="inline-flex items-center gap-1"
+                        >
+                          <IconPin size={10} />
+                          <span>
+                            {pin.label} ({pin.pageData.rowCount})
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Unpin ${pin.label}`}
+                          onClick={() => {
+                            if (activePinId === pin.id) setActivePinId(null);
+                            unpinResult(pin.id);
+                          }}
+                          className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--env-prod)]"
+                        >
+                          <IconClose size={9} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {pageData && !activePinId ? (
+                    <button
+                      type="button"
+                      onClick={() => pinCurrentResult()}
+                      title="Pin a snapshot of the current result page for side-by-side comparison"
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <IconPin size={10} />
+                      <span>{t("editor.pinResult")}</span>
+                    </button>
+                  ) : null}
+                  {pinnedResults.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={onOpenDataDiff}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:opacity-90"
+                    >
+                      <IconGitCompare size={10} />
+                      <span>{t("editor.compareResults")}</span>
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            <VirtualResultGrid
+              meta={activePinned ? pinnedMeta : resultMeta}
+              pageData={activePinned ? activePinned.pageData : pageData}
+              pageCache={activePinned ? undefined : pageCache}
+              pageOffset={activePinned ? 0 : pageOffset}
+              pageSize={activePinned ? Math.max(activePinned.pageData.rowCount, 1) : pageSize}
+              engine={activeEngine}
+              spannerDialect={spannerDialect}
+              schema={schema}
+              readOnly={activePinned ? true : effectiveRo}
+              isLoading={activePinned ? false : isLoadingPage}
+              fkNavHistory={activePinned ? undefined : fkNavHistory}
+              onPageChange={(offset) => {
+                if (!activePinned) void loadPage(offset);
+              }}
+              onFetchCachePage={activePinned ? undefined : (pIdx) => fetchPageIntoCache(pIdx)}
+              onComputeColumnStats={
+                activePinned ? undefined : (colIdx) => computeColumnStats(colIdx)
+              }
+              onRunVisualSql={activePinned ? undefined : handleRunVisualSql}
+              onNavigateFk={activePinned ? undefined : handleNavigateFk}
+              onFkBack={activePinned ? undefined : () => void popFkHistory()}
+              onExportRequest={(fmt, scope, guard) =>
+                void exportCurrentResult(fmt, scope, { csvFormulaGuard: guard })
+              }
+              onExportToFile={
+                activePinned
+                  ? undefined
+                  : (fmt, fileName, guard) =>
+                      void exportCurrentResultToFile(fmt, fileName, { csvFormulaGuard: guard })
+              }
+              onExportSqlDump={activePinned ? undefined : handleExportActiveSqlDump}
+            />
+          </>
+        )}
       </main>
     </div>
   );
@@ -761,8 +1163,8 @@ const DocumentWorkspace = memo(function DocumentWorkspace({
   return (
     <Suspense
       fallback={
-        <div className="flex flex-1 items-center justify-center text-xs text-slate-500">
-          Loading Document workspace...
+        <div className="flex flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
+          Loading Document workspace…
         </div>
       }
     >
@@ -782,7 +1184,7 @@ const DocumentWorkspace = memo(function DocumentWorkspace({
         pageOffset={docPageOffset}
         pageSize={docPageSize}
         elapsedMs={docElapsedMs}
-        connected={Boolean(connection && connection.engine === "mongo_db")}
+        connected={Boolean(connection && engineToParadigm(connection.engine) === "document")}
         readOnly={connection?.readOnly ?? readOnly}
         environment={connection?.environment ?? environment}
         isLoading={isDocLoading}
@@ -858,8 +1260,8 @@ const KeyValueWorkspace = memo(function KeyValueWorkspace({
   return (
     <Suspense
       fallback={
-        <div className="flex flex-1 items-center justify-center text-xs text-slate-500">
-          Loading Key-Value workspace...
+        <div className="flex flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
+          Loading Key-Value workspace…
         </div>
       }
     >
@@ -874,9 +1276,7 @@ const KeyValueWorkspace = memo(function KeyValueWorkspace({
         delimiter={kvDelimiter}
         selectedValue={kvSelectedValue}
         cliOutput={kvCliOutput}
-        connected={Boolean(
-          connection && (connection.engine === "redis" || connection.engine === "valkey"),
-        )}
+        connected={Boolean(connection && engineToParadigm(connection.engine) === "key_value")}
         readOnly={connection?.readOnly ?? readOnly}
         environment={connection?.environment ?? environment}
         isLoading={isKvLoading}
@@ -908,6 +1308,8 @@ export function App({ store = useSessionStore }: AppProps) {
   const environment = store((s) => s.environment);
   const schema = store((s) => s.schema);
   const databases = store((s) => s.databases);
+  const tabs = store((s) => s.tabs);
+  const activeTabId = store((s) => s.activeTabId);
   const docMode = store((s) => s.docMode);
   const docDatabase = store((s) => s.docDatabase);
   const docCollection = store((s) => s.docCollection);
@@ -915,8 +1317,10 @@ export function App({ store = useSessionStore }: AppProps) {
   const docPipelineJson = store((s) => s.docPipelineJson);
   const sql = store((s) => s.sql);
   const resultMeta = store((s) => s.resultMeta);
+  const pageData = store((s) => s.pageData);
+  const pinnedResults = store((s) => s.pinnedResults);
+  const activeTable = store((s) => s.activeTable);
   const errorMessage = store((s) => s.errorMessage);
-  const activeTabId = store((s) => s.activeTabId);
   const profiles = store((s) => s.profiles);
   const sqlitePathHints = store((s) => s.sqlitePathHints);
   const readOnly = store((s) => s.readOnly);
@@ -935,6 +1339,7 @@ export function App({ store = useSessionStore }: AppProps) {
   const diagnosticsError = store((s) => s.diagnosticsError);
   const securityCheckError = store((s) => s.securityCheckError);
   const knownHostsError = store((s) => s.knownHostsError);
+  const activityConsole = store((s) => s.activityConsole);
 
   const loadAppSettings = store((s) => s.loadAppSettings);
   const loadProfiles = store((s) => s.loadProfiles);
@@ -944,18 +1349,23 @@ export function App({ store = useSessionStore }: AppProps) {
   const setEngine = store((s) => s.setEngine);
   const setFilePath = store((s) => s.setFilePath);
   const setActiveParadigm = store((s) => s.setActiveParadigm);
+  const setWorkspaceMode = store((s) => s.setWorkspaceMode);
   const setSql = store((s) => s.setSql);
   const setDocMode = store((s) => s.setDocMode);
   const setDocFilterJson = store((s) => s.setDocFilterJson);
   const setDocPipelineJson = store((s) => s.setDocPipelineJson);
   const setReadOnly = store((s) => s.setReadOnly);
   const connect = store((s) => s.connect);
+  const connectInNewTab = store((s) => s.connectInNewTab);
   const launchDemoDatabase = store((s) => s.launchDemoDatabase);
   const disconnect = store((s) => s.disconnect);
+  const pingActiveConnection = store((s) => s.pingActiveConnection);
   const switchDatabase = store((s) => s.switchDatabase);
+  const openTable = store((s) => s.openTable);
   const extractSqlParams = store((s) => s.extractSqlParams);
   const executeQuery = store((s) => s.executeQuery);
   const executeSqlText = store((s) => s.executeSqlText);
+  const runStatementAtCursor = store((s) => s.runStatementAtCursor);
   const cancelActiveQuery = store((s) => s.cancelActiveQuery);
   const formatActiveSql = store((s) => s.formatActiveSql);
   const explainActiveSql = store((s) => s.explainActiveSql);
@@ -965,6 +1375,7 @@ export function App({ store = useSessionStore }: AppProps) {
   const scanKvKeys = store((s) => s.scanKvKeys);
   const exportCurrentResult = store((s) => s.exportCurrentResult);
   const exportCurrentResultToFile = store((s) => s.exportCurrentResultToFile);
+  const exportSqlDumpToFile = store((s) => s.exportSqlDumpToFile);
   const previewImportContent = store((s) => s.previewImportContent);
   const importDataToTable = store((s) => s.importDataToTable);
   const importDocuments = store((s) => s.importDocuments);
@@ -986,21 +1397,27 @@ export function App({ store = useSessionStore }: AppProps) {
   const loadServerDiagnostics = store((s) => s.loadServerDiagnostics);
   const killServerProcess = store((s) => s.killServerProcess);
   const getTableDdl = store((s) => s.getTableDdl);
+  const clearActivityConsole = store((s) => s.clearActivityConsole);
 
   const updatesCount = useStagingStore(
     (s) => Object.keys(s.updates).length + s.inserts.length + Object.keys(s.deletes).length,
   );
 
   const [dismissedWelcome, setDismissedWelcome] = useState(false);
-  const [configOpenTrigger, setConfigOpenTrigger] = useState(0);
+  const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [savedQueriesOpen, setSavedQueriesOpen] = useState(false);
   const [knownHostsOpen, setKnownHostsOpen] = useState(false);
   const [erDiagramOpen, setErDiagramOpen] = useState(false);
+  const [schemaDiffOpen, setSchemaDiffOpen] = useState(false);
+  const [dataDiffOpen, setDataDiffOpen] = useState(false);
+  const [createTableOpen, setCreateTableOpen] = useState(false);
   const [serverMonitorOpen, setServerMonitorOpen] = useState(false);
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [consoleOpen, setConsoleOpen] = useState(false);
   const [importModal, setImportModal] = useState<{
     open: boolean;
     mode: "relational" | "document";
@@ -1036,37 +1453,69 @@ export function App({ store = useSessionStore }: AppProps) {
         window.removeEventListener("beforeunload", flushWorkspaceTabs);
       }
     };
-  }, [store, restoreWorkspaceTabs, flushWorkspaceTabs, loadAppSettings, loadProfiles, loadSqlitePathHints]);
+  }, [
+    store,
+    restoreWorkspaceTabs,
+    flushWorkspaceTabs,
+    loadAppSettings,
+    loadProfiles,
+    loadSqlitePathHints,
+  ]);
 
-  // Preload paradigm chunks proactively when user picks MongoDB / Redis / Valkey for instant switch.
+  // Preload paradigm chunks proactively when user picks Document / KV engine for instant switch.
   useEffect(() => {
-    if (engine === "mongo_db") {
+    const p = engineToParadigm(engine);
+    if (p === "document") {
       void import("./components/document/DocumentViewer");
-    } else if (engine === "redis" || engine === "valkey") {
+    } else if (p === "key_value") {
       void import("./components/kv/KeyValueBrowser");
     }
   }, [engine]);
 
   const anyModalOpen =
+    connectionsOpen ||
     paletteOpen ||
     diffOpen ||
     historyOpen ||
     savedQueriesOpen ||
     knownHostsOpen ||
     erDiagramOpen ||
+    schemaDiffOpen ||
+    dataDiffOpen ||
+    createTableOpen ||
     serverMonitorOpen ||
     securityModalOpen ||
+    shortcutsOpen ||
     importModal.open ||
     paramPrompt.open ||
     ddlModal.open ||
     Boolean(explainPlan);
 
-  // Global keyboard shortcuts: block tab shortcuts when any modal/drawer is open!
+  // Global keyboard shortcuts (block tab shortcuts while any modal/drawer is open)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target;
+      const inEditable = Boolean(
+        target instanceof HTMLElement &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable ||
+            target.closest(".cm-editor")),
+      );
+
+      if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (e.key === "?" && !inEditable && !anyModalOpen) {
+          e.preventDefault();
+          setShortcutsOpen(true);
+        }
+        return;
+      }
+
       if (!(e.metaKey || e.ctrlKey)) {
         return;
       }
+
       const key = e.key.toLowerCase();
       if (key === "k") {
         e.preventDefault();
@@ -1076,8 +1525,13 @@ export function App({ store = useSessionStore }: AppProps) {
       if (anyModalOpen) {
         return;
       }
-      if (key === "s" && !e.shiftKey) {
-        // P1 fix: intercept Ctrl/Cmd+S globally to open Saved Queries instead of WebView2 Save Webpage dialog
+      if (key === "o" && !e.shiftKey) {
+        e.preventDefault();
+        setConnectionsOpen(true);
+      } else if (key === "`" && !e.shiftKey) {
+        e.preventDefault();
+        setConsoleOpen((prev) => !prev);
+      } else if (key === "s" && !e.shiftKey) {
         e.preventDefault();
         setSavedQueriesOpen(true);
       } else if (key === "t" && !e.shiftKey) {
@@ -1091,10 +1545,10 @@ export function App({ store = useSessionStore }: AppProps) {
         }
       } else if (key >= "1" && key <= "9") {
         const idx = Number.parseInt(key, 10) - 1;
-        const target = store.getState().tabs[idx];
-        if (target) {
+        const targetTab = store.getState().tabs[idx];
+        if (targetTab) {
           e.preventDefault();
-          switchTab(target.id);
+          switchTab(targetTab.id);
         }
       }
     };
@@ -1116,6 +1570,28 @@ export function App({ store = useSessionStore }: AppProps) {
   const handleImportTable = useCallback((namespace: string, table: string) => {
     setImportModal({ open: true, mode: "relational", namespace, table });
   }, []);
+
+  const handleOpenActiveImport = useCallback(() => {
+    if (paradigm === "document") {
+      setImportModal({ open: true, mode: "document", namespace: "", table: "" });
+    } else {
+      setImportModal({
+        open: true,
+        mode: "relational",
+        namespace: activeTable?.namespace ?? "",
+        table: activeTable?.name ?? useStagingStore.getState().tableName,
+      });
+    }
+  }, [activeTable, paradigm]);
+
+  const handleExportSqlDumpFromTools = useCallback(() => {
+    const tbl = activeTable?.name || useStagingStore.getState().tableName;
+    if (!tbl) {
+      useToastStore.getState().pushToast("Select a table to export a SQL dump.", "warning");
+      return;
+    }
+    void exportSqlDumpToFile(activeTable?.namespace ?? null, tbl);
+  }, [activeTable, exportSqlDumpToFile]);
 
   const handlePromptParams = useCallback(
     (
@@ -1142,6 +1618,23 @@ export function App({ store = useSessionStore }: AppProps) {
     });
   }, [executeQuery, extractSqlParams, handlePromptParams, store]);
 
+  const explainActiveSqlWithParams = useCallback(
+    (analyze: boolean) => {
+      const cur = store.getState();
+      if (!cur.connection || cur.isExecuting || !cur.sql.trim()) {
+        return;
+      }
+      void extractSqlParams(cur.sql).then((specs) => {
+        if (specs.length > 0) {
+          handlePromptParams(cur.sql, specs, analyze ? "explain_analyze" : "explain");
+        } else {
+          void explainActiveSql(analyze);
+        }
+      });
+    },
+    [explainActiveSql, extractSqlParams, handlePromptParams, store],
+  );
+
   const handleLoadSnippetText = useCallback(
     (snippetText: string, targetParadigm: ActiveParadigm = "relational") => {
       setDismissedWelcome(true);
@@ -1156,10 +1649,11 @@ export function App({ store = useSessionStore }: AppProps) {
           setDocFilterJson(snippetText);
         }
       } else if (targetParadigm === "relational") {
+        setWorkspaceMode("query");
         setSql(snippetText);
       }
     },
-    [setActiveParadigm, setDocFilterJson, setDocMode, setDocPipelineJson, setSql],
+    [setActiveParadigm, setDocFilterJson, setDocMode, setDocPipelineJson, setSql, setWorkspaceMode],
   );
 
   const handleOpenSnippetInNewTab = useCallback(
@@ -1175,15 +1669,9 @@ export function App({ store = useSessionStore }: AppProps) {
     (eng: EngineId) => {
       setEngine(eng);
       setDismissedWelcome(true);
-      if (eng === "mongo_db") {
-        setActiveParadigm("document");
-      } else if (eng === "redis" || eng === "valkey") {
-        setActiveParadigm("key_value");
-      } else {
-        setActiveParadigm("relational");
-      }
+      setActiveParadigm(engineToParadigm(eng));
       if (eng !== "sqlite") {
-        setConfigOpenTrigger((n) => n + 1);
+        setConnectionsOpen(true);
       }
     },
     [setActiveParadigm, setEngine],
@@ -1200,21 +1688,71 @@ export function App({ store = useSessionStore }: AppProps) {
     [connect, setActiveParadigm, setEngine, setFilePath],
   );
 
-  const handleLaunchDemo = useCallback(() => {
-    setDismissedWelcome(true);
-    void launchDemoDatabase();
-  }, [launchDemoDatabase]);
+  const handleLaunchDemo = useCallback(
+    (reset = false) => {
+      setDismissedWelcome(true);
+      void launchDemoDatabase(reset ? { reset: true } : undefined);
+    },
+    [launchDemoDatabase],
+  );
+
+  const handleErrorRecoveryAction = useCallback((action: ErrorRecoveryAction) => {
+    if (action === "open_connections") {
+      setConnectionsOpen(true);
+    } else if (action === "open_known_hosts") {
+      setKnownHostsOpen(true);
+    } else if (action === "open_security") {
+      setSecurityModalOpen(true);
+    }
+  }, []);
 
   const isRelationalConnected = Boolean(
-    connection &&
-      connection.engine !== "mongo_db" &&
-      connection.engine !== "redis" &&
-      connection.engine !== "valkey",
+    connection && engineToParadigm(connection.engine) === "relational",
+  );
+  const isDocumentConnected = Boolean(
+    connection && engineToParadigm(connection.engine) === "document",
   );
   const effectiveRo = connection?.readOnly ?? readOnly;
   const effectiveEnv = connection?.environment ?? environment;
   const activeEngine = connection?.engine ?? engine;
 
+  const handleDirectCommitStaging = useCallback(() => {
+    const txSql = useStagingStore.getState().buildTransactionSql(activeEngine, spannerDialect);
+    if (!txSql) return;
+    void executeSqlText(txSql, { fromStaging: true }).then((res) => {
+      if (res.ok) {
+        useStagingStore.getState().clearAll();
+      }
+    });
+  }, [activeEngine, executeSqlText, spannerDialect]);
+
+  const handleCreateTableDdl = useCallback(
+    async (ddlSql: string): Promise<{ ok: boolean; error?: string }> => {
+      const res = await executeSqlText(ddlSql);
+      if (res.ok) {
+        await refreshSchema(true);
+        return { ok: true };
+      }
+      if (res.needsConfirmation) {
+        return { ok: false, error: "Confirmation required — review the confirmation banner." };
+      }
+      return { ok: false, error: res.error ?? "Failed to create table." };
+    },
+    [executeSqlText, refreshSchema],
+  );
+
+  const insertIdentifierIntoSql = useCallback(
+    (text: string) => {
+      setActiveParadigm("relational");
+      setWorkspaceMode("query");
+      const cur = store.getState().sql;
+      const sep = cur && !cur.endsWith(" ") && !cur.endsWith("\n") ? " " : "";
+      setSql(`${cur}${sep}${text}`);
+    },
+    [setActiveParadigm, setSql, setWorkspaceMode, store],
+  );
+
+  // Search Everywhere command palette items (All / Tables / Columns / Queries / Connections / Actions)
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
     const base: PaletteCommand[] = [];
 
@@ -1223,27 +1761,39 @@ export function App({ store = useSessionStore }: AppProps) {
         {
           id: "run-sql",
           category: "Query",
+          scope: "actions",
           label: "Execute Active SQL Statement",
-          shortcut: "Cmd/Ctrl+Enter",
+          shortcut: "Mod+Enter",
           action: runActiveSqlWithParams,
+        },
+        {
+          id: "run-current-sql",
+          category: "Query",
+          scope: "actions",
+          label: "Run Statement at Cursor",
+          shortcut: "Mod+R",
+          action: () => void runStatementAtCursor(0),
         },
         {
           id: "format-sql",
           category: "Query",
+          scope: "actions",
           label: "Format Active SQL",
           action: () => void formatActiveSql(),
         },
         {
           id: "explain-sql",
           category: "Query",
+          scope: "actions",
           label: "Explain Active SQL Query Plan (Visual)",
-          action: () => void explainActiveSql(false),
+          action: () => explainActiveSqlWithParams(false),
         },
         {
           id: "explain-analyze-sql",
           category: "Query",
+          scope: "actions",
           label: "Explain Analyze Active SQL (Actual Timings)",
-          action: () => void explainActiveSql(true),
+          action: () => explainActiveSqlWithParams(true),
         },
       );
     }
@@ -1252,6 +1802,7 @@ export function App({ store = useSessionStore }: AppProps) {
       base.push({
         id: "cancel-query",
         category: "Query",
+        scope: "actions",
         label: "Cancel Active Running Query",
         action: () => void cancelActiveQuery(),
       });
@@ -1259,49 +1810,77 @@ export function App({ store = useSessionStore }: AppProps) {
 
     base.push(
       {
+        id: "open-connections",
+        category: "Connection",
+        scope: "actions",
+        label: "Open Connections Manager",
+        shortcut: "Mod+O",
+        action: () => setConnectionsOpen(true),
+      },
+      {
         id: "launch-demo",
         category: "Demo",
+        scope: "actions",
         label: "Launch Interactive Demo Database (SQLite)",
-        action: handleLaunchDemo,
+        action: () => handleLaunchDemo(false),
       },
       {
         id: "reset-demo",
         category: "Demo",
+        scope: "actions",
         label: "Reset Demo Database (SQLite)",
-        action: () => {
-          setDismissedWelcome(true);
-          void launchDemoDatabase({ reset: true });
-        },
+        action: () => handleLaunchDemo(true),
       },
       {
         id: "new-tab",
         category: "Tabs",
+        scope: "actions",
         label: "Open New Workspace Tab",
-        shortcut: "Cmd/Ctrl+T",
+        shortcut: "Mod+T",
         action: () => addTab(),
       },
       {
         id: "open-saved-queries",
         category: "Query",
+        scope: "actions",
         label: "Open Saved Queries & Snippets",
-        shortcut: "Cmd/Ctrl+S",
+        shortcut: "Mod+S",
         action: () => setSavedQueriesOpen(true),
       },
       {
         id: "open-history",
         category: "Query",
+        scope: "actions",
         label: "Open Query History Drawer",
         action: () => setHistoryOpen(true),
       },
       {
+        id: "toggle-console",
+        category: "Diagnostics",
+        scope: "actions",
+        label: "Toggle Activity Console Drawer",
+        shortcut: "Mod+`",
+        action: () => setConsoleOpen((v) => !v),
+      },
+      {
+        id: "open-shortcuts",
+        category: "Help",
+        scope: "actions",
+        label: "Open Keyboard Shortcuts Cheat Sheet",
+        shortcut: "?",
+        action: () => setShortcutsOpen(true),
+      },
+      {
         id: "toggle-ro",
         category: "Safety",
+        scope: "actions",
         label: effectiveRo ? "Disable Read-Only Mode" : "Enable True Read-Only Mode",
         action: () => setReadOnly(!effectiveRo),
       },
       {
         id: "toggle-airgap",
         category: "Safety",
+        scope: "actions",
         label: appSettings.air_gapped
           ? "Disable Air-Gapped Mode"
           : "Enable Air-Gapped (Offline) Mode",
@@ -1314,12 +1893,14 @@ export function App({ store = useSessionStore }: AppProps) {
       {
         id: "open-security-updates",
         category: "Security",
+        scope: "actions",
         label: "Open Security Posture & Signed Updates",
         action: () => setSecurityModalOpen(true),
       },
       {
         id: "toggle-theme",
         category: "Appearance",
+        scope: "actions",
         label:
           appSettings.theme === "light" ? "Switch to Dark Theme" : "Switch to Light Theme",
         action: () => void setTheme(appSettings.theme === "light" ? "dark" : "light"),
@@ -1327,44 +1908,65 @@ export function App({ store = useSessionStore }: AppProps) {
       {
         id: "open-known-hosts",
         category: "Security",
+        scope: "actions",
         label: "Manage SSH Known Hosts",
         action: () => setKnownHostsOpen(true),
       },
       {
         id: "open-diff",
         category: "Staging",
+        scope: "actions",
         label: `Review Staged SQL Diff (${updatesCount})`,
         action: () => setDiffOpen(true),
       },
       {
+        id: "open-schema-diff",
+        category: "Schema",
+        scope: "actions",
+        label: "Compare Table Schemas (Schema Diff)",
+        action: () => setSchemaDiffOpen(true),
+      },
+      {
+        id: "open-data-diff",
+        category: "Data",
+        scope: "actions",
+        label: "Compare Result Sets (Data Diff)",
+        action: () => setDataDiffOpen(true),
+      },
+      {
         id: "mode-relational",
         category: "Paradigm",
+        scope: "actions",
         label: "Switch to Relational SQL Workspace",
         action: () => setActiveParadigm("relational"),
       },
       {
         id: "mode-document",
         category: "Paradigm",
-        label: "Switch to Document (MongoDB) Workspace",
+        scope: "actions",
+        label: "Switch to Document Workspace",
         action: () => setActiveParadigm("document"),
       },
       {
         id: "mode-kv",
         category: "Paradigm",
-        label: "Switch to Key-Value (Redis / Valkey) Workspace",
+        scope: "actions",
+        label: "Switch to Key-Value Workspace",
         action: () => setActiveParadigm("key_value"),
       },
       connection
         ? {
             id: "disconnect",
             category: "Connection",
+            scope: "actions",
             label: "Disconnect Current Data Source",
             action: () => void disconnect(),
           }
         : {
             id: "connect",
             category: "Connection",
-            label: `Connect to ${engine} Data Source`,
+            scope: "actions",
+            label: `Connect to ${getEngineMeta(engine).label}`,
             action: () => void connect(),
           },
     );
@@ -1373,6 +1975,7 @@ export function App({ store = useSessionStore }: AppProps) {
       base.push({
         id: "open-server-monitor",
         category: "Diagnostics",
+        scope: "actions",
         label: "Open Server Monitor & Active Processes",
         action: () => setServerMonitorOpen(true),
       });
@@ -1380,38 +1983,51 @@ export function App({ store = useSessionStore }: AppProps) {
       if (isRelationalConnected) {
         base.push(
           {
+            id: "open-create-table",
+            category: "Schema",
+            scope: "actions",
+            label: "Create New Table (Visual DDL Designer)",
+            action: () => setCreateTableOpen(true),
+          },
+          {
             id: "open-er-diagram",
             category: "Schema",
+            scope: "actions",
             label: "Open Interactive Schema ER Diagram",
             action: () => setErDiagramOpen(true),
           },
           {
             id: "open-relational-import",
             category: "Import",
+            scope: "actions",
             label: "Import CSV / JSON / NDJSON into Table",
-            action: () =>
-              setImportModal({
-                open: true,
-                mode: "relational",
-                namespace: "",
-                table: useStagingStore.getState().tableName,
-              }),
+            action: handleOpenActiveImport,
+          },
+          {
+            id: "export-sql-dump",
+            category: "Export",
+            scope: "actions",
+            label: "Export Table SQL Dump (.sql)",
+            action: handleExportSqlDumpFromTools,
           },
           {
             id: "refresh-schema",
             category: "Schema",
+            scope: "actions",
             label: "Refresh Relational Schema Cache",
             action: () => void refreshSchema(true),
           },
           {
             id: "export-csv-all",
             category: "Export",
+            scope: "actions",
             label: "Export Full Result Set as CSV",
             action: () => void exportCurrentResult("csv", "all"),
           },
           {
             id: "export-csv-file",
             category: "Export",
+            scope: "actions",
             label: "Stream Full Result Set to CSV File",
             action: () =>
               void exportCurrentResultToFile(
@@ -1422,28 +2038,32 @@ export function App({ store = useSessionStore }: AppProps) {
           {
             id: "export-json-all",
             category: "Export",
+            scope: "actions",
             label: "Export Full Result Set as JSON",
             action: () => void exportCurrentResult("json", "all"),
           },
           {
             id: "export-sql-all",
             category: "Export",
+            scope: "actions",
             label: "Export Full Result Set as SQL INSERT",
             action: () => void exportCurrentResult("sql", "all"),
           },
         );
-      } else if (connection.engine === "mongo_db") {
+      } else if (isDocumentConnected) {
         base.push(
           {
             id: "refresh-collections",
             category: "Document",
-            label: "Refresh MongoDB Collections",
+            scope: "actions",
+            label: "Refresh Collections / Indexes",
             action: () => void refreshCollections(),
           },
           {
             id: "open-doc-import",
             category: "Import",
-            label: "Import JSON / NDJSON / CSV into MongoDB Collection",
+            scope: "actions",
+            label: "Import JSON / NDJSON / CSV into Collection",
             action: () =>
               setImportModal({ open: true, mode: "document", namespace: "", table: "" }),
           },
@@ -1452,7 +2072,8 @@ export function App({ store = useSessionStore }: AppProps) {
         base.push({
           id: "scan-kv",
           category: "Key-Value",
-          label: "Run Redis/Valkey SCAN from Cursor 0",
+          scope: "actions",
+          label: "Run Key-Value SCAN from Cursor 0",
           action: () => void scanKvKeys(0),
         });
       }
@@ -1466,6 +2087,7 @@ export function App({ store = useSessionStore }: AppProps) {
           base.push({
             id: `switch-db-${db}`,
             category: "Database",
+            scope: "connections",
             label: `Switch Database: ${db}`,
             action: () => void switchDatabase(db),
           });
@@ -1473,19 +2095,41 @@ export function App({ store = useSessionStore }: AppProps) {
       }
     }
 
+    // Saved Connections
     for (const prof of profiles) {
       base.push({
         id: `prof-${prof.profile_id}`,
         category: "Profile",
-        label: `Load Profile: ${prof.name} (${prof.engine} · ${prof.environment})`,
+        scope: "connections",
+        label: prof.name,
+        detail: `${getEngineMeta(prof.engine).shortLabel} · ${prof.environment}`,
         action: () => {
           if (!connection) {
             selectProfile(prof);
+            setConnectionsOpen(true);
+          } else {
+            void connectInNewTab(prof);
           }
         },
+        secondaryAction: () => void connectInNewTab(prof),
       });
     }
 
+    // Saved Queries
+    for (const q of savedQueries) {
+      base.push({
+        id: `sq-${q.id}`,
+        category: "Saved Query",
+        scope: "queries",
+        label: q.title,
+        detail: q.folder ? `${q.folder} · ${q.queryText.slice(0, 48)}` : q.queryText.slice(0, 56),
+        action: () => handleLoadSnippetText(q.queryText, q.paradigm as ActiveParadigm),
+        secondaryAction: () =>
+          handleOpenSnippetInNewTab(q.queryText, q.title, q.paradigm as ActiveParadigm),
+      });
+    }
+
+    // Tables & Columns from live schema
     if (schema) {
       for (const ns of schema.namespaces) {
         const qualify = ns.name !== "main" && ns.name !== "public" && ns.name !== "";
@@ -1494,14 +2138,38 @@ export function App({ store = useSessionStore }: AppProps) {
           const quoted = quoteQualifiedTableName(qualified, activeEngine, spannerDialect);
           base.push({
             id: `tbl-${ns.name}-${table.name}`,
-            category: "Schema",
-            label: `SELECT * FROM ${qualified} LIMIT 100`,
+            category: "Table",
+            scope: "tables",
+            label: qualified,
+            detail: `${table.columns.length} columns · SELECT * LIMIT 100`,
             action: () => {
               setActiveParadigm("relational");
               useStagingStore.getState().setTableName(qualified);
-              setSql(`SELECT * FROM ${quoted} LIMIT 100;`);
+              if (connection) {
+                void openTable(ns.name || null, table.name, "content");
+              } else {
+                setSql(`SELECT * FROM ${quoted} LIMIT 100;`);
+              }
             },
+            secondaryAction: () => insertIdentifierIntoSql(quoted),
           });
+
+          for (const col of table.columns) {
+            const qCol = quoteSqlIdentifier(col.name, activeEngine, spannerDialect);
+            base.push({
+              id: `col-${ns.name}-${table.name}-${col.name}`,
+              category: "Column",
+              scope: "columns",
+              label: `${qualified}.${col.name}`,
+              detail: `${col.data_type}${col.is_primary_key ? " · PK" : ""}${col.nullable ? "" : " · NOT NULL"}`,
+              action: () => {
+                setActiveParadigm("relational");
+                setWorkspaceMode("query");
+                setSql(`SELECT ${qCol} FROM ${quoted} LIMIT 100;`);
+              },
+              secondaryAction: () => insertIdentifierIntoSql(qCol),
+            });
+          }
         }
       }
     }
@@ -1513,23 +2181,32 @@ export function App({ store = useSessionStore }: AppProps) {
     appSettings.theme,
     cancelActiveQuery,
     connect,
+    connectInNewTab,
     connection,
     databases,
     disconnect,
     effectiveRo,
     engine,
-    explainActiveSql,
+    explainActiveSqlWithParams,
     exportCurrentResult,
     exportCurrentResultToFile,
     formatActiveSql,
+    handleExportSqlDumpFromTools,
     handleLaunchDemo,
+    handleLoadSnippetText,
+    handleOpenActiveImport,
+    handleOpenSnippetInNewTab,
+    insertIdentifierIntoSql,
+    isDocumentConnected,
     isExecuting,
     isRelationalConnected,
-    launchDemoDatabase,
+    openTable,
     profiles,
     refreshCollections,
     refreshSchema,
     runActiveSqlWithParams,
+    runStatementAtCursor,
+    savedQueries,
     scanKvKeys,
     schema,
     securityPolicy?.managedByEnterprisePolicy,
@@ -1538,6 +2215,7 @@ export function App({ store = useSessionStore }: AppProps) {
     setReadOnly,
     setSql,
     setTheme,
+    setWorkspaceMode,
     spannerDialect,
     switchDatabase,
     toggleAirGapped,
@@ -1559,23 +2237,36 @@ export function App({ store = useSessionStore }: AppProps) {
       : sql;
 
   return (
-    <div className="flex h-screen flex-col bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <ConnectionBar
-        store={store}
-        openConfigTrigger={configOpenTrigger}
-        onOpenKnownHosts={() => setKnownHostsOpen(true)}
-        onOpenServerMonitor={() => setServerMonitorOpen(true)}
-        onOpenSecurityUpdates={() => setSecurityModalOpen(true)}
-      />
-
-      <WorkspaceHeaderBar
+    <div className="flex h-screen flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* Row 1: Calm Workspace Tab Strip */}
+      <WorkspaceTabBar
         store={store}
         onOpenDiff={() => setDiffOpen(true)}
         onOpenPalette={() => setPaletteOpen(true)}
-        onOpenHistory={() => setHistoryOpen(true)}
-        onOpenSavedQueries={() => setSavedQueriesOpen(true)}
       />
 
+      {/* Row 2: Calm 48px Connection & Tools Bar */}
+      <ConnectionBar
+        store={store}
+        connectionsOpen={connectionsOpen}
+        onConnectionsOpenChange={setConnectionsOpen}
+        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenHistory={() => setHistoryOpen(true)}
+        onOpenSavedQueries={() => setSavedQueriesOpen(true)}
+        onOpenKnownHosts={() => setKnownHostsOpen(true)}
+        onOpenErDiagram={() => setErDiagramOpen(true)}
+        onOpenSchemaDiff={() => setSchemaDiffOpen(true)}
+        onOpenDataDiff={() => setDataDiffOpen(true)}
+        onOpenCreateTable={() => setCreateTableOpen(true)}
+        onOpenImport={handleOpenActiveImport}
+        onExportSqlDump={handleExportSqlDumpFromTools}
+        onOpenServerMonitor={() => setServerMonitorOpen(true)}
+        onToggleConsole={() => setConsoleOpen((v) => !v)}
+        onOpenSecurity={() => setSecurityModalOpen(true)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+      />
+
+      {/* Active Paradigm Workspace */}
       {paradigm === "document" ? (
         <DocumentWorkspace
           store={store}
@@ -1593,10 +2284,14 @@ export function App({ store = useSessionStore }: AppProps) {
           onLaunchDemo={handleLaunchDemo}
           onConnectSqlitePath={handleConnectSqlitePath}
           onSelectEngine={handleSelectWelcomeEngine}
-          onSelectProfile={(prof) => {
-            selectProfile(prof);
+          onSelectProfile={(prof, inNewTab) => {
             setDismissedWelcome(true);
-            setConfigOpenTrigger((n) => n + 1);
+            if (inNewTab) {
+              void connectInNewTab(prof);
+            } else {
+              selectProfile(prof);
+              setConnectionsOpen(true);
+            }
           }}
           onDismiss={() => setDismissedWelcome(true)}
           onOpenPalette={() => setPaletteOpen(true)}
@@ -1606,13 +2301,60 @@ export function App({ store = useSessionStore }: AppProps) {
           store={store}
           onInspectDdl={handleInspectDdl}
           onOpenErDiagram={() => setErDiagramOpen(true)}
+          onOpenCreateTable={() => setCreateTableOpen(true)}
+          onOpenDataDiff={() => setDataDiffOpen(true)}
           onImportTable={handleImportTable}
           onOpenSavedQueries={() => setSavedQueriesOpen(true)}
           onPromptParams={handlePromptParams}
-          onLaunchDemo={handleLaunchDemo}
+          onLaunchDemo={() => handleLaunchDemo(false)}
+          onErrorRecoveryAction={handleErrorRecoveryAction}
         />
       )}
 
+      {/* TablePlus Pending Staged Changes Bar */}
+      {paradigm === "relational" ? (
+        <PendingChangesBar
+          readOnly={effectiveRo}
+          isProduction={effectiveEnv === "production"}
+          onPreviewSql={() => setDiffOpen(true)}
+          onCommitDirect={handleDirectCommitStaging}
+        />
+      ) : null}
+
+      {/* Sequel Ace Collapsible Activity Console Drawer */}
+      <ActivityConsoleDrawer
+        open={consoleOpen}
+        entries={activityConsole}
+        onClose={() => setConsoleOpen(false)}
+        onClear={clearActivityConsole}
+        onLoadIntoEditor={(entrySql) => {
+          setActiveParadigm("relational");
+          setWorkspaceMode("query");
+          setSql(entrySql);
+        }}
+      />
+
+      {/* Calm 28px Status Bar */}
+      <StatusBar
+        connected={Boolean(connection)}
+        engine={activeEngine}
+        environment={effectiveEnv}
+        readOnly={effectiveRo}
+        serverVersion={connection?.health.server_version}
+        latencyMs={connection?.health.latency_ms}
+        airGapped={appSettings.air_gapped}
+        managedByEnterprisePolicy={Boolean(securityPolicy?.managedByEnterprisePolicy)}
+        rowCount={resultMeta?.total_rows ?? null}
+        elapsedMs={resultMeta?.elapsed_ms ?? null}
+        consoleCount={activityConsole.length}
+        consoleOpen={consoleOpen}
+        onPing={() => void pingActiveConnection()}
+        onToggleConsole={() => setConsoleOpen((v) => !v)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onOpenPalette={() => setPaletteOpen(true)}
+      />
+
+      {/* Lazy Modals & Drawers */}
       {paletteOpen ? (
         <Suspense fallback={null}>
           <LazyCommandPalette
@@ -1632,7 +2374,7 @@ export function App({ store = useSessionStore }: AppProps) {
             schema={schema}
             readOnly={effectiveRo}
             onClose={() => setDiffOpen(false)}
-            onCommitSql={(txSql) => executeSqlText(txSql)}
+            onCommitSql={(txSql) => executeSqlText(txSql, { fromStaging: true })}
           />
         </Suspense>
       ) : null}
@@ -1647,6 +2389,7 @@ export function App({ store = useSessionStore }: AppProps) {
             onClear={(allProfiles) => void clearQueryHistory(allProfiles)}
             onSelectSql={(histSql) => {
               setActiveParadigm("relational");
+              setWorkspaceMode("query");
               setSql(histSql);
             }}
           />
@@ -1700,6 +2443,47 @@ export function App({ store = useSessionStore }: AppProps) {
               void executeQuery(false);
             }}
             onInspectDdl={handleInspectDdl}
+          />
+        </Suspense>
+      ) : null}
+
+      {schemaDiffOpen ? (
+        <Suspense fallback={null}>
+          <LazySchemaDiffModal
+            open={schemaDiffOpen}
+            tabs={tabs}
+            engine={activeEngine}
+            spannerDialect={spannerDialect}
+            onClose={() => setSchemaDiffOpen(false)}
+            onOpenSqlInEditor={(migrationSql) => {
+              setActiveParadigm("relational");
+              setWorkspaceMode("query");
+              setSql(migrationSql);
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {dataDiffOpen ? (
+        <Suspense fallback={null}>
+          <LazyDataDiffModal
+            open={dataDiffOpen}
+            currentPage={pageData}
+            pinnedResults={pinnedResults}
+            onClose={() => setDataDiffOpen(false)}
+          />
+        </Suspense>
+      ) : null}
+
+      {createTableOpen ? (
+        <Suspense fallback={null}>
+          <LazyCreateTableModal
+            open={createTableOpen}
+            engine={activeEngine}
+            spannerDialect={spannerDialect}
+            readOnly={effectiveRo}
+            onClose={() => setCreateTableOpen(false)}
+            onExecuteDdl={handleCreateTableDdl}
           />
         </Suspense>
       ) : null}
@@ -1801,6 +2585,12 @@ export function App({ store = useSessionStore }: AppProps) {
             onClose={() => setSecurityModalOpen(false)}
             onCheckUpdates={checkForUpdates}
           />
+        </Suspense>
+      ) : null}
+
+      {shortcutsOpen ? (
+        <Suspense fallback={null}>
+          <LazyShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
         </Suspense>
       ) : null}
 

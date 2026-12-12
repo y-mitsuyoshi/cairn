@@ -170,6 +170,7 @@ jobs:
         shell: bash
         run: |
           pnpm install --frozen-lockfile
+          pnpm audit --audit-level=high || echo "::warning::pnpm audit reported high/critical advisory in pnpm-lock.yaml; review dev/prod impact"
           pnpm typecheck
           pnpm test
           pnpm build
@@ -284,6 +285,7 @@ jobs:
           CI: "true"
           NO_STRIP: "true"
           APPIMAGE_EXTRACT_AND_RUN: "1"
+          ALLOW_UNSIGNED_RELEASE: ${{ vars.ALLOW_UNSIGNED_RELEASE || 'true' }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           CAIRN_UPDATER_PUBKEY: ${{ secrets.CAIRN_UPDATER_PUBKEY }}
@@ -311,8 +313,11 @@ jobs:
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${CAIRN_UPDATER_PUBKEY:-}" ]; then
             echo "Updater signing secrets configured: enabling createUpdaterArtifacts + signed pubkey"
             CONFIG_JSON=$(python3 -c 'import json, os; print(json.dumps({"build": {"beforeBuildCommand": ""}, "bundle": {"createUpdaterArtifacts": True}, "plugins": {"updater": {"pubkey": os.environ["CAIRN_UPDATER_PUBKEY"]}}}))')
+          elif [ "${ALLOW_UNSIGNED_RELEASE:-true}" != "true" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY and CAIRN_UPDATER_PUBKEY are required when ALLOW_UNSIGNED_RELEASE != true"
+            exit 1
           else
-            echo "Updater signing secrets not set: building unsigned OSS release bundles"
+            echo "ALLOW_UNSIGNED_RELEASE=true and updater signing secrets unset: building unsigned OSS release bundles"
             CONFIG_JSON='{"build":{"beforeBuildCommand":""}}'
           fi
           pnpm --filter @cairn/desktop exec tauri build --bundles "${{ matrix.bundles }}" --config "$CONFIG_JSON"

@@ -23,6 +23,8 @@ pub struct EnterprisePolicy {
     pub disable_updater: bool,
     #[serde(default)]
     pub enforce_read_only_production: bool,
+    #[serde(default)]
+    pub forbid_invalid_tls_certs: bool,
     #[serde(default = "default_true")]
     pub require_signed_version: bool,
 }
@@ -37,6 +39,7 @@ impl Default for EnterprisePolicy {
             force_air_gapped: false,
             disable_updater: false,
             enforce_read_only_production: false,
+            forbid_invalid_tls_certs: false,
             require_signed_version: true,
         }
     }
@@ -44,13 +47,27 @@ impl Default for EnterprisePolicy {
 
 impl EnterprisePolicy {
     /// Locked-down fail-closed posture applied whenever an enterprise policy file exists
-    /// on disk but cannot be safely read or parsed.
+    /// on disk but cannot be safely read, is a symlink/reparse point, or fails JSON parsing.
     pub fn fail_closed() -> Self {
         Self {
             force_air_gapped: true,
             disable_updater: true,
             enforce_read_only_production: true,
+            forbid_invalid_tls_certs: true,
             require_signed_version: true,
+        }
+    }
+
+    /// Combine two enterprise policies using the strictest (most restrictive) value per field.
+    pub fn merge_strictest(&self, other: &Self) -> Self {
+        Self {
+            force_air_gapped: self.force_air_gapped || other.force_air_gapped,
+            disable_updater: self.disable_updater || other.disable_updater,
+            enforce_read_only_production: self.enforce_read_only_production
+                || other.enforce_read_only_production,
+            forbid_invalid_tls_certs: self.forbid_invalid_tls_certs
+                || other.forbid_invalid_tls_certs,
+            require_signed_version: self.require_signed_version || other.require_signed_version,
         }
     }
 }
@@ -63,6 +80,8 @@ pub struct EffectiveSecurityPolicy {
     pub updater_enabled: bool,
     pub require_signed_version: bool,
     pub enforce_read_only_production: bool,
+    #[serde(default)]
+    pub forbid_invalid_tls_certs: bool,
     pub managed_by_enterprise_policy: bool,
     /// Structurally locked to `false` (Zero Telemetry invariant).
     pub telemetry_enabled: bool,
@@ -80,6 +99,7 @@ impl EffectiveSecurityPolicy {
             updater_enabled,
             require_signed_version: true,
             enforce_read_only_production: ent.enforce_read_only_production,
+            forbid_invalid_tls_certs: ent.forbid_invalid_tls_certs,
             managed_by_enterprise_policy: managed,
             telemetry_enabled: false,
         }
@@ -100,6 +120,55 @@ pub struct UpdateCheckStatus {
     pub require_signed_version: bool,
 }
 
+/// Validate a Windows drive designator (`C:`, `D:`, etc. — strictly `^[A-Za-z]:$`).
+fn is_valid_windows_drive(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Build the ordered list of Windows enterprise policy candidate paths.
+///
+/// Security invariant (C2):
+/// - Always probes fixed canonical `C:\ProgramData\cairn\policy.json` first so an unprivileged
+///   user overriding `ProgramData` in their process environment can NEVER bypass IT-deployed policy.
+/// - Also probes validated `%SystemDrive%\ProgramData\cairn\policy.json` (when distinct) and
+///   any non-empty `%ProgramData%\cairn\policy.json`, merging the strictest policy across all hits.
+pub fn windows_enterprise_policy_paths_from(
+    system_drive: Option<&str>,
+    program_data: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        let lower = candidate.to_string_lossy().to_ascii_lowercase();
+        if !paths
+            .iter()
+            .any(|p: &PathBuf| p.to_string_lossy().to_ascii_lowercase() == lower)
+        {
+            paths.push(candidate);
+        }
+    };
+
+    push_unique(PathBuf::from(r"C:\ProgramData\cairn\policy.json"));
+
+    if let Some(drive) = system_drive
+        .map(str::trim)
+        .filter(|d| is_valid_windows_drive(d))
+    {
+        push_unique(PathBuf::from(format!(
+            r"{drive}\ProgramData\cairn\policy.json"
+        )));
+    }
+
+    if let Some(pd) = program_data
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+    {
+        push_unique(PathBuf::from(pd).join("cairn").join("policy.json"));
+    }
+
+    paths
+}
+
 /// Canonical OS-managed system paths for IT/MDM enterprise policy files.
 pub fn system_enterprise_policy_paths() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
@@ -111,8 +180,9 @@ pub fn system_enterprise_policy_paths() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
-        vec![PathBuf::from(base).join("cairn").join("policy.json")]
+        let system_drive = std::env::var("SystemDrive").ok();
+        let program_data = std::env::var("ProgramData").ok();
+        windows_enterprise_policy_paths_from(system_drive.as_deref(), program_data.as_deref())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -149,14 +219,51 @@ pub fn default_enterprise_policy_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/etc/cairn/policy.json"))
 }
 
+pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    cairn_core::is_symlink_or_reparse_point(meta)
+}
+
 /// Load an optional enterprise policy JSON file from disk.
 /// Returns `Ok(None)` strictly when the path does not exist (`NotFound`).
-/// Any read/permission/parse error on an existing path is returned as `Err` so callers fail closed.
+/// Rejects symlinks, Windows NTFS reparse points/junctions, non-regular files, and
+/// unreadable/malformed JSON so callers fail closed on any tamper attempt.
 pub fn load_enterprise_policy(path: &Path) -> CairnResult<Option<EnterprisePolicy>> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => {}
+    if let Some(parent) = path.parent() {
+        let is_cairn_dir = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("cairn") || name.eq_ignore_ascii_case("dev.cairn.desktop")
+            });
+        if is_cairn_dir {
+            match fs::symlink_metadata(parent) {
+                Ok(parent_meta) if is_symlink_or_reparse_point(&parent_meta) => {
+                    return Err(CairnError::policy_denied(
+                        "enterprise policy directory must not be a symlink or reparse point",
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(CairnError::io(err)),
+            }
+        }
+    }
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(CairnError::io(err)),
+    };
+
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(CairnError::policy_denied(
+            "enterprise policy file must not be a symlink or reparse point",
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(CairnError::policy_denied(
+            "enterprise policy path must be a regular file",
+        ));
     }
 
     let raw = fs::read_to_string(path)?;
@@ -164,15 +271,57 @@ pub fn load_enterprise_policy(path: &Path) -> CairnResult<Option<EnterprisePolic
     Ok(Some(parsed))
 }
 
-/// Load enterprise policy fail-closed:
+/// Load enterprise policy fail-closed from a single path:
 /// - Absent path -> `None` (unmanaged)
 /// - Valid policy -> `Some(policy)`
-/// - Existing path that fails read or JSON parse -> `Some(EnterprisePolicy::fail_closed())`
+/// - Existing/tampered path that fails validation, read, or JSON parse -> `Some(EnterprisePolicy::fail_closed())`
 pub fn load_enterprise_policy_fail_closed(path: &Path) -> Option<EnterprisePolicy> {
     match load_enterprise_policy(path) {
         Ok(opt) => opt,
         Err(_) => Some(EnterprisePolicy::fail_closed()),
     }
+}
+
+/// Probe and merge the strictest fail-closed enterprise policy across multiple candidate paths.
+pub fn load_merged_enterprise_policy_fail_closed(paths: &[PathBuf]) -> Option<EnterprisePolicy> {
+    let mut merged: Option<EnterprisePolicy> = None;
+    for path in paths {
+        if let Some(policy) = load_enterprise_policy_fail_closed(path) {
+            merged = Some(match merged {
+                Some(existing) => existing.merge_strictest(&policy),
+                None => policy,
+            });
+        }
+    }
+    merged
+}
+
+/// Resolve the active enterprise policy fail-closed, probing all canonical OS paths (and merging
+/// the strictest settings when multiple paths exist). An explicit `override_path` is respected
+/// solely for deterministic test isolation.
+pub fn load_effective_enterprise_policy_fail_closed(
+    override_path: Option<&Path>,
+) -> Option<EnterprisePolicy> {
+    if let Some(explicit) = override_path {
+        return load_enterprise_policy_fail_closed(explicit);
+    }
+
+    let system_paths = system_enterprise_policy_paths();
+    if let Some(merged) = load_merged_enterprise_policy_fail_closed(&system_paths) {
+        return Some(merged);
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    {
+        if let Ok(explicit) = std::env::var("CAIRN_POLICY_FILE") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return load_enterprise_policy_fail_closed(Path::new(trimmed));
+            }
+        }
+    }
+
+    None
 }
 
 /// Validate that `plugins.updater.pubkey` is a syntactically valid, non-zero,

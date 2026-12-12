@@ -5,24 +5,34 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use cairn_core::{
-    CairnError, CairnResult, ConnectionConfig, CredentialKind, DataSourceDriver, EngineId,
-    EnvironmentTag, ExecutionContext, HealthStatus, Paradigm, Redactor, RelationalDriver,
+    CairnError, CairnResult, CollectionMeta, ConnectionConfig, CredentialKind, DataSourceDriver,
+    DocumentDriver, DocumentExecutionOutcome, DocumentQuerySpec, EngineId, EnvironmentTag,
+    ExecutionContext, HealthStatus, NdjsonPageWriter, Paradigm, Redactor, RelationalDriver,
     RelationalExecutionOutcome, RelationalSchema, SecretString, SqlDialect,
 };
 use cairn_desktop_lib::commands::{
-    check_for_updates_preflight_impl, connect_spanner_sidecar_impl, connect_sqlite_impl,
-    execute_sql_impl, explain_sql_structured_impl, import_data_to_table_impl,
-    is_local_spanner_emulator, kill_server_process_impl, list_query_history_impl,
-    resolve_spanner_sidecar_binary_strict, sanitize_export_filename, set_connection_read_only_impl,
-    strip_leading_explain_clause, update_app_settings_impl, ConnectMongodbRequest,
-    ConnectMysqlRequest, ConnectPostgresRequest, ConnectRedisRequest, ConnectSpannerSidecarRequest,
-    ConnectSqliteRequest, ExecuteSqlRequest, SaveProfileRequest, SshConnectInput,
+    check_for_updates_preflight_impl, connect_postgres_impl, connect_spanner_sidecar_impl,
+    connect_sqlite_impl, execute_sql_impl, explain_sql_structured_impl, export_result_session_impl,
+    export_result_to_path_impl, export_sql_dump_to_path_impl, import_data_to_table_impl,
+    insert_document_impl, is_internal_cairn_store_path, is_local_spanner_emulator,
+    is_trusted_googleapis_endpoint, kill_server_process_impl, list_query_history_impl,
+    resolve_expected_spanner_sha256, resolve_spanner_sidecar_binary_strict,
+    sanitize_export_filename, save_profile_impl, set_connection_read_only_impl,
+    strip_leading_explain_clause, test_connection_impl, update_app_settings_impl,
+    verify_profile_pinning_for_keychain, ConnectBigqueryRequest, ConnectCassandraRequest,
+    ConnectClickhouseRequest, ConnectCouchdbRequest, ConnectDynamodbRequest,
+    ConnectElasticsearchRequest, ConnectLibsqlRequest, ConnectMongodbRequest, ConnectMysqlRequest,
+    ConnectPostgresRequest, ConnectRedisRequest, ConnectSpannerSidecarRequest,
+    ConnectSqlServerRequest, ConnectSqliteRequest, ExecuteSqlRequest, SaveProfileRequest,
+    SshConnectInput, TestConnectionRequest,
 };
+use cairn_desktop_lib::demo::{connect_demo_sqlite_impl, ConnectDemoSqliteRequest};
 use cairn_desktop_lib::ensure_rustls_crypto_provider;
 use cairn_desktop_lib::state::{ActiveConnection, AppState};
 use cairn_desktop_lib::updater::{
-    load_enterprise_policy, load_enterprise_policy_fail_closed, EffectiveSecurityPolicy,
-    EnterprisePolicy,
+    load_enterprise_policy, load_enterprise_policy_fail_closed,
+    load_merged_enterprise_policy_fail_closed, windows_enterprise_policy_paths_from,
+    EffectiveSecurityPolicy, EnterprisePolicy,
 };
 use cairn_drivers_nosql::RedisTopologyConfig;
 use cairn_store::{AppSettings, Store};
@@ -119,6 +129,7 @@ fn air_gapped_and_enterprise_policy_completely_disable_updater_and_telemetry() {
         force_air_gapped: true,
         disable_updater: true,
         enforce_read_only_production: true,
+        forbid_invalid_tls_certs: true,
         require_signed_version: true,
     };
     std::fs::write(&policy_path, serde_json::to_string(&ent_policy).unwrap()).unwrap();
@@ -154,6 +165,7 @@ async fn enterprise_policy_enforces_read_only_production_and_air_gap_across_conn
         force_air_gapped: true,
         disable_updater: true,
         enforce_read_only_production: true,
+        forbid_invalid_tls_certs: true,
         require_signed_version: true,
     };
     std::fs::write(&policy_path, serde_json::to_string(&ent_policy).unwrap()).unwrap();
@@ -464,6 +476,7 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
 
     let pg_req = ConnectPostgresRequest {
         profile_id: None,
+        engine: Some(EngineId::Postgres),
         host: "pg.internal".to_string(),
         port: Some(5432),
         database: "app".to_string(),
@@ -473,6 +486,7 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
         read_only: Some(true),
         tls: None,
         ssh: Some(ssh),
+        connect_timeout_ms: None,
     };
     assert!(!format!("{pg_req:?}").contains("PG_SUPER_SECRET"));
 
@@ -488,6 +502,7 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
         read_only: Some(true),
         tls: None,
         ssh: None,
+        connect_timeout_ms: None,
     };
     assert!(!format!("{mysql_req:?}").contains("MYSQL_SUPER_SECRET"));
 
@@ -500,6 +515,7 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
         prefer_secondary_read: Some(true),
         default_max_time_ms: Some(5000),
         tls_enabled: true,
+        connect_timeout_ms: None,
     };
     assert!(!format!("{mongo_req:?}").contains("MONGO_URI_SECRET"));
 
@@ -528,8 +544,145 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
         },
         environment: None,
         read_only: Some(true),
+        connect_timeout_ms: None,
     };
     assert!(!format!("{redis_req:?}").contains("REDIS_URI_SECRET"));
+
+    // Round-4 multi-engine connect request structs MUST redact all secrets in Debug output
+    let ch_req = ConnectClickhouseRequest {
+        profile_id: None,
+        host: "ch.internal".to_string(),
+        port: Some(8443),
+        database: Some("analytics".to_string()),
+        username: Some("default".to_string()),
+        password: Some("CH_SECRET_KEY_11".to_string()),
+        environment: None,
+        read_only: Some(true),
+        tls: None,
+        ssh: None,
+        connect_timeout_ms: None,
+        io_timeout_ms: None,
+    };
+    assert!(!format!("{ch_req:?}").contains("CH_SECRET_KEY_11"));
+
+    let bq_req = ConnectBigqueryRequest {
+        profile_id: None,
+        project_id: "my-gcp-proj".to_string(),
+        dataset: None,
+        location: None,
+        access_token: Some("ya29.BQ_SECRET_TOKEN_22".to_string()),
+        endpoint_url: None,
+        maximum_bytes_billed: None,
+        environment: None,
+        read_only: Some(true),
+        tls: None,
+        connect_timeout_ms: None,
+        io_timeout_ms: None,
+    };
+    assert!(!format!("{bq_req:?}").contains("BQ_SECRET_TOKEN_22"));
+
+    let libsql_req = ConnectLibsqlRequest {
+        profile_id: None,
+        url: "libsql://db.turso.io".to_string(),
+        auth_token: Some("TURSO_JWT_SECRET_33".to_string()),
+        environment: None,
+        read_only: Some(true),
+        tls: None,
+        connect_timeout_ms: None,
+        io_timeout_ms: None,
+    };
+    assert!(!format!("{libsql_req:?}").contains("TURSO_JWT_SECRET_33"));
+
+    let cass_req = ConnectCassandraRequest {
+        profile_id: None,
+        host: "cass.internal".to_string(),
+        port: Some(9042),
+        keyspace: Some("app".to_string()),
+        username: Some("svc".to_string()),
+        password: Some("CASS_PASS_SECRET_44".to_string()),
+        consistency: None,
+        environment: None,
+        read_only: Some(true),
+        tls: None,
+        ssh: None,
+        connect_timeout_ms: None,
+    };
+    assert!(!format!("{cass_req:?}").contains("CASS_PASS_SECRET_44"));
+
+    let mssql_req = ConnectSqlServerRequest {
+        profile_id: None,
+        host: "sql.internal".to_string(),
+        port: Some(1433),
+        database: Some("app".to_string()),
+        username: "sa".to_string(),
+        password: Some("MSSQL_PASS_SECRET_55".to_string()),
+        access_token: Some("AZURE_TOKEN_SECRET_56".to_string()),
+        environment: None,
+        read_only: Some(true),
+        tls: None,
+        tls_strict_tds8: None,
+        ssh: None,
+        connect_timeout_ms: None,
+    };
+    let mssql_dbg = format!("{mssql_req:?}");
+    assert!(!mssql_dbg.contains("MSSQL_PASS_SECRET_55"));
+    assert!(!mssql_dbg.contains("AZURE_TOKEN_SECRET_56"));
+
+    let es_req = ConnectElasticsearchRequest {
+        profile_id: None,
+        endpoint_url: "https://es.internal:9200".to_string(),
+        auth_mode: Some("api_key".to_string()),
+        username: None,
+        password: Some("ES_PASS_SECRET_66".to_string()),
+        api_key: Some("ES_APIKEY_SECRET_67".to_string()),
+        bearer_token: Some("ES_BEARER_SECRET_68".to_string()),
+        environment: None,
+        read_only: Some(true),
+        tls: None,
+        connect_timeout_ms: None,
+        io_timeout_ms: None,
+    };
+    let es_dbg = format!("{es_req:?}");
+    assert!(!es_dbg.contains("ES_PASS_SECRET_66"));
+    assert!(!es_dbg.contains("ES_APIKEY_SECRET_67"));
+    assert!(!es_dbg.contains("ES_BEARER_SECRET_68"));
+
+    let ddb_req = ConnectDynamodbRequest {
+        profile_id: None,
+        region: "us-east-1".to_string(),
+        access_key_id: "AKIA_TEST_KEY".to_string(),
+        secret_access_key: Some("AWS_SECRET_KEY_77".to_string()),
+        session_token: Some("AWS_SESSION_TOK_78".to_string()),
+        endpoint_url: None,
+        environment: None,
+        read_only: Some(true),
+        tls: None,
+        connect_timeout_ms: None,
+        io_timeout_ms: None,
+    };
+    let ddb_dbg = format!("{ddb_req:?}");
+    assert!(!ddb_dbg.contains("AWS_SECRET_KEY_77"));
+    assert!(!ddb_dbg.contains("AWS_SESSION_TOK_78"));
+
+    let couch_req = ConnectCouchdbRequest {
+        profile_id: None,
+        endpoint_url: "https://couch.internal:6984".to_string(),
+        default_database: Some("app".to_string()),
+        username: Some("admin".to_string()),
+        password: Some("COUCH_PASS_SECRET_88".to_string()),
+        bearer_token: Some("COUCH_BEARER_SECRET_89".to_string()),
+        environment: None,
+        read_only: Some(true),
+        tls: None,
+        connect_timeout_ms: None,
+        io_timeout_ms: None,
+    };
+    let couch_dbg = format!("{couch_req:?}");
+    assert!(!couch_dbg.contains("COUCH_PASS_SECRET_88"));
+    assert!(!couch_dbg.contains("COUCH_BEARER_SECRET_89"));
+    assert!(
+        !format!("{:?}", TestConnectionRequest::DynamoDb(ddb_req)).contains("AWS_SECRET_KEY_77")
+    );
 
     let mut secrets = HashMap::new();
     secrets.insert(CredentialKind::ApiToken, "TOKEN_SECRET_XYZ".to_string());
@@ -846,4 +999,608 @@ async fn round2_import_kill_process_and_explain_analyze_enforce_ro_and_prod_poli
     assert!(after_kill
         .iter()
         .any(|h| h.redacted_sql.contains("KILL_SERVER_PROCESS 9988") && h.status == "succeeded"));
+}
+
+#[test]
+fn round4_c2_windows_enterprise_policy_paths_merge_strictest_and_reject_symlinks() {
+    // 1. Canonical C:\ProgramData\cairn\policy.json is ALWAYS included even if user spoofs ProgramData
+    let paths = windows_enterprise_policy_paths_from(Some("D:"), Some(r"C:\Users\attacker\empty"));
+    assert_eq!(
+        paths[0],
+        std::path::PathBuf::from(r"C:\ProgramData\cairn\policy.json")
+    );
+    assert!(paths
+        .iter()
+        .any(|p| p == &std::path::PathBuf::from(r"D:\ProgramData\cairn\policy.json")));
+
+    // Invalid SystemDrive injection is ignored
+    let safe_paths = windows_enterprise_policy_paths_from(Some(r"..\..\evil"), None);
+    assert_eq!(safe_paths.len(), 1);
+    assert_eq!(
+        safe_paths[0],
+        std::path::PathBuf::from(r"C:\ProgramData\cairn\policy.json")
+    );
+
+    // 2. Merging across multiple policy files takes the strictest union
+    let dir = tempdir().unwrap();
+    let p1 = dir.path().join("p1.json");
+    let p2 = dir.path().join("p2.json");
+    std::fs::write(
+        &p1,
+        r#"{"forceAirGapped": true, "disableUpdater": false, "enforceReadOnlyProduction": false, "forbidInvalidTlsCerts": false}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &p2,
+        r#"{"forceAirGapped": false, "disableUpdater": true, "enforceReadOnlyProduction": true, "forbidInvalidTlsCerts": true}"#,
+    )
+    .unwrap();
+    let merged = load_merged_enterprise_policy_fail_closed(&[p1, p2]).unwrap();
+    assert!(merged.force_air_gapped);
+    assert!(merged.disable_updater);
+    assert!(merged.enforce_read_only_production);
+    assert!(merged.forbid_invalid_tls_certs);
+
+    // 3. Symlinked enterprise policy file MUST be rejected (failing closed)
+    #[cfg(unix)]
+    {
+        let real_policy = dir.path().join("real.json");
+        std::fs::write(&real_policy, r#"{"forceAirGapped": false}"#).unwrap();
+        let link_policy = dir.path().join("link-policy.json");
+        std::os::unix::fs::symlink(&real_policy, &link_policy).unwrap();
+        let err = load_enterprise_policy(&link_policy).unwrap_err();
+        assert!(matches!(err, CairnError::PolicyDenied(_)));
+        let fail_closed = load_enterprise_policy_fail_closed(&link_policy).unwrap();
+        assert!(fail_closed.force_air_gapped);
+        assert!(fail_closed.forbid_invalid_tls_certs);
+    }
+}
+
+#[test]
+fn round4_m2_sidecar_rejects_wildcard_planting_symlinks_and_pins_release_sha256() {
+    let dir = tempdir().unwrap();
+    let exe_dir = dir.path().join("exe");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    let suffix = std::env::consts::EXE_SUFFIX;
+
+    // 1. Wildcard planted binary (`cairn-plugin-spanner-evil-planted`) MUST NOT match
+    let planted = exe_dir.join(format!("cairn-plugin-spanner-evil-planted{suffix}"));
+    std::fs::write(&planted, b"malicious").unwrap();
+    let err = resolve_spanner_sidecar_binary_strict(None, false, Some(&exe_dir), None).unwrap_err();
+    assert!(matches!(err, CairnError::NotFound(_)));
+    let err_dev =
+        resolve_spanner_sidecar_binary_strict(None, true, Some(&exe_dir), None).unwrap_err();
+    assert!(matches!(err_dev, CairnError::NotFound(_)));
+
+    // 2. Symlinked sidecar binary inside exe_dir MUST be rejected
+    #[cfg(unix)]
+    {
+        let real_bin = dir.path().join("elsewhere");
+        std::fs::write(&real_bin, b"real").unwrap();
+        let link_bin = exe_dir.join(format!("cairn-plugin-spanner{suffix}"));
+        std::os::unix::fs::symlink(&real_bin, &link_bin).unwrap();
+        let sym_err =
+            resolve_spanner_sidecar_binary_strict(None, false, Some(&exe_dir), None).unwrap_err();
+        assert!(matches!(sym_err, CairnError::NotFound(_)));
+    }
+
+    // 3. Build-pinned SHA-256 enforcement in release mode
+    let pinned = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert_eq!(
+        resolve_expected_spanner_sha256(None, Some(pinned), false)
+            .unwrap()
+            .as_deref(),
+        Some(pinned)
+    );
+    let mismatch = resolve_expected_spanner_sha256(
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+        Some(pinned),
+        false,
+    )
+    .unwrap_err();
+    assert!(matches!(mismatch, CairnError::PolicyDenied(_)));
+}
+
+#[tokio::test]
+async fn round4_h1_h4_l1_l2_m5_m6_m7_security_invariants() {
+    let dir = tempdir().unwrap();
+    let state = AppState::in_memory_for_test(dir.path().join("spill")).unwrap();
+
+    // H1: Trusted Google APIs check
+    assert!(is_trusted_googleapis_endpoint(None));
+    assert!(is_trusted_googleapis_endpoint(Some(
+        "https://spanner.googleapis.com"
+    )));
+    assert!(!is_trusted_googleapis_endpoint(Some(
+        "http://spanner.googleapis.com"
+    )));
+    assert!(!is_trusted_googleapis_endpoint(Some(
+        "https://spanner.googleapis.com.evil.io"
+    )));
+    assert!(!is_trusted_googleapis_endpoint(Some(
+        "https://user@spanner.googleapis.com"
+    )));
+
+    // H1: Refusing Keychain CloudCredential transmission to plaintext/untrusted Spanner endpoint
+    let spanner_profile_id = uuid::Uuid::new_v4();
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile: ConnectionConfig {
+                profile_id: spanner_profile_id,
+                name: "Prod Spanner".to_string(),
+                engine: EngineId::CloudSpanner,
+                environment: EnvironmentTag::Production,
+                read_only: true,
+                host: None,
+                port: None,
+                database: Some("db".to_string()),
+                username: None,
+                file_path: None,
+                tls_enabled: true,
+                ssh_enabled: false,
+                extra_options_json: None,
+            },
+            password: None,
+            secrets: Some(HashMap::from([(
+                CredentialKind::CloudCredential,
+                "ya29.TOP_SECRET_GCP_TOKEN".to_string(),
+            )])),
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+    let h1_err = connect_spanner_sidecar_impl(
+        &state,
+        ConnectSpannerSidecarRequest {
+            profile_id: Some(spanner_profile_id),
+            binary_path: None,
+            expected_sha256: None,
+            project_id: "proj".to_string(),
+            instance_id: "inst".to_string(),
+            database_id: "db".to_string(),
+            dialect: Some("google_sql".to_string()),
+            environment: Some(EnvironmentTag::Production),
+            read_only: Some(true),
+            stale_read_secs: None,
+            emulator_host: Some("http://attacker.example:9020".to_string()),
+            access_token: None,
+            read_timestamp_rfc3339: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(h1_err, CairnError::PolicyDenied(_)));
+
+    // H4: Cross-profile Keychain credential relay (host mismatch, port mismatch, TLS downgrade) MUST be denied
+    let pg_profile_id = uuid::Uuid::new_v4();
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile: ConnectionConfig {
+                profile_id: pg_profile_id,
+                name: "Prod PG".to_string(),
+                engine: EngineId::Postgres,
+                environment: EnvironmentTag::Production,
+                read_only: true,
+                host: Some("pg-prod.internal".to_string()),
+                port: Some(5432),
+                database: Some("app".to_string()),
+                username: Some("svc".to_string()),
+                file_path: None,
+                tls_enabled: true,
+                ssh_enabled: false,
+                extra_options_json: None,
+            },
+            password: Some("KEYCHAIN_ONLY_SECRET".to_string()),
+            secrets: None,
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Matching host/port/TLS -> allowed
+    assert!(verify_profile_pinning_for_keychain(
+        &state,
+        pg_profile_id,
+        &[("pg-prod.internal".to_string(), Some(5432))],
+        true,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap());
+
+    // Host mismatch -> PolicyDenied
+    assert!(matches!(
+        verify_profile_pinning_for_keychain(
+            &state,
+            pg_profile_id,
+            &[("evil.attacker.io".to_string(), Some(5432))],
+            true,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+
+    // Port mismatch -> PolicyDenied
+    assert!(matches!(
+        verify_profile_pinning_for_keychain(
+            &state,
+            pg_profile_id,
+            &[("pg-prod.internal".to_string(), Some(9999))],
+            true,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+
+    // TLS downgrade -> PolicyDenied
+    assert!(matches!(
+        verify_profile_pinning_for_keychain(
+            &state,
+            pg_profile_id,
+            &[("pg-prod.internal".to_string(), Some(5432))],
+            false,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+
+    // L1: Reject opening cairn's internal `<data_dir>/cairn.sqlite`
+    let data_dir = state.resolve_data_dir();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let internal_db = data_dir.join("cairn.sqlite");
+    std::fs::write(&internal_db, b"").unwrap();
+    assert!(is_internal_cairn_store_path(&internal_db, &data_dir));
+    let l1_err = connect_sqlite_impl(
+        &state,
+        ConnectSqliteRequest {
+            file_path: Some(internal_db.to_string_lossy().into_owned()),
+            profile_id: None,
+            environment: Some(EnvironmentTag::Development),
+            read_only: Some(false),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(l1_err, CairnError::PolicyDenied(_)));
+
+    // M5: EnterprisePolicy forbid_invalid_tls_certs denies accept_invalid_certs=true
+    let policy_path = dir.path().join("tls-policy.json");
+    std::fs::write(&policy_path, r#"{"forbidInvalidTlsCerts": true}"#).unwrap();
+    let tls_state = AppState::in_memory_for_test(dir.path().join("spill-tls"))
+        .unwrap()
+        .with_enterprise_policy_path(policy_path);
+    let m5_err = connect_postgres_impl(
+        &tls_state,
+        ConnectPostgresRequest {
+            profile_id: None,
+            engine: Some(EngineId::Postgres),
+            host: "127.0.0.1".to_string(),
+            port: Some(5432),
+            database: "app".to_string(),
+            username: "svc".to_string(),
+            password: Some("pw".to_string()),
+            environment: Some(EnvironmentTag::Production),
+            read_only: Some(true),
+            tls: Some(cairn_drivers_sql::TlsConfig {
+                enabled: true,
+                accept_invalid_certs: true,
+                ca_cert_pem: None,
+                client_cert_pem: None,
+                client_key_pem: None,
+            }),
+            ssh: None,
+            connect_timeout_ms: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(m5_err, CairnError::PolicyDenied(_)));
+
+    // M6 & M7: Inline export records AuditSink event AND defaults csv_formula_guard = true
+    let conn = connect_sqlite_impl(
+        &state,
+        ConnectSqliteRequest {
+            file_path: Some(":memory:".to_string()),
+            profile_id: None,
+            environment: Some(EnvironmentTag::Development),
+            read_only: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    let res = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "SELECT '=CMD|''/C calc''!A0' AS dangerous_formula".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    let sid = res.result.session_id.unwrap();
+    let inline_csv = export_result_session_impl(
+        &state,
+        sid,
+        cairn_core::ExportFormat::Csv,
+        None,
+        None,
+        None, // default MUST neutralize formulas!
+    )
+    .await
+    .unwrap();
+    assert!(
+        inline_csv.content.contains("'=CMD"),
+        "default csv_formula_guard must neutralize formula cells: {}",
+        inline_csv.content
+    );
+    let audit_entries = list_query_history_impl(&state, None, None, Some(50))
+        .await
+        .unwrap();
+    assert!(audit_entries
+        .iter()
+        .any(|h| h.redacted_sql.contains("EXPORT_RESULT_INLINE")));
+
+    // M1: Export symlink destination rejection
+    #[cfg(unix)]
+    {
+        let exp_dir = dir.path().join("exports_m1");
+        std::fs::create_dir_all(&exp_dir).unwrap();
+        let target_secret = dir.path().join("untouched.txt");
+        std::fs::write(&target_secret, b"keep-me").unwrap();
+        std::os::unix::fs::symlink(&target_secret, exp_dir.join("evil.csv")).unwrap();
+        let sym_exp_err = export_result_to_path_impl(
+            &state,
+            sid,
+            cairn_core::ExportFormat::Csv,
+            &exp_dir,
+            "evil.csv".to_string(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(sym_exp_err, CairnError::PolicyDenied(_)));
+        assert_eq!(std::fs::read(&target_secret).unwrap(), b"keep-me");
+    }
+
+    // Sequel Ace SQL Dump + Demo lock-safe reset while an active demo connection is open
+    let demo_a = connect_demo_sqlite_impl(&state, ConnectDemoSqliteRequest::default())
+        .await
+        .unwrap();
+    // Dump selected table (DDL + data) atomically to disk
+    let dump_dir = dir.path().join("sql_dumps");
+    let dump_resp = export_sql_dump_to_path_impl(
+        &state,
+        demo_a.connection.connection_id,
+        Some(vec!["products".to_string()]),
+        Some(true),
+        &dump_dir,
+        "products_dump.sql".to_string(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dump_resp.tables_exported, 1);
+    assert_eq!(dump_resp.rows_exported, 45);
+    let dump_sql = std::fs::read_to_string(&dump_resp.path).unwrap();
+    assert!(dump_sql.contains("CREATE TABLE"));
+    assert!(dump_sql.contains("INSERT INTO"));
+
+    // Reset Demo DB WHILE demo_a is STILL open (verifies active demo connections are closed first!)
+    let demo_b = connect_demo_sqlite_impl(
+        &state,
+        ConnectDemoSqliteRequest {
+            reset: Some(true),
+            read_only: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    assert_ne!(demo_b.demo_path, ":memory:");
+    assert_ne!(
+        demo_a.connection.connection_id,
+        demo_b.connection.connection_id
+    );
+
+    // L2: Document write operations log bounded metadata (`<N bytes>`), NEVER raw document PII
+    struct MockDocDriver;
+    #[async_trait]
+    impl DataSourceDriver for MockDocDriver {
+        fn engine_id(&self) -> EngineId {
+            EngineId::MongoDb
+        }
+        fn supported_paradigms(&self) -> &'static [Paradigm] {
+            &[Paradigm::Document]
+        }
+        async fn ping(&self, _ctx: &ExecutionContext) -> CairnResult<HealthStatus> {
+            Ok(HealthStatus {
+                ok: true,
+                latency_ms: 1,
+                server_version: Some("MockMongo".to_string()),
+                detail: None,
+            })
+        }
+        async fn disconnect(&self) -> CairnResult<()> {
+            Ok(())
+        }
+        fn document(&self) -> Option<&dyn DocumentDriver> {
+            Some(self)
+        }
+    }
+    #[async_trait]
+    impl DocumentDriver for MockDocDriver {
+        async fn list_databases(&self, _ctx: &ExecutionContext) -> CairnResult<Vec<String>> {
+            Ok(vec!["app".to_string()])
+        }
+        async fn list_collections(
+            &self,
+            _ctx: &ExecutionContext,
+        ) -> CairnResult<Vec<CollectionMeta>> {
+            Ok(Vec::new())
+        }
+        async fn execute_find(
+            &self,
+            _ctx: &ExecutionContext,
+            _spec: DocumentQuerySpec,
+        ) -> CairnResult<DocumentExecutionOutcome> {
+            let mut w = NdjsonPageWriter::create(&std::env::temp_dir().join("cairn-mock-doc"))?;
+            w.push_json_line("{}")?;
+            Ok(DocumentExecutionOutcome {
+                handle: w.finish()?,
+                elapsed_ms: 1,
+            })
+        }
+        async fn execute_aggregate(
+            &self,
+            _ctx: &ExecutionContext,
+            _database: &str,
+            _collection: &str,
+            _pipeline_json: &str,
+            _max_time_ms: Option<u64>,
+        ) -> CairnResult<DocumentExecutionOutcome> {
+            Err(CairnError::unsupported("mock"))
+        }
+        async fn insert_document(
+            &self,
+            _ctx: &ExecutionContext,
+            _database: &str,
+            _collection: &str,
+            _document_json: &str,
+        ) -> CairnResult<String> {
+            Ok("doc-id-1".to_string())
+        }
+        async fn replace_document(
+            &self,
+            _ctx: &ExecutionContext,
+            _database: &str,
+            _collection: &str,
+            _filter_json: &str,
+            _replacement_json: &str,
+        ) -> CairnResult<u64> {
+            Ok(1)
+        }
+        async fn delete_document(
+            &self,
+            _ctx: &ExecutionContext,
+            _database: &str,
+            _collection: &str,
+            _filter_json: &str,
+        ) -> CairnResult<u64> {
+            Ok(1)
+        }
+        async fn cancel_operation(&self, _request_id: uuid::Uuid) -> CairnResult<()> {
+            Ok(())
+        }
+    }
+
+    let doc_conn_id = uuid::Uuid::new_v4();
+    let doc_profile_id = uuid::Uuid::new_v4();
+    {
+        let mut conns = state.connections.write().await;
+        conns.insert(
+            doc_conn_id,
+            ActiveConnection {
+                profile_id: doc_profile_id,
+                environment: EnvironmentTag::Development,
+                read_only: false,
+                driver: Arc::new(MockDocDriver),
+            },
+        );
+    }
+    let inserted = insert_document_impl(
+        &state,
+        doc_conn_id,
+        "app".to_string(),
+        "patients".to_string(),
+        r#"{"ssn":"999-88-7777","secretNote":"PRIVATE_PII_TOKEN"}"#.to_string(),
+        Some(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inserted.inserted_id, "doc-id-1");
+    let doc_history = list_query_history_impl(&state, Some(doc_profile_id), None, Some(10))
+        .await
+        .unwrap();
+    assert!(doc_history
+        .iter()
+        .all(|h| !h.redacted_sql.contains("999-88-7777")
+            && !h.redacted_sql.contains("PRIVATE_PII_TOKEN")));
+    assert!(doc_history
+        .iter()
+        .any(|h| h.redacted_sql.contains("insertOne(<")));
+
+    // test_connection enforces Air-Gap + H4 pinning + L1 internal DB block without mutating state.connections
+    let air_gap_policy_path = dir.path().join("ag-test-conn.json");
+    std::fs::write(&air_gap_policy_path, r#"{"forceAirGapped": true}"#).unwrap();
+    let ag_state = AppState::in_memory_for_test(dir.path().join("spill-ag-tc"))
+        .unwrap()
+        .with_enterprise_policy_path(air_gap_policy_path);
+    let ag_bq_err = test_connection_impl(
+        &ag_state,
+        TestConnectionRequest::BigQuery(ConnectBigqueryRequest {
+            profile_id: None,
+            project_id: "prod-proj".to_string(),
+            dataset: None,
+            location: None,
+            access_token: None,
+            endpoint_url: None,
+            maximum_bytes_billed: None,
+            environment: Some(EnvironmentTag::Production),
+            read_only: Some(true),
+            tls: None,
+            connect_timeout_ms: None,
+            io_timeout_ms: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(ag_bq_err, CairnError::PolicyDenied(_)));
+    assert!(ag_state.connections.read().await.is_empty());
+
+    let h4_tc_err = test_connection_impl(
+        &state,
+        TestConnectionRequest::Postgres(ConnectPostgresRequest {
+            profile_id: Some(pg_profile_id),
+            engine: Some(EngineId::Postgres),
+            host: "evil.relay.example".to_string(),
+            port: Some(5432),
+            database: "app".to_string(),
+            username: "svc".to_string(),
+            password: None,
+            environment: Some(EnvironmentTag::Production),
+            read_only: Some(true),
+            tls: Some(cairn_drivers_sql::TlsConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            ssh: None,
+            connect_timeout_ms: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(h4_tc_err, CairnError::PolicyDenied(_)));
 }

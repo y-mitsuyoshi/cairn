@@ -91,6 +91,9 @@ const SECRET_KEYS_NORMALIZED: &[&str] = &[
     "cloud_credential",
     "client_key_pem",
     "private_key_pem",
+    "x_clickhouse_key",
+    "x_click_house_key",
+    "x_amz_security_token",
 ];
 
 const SECRET_KEY_SUFFIXES: &[&str] = &[
@@ -146,6 +149,66 @@ enum RedisLineContext {
 }
 
 impl Redactor {
+    /// Returns `true` if `key` matches any known secret key name or secret key suffix
+    /// (case-insensitive, camelCase-aware, hyphen-agnostic).
+    pub fn is_secret_key(key: &str) -> bool {
+        let norm = normalize_secret_key(key.trim());
+        is_secret_key_normalized(&norm)
+    }
+
+    /// Returns `true` if `input` contains a PEM private-key block header.
+    pub fn contains_pem_private_key(input: &str) -> bool {
+        let mut rest = input;
+        while let Some(begin_idx) = rest.find("-----BEGIN ") {
+            let tail = &rest[begin_idx + "-----BEGIN ".len()..];
+            if let Some(close_rel) = tail.find("-----") {
+                let label = &tail[..close_rel];
+                if !label.contains('\n') && label.to_ascii_uppercase().contains("PRIVATE KEY") {
+                    return true;
+                }
+            }
+            rest = &rest[begin_idx + "-----BEGIN ".len()..];
+        }
+        false
+    }
+
+    /// Returns `true` if `input` contains embedded URI userinfo credentials (`scheme://user:pass@host`),
+    /// scanning to the rightmost `@` before whitespace so `/`, `?`, `#` inside passwords are caught.
+    pub fn contains_uri_credentials(input: &str) -> bool {
+        let bytes = input.as_bytes();
+        let mut cursor = 0usize;
+        while let Some(rel) = input[cursor..].find("://") {
+            let auth_start = cursor + rel + 3;
+            let mut scan_end = auth_start;
+            while scan_end < bytes.len() {
+                let b = bytes[scan_end];
+                if b.is_ascii_whitespace() || b == b'>' {
+                    break;
+                }
+                if scan_end > auth_start && bytes[scan_end..].starts_with(b"://") {
+                    break;
+                }
+                scan_end += 1;
+            }
+            let candidate = &input[auth_start..scan_end];
+            for (idx, ch) in candidate.char_indices().rev() {
+                if ch == '@' {
+                    let after_at = &candidate[idx + 1..];
+                    if after_at
+                        .as_bytes()
+                        .first()
+                        .copied()
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'[')
+                    {
+                        return true;
+                    }
+                }
+            }
+            cursor = scan_end.max(auth_start);
+        }
+        false
+    }
+
     /// Redact known secret patterns from an arbitrary log, error, URI, SQL, or KV command string.
     pub fn redact(input: &str) -> String {
         let step1 = Self::redact_pem_blocks(input);
@@ -205,7 +268,10 @@ impl Redactor {
             let mut scan_end = auth_start;
             while scan_end < bytes.len() {
                 let b = bytes[scan_end];
-                if b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'>') {
+                if b.is_ascii_whitespace() || b == b'>' {
+                    break;
+                }
+                if scan_end > auth_start && bytes[scan_end..].starts_with(b"://") {
                     break;
                 }
                 scan_end += 1;
@@ -259,22 +325,30 @@ impl Redactor {
         let bytes = input.as_bytes();
 
         while cursor < input.len() {
-            let next_bearer = lower[cursor..].find("bearer").map(|i| (cursor + i, 6usize));
-            let next_basic = lower[cursor..].find("basic").map(|i| (cursor + i, 5usize));
-            let chosen = match (next_bearer, next_basic) {
-                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
+            let candidates = [
+                ("bearer", false),
+                ("basic", false),
+                ("apikey", false),
+                ("aws4-hmac-sha256", true),
+            ];
+            let chosen = candidates
+                .iter()
+                .filter_map(|&(kw, full_header)| {
+                    lower[cursor..]
+                        .find(kw)
+                        .map(|rel| (cursor + rel, kw.len(), full_header))
+                })
+                .min_by_key(|&(pos, _, _)| pos);
 
-            let Some((pos, kw_len)) = chosen else {
+            let Some((pos, kw_len, full_header)) = chosen else {
                 out.push_str(&input[cursor..]);
                 break;
             };
 
-            let prev_ok =
-                pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_');
+            let prev_ok = pos == 0
+                || (!bytes[pos - 1].is_ascii_alphanumeric()
+                    && bytes[pos - 1] != b'_'
+                    && bytes[pos - 1] != b'-');
             let after_kw = pos + kw_len;
             let has_ws = after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace();
             if !prev_ok || !has_ws {
@@ -288,11 +362,19 @@ impl Redactor {
                 val_start += 1;
             }
             let mut val_end = val_start;
-            while val_end < bytes.len()
-                && !bytes[val_end].is_ascii_whitespace()
-                && !matches!(bytes[val_end], b'"' | b'\'' | b',' | b';' | b')' | b'}')
-            {
-                val_end += 1;
+            if full_header {
+                while val_end < bytes.len()
+                    && !matches!(bytes[val_end], b'\r' | b'\n' | b'"' | b'\'' | b'}' | b']')
+                {
+                    val_end += 1;
+                }
+            } else {
+                while val_end < bytes.len()
+                    && !bytes[val_end].is_ascii_whitespace()
+                    && !matches!(bytes[val_end], b'"' | b'\'' | b',' | b';' | b')' | b'}')
+                {
+                    val_end += 1;
+                }
             }
 
             out.push_str(&input[cursor..val_start]);
@@ -428,14 +510,13 @@ impl Redactor {
                     }
                 }
 
-                // 4. Redis `CONFIG SET requirepass <pass>` / `CONFIG SET masterauth <pass>`
+                // 4. Redis `CONFIG SET ... requirepass <pass> ... masterauth <pass>` (all pairs)
                 if upper == "CONFIG" {
-                    if let Some((val_start, val_end)) =
-                        match_redis_config_set_secret(input, bytes, i)
+                    if let Some((new_i, replacement)) =
+                        redact_redis_config_set_secrets(input, bytes, word_start, i)
                     {
-                        out.push_str(&input[word_start..val_start]);
-                        out.push_str(REDACTED_MARKER);
-                        i = val_end;
+                        out.push_str(&replacement);
+                        i = new_i;
                         continue;
                     }
                 }
@@ -559,6 +640,10 @@ fn starts_with_redacted_auth_scheme(rest: &str) -> bool {
         tail
     } else if let Some(tail) = lower.strip_prefix("basic") {
         tail
+    } else if let Some(tail) = lower.strip_prefix("apikey") {
+        tail
+    } else if let Some(tail) = lower.strip_prefix("aws4-hmac-sha256") {
+        tail
     } else {
         return false;
     };
@@ -587,7 +672,8 @@ fn consume_quoted_literal(bytes: &[u8], quote_pos: usize, quote: u8) -> usize {
     scan
 }
 
-/// Match one or more ASCII whitespace characters followed by a single- or double-quoted literal.
+/// Match one or more ASCII whitespace characters followed by an optional SQL string literal prefix
+/// (`E'...'`, `N'...'`, `U&'...'`, `X'...'`, `B'...'`) and a single- or double-quoted literal.
 fn match_ws_quoted_literal(bytes: &[u8], pos: usize) -> Option<(usize, usize, u8)> {
     let mut scan = pos;
     while scan < bytes.len() && bytes[scan].is_ascii_whitespace() {
@@ -595,6 +681,18 @@ fn match_ws_quoted_literal(bytes: &[u8], pos: usize) -> Option<(usize, usize, u8
     }
     if scan == pos || scan >= bytes.len() {
         return None;
+    }
+    if scan + 2 < bytes.len()
+        && bytes[scan].eq_ignore_ascii_case(&b'u')
+        && bytes[scan + 1] == b'&'
+        && bytes[scan + 2] == b'\''
+    {
+        scan += 2;
+    } else if scan + 1 < bytes.len()
+        && matches!(bytes[scan].to_ascii_lowercase(), b'e' | b'n' | b'x' | b'b')
+        && bytes[scan + 1] == b'\''
+    {
+        scan += 1;
     }
     let q = bytes[scan];
     if q != b'\'' && q != b'"' {
@@ -784,16 +882,41 @@ fn redact_redis_two_arg_auth(
     redact_redis_one_arg_auth(input, bytes, word_start, after_auth)
 }
 
-/// Match Redis `CONFIG SET (requirepass|masterauth) <secret>`.
-fn match_redis_config_set_secret(input: &str, bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+/// Match and redact ALL `requirepass`/`masterauth` value pairs in Redis 7+ multi-pair
+/// `CONFIG SET k1 v1 requirepass <secret> k2 v2 masterauth <secret2>`.
+fn redact_redis_config_set_secrets(
+    input: &str,
+    bytes: &[u8],
+    word_start: usize,
+    pos: usize,
+) -> Option<(usize, String)> {
     let (set_start, set_end) = next_cli_token(bytes, pos)?;
     if !input[set_start..set_end].eq_ignore_ascii_case("SET") {
         return None;
     }
-    let (param_start, param_end) = next_cli_token(bytes, set_end)?;
-    let param = input[param_start..param_end].trim_matches(|c| c == '"' || c == '\'');
-    if !param.eq_ignore_ascii_case("requirepass") && !param.eq_ignore_ascii_case("masterauth") {
+
+    let mut out = String::new();
+    let mut cursor = word_start;
+    let mut scan = set_end;
+    let mut redacted_any = false;
+
+    while let Some((param_start, param_end)) = next_cli_token(bytes, scan) {
+        let Some((val_start, val_end)) = next_cli_token(bytes, param_end) else {
+            break;
+        };
+        let param = input[param_start..param_end].trim_matches(|c| c == '"' || c == '\'');
+        if param.eq_ignore_ascii_case("requirepass") || param.eq_ignore_ascii_case("masterauth") {
+            out.push_str(&input[cursor..val_start]);
+            out.push_str(REDACTED_MARKER);
+            cursor = val_end;
+            redacted_any = true;
+        }
+        scan = val_end;
+    }
+
+    if !redacted_any {
         return None;
     }
-    next_cli_token(bytes, param_end)
+    out.push_str(&input[cursor..scan]);
+    Some((scan, out))
 }

@@ -438,4 +438,27 @@ async fn sqlite_list_databases_server_metrics_and_structured_explain() {
         idx_plan.root_nodes[0].index_name.as_deref(),
         Some("idx_orders_customer")
     );
+
+    // Table Info summary returns exact COUNT(*), DDL, and engine metadata
+    rel.execute_query(
+        &ctx,
+        "INSERT INTO orders(id, customer, total) VALUES (1, 'Alice', 19.5), (2, 'Bob', 42.0)",
+    )
+    .await
+    .unwrap();
+    let info = rel
+        .get_table_info(&ctx, Some("main"), "orders")
+        .await
+        .unwrap();
+    assert_eq!(info.table_name, "orders");
+    assert_eq!(info.namespace.as_deref(), Some("main"));
+    assert_eq!(info.table_type, "table");
+    assert_eq!(info.exact_row_count, Some(2));
+    assert_eq!(info.engine_name.as_deref(), Some("SQLite"));
+    assert!(info
+        .ddl
+        .as_deref()
+        .unwrap_or("")
+        .contains("CREATE TABLE orders"));
+    driver.disconnect().await.unwrap();
 }

@@ -53,14 +53,28 @@ pub enum ExportFormat {
     Sql,
 }
 
+fn default_csv_formula_guard() -> bool {
+    true
+}
+
 /// Configuration for streaming result export.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportOptions {
     pub table_name: Option<String>,
     pub dialect: Option<SqlDialect>,
-    #[serde(default)]
+    #[serde(default = "default_csv_formula_guard")]
     pub csv_formula_guard: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            table_name: None,
+            dialect: None,
+            csv_formula_guard: true,
+        }
+    }
 }
 
 /// Summary returned after streaming a full spill session to a writer.
@@ -108,10 +122,41 @@ pub fn pid_spill_dir(base_dir: &Path) -> PathBuf {
     }
 }
 
+/// Check whether `meta` (obtained via `fs::symlink_metadata`) represents a symlink or, on
+/// Windows, an NTFS reparse point / directory junction (`FILE_ATTRIBUTE_REPARSE_POINT = 0x0400`).
+pub fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Resolve the current process's effective Unix UID safely without `unsafe` (cached in `OnceLock`).
+///
+/// Uses `/proc/self` metadata on Linux and falls back to creating a 0-byte `NamedTempFile` on
+/// macOS/BSD so directory ownership verification works reliably across all Unix targets.
 #[cfg(unix)]
-fn current_unix_uid() -> Option<u32> {
+pub fn current_unix_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
-    fs::metadata("/proc/self").ok().map(|m| m.uid())
+    use std::sync::OnceLock;
+
+    static CURRENT_UID: OnceLock<Option<u32>> = OnceLock::new();
+    *CURRENT_UID.get_or_init(|| {
+        if let Ok(meta) = fs::metadata("/proc/self") {
+            return Some(meta.uid());
+        }
+        tempfile::NamedTempFile::new()
+            .ok()
+            .and_then(|tmp| tmp.as_file().metadata().ok())
+            .map(|meta| meta.uid())
+    })
 }
 
 /// Parse the Windows user SID from `whoami /user /fo csv /nh` output (`"DOMAIN\User","S-1-5-21-..."`).
@@ -129,13 +174,97 @@ pub fn parse_windows_whoami_sid(csv_output: &str) -> Option<String> {
     }
 }
 
-/// Apply an inheritable owner-only DACL on Windows using safe `icacls` invocation.
-///
-/// Prefers the exact user SID resolved via `whoami /user /fo csv /nh` (falling back to
-/// `USERDOMAIN\USERNAME` / `USERNAME`), and caches already-hardened directory paths for the
-/// lifetime of the process so repeated spill writes incur zero subprocess overhead.
+/// Validate a Windows `icacls` principal string (`*S-1-...` SID or `DOMAIN\User` / `User`),
+/// rejecting `icacls` metacharacters (`:`, `(`, `)`, `*` outside SID prefix, control chars).
+pub fn is_safe_windows_principal(principal: &str) -> bool {
+    if principal.is_empty() || principal.len() > 256 || principal.trim() != principal {
+        return false;
+    }
+    if let Some(sid) = principal.strip_prefix('*') {
+        return sid.starts_with("S-1-")
+            && sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    }
+    !principal.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ':' | '(' | ')' | '*' | '/' | '"' | ';' | '&' | '|' | '<' | '>'
+            )
+    })
+}
+
+/// Validate a candidate Windows `%SystemRoot%` path (`<Drive>:\...`, absolute, no `..` or controls).
+pub fn validate_windows_system_root(raw: &str) -> Option<PathBuf> {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '?' | '*'))
+    {
+        return None;
+    }
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return None;
+    }
+    for segment in trimmed[3..].split(['\\', '/']) {
+        if segment == ".." {
+            return None;
+        }
+    }
+    Some(PathBuf::from(trimmed))
+}
+
 #[cfg(windows)]
-fn apply_windows_owner_only_dir_acl(dir: &Path) {
+fn resolve_windows_system32_exe(exe_name: &str) -> CairnResult<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::with_capacity(2);
+    if let Ok(env_root) = std::env::var("SystemRoot") {
+        if let Some(validated) = validate_windows_system_root(&env_root) {
+            roots.push(validated);
+        }
+    }
+    let fallback = PathBuf::from(r"C:\Windows");
+    if !roots
+        .iter()
+        .any(|r| r.as_os_str().eq_ignore_ascii_case(fallback.as_os_str()))
+    {
+        roots.push(fallback);
+    }
+
+    for root in roots {
+        let Ok(root_meta) = fs::symlink_metadata(&root) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&root_meta) || !root_meta.is_dir() {
+            continue;
+        }
+        let sys32 = root.join("System32");
+        let Ok(sys32_meta) = fs::symlink_metadata(&sys32) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&sys32_meta) || !sys32_meta.is_dir() {
+            continue;
+        }
+        let candidate = sys32.join(exe_name);
+        let Ok(exe_meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !is_symlink_or_reparse_point(&exe_meta) && exe_meta.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    Err(CairnError::storage(format!(
+        "unable to locate verified Windows System32 executable `{exe_name}`"
+    )))
+}
+
+/// Apply an inheritable owner-only DACL on Windows using canonical `%SystemRoot%\System32\icacls.exe`.
+///
+/// Prefers the exact user SID resolved via canonical `whoami.exe` (falling back to validated
+/// `USERDOMAIN\USERNAME` / `USERNAME`), propagates any `icacls` failure, and caches directories
+/// in `HARDENED_DIRS` strictly on confirmed success.
+#[cfg(windows)]
+fn apply_windows_owner_only_dir_acl(dir: &Path) -> CairnResult<()> {
     use std::collections::HashSet;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -147,21 +276,33 @@ fn apply_windows_owner_only_dir_acl(dir: &Path) {
     let cache = HARDENED_DIRS.get_or_init(|| Mutex::new(HashSet::new()));
     if let Ok(guard) = cache.lock() {
         if guard.contains(dir) {
-            return;
+            return Ok(());
         }
+    }
+
+    let meta = fs::symlink_metadata(dir)?;
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(CairnError::storage(format!(
+            "refusing to apply ACL to symlink/reparse directory `{}`",
+            dir.display()
+        )));
     }
 
     static USER_PRINCIPAL: OnceLock<Option<String>> = OnceLock::new();
     let principal = USER_PRINCIPAL.get_or_init(|| {
-        if let Ok(output) = Command::new("whoami")
-            .args(["/user", "/fo", "csv", "/nh"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                if let Some(sid) = parse_windows_whoami_sid(&stdout) {
-                    return Some(sid);
+        if let Ok(whoami_exe) = resolve_windows_system32_exe("whoami.exe") {
+            if let Ok(output) = Command::new(&whoami_exe)
+                .args(["/user", "/fo", "csv", "/nh"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if output.status.success() {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    if let Some(sid) = parse_windows_whoami_sid(&stdout) {
+                        if is_safe_windows_principal(&sid) {
+                            return Some(sid);
+                        }
+                    }
                 }
             }
         }
@@ -170,38 +311,64 @@ fn apply_windows_owner_only_dir_acl(dir: &Path) {
         if trimmed.is_empty() {
             return None;
         }
-        match std::env::var("USERDOMAIN") {
+        let candidate = match std::env::var("USERDOMAIN") {
             Ok(domain) if !domain.trim().is_empty() => {
-                Some(format!("{}\\{trimmed}", domain.trim()))
+                format!("{}\\{trimmed}", domain.trim())
             }
-            _ => Some(trimmed.to_string()),
+            _ => trimmed.to_string(),
+        };
+        if is_safe_windows_principal(&candidate) {
+            Some(candidate)
+        } else {
+            None
         }
     });
 
-    let Some(principal) = principal.as_deref() else {
-        return;
-    };
+    let principal = principal.as_deref().ok_or_else(|| {
+        CairnError::storage("failed to resolve safe Windows user identity for directory ACL")
+    })?;
+    if !is_safe_windows_principal(principal) {
+        return Err(CairnError::storage(
+            "resolved Windows user identity failed ACL safety validation",
+        ));
+    }
+
+    let icacls_exe = resolve_windows_system32_exe("icacls.exe")?;
     let grant_spec = format!("{principal}:(OI)(CI)F");
 
-    let _ = Command::new("icacls")
+    let output = Command::new(&icacls_exe)
         .arg(dir)
         .args(["/inheritance:r", "/grant:r", &grant_spec])
         .creation_flags(CREATE_NO_WINDOW)
-        .output();
+        .output()
+        .map_err(|e| CairnError::storage(format!("failed to invoke Windows icacls.exe: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(CairnError::storage(format!(
+            "Windows icacls ACL hardening failed for `{}` (exit {:?}): {} {}",
+            dir.display(),
+            output.status.code(),
+            stderr.trim(),
+            stdout.trim()
+        )));
+    }
 
     if let Ok(mut guard) = cache.lock() {
         guard.insert(dir.to_path_buf());
     }
+    Ok(())
 }
 
 /// Ensure a directory exists with restrictive permissions (`0700` on Unix, owner-only DACL on Windows)
-/// and reject symlinked paths on Unix to prevent symlink traversal attacks.
+/// and reject symlinked or NTFS-junction paths to prevent symlink/reparse traversal attacks.
 pub fn ensure_spill_dir(dir: &Path) -> CairnResult<()> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 return Err(CairnError::storage(format!(
-                    "refusing to use symlinked directory `{}`",
+                    "refusing to use symlinked or junction directory `{}`",
                     dir.display()
                 )));
             }
@@ -245,7 +412,7 @@ pub fn ensure_spill_dir(dir: &Path) -> CairnResult<()> {
         use std::os::unix::fs::PermissionsExt;
         // Re-check symlink_metadata before chmod to guard against symlink replacement.
         let meta = fs::symlink_metadata(dir)?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&meta) {
             return Err(CairnError::storage(format!(
                 "refusing to chmod symlinked directory `{}`",
                 dir.display()
@@ -257,7 +424,7 @@ pub fn ensure_spill_dir(dir: &Path) -> CairnResult<()> {
 
     #[cfg(windows)]
     {
-        apply_windows_owner_only_dir_acl(dir);
+        apply_windows_owner_only_dir_acl(dir)?;
     }
 
     Ok(())
@@ -308,7 +475,7 @@ fn is_process_alive(pid: u32) -> bool {
         if i32::try_from(pid).is_err() {
             return false;
         }
-        if let Ok(output) = std::process::Command::new("ps")
+        if let Ok(output) = std::process::Command::new("/bin/ps")
             .args(["-p", &pid.to_string(), "-o", "pid="])
             .output()
         {
@@ -326,15 +493,17 @@ fn is_process_alive(pid: u32) -> bool {
         if i32::try_from(pid).is_err() {
             return false;
         }
-        if let Ok(output) = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let needle = format!(",\"{pid}\",");
-                return stdout.contains(&needle);
+        if let Ok(tasklist_exe) = resolve_windows_system32_exe("tasklist.exe") {
+            if let Ok(output) = std::process::Command::new(&tasklist_exe)
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                if output.status.success() {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let needle = format!(",\"{pid}\",");
+                    return stdout.contains(&needle);
+                }
             }
         }
     }
@@ -388,7 +557,7 @@ pub fn sweep_orphan_spill_files(dir: &Path, max_age: Duration) -> CairnResult<us
     let Ok(root_meta) = fs::symlink_metadata(dir) else {
         return Ok(0);
     };
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+    if is_symlink_or_reparse_point(&root_meta) || !root_meta.is_dir() {
         return Ok(0);
     }
 
@@ -401,7 +570,7 @@ pub fn sweep_orphan_spill_files(dir: &Path, max_age: Duration) -> CairnResult<us
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&meta) {
             continue;
         }
 
@@ -1417,6 +1586,22 @@ fn write_arrow_row_json<W: Write>(
     Ok(())
 }
 
+/// Returns `true` when a CSV/TSV cell begins with a spreadsheet formula trigger (`=`, `+`, `-`,
+/// `@`, `\t`, `\r`, `\n`) or when its leading-whitespace-trimmed value begins with `=`, `+`, `-`, `@`.
+pub fn needs_csv_formula_guard(raw: &str) -> bool {
+    if raw
+        .bytes()
+        .next()
+        .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r' | b'\n'))
+    {
+        return true;
+    }
+    raw.trim_start()
+        .bytes()
+        .next()
+        .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@'))
+}
+
 fn write_csv_cell<W: Write>(
     writer: &mut W,
     value: Option<&str>,
@@ -1425,12 +1610,7 @@ fn write_csv_cell<W: Write>(
     let Some(raw) = value else {
         return Ok(());
     };
-    let guarded: Cow<'_, str> = if formula_guard
-        && raw
-            .bytes()
-            .next()
-            .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'))
-    {
+    let guarded: Cow<'_, str> = if formula_guard && needs_csv_formula_guard(raw) {
         Cow::Owned(format!("'{raw}"))
     } else {
         Cow::Borrowed(raw)

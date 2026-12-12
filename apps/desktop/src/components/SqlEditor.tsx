@@ -18,12 +18,15 @@ import {
   indentOnInput,
   syntaxHighlighting,
 } from "@codemirror/language";
-import { Compartment, EditorState } from "@codemirror/state";
+import { Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
 import {
+  Decoration,
+  type DecorationSet,
   EditorView,
   drawSelection,
   highlightActiveLine,
   highlightActiveLineGutter,
+  hoverTooltip,
   keymap,
   lineNumbers,
   placeholder,
@@ -31,11 +34,15 @@ import {
 import { tags } from "@lezer/highlight";
 import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from "react";
 
+import { useI18n } from "../i18n";
 import type { EngineId, RelationalSchema } from "../ipc/tauriClient";
+import { type SqlDiagnostic, lintSqlText } from "../utils/sqlDiagnostics";
 import type { SpannerDialectKind } from "../utils/sqlUtils";
+import { IconAlertTriangle, IconCheck, IconClose } from "./ui/Icons";
 
 export interface SqlEditorHandle {
   getSelectedSql(): string;
+  getCursorByteOffset(): number;
   focus(): void;
   openFind(): void;
 }
@@ -52,8 +59,71 @@ export interface SqlEditorProps {
   heightPx?: number | undefined;
   onChange: (nextValue: string) => void;
   onExecute: (selectedSql?: string) => void;
+  onRunCurrent?: ((byteOffset: number) => void) | undefined;
   onSaveSnippet?: (() => void) | undefined;
 }
+
+const setDiagnosticsEffect = StateEffect.define<SqlDiagnostic[]>();
+
+const diagnosticsListField = StateField.define<SqlDiagnostic[]>({
+  create: () => [],
+  update(diags, tr) {
+    for (const eff of tr.effects) {
+      if (eff.is(setDiagnosticsEffect)) {
+        return eff.value;
+      }
+    }
+    return diags;
+  },
+});
+
+const diagnosticsDecoField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(decos, tr) {
+    let next = decos.map(tr.changes);
+    for (const eff of tr.effects) {
+      if (eff.is(setDiagnosticsEffect)) {
+        const docLen = tr.state.doc.length;
+        const marks = eff.value
+          .filter((d) => d.from >= 0 && d.to > d.from && d.to <= docLen)
+          .sort((a, b) => a.from - b.from || a.to - b.to)
+          .map((d) =>
+            Decoration.mark({
+              class:
+                d.severity === "error"
+                  ? "cm-sql-diag-error"
+                  : d.severity === "warning"
+                    ? "cm-sql-diag-warning"
+                    : "cm-sql-diag-info",
+            }).range(d.from, d.to),
+          );
+        next = Decoration.set(marks, true);
+      }
+    }
+    return next;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+const diagnosticsHoverTooltip = hoverTooltip((view, pos) => {
+  const diags = view.state.field(diagnosticsListField, false) ?? [];
+  const hit = diags.find((d) => pos >= d.from && pos <= d.to);
+  if (!hit) return null;
+  return {
+    pos: hit.from,
+    end: hit.to,
+    above: true,
+    create() {
+      const dom = document.createElement("div");
+      dom.style.padding = "6px 10px";
+      dom.style.fontSize = "11px";
+      dom.style.maxWidth = "320px";
+      dom.style.lineHeight = "1.45";
+      dom.textContent = `[${hit.severity.toUpperCase()}] ${hit.message}`;
+      return { dom };
+    },
+  };
+});
 
 export function buildSqlSchemaMap(
   schema: RelationalSchema | null | undefined,
@@ -78,71 +148,79 @@ export function selectSqlDialect(
 ) {
   switch (engine) {
     case "postgres":
+    case "cockroach_db":
+    case "redshift":
       return PostgreSQL;
     case "mysql":
     case "maria_db":
     case "ti_db":
+    case "click_house":
+    case "big_query":
       return MySQL;
     case "cloud_spanner":
       return spannerDialect === "postgres" ? PostgreSQL : StandardSQL;
+    case "sql_server":
+    case "cassandra":
+      return StandardSQL;
     default:
       return SQLite;
   }
 }
 
-/** WCAG-AA+ syntax highlighting for Dark Mode (#020617 surface). */
+/** Warm Editorial syntax highlighting for Warm Dark Mode (#1A1815 surface). */
 export const darkHighlightStyle = HighlightStyle.define([
-  { tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword], color: "#38bdf8", fontWeight: "600" },
-  { tag: [tags.string, tags.special(tags.string)], color: "#6ee7b7" },
-  { tag: [tags.number, tags.integer, tags.float], color: "#fbbf24" },
-  { tag: [tags.bool, tags.null, tags.atom], color: "#c4b5fd", fontWeight: "600" },
-  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: "#94a3b8", fontStyle: "italic" },
-  { tag: [tags.typeName, tags.standard(tags.name)], color: "#a78bfa" },
-  { tag: [tags.operator, tags.punctuation, tags.bracket], color: "#cbd5e1" },
-  { tag: [tags.variableName, tags.propertyName, tags.name], color: "#f1f5f9" },
-  { tag: [tags.invalid], color: "#fca5a5", textDecoration: "underline" },
+  { tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword], color: "#E88B63", fontWeight: "600" },
+  { tag: [tags.string, tags.special(tags.string)], color: "#7BC79A" },
+  { tag: [tags.number, tags.integer, tags.float], color: "#E6B465" },
+  { tag: [tags.bool, tags.null, tags.atom], color: "#D494B8", fontWeight: "600" },
+  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: "#8B8378", fontStyle: "italic" },
+  { tag: [tags.typeName, tags.standard(tags.name)], color: "#7DB8C7" },
+  { tag: [tags.operator, tags.punctuation, tags.bracket], color: "#B8B0A4" },
+  { tag: [tags.variableName, tags.propertyName, tags.name], color: "#F2EEE7" },
+  { tag: [tags.invalid], color: "#F07878", textDecoration: "underline" },
 ]);
 
-/** WCAG-AA+ syntax highlighting for Light Mode (#ffffff surface). */
+/** Warm Editorial syntax highlighting for Warm Light Mode (#FFFFFF surface). */
 export const lightHighlightStyle = HighlightStyle.define([
-  { tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword], color: "#0369a1", fontWeight: "600" },
-  { tag: [tags.string, tags.special(tags.string)], color: "#047857" },
-  { tag: [tags.number, tags.integer, tags.float], color: "#b45309" },
-  { tag: [tags.bool, tags.null, tags.atom], color: "#6d28d9", fontWeight: "600" },
-  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: "#64748b", fontStyle: "italic" },
-  { tag: [tags.typeName, tags.standard(tags.name)], color: "#7c3aed" },
-  { tag: [tags.operator, tags.punctuation, tags.bracket], color: "#334155" },
-  { tag: [tags.variableName, tags.propertyName, tags.name], color: "#0f172a" },
-  { tag: [tags.invalid], color: "#dc2626", textDecoration: "underline" },
+  { tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword], color: "#A94424", fontWeight: "600" },
+  { tag: [tags.string, tags.special(tags.string)], color: "#276B49" },
+  { tag: [tags.number, tags.integer, tags.float], color: "#9A5B13" },
+  { tag: [tags.bool, tags.null, tags.atom], color: "#7A3E65", fontWeight: "600" },
+  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: "#7D756A", fontStyle: "italic" },
+  { tag: [tags.typeName, tags.standard(tags.name)], color: "#2C6473" },
+  { tag: [tags.operator, tags.punctuation, tags.bracket], color: "#5A5248" },
+  { tag: [tags.variableName, tags.propertyName, tags.name], color: "#1F1C18" },
+  { tag: [tags.invalid], color: "#C53B3B", textDecoration: "underline" },
 ]);
 
 const darkEditorTheme = EditorView.theme(
   {
     "&": {
-      backgroundColor: "#020617",
-      color: "#e2e8f0",
+      backgroundColor: "#1A1815",
+      color: "#F2EEE7",
       height: "100%",
       fontSize: "13px",
-      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+      lineHeight: "1.55",
+      fontFamily: "var(--font-mono)",
     },
     ".cm-content": {
-      caretColor: "#34d399",
+      caretColor: "#E27B52",
       padding: "10px 0",
     },
     ".cm-gutters": {
-      backgroundColor: "#0f172a",
-      color: "#64748b",
-      borderRight: "1px solid #1e293b",
+      backgroundColor: "#151412",
+      color: "#7D756A",
+      borderRight: "1px solid #35302A",
     },
     ".cm-activeLine": {
-      backgroundColor: "rgba(30, 41, 59, 0.45)",
+      backgroundColor: "rgba(242, 238, 231, 0.045)",
     },
     ".cm-activeLineGutter": {
-      backgroundColor: "#1e293b",
-      color: "#cbd5e1",
+      backgroundColor: "#272420",
+      color: "#F2EEE7",
     },
     ".cm-selectionBackground, ::selection": {
-      backgroundColor: "rgba(16, 185, 129, 0.28) !important",
+      backgroundColor: "rgba(226, 123, 82, 0.24) !important",
     },
     "&.cm-focused": {
       outline: "none",
@@ -154,30 +232,31 @@ const darkEditorTheme = EditorView.theme(
 const lightEditorTheme = EditorView.theme(
   {
     "&": {
-      backgroundColor: "#ffffff",
-      color: "#0f172a",
+      backgroundColor: "#FFFFFF",
+      color: "#1F1C18",
       height: "100%",
       fontSize: "13px",
-      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+      lineHeight: "1.55",
+      fontFamily: "var(--font-mono)",
     },
     ".cm-content": {
-      caretColor: "#059669",
+      caretColor: "#C25934",
       padding: "10px 0",
     },
     ".cm-gutters": {
-      backgroundColor: "#f8fafc",
-      color: "#64748b",
-      borderRight: "1px solid #e2e8f0",
+      backgroundColor: "#F7F4EE",
+      color: "#7D756A",
+      borderRight: "1px solid #E4DFD4",
     },
     ".cm-activeLine": {
-      backgroundColor: "rgba(241, 245, 249, 0.8)",
+      backgroundColor: "#F5F1E9",
     },
     ".cm-activeLineGutter": {
-      backgroundColor: "#e2e8f0",
-      color: "#334155",
+      backgroundColor: "#EFECE4",
+      color: "#1F1C18",
     },
     ".cm-selectionBackground, ::selection": {
-      backgroundColor: "rgba(16, 185, 129, 0.22) !important",
+      backgroundColor: "rgba(194, 89, 52, 0.18) !important",
     },
     "&.cm-focused": {
       outline: "none",
@@ -198,8 +277,10 @@ export function SqlEditor({
   heightPx = 176,
   onChange,
   onExecute,
+  onRunCurrent,
   onSaveSnippet,
 }: SqlEditorProps) {
+  const { t } = useI18n();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const tabStatesRef = useRef<Map<string, EditorState>>(new Map());
@@ -209,19 +290,28 @@ export function SqlEditor({
   const highlightCompartmentRef = useRef(new Compartment());
   const onChangeRef = useRef(onChange);
   const onExecuteRef = useRef(onExecute);
+  const onRunCurrentRef = useRef(onRunCurrent);
   const onSaveSnippetRef = useRef(onSaveSnippet);
 
   const [findOpen, setFindOpen] = useState(false);
   const [findText, setFindText] = useState("");
   const [replaceText, setReplaceText] = useState("");
+  const [diagnostics, setDiagnostics] = useState<SqlDiagnostic[]>([]);
   const findInputRef = useRef<HTMLInputElement | null>(null);
 
   onChangeRef.current = onChange;
   onExecuteRef.current = onExecute;
+  onRunCurrentRef.current = onRunCurrent;
   onSaveSnippetRef.current = onSaveSnippet;
 
   const schemaMap = useMemo(() => buildSqlSchemaMap(schema), [schema]);
   const isLight = theme === "light";
+
+  const computeByteOffset = (view: EditorView): number => {
+    const head = view.state.selection.main.head;
+    const prefix = view.state.sliceDoc(0, head);
+    return typeof TextEncoder !== "undefined" ? new TextEncoder().encode(prefix).length : prefix.length;
+  };
 
   const createTabEditorState = (docText: string) =>
     EditorState.create({
@@ -236,6 +326,9 @@ export function SqlEditor({
         bracketMatching(),
         closeBrackets(),
         autocompletion({ activateOnTyping: true, maxRenderedOptions: 30 }),
+        diagnosticsListField,
+        diagnosticsDecoField,
+        diagnosticsHoverTooltip,
         langCompartmentRef.current.of(
           sqlLang({
             dialect: selectSqlDialect(engine, spannerDialect),
@@ -247,7 +340,7 @@ export function SqlEditor({
           syntaxHighlighting(isLight ? lightHighlightStyle : darkHighlightStyle, { fallback: true }),
         ),
         themeCompartmentRef.current.of(isLight ? lightEditorTheme : darkEditorTheme),
-        placeholder("-- Enter SQL query (Cmd/Ctrl+Enter runs selection or full script)"),
+        placeholder("-- Enter SQL query (Cmd/Ctrl+Enter runs selection or script, Cmd/Ctrl+R runs statement at cursor)"),
         keymap.of([
           {
             key: "Mod-Enter",
@@ -256,6 +349,16 @@ export function SqlEditor({
               const selected = sel.empty ? "" : view.state.sliceDoc(sel.from, sel.to);
               onExecuteRef.current(selected.trim() ? selected : undefined);
               return true;
+            },
+          },
+          {
+            key: "Mod-r",
+            run: (view) => {
+              if (onRunCurrentRef.current) {
+                onRunCurrentRef.current(computeByteOffset(view));
+                return true;
+              }
+              return false;
             },
           },
           {
@@ -297,6 +400,11 @@ export function SqlEditor({
       if (sel.empty) return "";
       return view.state.sliceDoc(sel.from, sel.to);
     },
+    getCursorByteOffset() {
+      const view = viewRef.current;
+      if (!view) return 0;
+      return computeByteOffset(view);
+    },
     focus() {
       viewRef.current?.focus();
     },
@@ -324,11 +432,11 @@ export function SqlEditor({
       viewRef.current = null;
       tabStatesRef.current.clear();
     };
-    // Initialize CodeMirror instance once; tab switches & config updates use state/compartment dispatches below.
+    // Initialize CodeMirror once; tab switches & config updates use compartment dispatches below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // P0 #5: Preserve per-tab CodeMirror EditorState (isolated Undo/Redo history & cursor per tab!)
+  // Preserve per-tab CodeMirror EditorState (isolated Undo/Redo history & cursor per tab)
   useEffect(() => {
     const view = viewRef.current;
     if (!view || activeTabIdRef.current === tabId) {
@@ -345,7 +453,6 @@ export function SqlEditor({
       tabStatesRef.current.set(tabId, fresh);
       view.setState(fresh);
     }
-    // Re-sync dialect, highlight style & theme compartments on the restored tab state
     view.dispatch({
       effects: [
         langCompartmentRef.current.reconfigure(
@@ -408,6 +515,33 @@ export function SqlEditor({
     }
   }, [value]);
 
+  // Debounced live SQL diagnostics (DataGrip-style inline linter)
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const next = lintSqlText(value, schema);
+      setDiagnostics(next);
+      const view = viewRef.current;
+      if (view) {
+        view.dispatch({ effects: setDiagnosticsEffect.of(next) });
+      }
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [value, schema]);
+
+  const errorCount = diagnostics.filter((d) => d.severity === "error").length;
+  const warnCount = diagnostics.filter((d) => d.severity !== "error").length;
+
+  const jumpToFirstDiagnostic = () => {
+    const first = diagnostics[0];
+    const view = viewRef.current;
+    if (!first || !view) return;
+    view.dispatch({
+      selection: { anchor: first.from, head: first.to },
+      scrollIntoView: true,
+    });
+    view.focus();
+  };
+
   const findNextMatch = () => {
     const view = viewRef.current;
     if (!view || !findText) return;
@@ -420,7 +554,6 @@ export function SqlEditor({
       idx = lowerDoc.indexOf(needle, 0);
     }
     if (idx !== -1) {
-      // P1 #12 fix: scroll & highlight match without stealing focus away from the Find input!
       view.dispatch({
         selection: { anchor: idx, head: idx + findText.length },
         scrollIntoView: true,
@@ -446,14 +579,15 @@ export function SqlEditor({
     <div
       style={{ height: `${heightPx}px` }}
       data-theme={isLight ? "light" : "dark"}
+      data-production={isProduction ? "true" : "false"}
       className={`relative flex w-full shrink-0 flex-col border-b ${
         isProduction
-          ? "border-red-500/70 ring-1 ring-inset ring-red-500/50"
-          : "border-slate-200 dark:border-slate-800"
+          ? "border-[var(--env-prod)]/75 ring-1 ring-inset ring-[var(--env-prod)]/45"
+          : "border-[var(--border-subtle)]"
       }`}
     >
       {findOpen ? (
-        <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 bg-slate-100 px-3 py-1 text-xs dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs">
           <input
             ref={findInputRef}
             type="text"
@@ -469,8 +603,8 @@ export function SqlEditor({
                 viewRef.current?.focus();
               }
             }}
-            placeholder="Find..."
-            className="w-40 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-xs text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
+            placeholder="Find…"
+            className="w-40 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
           />
           <input
             type="text"
@@ -486,20 +620,20 @@ export function SqlEditor({
                 viewRef.current?.focus();
               }
             }}
-            placeholder="Replace..."
-            className="w-40 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-xs text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
+            placeholder="Replace…"
+            className="w-40 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
           />
           <button
             type="button"
             onClick={findNextMatch}
-            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
           >
             Next
           </button>
           <button
             type="button"
             onClick={replaceNextMatch}
-            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
           >
             Replace
           </button>
@@ -510,13 +644,37 @@ export function SqlEditor({
               setFindOpen(false);
               viewRef.current?.focus();
             }}
-            className="ml-auto rounded px-1.5 py-0.5 text-[11px] text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
+            className="ml-auto rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            ✕
+            <IconClose size={12} />
           </button>
         </div>
       ) : null}
+
       <div ref={hostRef} className="min-h-0 flex-1 overflow-auto" />
+
+      {/* Quiet bottom-right diagnostic indicator pill */}
+      {value.trim().length > 0 && (
+        <button
+          type="button"
+          onClick={diagnostics.length > 0 ? jumpToFirstDiagnostic : undefined}
+          title={diagnostics[0]?.message ?? t("editor.diagnosticsOk")}
+          className={`absolute right-3 bottom-2 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium backdrop-blur-sm transition ${
+            errorCount > 0
+              ? "border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] text-[var(--env-prod)]"
+              : warnCount > 0
+                ? "border-[var(--env-staging)]/40 bg-[var(--env-staging-soft)] text-[var(--env-staging)]"
+                : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/90 text-[var(--text-muted)]"
+          }`}
+        >
+          {diagnostics.length > 0 ? <IconAlertTriangle size={11} /> : <IconCheck size={11} />}
+          <span>
+            {diagnostics.length > 0
+              ? t("editor.diagnosticsCount", { errors: errorCount, warnings: warnCount })
+              : t("editor.diagnosticsOk")}
+          </span>
+        </button>
+      )}
     </div>
   );
 }

@@ -1,29 +1,49 @@
-//! Built-in pure-Rust relational SQL drivers and SSH port-forwarding tunnel for `cairn`.
+//! Built-in pure-Rust relational, analytical & wide-column SQL drivers and SSH tunnel for `cairn`.
 //!
 //! Supported engines:
 //! - SQLite (`rusqlite` with `bundled`)
-//! - PostgreSQL (`tokio-postgres` + `tokio-postgres-rustls` + `rustls`)
+//! - PostgreSQL / CockroachDB / Amazon Redshift (`tokio-postgres` + `tokio-postgres-rustls` + `rustls`)
 //! - MySQL / MariaDB / TiDB (`mysql_async` with `default-rustls-ring`)
+//! - ClickHouse (`cairn-core::http_client` HTTP/HTTPS streaming)
+//! - Google BigQuery (`cairn-core::http_client` REST v2)
+//! - LibSQL / Turso (`cairn-core::http_client` Hrana v2 pipeline)
+//! - Apache Cassandra / ScyllaDB (pure-Rust CQL Binary Protocol v4 + `tokio-rustls`)
+//! - Microsoft SQL Server / Azure SQL (pure-Rust TDS 7.4 / 8.0 + `tokio-rustls`)
 //! - SSH tunneling (`russh >= 0.65`)
 
+pub mod bigquery;
+pub mod cassandra;
+pub mod clickhouse;
+pub mod libsql;
+pub mod mssql;
 pub mod mysql;
 pub mod postgres;
 pub mod sqlite;
 pub mod ssh;
 pub mod tls;
 
+pub use bigquery::{BigQueryConnectOptions, BigQueryDriver};
+pub use cassandra::{is_cql_read_only_safe, CassandraConnectOptions, CassandraDriver};
+pub use clickhouse::{ClickHouseConnectOptions, ClickHouseDriver};
+pub use libsql::{LibsqlConnectOptions, LibsqlDriver};
+pub use mssql::{MssqlConnectOptions, MssqlDriver};
 pub use mysql::{
     build_mysql_ssl_opts, classify_mysql_engine_from_version, extract_mysql_use_database,
     is_mysql_conn_broken, MysqlConnectOptions, MysqlDriver, TidbCapabilities, MYSQL_READ_ONLY_SQL,
     MYSQL_READ_WRITE_SQL,
 };
 pub use postgres::{
-    decode_pg_binary_to_string, PostgresConnectOptions, PostgresDriver, POSTGRES_READ_ONLY_SQL,
-    POSTGRES_READ_WRITE_SQL,
+    decode_pg_binary_to_string, detect_pg_flavor, PgFlavor, PostgresConnectOptions, PostgresDriver,
+    POSTGRES_READ_ONLY_SQL, POSTGRES_READ_WRITE_SQL,
 };
 pub use sqlite::SqliteDriver;
-pub use ssh::{HostKeyVerifier, SshAuth, SshTunnelConfig, SshTunnelHandle};
-pub use tls::{build_rustls_config, ensure_rustls_ring_provider, TlsConfig};
+pub use ssh::{
+    HostKeyVerifier, SshAuth, SshTunnelConfig, SshTunnelHandle, DEFAULT_CONNECT_TIMEOUT,
+};
+pub use tls::{
+    build_rustls_config, default_rustls_config, ensure_rustls_ring_provider, parse_server_name,
+    TlsConfig,
+};
 
 /// Strip any leading `EXPLAIN ...` (including `EXPLAIN QUERY PLAN`, `EXPLAIN (FORMAT JSON)`,
 /// `EXPLAIN FORMAT=JSON`, `EXPLAIN ANALYZE`, and MariaDB `ANALYZE [FORMAT=JSON] SELECT/WITH`)

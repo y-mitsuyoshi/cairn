@@ -4,44 +4,66 @@
 //! It defines:
 //! - Multi-paradigm driver traits (`DataSourceDriver`, `RelationalDriver`, `DocumentDriver`, `KeyValueDriver`)
 //! - Open-core DI hooks (`CredentialProvider`, `PreExecutionPolicy`, `AuditSink`)
-//! - State-machine SQL lexer, dialect quoting/escaping, and SQL formatter (`lex_sql`, `split_statements`, `format_sql`)
+//! - State-machine SQL lexer, dialect quoting/escaping, cursor statement extraction, and SQL formatter
+//! - Pure read-only DDL preview generators and table schema diff engine (`ddl`)
 //! - Lexer-safe SQL parameter extraction and dialect-aware binding (`extract_query_params`, `bind_query_params`)
 //! - Unified structured `EXPLAIN` query plan parsers (`explain`)
 //! - Secure temporary spill pagers, O(1)-RAM column stats, and streaming export (`ArrowPageHandle`, `NdjsonPageHandle`, `ColumnStats`)
 //! - Pure-Rust streaming CSV/JSON/NDJSON import parser (`import`)
+//! - Optional Pure-Rust HTTP/1.1 + `rustls` transport and AWS SigV4 helpers (`http-tls` feature)
 //! - Secret protection and redaction (`SecretString`, `Redactor`)
 
 pub mod context;
+pub mod ddl;
 pub mod driver;
 pub mod error;
 pub mod explain;
 pub mod hooks;
+#[cfg(feature = "http-tls")]
+pub mod http_client;
 pub mod import;
 pub mod lexer;
 pub mod pager;
 pub mod params;
 pub mod secret;
 pub mod stats;
+#[cfg(feature = "http-tls")]
+pub mod tls;
 
 pub use context::{now_epoch_ms, EnvironmentTag, ExecutionContext};
+pub use ddl::{
+    build_ddl_sql, build_schema_migration_sql, diff_table_schemas, AddColumnSpec, ColumnDefSpec,
+    ColumnDiffItem, CreateDatabaseSpec, CreateIndexSpec, CreateTableSpec, DdlAction,
+    DiffChangeKind, DropColumnSpec, DropIndexSpec, DropTableSpec, ForeignKeyDiffItem,
+    IndexDiffItem, SchemaDiffResult, TruncateTableSpec,
+};
 pub use driver::{
     CollectionMeta, ColumnMeta, ColumnSummary, ConnectionConfig, DataSourceDriver, DocumentDriver,
     DocumentExecutionOutcome, DocumentQuerySpec, EngineId, ForeignKeyMeta, HealthStatus, IndexMeta,
     KeyValueDriver, KvCommandOutcome, KvKeySummary, KvScanPage, KvTopology, KvValueEntry,
     KvValueType, Paradigm, QueryResultMeta, RelationalDriver, RelationalExecutionOutcome,
     RelationalSchema, SchemaNamespace, ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry,
-    SqlDialect, TableMeta,
+    SqlDialect, TableInfoSummary, TableMeta,
 };
 pub use error::{CairnError, CairnResult};
 pub use explain::{
-    parse_mysql_explain_json, parse_mysql_explain_tree, parse_postgres_explain_json,
-    parse_spanner_explain_json, parse_sqlite_explain_rows, ExplainPlanNode, ExplainPlanResult,
-    ExplainWarning, ExplainWarningSeverity,
+    parse_clickhouse_explain_json, parse_mysql_explain_json, parse_mysql_explain_tree,
+    parse_postgres_explain_json, parse_spanner_explain_json, parse_sqlite_explain_rows,
+    parse_text_explain_plan, ExplainPlanNode, ExplainPlanResult, ExplainWarning,
+    ExplainWarningSeverity,
 };
 pub use hooks::{
     all_credential_kinds, AuditOutcome, AuditSink, CredentialKind, CredentialProvider,
     DefaultSafetyPolicy, DocumentOpKind, ExecutionIntent, MemoryCredentialProvider, NoopAuditSink,
     PolicyDecision, PreExecutionPolicy, RedactedAuditEvent,
+};
+#[cfg(feature = "http-tls")]
+pub use http_client::{
+    encode_basic_auth, format_amz_date_from_unix_secs, format_amz_date_now, hmac_sha256,
+    percent_encode_path_segment, percent_encode_query_component, sha256_hex, sign_aws_sigv4,
+    AwsSigV4Params, HttpClient, HttpClientConfig, HttpRequest, HttpResponse, HttpScheme,
+    StreamingHttpResponse, DEFAULT_HTTP_CONNECT_TIMEOUT, DEFAULT_HTTP_IO_TIMEOUT,
+    DEFAULT_MAX_HTTP_RESPONSE_BYTES, MAX_HTTP_HEADER_BYTES,
 };
 pub use import::{
     detect_csv_delimiter, detect_import_format, format_typed_sql_literal,
@@ -49,12 +71,15 @@ pub use import::{
     ImportFormat, ImportPreview, ImportRowBatch, MAX_IMPORT_BYTES,
 };
 pub use lexer::{
-    format_sql, format_sql_literal, lex_sql, quote_sql_identifier, split_statements, SqlStatement,
-    SqlToken, SqlTokenKind, StatementKind,
+    format_sql, format_sql_literal, lex_sql, quote_sql_identifier, split_statements,
+    statement_at_cursor, SqlStatement, SqlToken, SqlTokenKind, StatementKind,
 };
+#[cfg(unix)]
+pub use pager::current_unix_uid;
 pub use pager::{
-    default_spill_dir, ensure_spill_dir, parse_windows_whoami_sid, pid_spill_dir,
-    sweep_orphan_spill_files, ArrowPageHandle, ArrowPageWriter, ExportFormat, ExportOptions,
+    default_spill_dir, ensure_spill_dir, is_safe_windows_principal, is_symlink_or_reparse_point,
+    needs_csv_formula_guard, parse_windows_whoami_sid, pid_spill_dir, sweep_orphan_spill_files,
+    validate_windows_system_root, ArrowPageHandle, ArrowPageWriter, ExportFormat, ExportOptions,
     ExportSummary, NdjsonPageHandle, NdjsonPageWriter,
 };
 pub use params::{
@@ -62,3 +87,8 @@ pub use params::{
 };
 pub use secret::{Redactor, SecretString};
 pub use stats::{ColumnStats, TopValueBucket};
+#[cfg(feature = "http-tls")]
+pub use tls::{
+    build_rustls_config, default_rustls_config, ensure_rustls_ring_provider, parse_server_name,
+    TlsConfig,
+};

@@ -98,6 +98,8 @@ export function SavedQueriesDrawer({
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const onRefreshRef = useRef(onRefresh);
   onRefreshRef.current = onRefresh;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const currentSqlRef = useRef(currentSql);
   currentSqlRef.current = currentSql;
 
@@ -113,15 +115,25 @@ export function SavedQueriesDrawer({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (open) {
-      previouslyFocusedRef.current =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      setDraftSql(currentSqlRef.current);
-      onRefreshRef.current();
-    } else if (previouslyFocusedRef.current) {
-      previouslyFocusedRef.current.focus();
-      previouslyFocusedRef.current = null;
+    if (!open) {
+      if (previouslyFocusedRef.current) {
+        previouslyFocusedRef.current.focus();
+        previouslyFocusedRef.current = null;
+      }
+      return;
     }
+    previouslyFocusedRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setDraftSql(currentSqlRef.current);
+    onRefreshRef.current();
+    const onWinKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onWinKey);
+    return () => window.removeEventListener("keydown", onWinKey);
   }, [open]);
 
   const allFolders = useMemo(() => {

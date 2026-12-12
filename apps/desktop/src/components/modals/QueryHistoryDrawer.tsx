@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { EngineId, QueryHistoryEntry } from "../../ipc/tauriClient";
+import { engineToParadigm } from "../../utils/engineCatalog";
 
 export interface QueryHistoryDrawerProps {
   open: boolean;
@@ -14,9 +15,7 @@ export interface QueryHistoryDrawerProps {
 type ParadigmFilter = "all" | "relational" | "document" | "key_value";
 
 function engineParadigm(engine: EngineId): Exclude<ParadigmFilter, "all"> {
-  if (engine === "mongo_db") return "document";
-  if (engine === "redis" || engine === "valkey") return "key_value";
-  return "relational";
+  return engineToParadigm(engine);
 }
 
 export function QueryHistoryDrawer({

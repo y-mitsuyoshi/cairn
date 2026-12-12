@@ -98,6 +98,8 @@ export function QueryParamsModal({
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const initialValuesRef = useRef(initialValues);
   initialValuesRef.current = initialValues;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [drafts, setDrafts] = useState<Record<string, DraftEntry>>({});
 
   const specsSignature = useMemo(
@@ -106,18 +108,28 @@ export function QueryParamsModal({
   );
 
   useEffect(() => {
-    if (open) {
-      previouslyFocusedRef.current =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      const next: Record<string, DraftEntry> = {};
-      for (const spec of specs) {
-        next[spec.name] = initialDraftFor(initialValuesRef.current?.[spec.name]);
+    if (!open) {
+      if (previouslyFocusedRef.current) {
+        previouslyFocusedRef.current.focus();
+        previouslyFocusedRef.current = null;
       }
-      setDrafts(next);
-    } else if (previouslyFocusedRef.current) {
-      previouslyFocusedRef.current.focus();
-      previouslyFocusedRef.current = null;
+      return;
     }
+    previouslyFocusedRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const next: Record<string, DraftEntry> = {};
+    for (const spec of specs) {
+      next[spec.name] = initialDraftFor(initialValuesRef.current?.[spec.name]);
+    }
+    setDrafts(next);
+    const onWinKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", onWinKey);
+    return () => window.removeEventListener("keydown", onWinKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, specsSignature]);
 

@@ -324,7 +324,8 @@ fn tls_config_redacts_client_private_key_and_installs_ring_provider() {
     assert!(debug_str.contains("[REDACTED]"));
     assert!(!debug_str.contains("TOP_SECRET_KEY_MATERIAL"));
 
-    // MySQL SSL opts validate half-mTLS and custom CA PEM, and accept SSH tunnel mode cleanly
+    // MySQL SSL opts validate half-mTLS and custom CA PEM, and enforce hostname verification
+    // against real target host over SSH loopback tunnel (M5).
     let half_mtls = TlsConfig {
         enabled: true,
         client_cert_pem: Some("cert-only".to_string()),
@@ -332,7 +333,7 @@ fn tls_config_redacts_client_private_key_and_installs_ring_provider() {
         ..TlsConfig::default()
     };
     assert!(matches!(
-        build_mysql_ssl_opts(&half_mtls, false),
+        build_mysql_ssl_opts(&half_mtls, None),
         Err(CairnError::Tls(_))
     ));
     let bad_ca = TlsConfig {
@@ -341,17 +342,32 @@ fn tls_config_redacts_client_private_key_and_installs_ring_provider() {
         ..TlsConfig::default()
     };
     assert!(matches!(
-        build_mysql_ssl_opts(&bad_ca, false),
+        build_mysql_ssl_opts(&bad_ca, None),
         Err(CairnError::Tls(_))
     ));
-    assert!(build_mysql_ssl_opts(
+    assert!(matches!(
+        build_mysql_ssl_opts(
+            &TlsConfig {
+                enabled: true,
+                ..TlsConfig::default()
+            },
+            Some("   ")
+        ),
+        Err(CairnError::Tls(_))
+    ));
+    let tunnel_ssl = build_mysql_ssl_opts(
         &TlsConfig {
             enabled: true,
             ..TlsConfig::default()
         },
-        true
+        Some("prod-mysql.internal.example"),
     )
-    .is_ok());
+    .unwrap();
+    assert!(!tunnel_ssl.skip_domain_validation());
+    assert_eq!(
+        tunnel_ssl.tls_hostname_override(),
+        Some("prod-mysql.internal.example")
+    );
 }
 
 #[test]
