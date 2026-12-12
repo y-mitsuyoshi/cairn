@@ -5,7 +5,7 @@ pub mod arrow_bridge;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cairn_core::{
@@ -14,18 +14,22 @@ use cairn_core::{
     RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, SqlDialect, TableMeta,
 };
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::sqlite::arrow_bridge::{map_sqlite_error, stream_statement_to_arrow};
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
+const INTERRUPT_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+
+type ActiveRequests = HashMap<Uuid, (Arc<InterruptHandle>, CancellationToken)>;
 
 /// Pure-Rust / bundled SQLite driver supporting true Read-Only open flags,
 /// interrupt-based cancellation, schema introspection, and Arrow IPC spilling.
 pub struct SqliteDriver {
     conn: Arc<Mutex<Connection>>,
     interrupt_handle: Arc<InterruptHandle>,
-    active_requests: Arc<Mutex<HashMap<Uuid, Arc<InterruptHandle>>>>,
+    active_requests: Arc<Mutex<ActiveRequests>>,
     spill_dir: PathBuf,
     read_only: bool,
 }
@@ -271,34 +275,50 @@ impl RelationalDriver for SqliteDriver {
         let active_requests = Arc::clone(&self.active_requests);
         let spill_dir = self.spill_dir.clone();
         let sql_owned = sql.to_string();
-        let cancel_token = ctx.cancel.clone();
+        let request_cancel = ctx.cancel.child_token();
 
         {
             let mut active = active_requests
                 .lock()
                 .map_err(|_| CairnError::internal("active requests mutex poisoned"))?;
-            active.insert(request_id, Arc::clone(&interrupt));
+            active.insert(request_id, (Arc::clone(&interrupt), request_cancel.clone()));
         }
 
-        // Watch CancellationToken so cancelling from anywhere immediately calls sqlite3_interrupt().
+        // Watch per-request CancellationToken and re-issue sqlite3_interrupt() until the
+        // blocking task finishes so cancellation before `sqlite3_step` never gets lost.
         let watcher_interrupt = Arc::clone(&interrupt);
-        let watcher_done = tokio_util::sync::CancellationToken::new();
+        let watcher_done = CancellationToken::new();
         let watcher_done_child = watcher_done.clone();
+        let watcher_cancel = request_cancel.clone();
         let watcher_handle = tokio::spawn(async move {
             tokio::select! {
-                () = cancel_token.cancelled() => {
-                    watcher_interrupt.interrupt();
+                () = watcher_cancel.cancelled() => {
+                    loop {
+                        watcher_interrupt.interrupt();
+                        tokio::select! {
+                            () = watcher_done_child.cancelled() => break,
+                            () = tokio::time::sleep(INTERRUPT_RETRY_INTERVAL) => {}
+                        }
+                    }
                 }
                 () = watcher_done_child.cancelled() => {}
             }
         });
 
+        let blocking_cancel = request_cancel;
         let started = Instant::now();
         let exec_res = tokio::task::spawn_blocking(move || {
             let guard = conn
                 .lock()
                 .map_err(|_| CairnError::internal("sqlite connection mutex poisoned"))?;
+            if blocking_cancel.is_cancelled() {
+                return Err(CairnError::Cancelled);
+            }
+
             let mut stmt = guard.prepare(&sql_owned).map_err(map_sqlite_error)?;
+            if blocking_cancel.is_cancelled() {
+                return Err(CairnError::Cancelled);
+            }
 
             if stmt.column_count() > 0 {
                 let (handle, columns) = stream_statement_to_arrow(&mut stmt, &spill_dir)?;
@@ -330,14 +350,15 @@ impl RelationalDriver for SqliteDriver {
     }
 
     async fn cancel_query(&self, request_id: Uuid) -> CairnResult<()> {
-        let handle = {
+        let entry = {
             let active = self
                 .active_requests
                 .lock()
                 .map_err(|_| CairnError::internal("active requests mutex poisoned"))?;
             active.get(&request_id).cloned()
         };
-        if let Some(ih) = handle {
+        if let Some((ih, token)) = entry {
+            token.cancel();
             ih.interrupt();
         }
         Ok(())
