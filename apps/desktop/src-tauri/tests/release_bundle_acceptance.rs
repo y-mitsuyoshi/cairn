@@ -114,7 +114,31 @@ fn tauri_conf_enforces_bundle_sidecar_icons_and_signed_updater() {
     let conf: Value = serde_json::from_str(&raw).expect("tauri.conf.json must be valid JSON");
 
     assert_eq!(conf["productName"].as_str(), Some("cairn"));
+    assert_eq!(conf["app"]["windows"][0]["center"].as_bool(), Some(true));
     assert_eq!(conf["bundle"]["active"].as_bool(), Some(true));
+    assert_eq!(conf["bundle"]["publisher"].as_str(), Some("cairn"));
+    assert_eq!(conf["bundle"]["license"].as_str(), Some("Apache-2.0"));
+    assert_eq!(
+        conf["bundle"]["licenseFile"].as_str(),
+        Some("../../../LICENSE")
+    );
+    assert!(
+        manifest_dir().join("../../../LICENSE").is_file(),
+        "bundle.licenseFile target LICENSE must exist at repo root"
+    );
+    assert_eq!(conf["bundle"]["category"].as_str(), Some("DeveloperTool"));
+    assert_eq!(
+        conf["bundle"]["windows"]["nsis"]["installMode"].as_str(),
+        Some("currentUser")
+    );
+    assert_eq!(
+        conf["bundle"]["macOS"]["minimumSystemVersion"].as_str(),
+        Some("12.0")
+    );
+    assert_eq!(
+        conf["bundle"]["linux"]["appimage"]["bundleMediaFramework"].as_bool(),
+        Some(false)
+    );
 
     let external_bin = conf["bundle"]["externalBin"]
         .as_array()
@@ -219,4 +243,48 @@ fn workspace_cargo_toml_enforces_release_optimization_and_strict_safety_lints() 
     let clippy_toml = fs::read_to_string(root.join("clippy.toml")).unwrap();
     assert!(clippy_toml.contains("allow-unwrap-in-tests = true"));
     assert!(clippy_toml.contains("allow-expect-in-tests = true"));
+}
+
+#[test]
+fn release_workflow_and_scripts_meet_lp_distribution_invariants() {
+    let root = repo_root();
+    let release_yml = fs::read_to_string(root.join(".github/workflows/release.yml"))
+        .expect(".github/workflows/release.yml must exist");
+
+    assert!(release_yml.contains("workflow_dispatch:"));
+    assert!(release_yml.contains("\"v*\""));
+    assert!(release_yml.contains("contents: read"));
+    assert!(release_yml.contains("contents: write"));
+    for os in ["windows-latest", "macos-latest", "ubuntu-latest"] {
+        assert!(release_yml.contains(os), "release.yml must build on {os}");
+    }
+    for asset in [
+        "cairn-windows-x64-setup.exe",
+        "cairn-windows-x64.msi",
+        "cairn-macos-arm64.dmg",
+        "cairn-linux-x64.deb",
+        "cairn-linux-x64.AppImage",
+        "SHA256SUMS.txt",
+        "downloads.json",
+    ] {
+        assert!(
+            release_yml.contains(asset),
+            "release.yml must reference LP release artifact `{asset}`"
+        );
+    }
+    assert!(release_yml.contains("scripts/generate-release-manifest.py"));
+    assert!(release_yml.contains("softprops/action-gh-release@v2"));
+
+    assert!(
+        root.join("scripts/generate-release-manifest.py").is_file(),
+        "scripts/generate-release-manifest.py must exist"
+    );
+    assert!(
+        root.join("scripts/build-windows.ps1").is_file(),
+        "scripts/build-windows.ps1 must exist"
+    );
+    assert!(
+        root.join("docs/DISTRIBUTION.md").is_file(),
+        "docs/DISTRIBUTION.md must exist"
+    );
 }

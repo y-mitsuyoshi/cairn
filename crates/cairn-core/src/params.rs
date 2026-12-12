@@ -60,14 +60,23 @@ fn find_placeholder_spans(sql: &str, dialect: SqlDialect) -> Vec<PlaceholderSpan
         if tok.kind == SqlTokenKind::Other {
             let raw = &sql[tok.start..tok.end];
 
-            // 1. `:param_name` (strictly ignoring PostgreSQL `::` cast and `:=` assignment)
+            // 1. `:param_name` (strictly ignoring PostgreSQL `::` cast, `:=` assignment,
+            //    and array slices like `arr[1:n]` / `arr[lo:hi]` where `:` immediately follows
+            //    a Word, Number, `]`, or `)`).
             if raw == ":" {
-                let prev_is_adj_colon = i > 0
-                    && tokens[i - 1].kind == SqlTokenKind::Other
-                    && &sql[tokens[i - 1].start..tokens[i - 1].end] == ":"
-                    && tokens[i - 1].end == tok.start;
+                let prev_blocks_param = if i > 0 {
+                    let prev = &tokens[i - 1];
+                    prev.end == tok.start
+                        && (matches!(
+                            prev.kind,
+                            SqlTokenKind::Word | SqlTokenKind::Number | SqlTokenKind::RParen
+                        ) || (prev.kind == SqlTokenKind::Other
+                            && matches!(&sql[prev.start..prev.end], ":" | "]")))
+                } else {
+                    false
+                };
 
-                if !prev_is_adj_colon {
+                if !prev_blocks_param {
                     if let Some(next) = tokens.get(i + 1) {
                         if next.kind == SqlTokenKind::Word && next.start == tok.end {
                             spans.push(PlaceholderSpan {

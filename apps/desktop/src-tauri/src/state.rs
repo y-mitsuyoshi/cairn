@@ -52,6 +52,7 @@ pub struct AppState {
     pub audit: Arc<dyn AuditSink>,
     pub store: Store,
     pub spill_dir: PathBuf,
+    pub data_dir: Option<PathBuf>,
     pub enterprise_policy_path: Option<PathBuf>,
     pub updater_registered: AtomicBool,
 }
@@ -77,6 +78,7 @@ impl AppState {
             audit,
             store,
             spill_dir,
+            data_dir: None,
             enterprise_policy_path: None,
             updater_registered: AtomicBool::new(false),
         }
@@ -108,6 +110,10 @@ impl AppState {
         let store = Store::open_in_memory()?;
         let audit = Arc::new(StoreAuditSink::new(store.clone()));
         let isolated_policy_path = spill_dir.join("__test_enterprise_policy_absent.json");
+        let isolated_data_dir = spill_dir
+            .parent()
+            .map(|p| p.join("data"))
+            .unwrap_or_else(|| spill_dir.join("data"));
         let mut state = Self::new(
             store,
             spill_dir,
@@ -115,8 +121,56 @@ impl AppState {
             Arc::new(DefaultSafetyPolicy::new()),
             audit,
         );
+        state.data_dir = Some(isolated_data_dir);
         state.enterprise_policy_path = Some(isolated_policy_path);
         Ok(state)
+    }
+
+    /// Configure the application data directory used for local SQLite demos and scratch paths.
+    pub fn with_data_dir(mut self, dir: PathBuf) -> Self {
+        self.data_dir = Some(dir);
+        self
+    }
+
+    /// Resolve the application data directory (preferring Tauri's `app_data_dir`).
+    pub fn resolve_data_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.data_dir {
+            return dir.clone();
+        }
+        #[cfg(windows)]
+        {
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                return PathBuf::from(appdata).join("dev.cairn.desktop");
+            }
+            if let Some(profile) = std::env::var_os("USERPROFILE") {
+                return PathBuf::from(profile)
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("dev.cairn.desktop");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("dev.cairn.desktop");
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+                return PathBuf::from(xdg).join("dev.cairn.desktop");
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("dev.cairn.desktop");
+            }
+        }
+        std::env::temp_dir().join("cairn-data")
     }
 
     /// Override the enterprise policy file path (for deterministic enterprise policy testing).

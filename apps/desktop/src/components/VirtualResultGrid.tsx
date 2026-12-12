@@ -433,6 +433,7 @@ export function VirtualResultGrid({
   const [colWidths, setColWidths] = useState<number[]>([]);
   const [pinnedCols, setPinnedCols] = useState<number[]>([]);
   const [exportScope, setExportScope] = useState<"page" | "all">("page");
+  const [saveFileFormat, setSaveFileFormat] = useState<ExportFormat>("csv");
   const [csvFormulaGuard, setCsvFormulaGuard] = useState(false);
   const [jumpRowDraft, setJumpRowDraft] = useState("");
 
@@ -1052,7 +1053,15 @@ export function VirtualResultGrid({
     if (continuousMode) {
       const nextPageIdx = Math.floor(nextVisRow / Math.max(1, pageSize));
       const nextRowInPage = nextVisRow % Math.max(1, pageSize);
-      handleSelectCell(nextVisRow, nextPageIdx, nextRowInPage, nextCol, false);
+      if (getPageByIndex(nextPageIdx)) {
+        handleSelectCell(nextVisRow, nextPageIdx, nextRowInPage, nextCol, false);
+      } else if (onFetchCachePage) {
+        void Promise.resolve(onFetchCachePage(nextPageIdx)).then((loaded) => {
+          if (loaded) {
+            handleSelectCell(nextVisRow, nextPageIdx, nextRowInPage, nextCol, false);
+          }
+        });
+      }
     } else {
       const origIdx = visibleRowIndices[nextVisRow] ?? 0;
       handleSelectCell(pageOffset + origIdx, currentPageIdx, origIdx, nextCol, false);
@@ -1091,10 +1100,18 @@ export function VirtualResultGrid({
     );
   }
 
-  const pageStart = totalRows === 0 ? 0 : pageOffset + 1;
-  const pageEnd = Math.min(pageOffset + rows.length, totalRows);
-  const canPrev = pageOffset > 0;
-  const canNext = pageOffset + pageSize < totalRows;
+  const pageStart =
+    continuousMode && virtualRowItems.length > 0
+      ? (virtualRowItems[0]?.index ?? 0) + 1
+      : totalRows === 0
+        ? 0
+        : pageOffset + 1;
+  const pageEnd =
+    continuousMode && virtualRowItems.length > 0
+      ? Math.min((virtualRowItems[virtualRowItems.length - 1]?.index ?? 0) + 1, totalRows)
+      : Math.min(pageOffset + rows.length, totalRows);
+  const canPrev = continuousMode ? pageStart > 1 : pageOffset > 0;
+  const canNext = continuousMode ? pageEnd < totalRows : pageOffset + pageSize < totalRows;
   const isPartialPage = totalRows > pageSize;
 
   const triggerExport = (format: ExportFormat) => {
@@ -1340,16 +1357,33 @@ export function VirtualResultGrid({
               </button>
             ))}
             {onExportToFile && meta.session_id ? (
-              <button
-                type="button"
-                onClick={() =>
-                  onExportToFile("csv", `${tableName || "cairn-export"}.csv`, csvFormulaGuard)
-                }
-                title="Stream full result set directly to a local file in exports directory"
-                className="rounded border border-emerald-600/50 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-200"
-              >
-                Save CSV
-              </button>
+              <div className="ml-1 flex items-center gap-0.5">
+                <select
+                  aria-label="Save to file format"
+                  value={saveFileFormat}
+                  onChange={(e) => setSaveFileFormat(e.target.value as ExportFormat)}
+                  className="rounded border border-emerald-600/50 bg-white px-1 py-0.5 text-[10px] uppercase text-emerald-800 dark:bg-slate-950 dark:text-emerald-200"
+                >
+                  <option value="csv">CSV</option>
+                  <option value="json">JSON</option>
+                  <option value="ndjson">NDJSON</option>
+                  <option value="sql">SQL</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onExportToFile(
+                      saveFileFormat,
+                      `${tableName || "cairn-export"}.${saveFileFormat}`,
+                      csvFormulaGuard,
+                    )
+                  }
+                  title="Stream full result set directly to a local file in exports directory"
+                  className="rounded border border-emerald-600/50 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-200"
+                >
+                  Save File
+                </button>
+              </div>
             ) : null}
             <label
               className="ml-1 flex cursor-pointer items-center gap-1 text-[10px] text-slate-500"
@@ -1396,7 +1430,15 @@ export function VirtualResultGrid({
           <button
             type="button"
             disabled={!canPrev || isLoading}
-            onClick={() => onPageChange(Math.max(0, pageOffset - pageSize))}
+            onClick={() => {
+              if (continuousMode) {
+                rowVirtualizer.scrollToIndex(Math.max(0, pageStart - 1 - pageSize), {
+                  align: "start",
+                });
+              } else {
+                onPageChange(Math.max(0, pageOffset - pageSize));
+              }
+            }}
             className="rounded border border-slate-300 px-2 py-0.5 text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
           >
             Prev
@@ -1404,7 +1446,16 @@ export function VirtualResultGrid({
           <button
             type="button"
             disabled={!canNext || isLoading}
-            onClick={() => onPageChange(pageOffset + pageSize)}
+            onClick={() => {
+              if (continuousMode) {
+                rowVirtualizer.scrollToIndex(
+                  Math.min(totalRows - 1, Math.max(0, pageStart - 1) + pageSize),
+                  { align: "start" },
+                );
+              } else {
+                onPageChange(pageOffset + pageSize);
+              }
+            }}
             className="rounded border border-slate-300 px-2 py-0.5 text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
           >
             Next
@@ -1620,6 +1671,14 @@ export function VirtualResultGrid({
               Close
             </button>
           </div>
+          {statsState.error ? (
+            <div
+              role="alert"
+              className="mb-2 rounded border border-amber-500/40 bg-amber-50 px-2.5 py-1.5 font-mono text-[11px] text-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
+            >
+              Backend stats error ({statsState.error}) — showing loaded page statistics below.
+            </div>
+          ) : null}
           {statsState.loading ? (
             <p className="text-slate-500">Computing column statistics across Arrow session...</p>
           ) : statsState.stats ? (
@@ -1777,7 +1836,55 @@ export function VirtualResultGrid({
                     </button>
                     <span>+NEW</span>
                   </div>
-                  {[...pinnedColIndices, ...unpinnedColIndices].map((colIdx) => {
+                  {pinnedColIndices.map((colIdx) => {
+                    const col = columns[colIdx];
+                    if (!col) return null;
+                    const width = effectiveColWidths[colIdx] ?? DEFAULT_COL_WIDTH;
+                    const stickyLeft = pinnedLeftOffsets[colIdx];
+                    const val = ins.values[col.name] ?? null;
+                    const isNull = val === null;
+                    return (
+                      <div
+                        key={colIdx}
+                        style={{
+                          width: `${width}px`,
+                          ...(stickyLeft !== undefined ? { left: `${stickyLeft}px` } : {}),
+                        }}
+                        className="sticky z-10 flex shrink-0 items-center gap-1 border-r border-emerald-500/20 bg-emerald-50 px-1 py-0.5 dark:bg-emerald-950/80"
+                      >
+                        <input
+                          type="text"
+                          aria-label={`New row ${insIdx + 1} ${col.name}`}
+                          disabled={isNull}
+                          value={isNull ? "" : val}
+                          placeholder={isNull ? "NULL" : '""'}
+                          onChange={(e) =>
+                            updateRowInsertCell(ins.tempId, col.name, e.target.value)
+                          }
+                          className="min-w-0 flex-1 rounded border border-emerald-500/30 bg-white px-1.5 py-0.5 text-[11px] text-slate-900 placeholder:italic placeholder:text-slate-400 disabled:opacity-50 dark:bg-slate-950 dark:text-emerald-100"
+                        />
+                        <button
+                          type="button"
+                          aria-label={`Toggle NULL for new row ${insIdx + 1} ${col.name}`}
+                          title={isNull ? "Switch to empty string" : "Set to NULL"}
+                          onClick={() =>
+                            updateRowInsertCell(ins.tempId, col.name, isNull ? "" : null)
+                          }
+                          className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-semibold ${
+                            isNull
+                              ? "bg-slate-300 text-slate-700 dark:bg-slate-700 dark:text-slate-200"
+                              : "border border-slate-300 text-slate-400 hover:text-slate-700 dark:border-slate-700"
+                          }`}
+                        >
+                          ∅
+                        </button>
+                      </div>
+                    );
+                  })}
+                  {unpinnedLeftSpacerPx > 0 ? (
+                    <div style={{ width: `${unpinnedLeftSpacerPx}px` }} className="shrink-0" />
+                  ) : null}
+                  {visibleUnpinnedColIndices.map((colIdx) => {
                     const col = columns[colIdx];
                     if (!col) return null;
                     const width = effectiveColWidths[colIdx] ?? DEFAULT_COL_WIDTH;
@@ -1818,6 +1925,9 @@ export function VirtualResultGrid({
                       </div>
                     );
                   })}
+                  {unpinnedRightSpacerPx > 0 ? (
+                    <div style={{ width: `${unpinnedRightSpacerPx}px` }} className="shrink-0" />
+                  ) : null}
                 </div>
               ))}
             </div>

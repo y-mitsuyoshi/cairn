@@ -18,7 +18,8 @@
         "height": 820,
         "minWidth": 900,
         "minHeight": 600,
-        "resizable": true
+        "resizable": true,
+        "center": true
       }
     ],
     "security": {
@@ -38,6 +39,14 @@
   "bundle": {
     "active": true,
     "createUpdaterArtifacts": false,
+    "publisher": "cairn",
+    "homepage": "https://github.com/y-mitsuyoshi/cairn",
+    "copyright": "Copyright © 2026 cairn contributors",
+    "license": "Apache-2.0",
+    "licenseFile": "../../../LICENSE",
+    "category": "DeveloperTool",
+    "shortDescription": "Secure, high-performance multi-paradigm database client",
+    "longDescription": "cairn is a cross-platform, Apache-2.0 open-core multi-paradigm database client for PostgreSQL, MySQL, MariaDB, TiDB, SQLite, Cloud Spanner, MongoDB, Redis, and Valkey with Apache Arrow Binary IPC and pure-Rust TLS.",
     "externalBin": [
       "binaries/cairn-plugin-spanner"
     ],
@@ -48,6 +57,38 @@
       "icons/icon.icns",
       "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "English",
+          "Japanese"
+        ],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "compression": "lzma"
+      },
+      "wix": {
+        "language": [
+          "en-US"
+        ]
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    },
+    "linux": {
+      "deb": {
+        "section": "devel",
+        "priority": "optional"
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
   }
 }

@@ -22,6 +22,8 @@ interface DraftEntry {
   boolVal: boolean;
 }
 
+const SAFE_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+
 function draftToBindValue(draft: DraftEntry): { value?: ParamBindValue; error?: string } {
   switch (draft.type) {
     case "null":
@@ -51,6 +53,11 @@ function draftToBindValue(draft: DraftEntry): { value?: ParamBindValue; error?: 
       const trimmed = draft.rawText.trim();
       if (!trimmed) {
         return { error: "Identifier cannot be empty" };
+      }
+      if (trimmed.length > 128 || !SAFE_IDENTIFIER_RE.test(trimmed)) {
+        return {
+          error: "Identifier must contain only letters, digits, underscores, and dots (max 128 chars)",
+        };
       }
       return { value: { kind: "identifier", value: trimmed } };
     }
@@ -89,7 +96,14 @@ export function QueryParamsModal({
 }: QueryParamsModalProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const initialValuesRef = useRef(initialValues);
+  initialValuesRef.current = initialValues;
   const [drafts, setDrafts] = useState<Record<string, DraftEntry>>({});
+
+  const specsSignature = useMemo(
+    () => specs.map((s) => `${s.name}:${s.style}`).join("|"),
+    [specs],
+  );
 
   useEffect(() => {
     if (open) {
@@ -97,14 +111,15 @@ export function QueryParamsModal({
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const next: Record<string, DraftEntry> = {};
       for (const spec of specs) {
-        next[spec.name] = initialDraftFor(initialValues?.[spec.name]);
+        next[spec.name] = initialDraftFor(initialValuesRef.current?.[spec.name]);
       }
       setDrafts(next);
     } else if (previouslyFocusedRef.current) {
       previouslyFocusedRef.current.focus();
       previouslyFocusedRef.current = null;
     }
-  }, [open, specs, initialValues]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, specsSignature]);
 
   const { boundValues, errors } = useMemo(() => {
     const values: Record<string, ParamBindValue> = {};

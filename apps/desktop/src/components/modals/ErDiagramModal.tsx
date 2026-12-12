@@ -63,6 +63,7 @@ export function ErDiagramModal({
   onInspectDdl,
 }: ErDiagramModalProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const canvasInnerRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
 
@@ -116,20 +117,43 @@ export function ErDiagramModal({
       }
     }
 
-    // Lookup table by lowercased name or qualified name
-    const byName = new Map<string, string>();
+    // Index BOTH namespace.table (including public.* / main.*) and unqualified table name
+    const byQualified = new Map<string, string>();
+    const byUnqualified = new Map<string, string>();
     for (const item of items) {
-      byName.set(item.table.name.toLowerCase(), item.id);
-      byName.set(item.qualifiedName.toLowerCase(), item.id);
+      const fullNsName = item.namespace
+        ? `${item.namespace}.${item.table.name}`.toLowerCase()
+        : item.table.name.toLowerCase();
+      byQualified.set(fullNsName, item.id);
+      byQualified.set(item.qualifiedName.toLowerCase(), item.id);
+      const unq = item.table.name.toLowerCase();
+      if (!byUnqualified.has(unq)) {
+        byUnqualified.set(unq, item.id);
+      }
     }
 
-    // Build edges + dependency depths for topological auto-layout
+    const resolveTargetTableId = (itemNamespace: string, refTable: string): string | undefined => {
+      const lower = refTable.trim().toLowerCase();
+      if (!lower) return undefined;
+      // 1) Exact match against fully qualified (e.g. "public.users" or "analytics.events")
+      const directQual = byQualified.get(lower);
+      if (directQual) return directQual;
+      // 2) Same-schema preference when refTable is unqualified
+      if (!lower.includes(".") && itemNamespace) {
+        const sameNs = byQualified.get(`${itemNamespace.toLowerCase()}.${lower}`);
+        if (sameNs) return sameNs;
+      }
+      // 3) Fallback unqualified lookup
+      return byUnqualified.get(lower.includes(".") ? (lower.split(".").pop() ?? lower) : lower);
+    };
+
+    // Build edges + dependency depths for topological auto-layout (including self-loops!)
     const edges: DiagramEdge[] = [];
     const incomingParents = new Map<string, string[]>();
 
     for (const item of items) {
       if (item.table.parent_table) {
-        const targetId = byName.get(item.table.parent_table.toLowerCase());
+        const targetId = resolveTargetTableId(item.namespace, item.table.parent_table);
         if (targetId && targetId !== item.id) {
           edges.push({
             id: `interleave:${item.id}->${targetId}`,
@@ -144,8 +168,8 @@ export function ErDiagramModal({
         }
       }
       for (const fk of item.table.foreign_keys ?? []) {
-        const targetId = byName.get(fk.referenced_table.toLowerCase());
-        if (targetId && targetId !== item.id) {
+        const targetId = resolveTargetTableId(item.namespace, fk.referenced_table);
+        if (targetId) {
           edges.push({
             id: `fk:${item.id}:${fk.name}->${targetId}`,
             fromId: item.id,
@@ -153,9 +177,11 @@ export function ErDiagramModal({
             label: `${fk.columns.join(",")} → ${fk.referenced_columns.join(",")}`,
             kind: "fk",
           });
-          const list = incomingParents.get(item.id) ?? [];
-          list.push(targetId);
-          incomingParents.set(item.id, list);
+          if (targetId !== item.id) {
+            const list = incomingParents.get(item.id) ?? [];
+            list.push(targetId);
+            incomingParents.set(item.id, list);
+          }
         }
       }
     }
@@ -312,24 +338,46 @@ export function ErDiagramModal({
   };
 
   const handleExportSvg = () => {
+    let minX = 0;
+    let minY = 0;
+    let maxX = canvasBounds.width;
+    let maxY = canvasBounds.height;
+    for (const n of nodes) {
+      minX = Math.min(minX, n.x - 40);
+      minY = Math.min(minY, n.y - 40);
+      maxX = Math.max(maxX, n.x + n.width + 60);
+      maxY = Math.max(maxY, n.y + n.height + 60);
+    }
+    const vbWidth = Math.max(400, maxX - minX);
+    const vbHeight = Math.max(300, maxY - minY);
     const svgLines: string[] = [
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${canvasBounds.width}" height="${canvasBounds.height}" viewBox="0 0 ${canvasBounds.width} ${canvasBounds.height}">`,
-      `<rect width="100%" height="100%" fill="#0f172a"/>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${vbWidth}" height="${vbHeight}" viewBox="${minX} ${minY} ${vbWidth} ${vbHeight}">`,
+      `<rect x="${minX}" y="${minY}" width="${vbWidth}" height="${vbHeight}" fill="#0f172a"/>`,
     ];
     for (const edge of baseLayout.edges) {
       const from = nodeMap.get(edge.fromId);
       const to = nodeMap.get(edge.toId);
       if (!from || !to) continue;
-      const x1 = from.x;
-      const y1 = from.y + CARD_HEADER_H / 2;
-      const x2 = to.x + to.width;
-      const y2 = to.y + CARD_HEADER_H / 2;
-      const cx = (x1 + x2) / 2;
       const stroke = edge.kind === "interleave" ? "#a78bfa" : "#10b981";
       const dash = edge.kind === "interleave" ? ' stroke-dasharray="6 4"' : "";
-      svgLines.push(
-        `<path d="M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}" fill="none" stroke="${stroke}" stroke-width="2"${dash}/>`,
-      );
+      if (edge.fromId === edge.toId) {
+        const rx = from.x + from.width;
+        const ry1 = from.y + 12;
+        const ry2 = from.y + 44;
+        svgLines.push(
+          `<path d="M ${rx} ${ry1} C ${rx + 42} ${ry1 - 14}, ${rx + 42} ${ry2 + 14}, ${rx} ${ry2}" fill="none" stroke="${stroke}" stroke-width="2"${dash}/>`,
+        );
+      } else {
+        const fromLeft = from.x >= to.x + to.width;
+        const x1 = fromLeft ? from.x : from.x + from.width;
+        const y1 = from.y + CARD_HEADER_H / 2;
+        const x2 = fromLeft ? to.x + to.width : to.x;
+        const y2 = to.y + CARD_HEADER_H / 2;
+        const cx = (x1 + x2) / 2;
+        svgLines.push(
+          `<path d="M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}" fill="none" stroke="${stroke}" stroke-width="2"${dash}/>`,
+        );
+      }
     }
     for (const node of nodes) {
       svgLines.push(
@@ -509,7 +557,7 @@ export function ErDiagramModal({
         <div
           className="relative min-h-0 flex-1 cursor-grab overflow-auto bg-slate-100 active:cursor-grabbing dark:bg-slate-950"
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget) {
+            if (e.target === e.currentTarget || e.target === canvasInnerRef.current) {
               startCanvasPan(e.clientX, e.clientY);
             }
           }}
@@ -520,6 +568,7 @@ export function ErDiagramModal({
             </div>
           ) : (
             <div
+              ref={canvasInnerRef}
               style={{
                 width: `${canvasBounds.width}px`,
                 height: `${canvasBounds.height}px`,
@@ -560,18 +609,31 @@ export function ErDiagramModal({
                   const from = nodeMap.get(edge.fromId);
                   const to = nodeMap.get(edge.toId);
                   if (!from || !to) return null;
-                  const fromLeft = from.x >= to.x + to.width;
-                  const x1 = fromLeft ? from.x : from.x + from.width;
-                  const y1 = from.y + CARD_HEADER_H / 2;
-                  const x2 = fromLeft ? to.x + to.width : to.x;
-                  const y2 = to.y + CARD_HEADER_H / 2;
-                  const cx = (x1 + x2) / 2;
                   const highlighted =
                     selectedId === edge.fromId || selectedId === edge.toId;
+                  const dimmedEdge =
+                    matchingIds &&
+                    !matchingIds.has(edge.fromId) &&
+                    !matchingIds.has(edge.toId);
+                  let pathD: string;
+                  if (edge.fromId === edge.toId) {
+                    const rx = from.x + from.width;
+                    const ry1 = from.y + 12;
+                    const ry2 = from.y + 44;
+                    pathD = `M ${rx} ${ry1} C ${rx + 44} ${ry1 - 16}, ${rx + 44} ${ry2 + 16}, ${rx} ${ry2}`;
+                  } else {
+                    const fromLeft = from.x >= to.x + to.width;
+                    const x1 = fromLeft ? from.x : from.x + from.width;
+                    const y1 = from.y + CARD_HEADER_H / 2;
+                    const x2 = fromLeft ? to.x + to.width : to.x;
+                    const y2 = to.y + CARD_HEADER_H / 2;
+                    const cx = (x1 + x2) / 2;
+                    pathD = `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`;
+                  }
                   return (
                     <g key={edge.id}>
                       <path
-                        d={`M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`}
+                        d={pathD}
                         fill="none"
                         stroke={edge.kind === "interleave" ? "#8b5cf6" : "#10b981"}
                         strokeWidth={highlighted ? 2.5 : 1.75}
@@ -581,7 +643,7 @@ export function ErDiagramModal({
                             ? "url(#cairn-interleave-arrow)"
                             : "url(#cairn-fk-arrow)"
                         }
-                        opacity={matchingIds && !matchingIds.has(edge.fromId) && !matchingIds.has(edge.toId) ? 0.25 : 0.9}
+                        opacity={dimmedEdge ? 0.25 : 0.9}
                       />
                     </g>
                   );

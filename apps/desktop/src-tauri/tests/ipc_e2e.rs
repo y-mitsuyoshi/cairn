@@ -35,10 +35,14 @@ use cairn_desktop_lib::commands::{
     preview_import_content_impl, remove_known_host_impl, replace_document_impl,
     resolve_spanner_sidecar_binary, resolve_spanner_sidecar_binary_from_dirs, save_profile_impl,
     save_query_snippet_impl, scan_kv_keys_impl, set_connection_read_only_impl, set_kv_value_impl,
-    switch_database_impl, trust_known_host_impl, update_app_settings_impl, update_kv_ttl_impl,
-    ConnectRedisRequest, ConnectSpannerSidecarRequest, ConnectSqliteRequest,
-    ExecuteDocumentAggregateRequest, ExecuteDocumentFindRequest, ExecuteKvCommandRequest,
-    ExecuteSqlRequest, SaveProfileRequest,
+    split_qualified_table_name, switch_database_impl, trust_known_host_impl,
+    update_app_settings_impl, update_kv_ttl_impl, ConnectRedisRequest,
+    ConnectSpannerSidecarRequest, ConnectSqliteRequest, ExecuteDocumentAggregateRequest,
+    ExecuteDocumentFindRequest, ExecuteKvCommandRequest, ExecuteSqlRequest, SaveProfileRequest,
+};
+use cairn_desktop_lib::demo::{
+    connect_demo_sqlite_impl, get_sqlite_path_hints_impl, normalize_sqlite_path,
+    ConnectDemoSqliteRequest, DEMO_DB_FILENAME,
 };
 use cairn_desktop_lib::state::{ActiveConnection, AppState};
 use cairn_drivers_nosql::RedisTopologyConfig;
@@ -538,6 +542,7 @@ async fn tauri_ipc_spanner_sidecar_resolution_and_connect() {
         "SELECT SingerId, FirstName FROM Singers".to_string(),
         Some(false),
         Some(false),
+        None,
         None,
     )
     .await
@@ -1740,7 +1745,7 @@ async fn tauri_ipc_clear_secrets_disk_export_and_explain_guards() {
         .collect();
     assert_eq!(remaining_entries, vec!["ledger.csv".to_string()]);
 
-    // 3. EXPLAIN strips leading EXPLAIN (no EXPLAIN EXPLAIN) and guards ANALYZE on Production
+    // 3. EXPLAIN strips leading EXPLAIN (no EXPLAIN EXPLAIN); SQLite EXPLAIN QUERY PLAN is read-only
     let already_explain = explain_sql_impl(
         &state,
         conn.connection_id,
@@ -1753,7 +1758,7 @@ async fn tauri_ipc_clear_secrets_disk_export_and_explain_guards() {
     .unwrap();
     assert!(already_explain.result.is_result_set);
 
-    let prod_analyze_err = explain_sql_impl(
+    let prod_sqlite_analyze_ok = explain_sql_impl(
         &state,
         conn.connection_id,
         "SELECT * FROM ledger".to_string(),
@@ -1762,23 +1767,8 @@ async fn tauri_ipc_clear_secrets_disk_export_and_explain_guards() {
         None,
     )
     .await
-    .unwrap_err();
-    assert!(matches!(
-        prod_analyze_err,
-        CairnError::ConfirmationRequired(_)
-    ));
-
-    let prod_analyze_ok = explain_sql_impl(
-        &state,
-        conn.connection_id,
-        "SELECT * FROM ledger".to_string(),
-        Some(true),
-        Some(true),
-        None,
-    )
-    .await
     .unwrap();
-    assert!(prod_analyze_ok.result.is_result_set);
+    assert!(prod_sqlite_analyze_ok.result.is_result_set);
 
     // 4. Verify camelCase JSON deserialization of new Round-2 request fields
     let mongo_req: cairn_desktop_lib::commands::ConnectMongodbRequest = serde_json::from_str(
@@ -1999,6 +1989,7 @@ async fn tauri_ipc_round2_saved_queries_params_sqli_explain_and_10k_column_stats
         "SELECT id, name FROM users WHERE name = 'Alice'".to_string(),
         Some(false),
         Some(false),
+        None,
         None,
     )
     .await
@@ -2710,4 +2701,267 @@ async fn tauri_ipc_round2_document_and_kv_pro_commands_and_cluster_cursor() {
 
     disconnect_source_impl(&state, doc_conn_id).await.unwrap();
     disconnect_source_impl(&state, kv_conn_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn tauri_ipc_round3_demo_sqlite_path_hints_strict_import_and_param_explain() {
+    let dir = tempdir().unwrap();
+    let state = AppState::in_memory_for_test(dir.path().join("spill")).unwrap();
+
+    // 1. OS-aware SQLite path hints + quote stripping ("Copy as path")
+    let hints = get_sqlite_path_hints_impl(&state);
+    assert!(!hints.data_dir.is_empty());
+    assert!(hints.demo_db_path.ends_with(DEMO_DB_FILENAME));
+    assert!(hints.scratch_db_path.ends_with("cairn-scratch.sqlite"));
+    assert_eq!(
+        normalize_sqlite_path("  \"C:\\data\\my app.db\"  "),
+        "C:\\data\\my app.db"
+    );
+    assert_eq!(normalize_sqlite_path("':memory:'"), ":memory:");
+    assert_eq!(
+        split_qualified_table_name(None, "analytics.events"),
+        (Some("analytics".to_string()), "events".to_string())
+    );
+
+    // 2. First-run 1-click Demo DB creates 825-row schema + FK + VIEW + 5 Demo Showcase snippets
+    let demo1 = connect_demo_sqlite_impl(&state, ConnectDemoSqliteRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(demo1.connection.engine, EngineId::Sqlite);
+    assert!(!demo1.connection.read_only);
+    assert_eq!(demo1.seeded_query_count, 5);
+    assert!(demo1.demo_path.ends_with(DEMO_DB_FILENAME));
+
+    let table_names: Vec<&str> = demo1
+        .schema
+        .namespaces
+        .iter()
+        .flat_map(|ns| ns.tables.iter().map(|t| t.name.as_str()))
+        .collect();
+    for expected in [
+        "customers",
+        "products",
+        "orders",
+        "order_items",
+        "v_customer_revenue",
+    ] {
+        assert!(
+            table_names.contains(&expected),
+            "demo schema missing `{expected}`: {table_names:?}"
+        );
+    }
+    let orders_meta = demo1
+        .schema
+        .namespaces
+        .iter()
+        .flat_map(|ns| ns.tables.iter())
+        .find(|t| t.name == "orders")
+        .expect("orders table");
+    assert!(!orders_meta.foreign_keys.is_empty());
+
+    let starter_res = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: demo1.connection.connection_id,
+            sql: demo1.starter_sql.clone(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(starter_res.result.total_rows, 220);
+
+    let saved = list_saved_queries_impl(
+        &state,
+        Some("Demo Showcase".to_string()),
+        None,
+        None,
+        None,
+        Some(20),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.len(), 5);
+
+    // 3. Parameterized explain_sql_structured binds :tier & :min_total cleanly on Demo DB
+    let mut exp_params = HashMap::new();
+    exp_params.insert(
+        "tier".to_string(),
+        ParamBindValue::String("enterprise".into()),
+    );
+    exp_params.insert("min_total".to_string(), ParamBindValue::Float(500.0));
+    let param_plan = explain_sql_structured_impl(
+        &state,
+        demo1.connection.connection_id,
+        "SELECT c.full_name, o.total_amount FROM customers c \
+         JOIN orders o ON o.customer_id = c.id \
+         WHERE c.tier = :tier AND o.total_amount >= :min_total"
+            .to_string(),
+        Some(true),
+        Some(false),
+        None,
+        Some(exp_params),
+    )
+    .await
+    .unwrap();
+    assert_eq!(param_plan.engine, EngineId::Sqlite);
+    assert!(!param_plan.analyzed);
+    assert!(!param_plan.root_nodes.is_empty());
+
+    // 4. Mutate a row, verify idempotent re-launch preserves data & does NOT duplicate snippets
+    execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: demo1.connection.connection_id,
+            sql: "DELETE FROM customers WHERE id = 80 AND NOT EXISTS \
+                  (SELECT 1 FROM orders WHERE customer_id = 80); \
+                  UPDATE customers SET full_name = 'Edited User' WHERE id = 1;"
+                .to_string(),
+            confirmed_dangerous: Some(true),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    disconnect_source_impl(&state, demo1.connection.connection_id)
+        .await
+        .unwrap();
+
+    let demo2 = connect_demo_sqlite_impl(&state, ConnectDemoSqliteRequest::default())
+        .await
+        .unwrap();
+    let saved_again = list_saved_queries_impl(
+        &state,
+        Some("Demo Showcase".to_string()),
+        None,
+        None,
+        None,
+        Some(20),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_again.len(), 5);
+    disconnect_source_impl(&state, demo2.connection.connection_id)
+        .await
+        .unwrap();
+
+    // 5. reset: true restores fresh demo state; read_only: true blocks writes
+    let demo_reset = connect_demo_sqlite_impl(
+        &state,
+        ConnectDemoSqliteRequest {
+            reset: Some(true),
+            read_only: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(demo_reset.connection.read_only);
+    let ro_err = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: demo_reset.connection.connection_id,
+            sql: "UPDATE customers SET full_name = 'Blocked' WHERE id = 1".to_string(),
+            confirmed_dangerous: Some(true),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(ro_err, CairnError::ReadOnlyViolation(_)));
+
+    let restored_check = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: demo_reset.connection.connection_id,
+            sql: "SELECT id FROM customers WHERE full_name = 'Edited User'".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored_check.result.total_rows, 0);
+    disconnect_source_impl(&state, demo_reset.connection.connection_id)
+        .await
+        .unwrap();
+
+    // 6. Quote-wrapped Windows "Copy as path" connects cleanly + STRICT table typed import & ns.table split
+    let quoted_path = format!("\"{}\"", dir.path().join("strict_import.sqlite").display());
+    let strict_conn = connect_sqlite_impl(
+        &state,
+        ConnectSqliteRequest {
+            file_path: Some(quoted_path),
+            profile_id: None,
+            environment: Some(EnvironmentTag::Development),
+            read_only: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+
+    execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: strict_conn.connection_id,
+            sql: "CREATE TABLE strict_metrics (\
+                    id INT PRIMARY KEY, \
+                    score REAL, \
+                    active INT, \
+                    label TEXT\
+                  ) STRICT"
+                .to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut mapping = HashMap::new();
+    mapping.insert("id".to_string(), "id".to_string());
+    mapping.insert("score".to_string(), "score".to_string());
+    mapping.insert("active".to_string(), "active".to_string());
+    mapping.insert("label".to_string(), "label".to_string());
+
+    // Pass schema-qualified `main.strict_metrics` with namespace=None + typed INT/REAL/empty->NULL
+    let strict_csv = "id,score,active,label\n1,98.5,1,alpha\n2,,0,beta\n".to_string();
+    let strict_import = import_data_to_table_impl(
+        &state,
+        strict_conn.connection_id,
+        None,
+        "main.strict_metrics".to_string(),
+        strict_csv,
+        Some("csv".to_string()),
+        mapping,
+        Some(10),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(strict_import.rows_imported, 2);
+
+    let strict_rows = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: strict_conn.connection_id,
+            sql: "SELECT id, score, active, label FROM strict_metrics ORDER BY id".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(strict_rows.result.total_rows, 2);
+
+    disconnect_source_impl(&state, strict_conn.connection_id)
+        .await
+        .unwrap();
 }

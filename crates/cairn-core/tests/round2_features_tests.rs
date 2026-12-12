@@ -2,10 +2,11 @@ use std::collections::HashMap;
 
 use cairn_core::{
     bind_query_params, detect_csv_delimiter, detect_import_format, extract_query_params,
-    parse_import_json_documents, parse_import_rows, parse_mysql_explain_json,
-    parse_mysql_explain_tree, parse_postgres_explain_json, parse_spanner_explain_json,
-    parse_sqlite_explain_rows, preview_import_text, split_statements, EngineId,
-    ExplainWarningSeverity, ImportFormat, ParamBindValue, ParamStyle, SqlDialect, StatementKind,
+    format_typed_sql_literal, parse_import_json_documents, parse_import_rows,
+    parse_mysql_explain_json, parse_mysql_explain_tree, parse_postgres_explain_json,
+    parse_spanner_explain_json, parse_sqlite_explain_rows, preview_import_text, split_statements,
+    EngineId, ExplainWarningSeverity, ImportFormat, ParamBindValue, ParamStyle, SqlDialect,
+    StatementKind, MAX_IMPORT_BYTES,
 };
 
 #[test]
@@ -347,5 +348,192 @@ fn import_parser_handles_csv_tsv_json_ndjson_inference_and_errors() {
             .unwrap_err()
             .code(),
         "INVALID_INPUT"
+    );
+}
+
+#[test]
+fn mysql_explain_tree_preserves_operator_parens_and_spanner_parses_ms_duration() {
+    let mysql_tree = "\
+-> Limit: 10 row(s)  (cost=4.20 rows=10) (actual time=0.10..0.45 rows=10 loops=1)
+    -> Aggregate: count(0)  (cost=3.10 rows=1) (actual time=0.08..0.40 rows=1 loops=1)
+        -> Filter: ((a = 1) and (b = 2))  (cost=2.50 rows=5) (actual time=0.05..0.35 rows=5 loops=1)
+            -> Table scan on users  (never executed)";
+
+    let plan = parse_mysql_explain_tree(mysql_tree, EngineId::Mysql, true);
+    assert_eq!(plan.root_nodes.len(), 1);
+    let limit = &plan.root_nodes[0];
+    assert_eq!(limit.node_type, "Limit: 10 row(s)");
+    assert_eq!(limit.total_cost, Some(4.20));
+
+    let agg = &limit.children[0];
+    assert_eq!(agg.node_type, "Aggregate: count(0)");
+    assert_eq!(agg.total_cost, Some(3.10));
+
+    let filt = &agg.children[0];
+    assert_eq!(filt.node_type, "Filter: ((a = 1) and (b = 2))");
+    assert_eq!(filt.filter.as_deref(), Some("((a = 1) and (b = 2))"));
+    assert_eq!(filt.actual_rows, Some(5.0));
+
+    let scan = &filt.children[0];
+    assert_eq!(scan.node_type, "Table scan on users");
+    assert_eq!(scan.relation.as_deref(), Some("users"));
+    assert_eq!(
+        scan.extra.get("never_executed").map(String::as_str),
+        Some("true")
+    );
+
+    let spanner_ms_json = r#"{
+        "queryPlan": {
+            "planNodes": [
+                { "index": 0, "kind": "RELATIONAL", "displayName": "Distributed Union" }
+            ]
+        },
+        "queryStats": { "elapsed_time": "1.23 ms" }
+    }"#;
+    let spanner_plan =
+        parse_spanner_explain_json(spanner_ms_json, SqlDialect::SpannerGoogleSql, true).unwrap();
+    assert_eq!(spanner_plan.execution_time_ms, Some(1.23));
+}
+
+#[test]
+fn query_params_ignore_postgres_array_slices() {
+    let sql = "SELECT arr[1:n], arr[lo:hi], arr[a[0]:hi], arr[(1+1):end_idx] FROM t WHERE id = :user_id AND cap = :limit";
+    let specs = extract_query_params(sql, SqlDialect::Postgres);
+    let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["user_id", "limit"]);
+
+    let mut values = HashMap::new();
+    values.insert("user_id".to_string(), ParamBindValue::Int(7));
+    values.insert("limit".to_string(), ParamBindValue::Int(20));
+    let bound = bind_query_params(sql, SqlDialect::Postgres, &values).unwrap();
+    assert!(bound.contains("arr[1:n], arr[lo:hi], arr[a[0]:hi], arr[(1+1):end_idx]"));
+    assert!(bound.contains("WHERE id = 7 AND cap = 20"));
+}
+
+#[test]
+fn import_enforces_16mib_cap_bounded_preview_and_csv_wide_row_warnings() {
+    // 1. 16 MiB cap enforced across preview, tabular parse, and document parse
+    let oversized = "a".repeat(MAX_IMPORT_BYTES + 1);
+    assert_eq!(
+        preview_import_text(&oversized, Some(ImportFormat::Csv), 5)
+            .unwrap_err()
+            .code(),
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        parse_import_rows(&oversized, Some(ImportFormat::Csv))
+            .unwrap_err()
+            .code(),
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        parse_import_json_documents(&oversized, Some(ImportFormat::Csv))
+            .unwrap_err()
+            .code(),
+        "INVALID_INPUT"
+    );
+
+    // 2. Bounded CSV preview still counts all rows & detects extra columns past sample limit
+    let csv = "id,name\n1,Alice\n2,Bob\n3,Carol,extra1\n4,Dave,extra1,extra2\n";
+    let preview = preview_import_text(csv, Some(ImportFormat::Csv), 2).unwrap();
+    assert_eq!(preview.sample_rows.len(), 2);
+    assert_eq!(preview.estimated_rows, 4);
+    assert_eq!(preview.warnings.len(), 1);
+    assert!(preview.warnings[0].contains("2 CSV row(s)"));
+    assert!(preview.warnings[0].contains("expected 2, max 4"));
+
+    // 3. Bounded JSON array and NDJSON preview sample only N rows while counting all
+    let json_arr = r#"[{"a":1},{"a":2},{"a":3},{"a":4},{"a":5}]"#;
+    let json_prev = preview_import_text(json_arr, Some(ImportFormat::Json), 2).unwrap();
+    assert_eq!(json_prev.sample_rows.len(), 2);
+    assert_eq!(json_prev.estimated_rows, 5);
+    assert!(json_prev.warnings.is_empty());
+
+    let ndjson = "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n{\"a\":4}\n";
+    let nd_prev = preview_import_text(ndjson, Some(ImportFormat::Ndjson), 2).unwrap();
+    assert_eq!(nd_prev.sample_rows.len(), 2);
+    assert_eq!(nd_prev.estimated_rows, 4);
+}
+
+#[test]
+fn format_typed_sql_literal_handles_strict_types_empty_nulls_and_sqli_fallback() {
+    // Integers
+    assert_eq!(
+        format_typed_sql_literal(Some("42"), Some("INT64"), SqlDialect::SpannerGoogleSql),
+        "42"
+    );
+    assert_eq!(
+        format_typed_sql_literal(
+            Some("9007199254740993"),
+            Some("BIGINT"),
+            SqlDialect::Postgres
+        ),
+        "9007199254740993"
+    );
+    assert_eq!(
+        format_typed_sql_literal(Some(""), Some("INTEGER"), SqlDialect::Sqlite),
+        "NULL"
+    );
+    assert_eq!(
+        format_typed_sql_literal(Some("1; DROP TABLE t"), Some("INT"), SqlDialect::Postgres),
+        "'1; DROP TABLE t'"
+    );
+
+    // Floats & Decimals
+    assert_eq!(
+        format_typed_sql_literal(Some("3.14"), Some("REAL"), SqlDialect::Sqlite),
+        "3.14"
+    );
+    assert_eq!(
+        format_typed_sql_literal(
+            Some("25000.00"),
+            Some("NUMERIC(10, 2)"),
+            SqlDialect::Postgres
+        ),
+        "25000.00"
+    );
+    assert_eq!(
+        format_typed_sql_literal(Some("NaN"), Some("FLOAT64"), SqlDialect::SpannerGoogleSql),
+        "'NaN'"
+    );
+    assert_eq!(
+        format_typed_sql_literal(Some(""), Some("DOUBLE PRECISION"), SqlDialect::Mysql),
+        "NULL"
+    );
+
+    // Booleans across SQLite (1/0) vs Postgres/MySQL/Spanner (TRUE/FALSE)
+    assert_eq!(
+        format_typed_sql_literal(Some("true"), Some("BOOLEAN"), SqlDialect::Sqlite),
+        "1"
+    );
+    assert_eq!(
+        format_typed_sql_literal(Some("false"), Some("BOOL"), SqlDialect::Sqlite),
+        "0"
+    );
+    assert_eq!(
+        format_typed_sql_literal(Some("true"), Some("TINYINT(1)"), SqlDialect::Mysql),
+        "TRUE"
+    );
+    assert_eq!(
+        format_typed_sql_literal(Some("false"), Some("BOOL"), SqlDialect::SpannerGoogleSql),
+        "FALSE"
+    );
+    assert_eq!(
+        format_typed_sql_literal(Some(""), Some("BOOLEAN"), SqlDialect::Postgres),
+        "NULL"
+    );
+    assert_eq!(
+        format_typed_sql_literal(Some("true OR 1=1"), Some("BOOL"), SqlDialect::Postgres),
+        "'true OR 1=1'"
+    );
+
+    // Strings keep empty string as '' and escape properly
+    assert_eq!(
+        format_typed_sql_literal(Some(""), Some("TEXT"), SqlDialect::Postgres),
+        "''"
+    );
+    assert_eq!(
+        format_typed_sql_literal(None, Some("TEXT"), SqlDialect::Postgres),
+        "NULL"
     );
 }

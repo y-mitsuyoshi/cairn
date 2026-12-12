@@ -33,6 +33,19 @@ Cross-platform (Windows / macOS / Linux), high-performance, high-security **Apac
 - `crates/cairn-store` — Local SQLite metadata store (`0600`), TTL schema cache, SSH `known_hosts`, `keyring` v3 provider, redacted audit sink
 - `plugins/cairn-plugin-spanner` — Independent Cloud Spanner Sidecar binary
 - `apps/desktop` — Tauri v2 shell + React 19 / TypeScript strict / Tailwind CSS / Zustand / CodeMirror 6 / `@tanstack/react-virtual` / `apache-arrow`
+- `scripts` — Release manifest generator (`generate-release-manifest.py`) & native Windows installer build helper (`build-windows.ps1`)
+
+## Downloads & First-Run Demo
+
+Stable release installers (with `SHA256SUMS.txt` and Landing Page `downloads.json` metadata) are built for Windows, macOS (Apple Silicon), and Linux via [`.github/workflows/release.yml`](.github/workflows/release.yml):
+
+- **Windows (x64 Installer — Recommended)**: `cairn-windows-x64-setup.exe` (current-user NSIS installer, no UAC prompt) or `cairn-windows-x64.msi`
+- **macOS (Apple Silicon)**: `cairn-macos-arm64.dmg`
+- **Linux (x64)**: `cairn-linux-x64.deb` or portable `cairn-linux-x64.AppImage`
+
+See [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md) for checksum verification, unsigned OSS build instructions (SmartScreen / Gatekeeper), Landing Page `downloads.json` schema, and local Windows build steps (`.\scripts\build-windows.ps1`).
+
+On first launch, click **"Launch Interactive Demo Database (SQLite)"** to load an offline 825-row e-commerce analytics database (`customers`, `products`, `orders`, `order_items`, `v_customer_revenue`) and 5 showcase snippets ready to explore ER Diagrams, Visual EXPLAIN, Parameterized Queries, Column Stats, Virtual Scroll, and Staged Diff Editing immediately.
 
 ## Verification Gates
 

@@ -14,8 +14,8 @@ export interface SavedQueriesDrawerProps {
   onRefresh: (opts?: { folder?: string; search?: string; tag?: string }) => void;
   onSaveSnippet: (input: SaveQuerySnippetInput) => Promise<SavedQuery | null>;
   onDeleteSnippet: (id: string) => Promise<boolean>;
-  onLoadIntoCurrentTab: (sql: string) => void;
-  onOpenInNewTab: (sql: string, title: string) => void;
+  onLoadIntoCurrentTab: (sql: string, paradigm?: ActiveParadigm) => void;
+  onOpenInNewTab: (sql: string, title: string, paradigm?: ActiveParadigm) => void;
 }
 
 interface BuiltinSnippet {
@@ -96,6 +96,10 @@ export function SavedQueriesDrawer({
 }: SavedQueriesDrawerProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+  const currentSqlRef = useRef(currentSql);
+  currentSqlRef.current = currentSql;
 
   const [search, setSearch] = useState("");
   const [selectedFolder, setSelectedFolder] = useState<string>("all");
@@ -112,13 +116,13 @@ export function SavedQueriesDrawer({
     if (open) {
       previouslyFocusedRef.current =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      setDraftSql(currentSql);
-      onRefresh();
+      setDraftSql(currentSqlRef.current);
+      onRefreshRef.current();
     } else if (previouslyFocusedRef.current) {
       previouslyFocusedRef.current.focus();
       previouslyFocusedRef.current = null;
     }
-  }, [open, currentSql, onRefresh]);
+  }, [open]);
 
   const allFolders = useMemo(() => {
     const set = new Set<string>(folders);
@@ -400,7 +404,11 @@ export function SavedQueriesDrawer({
                       <button
                         type="button"
                         onClick={() => {
-                          onLoadIntoCurrentTab(q.queryText);
+                          const targetParadigm: ActiveParadigm =
+                            q.paradigm === "document" || q.paradigm === "key_value"
+                              ? q.paradigm
+                              : "relational";
+                          onLoadIntoCurrentTab(q.queryText, targetParadigm);
                           onClose();
                         }}
                         className="rounded border border-emerald-600/50 px-1.5 py-0.5 text-[10px] text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
@@ -410,7 +418,11 @@ export function SavedQueriesDrawer({
                       <button
                         type="button"
                         onClick={() => {
-                          onOpenInNewTab(q.queryText, q.title);
+                          const targetParadigm: ActiveParadigm =
+                            q.paradigm === "document" || q.paradigm === "key_value"
+                              ? q.paradigm
+                              : "relational";
+                          onOpenInNewTab(q.queryText, q.title, targetParadigm);
                           onClose();
                         }}
                         className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
@@ -470,7 +482,7 @@ export function SavedQueriesDrawer({
                       <button
                         type="button"
                         onClick={() => {
-                          onLoadIntoCurrentTab(b.query_text);
+                          onLoadIntoCurrentTab(b.query_text, "relational");
                           onClose();
                         }}
                         className="rounded border border-emerald-600/50 px-1.5 py-0.5 text-[10px] text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
@@ -480,7 +492,7 @@ export function SavedQueriesDrawer({
                       <button
                         type="button"
                         onClick={() => {
-                          onOpenInNewTab(b.query_text, b.name);
+                          onOpenInNewTab(b.query_text, b.name, "relational");
                           onClose();
                         }}
                         className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"

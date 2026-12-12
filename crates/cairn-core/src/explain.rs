@@ -640,10 +640,7 @@ pub fn parse_mysql_explain_tree(
         let id = format!("mysql-tree-{next_id}");
         next_id += 1;
 
-        let (label_part, paren_part) = match body.find('(') {
-            Some(pos) => (body[..pos].trim(), &body[pos..]),
-            None => (body.trim(), ""),
-        };
+        let (label_part, paren_part) = split_mysql_tree_operator_and_stats(body);
 
         let mut startup_cost = None;
         let mut total_cost = None;
@@ -651,10 +648,13 @@ pub fn parse_mysql_explain_tree(
         let mut actual_time_ms = None;
         let mut actual_rows = None;
         let mut loops = None;
+        let mut never_executed = false;
 
         for segment in paren_part.split('(').skip(1) {
             let inside = segment.split(')').next().unwrap_or("").trim();
-            if inside.starts_with("actual ") {
+            if inside.eq_ignore_ascii_case("never executed") {
+                never_executed = true;
+            } else if inside.starts_with("actual ") {
                 for tok in inside.split_whitespace() {
                     if let Some(v) = tok.strip_prefix("time=") {
                         actual_time_ms = parse_range_end_f64(v);
@@ -681,6 +681,12 @@ pub fn parse_mysql_explain_tree(
         }
 
         let lower = label_part.to_ascii_lowercase();
+        let filter = label_part
+            .strip_prefix("Filter:")
+            .or_else(|| label_part.strip_prefix("filter:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let relation = label_part
             .split_once(" on ")
             .and_then(|(_, rest)| rest.split_whitespace().next())
@@ -730,6 +736,9 @@ pub fn parse_mysql_explain_tree(
 
         let mut extra = BTreeMap::new();
         extra.insert("detail".to_string(), body.to_string());
+        if never_executed {
+            extra.insert("never_executed".to_string(), "true".to_string());
+        }
 
         let node = ExplainPlanNode {
             id,
@@ -740,7 +749,7 @@ pub fn parse_mysql_explain_tree(
             },
             relation,
             index_name: None,
-            filter: None,
+            filter,
             startup_cost,
             total_cost,
             plan_rows,
@@ -791,6 +800,15 @@ pub fn parse_mysql_explain_tree(
         root_nodes,
         warnings,
         raw_plan: raw_text.to_string(),
+    }
+}
+
+fn split_mysql_tree_operator_and_stats(body: &str) -> (&str, &str) {
+    let markers = ["(cost=", "(actual ", "(never executed)"];
+    let split_pos = markers.iter().filter_map(|m| body.find(m)).min();
+    match split_pos {
+        Some(pos) => (body[..pos].trim(), body[pos..].trim()),
+        None => (body.trim(), ""),
     }
 }
 
@@ -1110,13 +1128,27 @@ fn build_spanner_node(
 
 fn parse_spanner_duration_ms(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
-    if let Some(ms) = trimmed.strip_suffix(" msecs") {
+    if let Some(ms) = trimmed
+        .strip_suffix("msecs")
+        .or_else(|| trimmed.strip_suffix("msec"))
+        .or_else(|| trimmed.strip_suffix("ms"))
+    {
         return ms.trim().parse::<f64>().ok();
     }
-    if let Some(secs) = trimmed.strip_suffix(" secs") {
-        return secs.trim().parse::<f64>().ok().map(|s| s * 1_000.0);
+    if let Some(us) = trimmed
+        .strip_suffix("us")
+        .or_else(|| trimmed.strip_suffix("µs"))
+    {
+        return us.trim().parse::<f64>().ok().map(|v| v / 1_000.0);
     }
-    if let Some(secs) = trimmed.strip_suffix('s') {
+    if let Some(ns) = trimmed.strip_suffix("ns") {
+        return ns.trim().parse::<f64>().ok().map(|v| v / 1_000_000.0);
+    }
+    if let Some(secs) = trimmed
+        .strip_suffix("secs")
+        .or_else(|| trimmed.strip_suffix("sec"))
+        .or_else(|| trimmed.strip_suffix('s'))
+    {
         return secs.trim().parse::<f64>().ok().map(|s| s * 1_000.0);
     }
     trimmed.parse::<f64>().ok()

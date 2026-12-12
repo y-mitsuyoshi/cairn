@@ -38,6 +38,7 @@ import {
   type SavedQuery,
   type ServerMetricsSnapshot,
   type ServerProcessEntry,
+  type SqlitePathHints,
   type SshConnectInput,
   type StatementResultMeta,
   type TlsConfig,
@@ -307,6 +308,11 @@ export interface SessionState {
   knownHosts: KnownHostEntry[];
   serverProcesses: ServerProcessEntry[];
   serverMetrics: ServerMetricsSnapshot | null;
+  sqlitePathHints: SqlitePathHints | null;
+  diagnosticsError: string | null;
+  securityCheckError: string | null;
+  knownHostsError: string | null;
+  importPreviewError: string | null;
 
   // Active tab mirrors
   connection: ConnectResponse | null;
@@ -375,6 +381,7 @@ export interface SessionState {
   switchTab(tabId: string): void;
   renameTab(tabId: string, title: string): void;
   restoreWorkspaceTabs(): void;
+  flushWorkspaceTabs(): void;
 
   // Setters
   setEngine(engine: EngineId): void;
@@ -405,6 +412,8 @@ export interface SessionState {
 
   // Lifecycle & Profile / Settings / Security actions
   connect(): Promise<void>;
+  launchDemoDatabase(opts?: { reset?: boolean; readOnly?: boolean }): Promise<boolean>;
+  loadSqlitePathHints(): Promise<SqlitePathHints | null>;
   disconnect(): Promise<void>;
   pingActiveConnection(): Promise<HealthStatus | null>;
   toggleConnectedReadOnly(nextReadOnly: boolean): Promise<void>;
@@ -449,7 +458,11 @@ export interface SessionState {
     },
   ): Promise<ExecuteSqlTextResult>;
   formatActiveSql(): Promise<void>;
-  explainActiveSql(analyze?: boolean, confirmedDangerous?: boolean): Promise<void>;
+  explainActiveSql(
+    analyze?: boolean,
+    confirmedDangerous?: boolean,
+    params?: Record<string, ParamBindValue>,
+  ): Promise<void>;
   selectResultSet(index: number): Promise<void>;
   loadPage(offset: number): Promise<void>;
   fetchPageIntoCache(pageIndex: number): Promise<DecodedArrowPage | null>;
@@ -561,12 +574,48 @@ function generateUuid(): string {
   return `00000000-0000-4000-8000-${Math.random().toString(16).slice(2, 14).padEnd(12, "0")}`;
 }
 
-function sanitizeExportFileName(raw: string, ext: string): string {
+export function sanitizeExportFileName(raw: string, ext: string): string {
   const cleaned = raw
+    .trim()
     .replace(/\.\.+/g, "_")
     .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_")
-    .replace(/^_+|_+$/g, "");
+    .replace(/^[._\s]+|[._\s]+$/g, "");
   return cleaned || `cairn-export.${ext}`;
+}
+
+/** Strip matching surrounding quotes pasted from Windows Explorer "Copy as path". */
+export function normalizeSqlitePath(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/** Parse initial Redis DB index from standalone URL path (e.g. redis://host:6379/3 -> "3"). */
+export function parseRedisUrlDbIndex(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return "0";
+  try {
+    const parsed = new URL(trimmed);
+    const seg = parsed.pathname.replace(/^\/+/, "").split("/")[0] ?? "";
+    if (/^\d+$/.test(seg)) {
+      const idx = Number.parseInt(seg, 10);
+      if (idx >= 0 && idx <= 15) {
+        return String(idx);
+      }
+    }
+  } catch {
+    const match = trimmed.match(/\/(\d+)(?:\?|$)/);
+    if (match?.[1]) {
+      return match[1];
+    }
+  }
+  return "0";
 }
 
 export function applyThemeToDocument(theme: string): void {
@@ -1117,6 +1166,20 @@ function buildClientPrefixTree(keys: string[], delimiter: string): KvTreeNode[] 
 export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
   let tabCounter = 1;
   const tabOpSeqs = new Map<string, number>();
+  let tabPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const scheduleTabPersistence = (tabs: WorkspaceTab[], activeTabId: string) => {
+    if (ipc !== tauriIpcClient) {
+      return;
+    }
+    if (tabPersistTimer !== null) {
+      clearTimeout(tabPersistTimer);
+    }
+    tabPersistTimer = setTimeout(() => {
+      tabPersistTimer = null;
+      persistTabsLayoutSafe(tabs, activeTabId);
+    }, 500);
+  };
 
   const bumpTabSeq = (tabId: string, kind: string): number => {
     const key = `${tabId}:${kind}`;
@@ -1253,6 +1316,11 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       knownHosts: [],
       serverProcesses: [],
       serverMetrics: null,
+      sqlitePathHints: null,
+      diagnosticsError: null,
+      securityCheckError: null,
+      knownHostsError: null,
+      importPreviewError: null,
 
       connection: null,
       connectedMeta: null,
@@ -1595,6 +1663,19 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           ...(prev.sql !== sql ? { pendingConfirmation: null } : {}),
         };
         applyTabPatch(prev.activeTabId, patch);
+        const after = get();
+        scheduleTabPersistence(after.tabs, after.activeTabId);
+      },
+
+      flushWorkspaceTabs() {
+        if (tabPersistTimer !== null) {
+          clearTimeout(tabPersistTimer);
+          tabPersistTimer = null;
+        }
+        if (ipc === tauriIpcClient) {
+          const cur = get();
+          persistTabsLayoutSafe(cur.tabs, cur.activeTabId);
+        }
       },
 
       clearError() {
@@ -1725,8 +1806,9 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           let resp: ConnectResponse;
           switch (current.engine) {
             case "sqlite": {
+              const normalizedPath = normalizeSqlitePath(current.filePath) || ":memory:";
               resp = await ipc.connectSqlite({
-                filePath: current.filePath,
+                filePath: normalizedPath,
                 ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
                 environment: current.environment,
                 readOnly: effectiveReadOnly,
@@ -1893,8 +1975,12 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             current.engine === "mongo_db"
               ? current.mongoDefaultDatabase.trim() || "admin"
               : current.engine === "redis" || current.engine === "valkey"
-                ? "0"
-                : current.database.trim() || null;
+                ? current.redisTopologyMode === "standalone"
+                  ? parseRedisUrlDbIndex(current.redisUrl)
+                  : "0"
+                : current.engine === "sqlite"
+                  ? "main"
+                  : current.database.trim() || null;
 
           applyTabPatch(
             originTabId,
@@ -1924,6 +2010,110 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             isConnecting: false,
             errorMessage: formatError(err),
           });
+        }
+      },
+
+      async launchDemoDatabase(opts) {
+        const originTabId = get().activeTabId;
+        const originTab = getTabById(originTabId);
+        if (originTab?.connection) {
+          await get().disconnect();
+        }
+        const opSeq = bumpTabSeq(originTabId, "connect");
+        applyTabPatch(originTabId, { isConnecting: true, errorMessage: null });
+
+        try {
+          let resp;
+          if (ipc.connectDemoSqlite) {
+            resp = await ipc.connectDemoSqlite(opts);
+          } else {
+            // Minimal offline fallback for unit tests without connectDemoSqlite mock
+            const conn = await ipc.connectSqlite({
+              filePath: ":memory:",
+              environment: "development",
+              readOnly: Boolean(opts?.readOnly),
+            });
+            const schema = await (ipc.introspectSchema ?? ipc.introspectSqlite)(conn.connectionId);
+            resp = {
+              connection: conn,
+              schema,
+              starterSql:
+                "SELECT id, order_number, status, total_amount FROM orders ORDER BY id DESC LIMIT 50;",
+              seededQueryCount: 5,
+              demoPath: ":memory:",
+            };
+          }
+
+          if (getTabSeq(originTabId, "connect") !== opSeq || !getTabById(originTabId)) {
+            void ipc.disconnectSource(resp.connection.connectionId).catch(() => undefined);
+            return false;
+          }
+
+          const currentTab = getTabById(originTabId);
+          const shouldRename =
+            !currentTab ||
+            currentTab.title === "Query 1" ||
+            currentTab.title.startsWith("Tab ");
+
+          applyTabPatch(
+            originTabId,
+            {
+              ...(shouldRename ? { title: "Demo SQLite" } : {}),
+              connection: resp.connection,
+              connectedMeta: { tls: false, ssh: false, engine: "sqlite" },
+              paradigm: "relational",
+              schema: resp.schema,
+              databases: ["main"],
+              activeDatabase: "main",
+              sql: resp.starterSql,
+              targetTableName: "orders",
+              isConnecting: false,
+              errorMessage: null,
+            },
+            get().activeTabId === originTabId
+              ? {
+                  engine: "sqlite",
+                  filePath: resp.demoPath,
+                  environment: resp.connection.environment,
+                  readOnly: resp.connection.readOnly,
+                  selectedProfileId: null,
+                }
+              : undefined,
+          );
+          if (get().activeTabId === originTabId) {
+            useStagingStore.getState().setTableName("orders");
+          }
+
+          void get().loadSavedQueries();
+          await get().executeQuery(false);
+          useToastStore
+            .getState()
+            .pushToast(
+              `Demo SQLite database ready (${resp.seededQueryCount} showcase queries loaded)`,
+              "success",
+              4000,
+            );
+          return true;
+        } catch (err) {
+          if (getTabSeq(originTabId, "connect") !== opSeq) return false;
+          applyTabPatch(originTabId, {
+            isConnecting: false,
+            errorMessage: formatError(err),
+          });
+          return false;
+        }
+      },
+
+      async loadSqlitePathHints() {
+        if (!ipc.getSqlitePathHints) {
+          return null;
+        }
+        try {
+          const hints = await ipc.getSqlitePathHints();
+          set({ sqlitePathHints: hints });
+          return hints;
+        } catch {
+          return null;
         }
       },
 
@@ -2116,12 +2306,14 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         const targetConnId = conn.connectionId;
         try {
           let dbs: string[] = [];
-          if (conn.engine === "redis" || conn.engine === "valkey") {
-            dbs = Array.from({ length: 16 }, (_, i) => String(i));
+          if (conn.engine === "sqlite" || conn.engine === "cloud_spanner") {
+            dbs = conn.engine === "sqlite" ? ["main"] : [];
           } else if (conn.engine === "mongo_db" && ipc.listDocumentDatabases) {
             dbs = await ipc.listDocumentDatabases(targetConnId);
           } else if (ipc.listDatabases) {
             dbs = await ipc.listDatabases(targetConnId);
+          } else if (conn.engine === "redis" || conn.engine === "valkey") {
+            dbs = ["0"];
           }
           const currentTab = getTabById(originTabId);
           if (!currentTab?.connection || currentTab.connection.connectionId !== targetConnId) {
@@ -2519,12 +2711,15 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         if (!ipc.checkForUpdates) {
           return null;
         }
+        set({ securityCheckError: null });
         try {
           const status = await ipc.checkForUpdates();
-          set({ updateCheckStatus: status });
+          set({ updateCheckStatus: status, securityCheckError: null });
           return status;
         } catch (err) {
-          applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
+          const msg = formatError(err);
+          set({ securityCheckError: msg });
+          applyTabPatch(get().activeTabId, { errorMessage: msg });
           return null;
         }
       },
@@ -2620,11 +2815,14 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         if (!ipc.listKnownHosts) {
           return;
         }
+        set({ knownHostsError: null });
         try {
           const knownHosts = await ipc.listKnownHosts();
-          set({ knownHosts });
+          set({ knownHosts, knownHostsError: null });
         } catch (err) {
-          applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
+          const msg = formatError(err);
+          set({ knownHostsError: msg });
+          applyTabPatch(get().activeTabId, { errorMessage: msg });
         }
       },
 
@@ -2632,13 +2830,16 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         if (!ipc.trustKnownHost || !host.trim() || !fingerprint.trim()) {
           return false;
         }
+        set({ knownHostsError: null });
         try {
           await ipc.trustKnownHost(host.trim(), fingerprint.trim(), options);
           await get().loadKnownHosts();
           useToastStore.getState().pushToast(`Trusted SSH host "${host.trim()}"`, "success");
           return true;
         } catch (err) {
-          applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
+          const msg = formatError(err);
+          set({ knownHostsError: msg });
+          applyTabPatch(get().activeTabId, { errorMessage: msg });
           return false;
         }
       },
@@ -2647,12 +2848,15 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         if (!ipc.removeKnownHost) {
           return;
         }
+        set({ knownHostsError: null });
         try {
           await ipc.removeKnownHost(hostPort);
           await get().loadKnownHosts();
           useToastStore.getState().pushToast(`Removed SSH host key for ${hostPort}`, "info");
         } catch (err) {
-          applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
+          const msg = formatError(err);
+          set({ knownHostsError: msg });
+          applyTabPatch(get().activeTabId, { errorMessage: msg });
         }
       },
 
@@ -2661,19 +2865,27 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         if (!conn) {
           return;
         }
-        try {
-          const [procs, metrics] = await Promise.all([
-            ipc.listServerProcesses
-              ? ipc.listServerProcesses(conn.connectionId).catch(() => [])
-              : Promise.resolve([]),
-            ipc.getServerMetrics
-              ? ipc.getServerMetrics(conn.connectionId).catch(() => null)
-              : Promise.resolve(null),
-          ]);
-          set({ serverProcesses: procs, serverMetrics: metrics });
-        } catch (err) {
-          applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
-        }
+        set({ diagnosticsError: null });
+        const errors: string[] = [];
+        const [procs, metrics] = await Promise.all([
+          ipc.listServerProcesses
+            ? ipc.listServerProcesses(conn.connectionId).catch((err) => {
+                errors.push(`Processes: ${formatError(err)}`);
+                return [] as ServerProcessEntry[];
+              })
+            : Promise.resolve([] as ServerProcessEntry[]),
+          ipc.getServerMetrics
+            ? ipc.getServerMetrics(conn.connectionId).catch((err) => {
+                errors.push(`Metrics: ${formatError(err)}`);
+                return null;
+              })
+            : Promise.resolve(null),
+        ]);
+        set({
+          serverProcesses: procs,
+          serverMetrics: metrics,
+          diagnosticsError: errors.length > 0 ? errors.join(" · ") : null,
+        });
       },
 
       async killServerProcess(processId, confirmedDangerous = false) {
@@ -2681,6 +2893,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         if (!conn || !ipc.killServerProcess) {
           return false;
         }
+        set({ diagnosticsError: null });
         try {
           const resp = await ipc.killServerProcess(
             conn.connectionId,
@@ -2693,7 +2906,9 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           }
           return resp.killed;
         } catch (err) {
-          applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
+          const msg = formatError(err);
+          set({ diagnosticsError: msg });
+          applyTabPatch(get().activeTabId, { errorMessage: msg });
           return false;
         }
       },
@@ -2719,7 +2934,11 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       async executeQuery(confirmedDangerous = false) {
         const state = get();
         if (confirmedDangerous && state.pendingConfirmation?.isExplain) {
-          await get().explainActiveSql(Boolean(state.pendingConfirmation.explainAnalyze), true);
+          await get().explainActiveSql(
+            Boolean(state.pendingConfirmation.explainAnalyze),
+            true,
+            state.pendingConfirmation.params,
+          );
           return;
         }
         // P0 safety invariant: when confirming a pending dangerous SQL warning, ALWAYS execute
@@ -2931,7 +3150,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         useToastStore.getState().pushToast("SQL formatted", "success");
       },
 
-      async explainActiveSql(analyze = false, confirmedDangerous = false) {
+      async explainActiveSql(analyze = false, confirmedDangerous = false, params) {
         const originTabId = get().activeTabId;
         const { connection, sql, pageSize } = get();
         if (!connection || !sql.trim()) {
@@ -2957,6 +3176,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               analyze,
               confirmedDangerous,
               requestId,
+              ...(params && Object.keys(params).length > 0 ? { params } : {}),
             });
             if (opId !== getTabSeq(originTabId, "query")) {
               return;
@@ -2978,6 +3198,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                   reason: err.message,
                   isExplain: true,
                   explainAnalyze: analyze,
+                  ...(params ? { params } : {}),
                 },
               });
               return;
@@ -3186,8 +3407,9 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         try {
           return await ipc.computeColumnStats(sessionId, columnIndex, topK);
         } catch (err) {
-          applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
-          return null;
+          const msg = formatError(err);
+          applyTabPatch(get().activeTabId, { errorMessage: msg });
+          throw new Error(msg);
         }
       },
 
@@ -3273,11 +3495,14 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         if (!ipc.previewImportContent) {
           return null;
         }
+        set({ importPreviewError: null });
         try {
           return await ipc.previewImportContent(content, format, 10);
         } catch (err) {
-          applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
-          return null;
+          const msg = formatError(err);
+          set({ importPreviewError: msg });
+          applyTabPatch(get().activeTabId, { errorMessage: msg });
+          throw new Error(msg);
         }
       },
 

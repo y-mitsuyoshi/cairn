@@ -1,6 +1,7 @@
 //! Tauri v2 desktop application library entrypoint for `cairn`.
 
 pub mod commands;
+pub mod demo;
 pub mod state;
 pub mod updater;
 
@@ -41,11 +42,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = sweep_orphan_spill_files(&sweep_root, Duration::ZERO);
             });
 
-            let store = match app.path().app_data_dir() {
-                Ok(dir) => {
+            let data_dir = app.path().app_data_dir().ok();
+            let store = match &data_dir {
+                Some(dir) => {
                     Store::open(dir.join("cairn.sqlite")).or_else(|_| Store::open_in_memory())?
                 }
-                Err(_) => Store::open_in_memory()?,
+                None => Store::open_in_memory()?,
             };
             let settings = store.settings().get().unwrap_or_default();
             let enterprise = load_enterprise_policy_fail_closed(&default_enterprise_policy_path());
@@ -59,7 +61,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .and_then(|v| v.get("pubkey"))
                 .and_then(|v| v.as_str());
 
-            let state = AppState::default_oss(store, Some(process_spill_dir.clone()));
+            let mut state = AppState::default_oss(store, Some(process_spill_dir.clone()));
+            if let Some(dir) = data_dir {
+                state = state.with_data_dir(dir);
+            }
 
             if should_initialize_updater(&effective, updater_pubkey) {
                 app.handle()
@@ -72,6 +77,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .invoke_handler(tauri::generate_handler![
             commands::connect_sqlite,
+            commands::connect_demo_sqlite,
+            commands::get_sqlite_path_hints,
             commands::connect_postgres,
             commands::connect_mysql,
             commands::connect_spanner_sidecar,

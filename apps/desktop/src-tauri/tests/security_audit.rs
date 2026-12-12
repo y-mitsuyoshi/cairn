@@ -320,6 +320,12 @@ fn spanner_emulator_loopback_validation_and_export_filename_sanitization() {
         "COM1",
         "bad\0name.csv",
         "line\nbreak.csv",
+        "bad<angle>.csv",
+        "bad\"quote.csv",
+        "bad|pipe.csv",
+        "bad?wild*.csv",
+        "...leading.csv",
+        "trailing...",
     ] {
         assert!(
             sanitize_export_filename(bad_name).is_err(),
@@ -746,37 +752,21 @@ async fn round2_import_kill_process_and_explain_analyze_enforce_ro_and_prod_poli
     .unwrap_err();
     assert!(matches!(ro_import_err, CairnError::ReadOnlyViolation(_)));
 
-    let ro_explain_write_err = explain_sql_structured_impl(
-        &state,
-        prod_rw.connection_id,
-        "DELETE FROM customers WHERE id = 1".to_string(),
-        Some(true),
-        Some(true),
-        None,
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(
-        ro_explain_write_err,
-        CairnError::ReadOnlyViolation(_)
-    ));
-
-    let prod_explain_confirm_err = explain_sql_structured_impl(
+    // SQLite EXPLAIN QUERY PLAN never executes the query, so it succeeds on Production without confirmation
+    let sqlite_plan = explain_sql_structured_impl(
         &state,
         prod_rw.connection_id,
         "SELECT * FROM customers".to_string(),
         Some(true),
         Some(false),
         None,
+        None,
     )
     .await
-    .unwrap_err();
-    assert!(matches!(
-        prod_explain_confirm_err,
-        CairnError::ConfirmationRequired(_)
-    ));
+    .unwrap();
+    assert!(!sqlite_plan.analyzed);
 
-    // 4. kill_server_process enforces Read-Only and Production confirmation + audits execution
+    // 4. kill_server_process & Postgres EXPLAIN ANALYZE enforce Read-Only + Production confirmation
     let mock_ro_id = uuid::Uuid::new_v4();
     let mock_prod_rw_id = uuid::Uuid::new_v4();
     let profile_id = uuid::Uuid::new_v4();
@@ -801,6 +791,38 @@ async fn round2_import_kill_process_and_explain_analyze_enforce_ro_and_prod_poli
             },
         );
     }
+
+    let ro_explain_write_err = explain_sql_structured_impl(
+        &state,
+        mock_ro_id,
+        "DELETE FROM customers WHERE id = 1".to_string(),
+        Some(true),
+        Some(true),
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        ro_explain_write_err,
+        CairnError::ReadOnlyViolation(_)
+    ));
+
+    let prod_explain_confirm_err = explain_sql_structured_impl(
+        &state,
+        mock_prod_rw_id,
+        "SELECT * FROM customers".to_string(),
+        Some(true),
+        Some(false),
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        prod_explain_confirm_err,
+        CairnError::ConfirmationRequired(_)
+    ));
 
     let kill_ro_err = kill_server_process_impl(&state, mock_ro_id, "9988".to_string(), Some(true))
         .await

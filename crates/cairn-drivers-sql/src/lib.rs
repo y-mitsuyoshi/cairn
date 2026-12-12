@@ -26,14 +26,17 @@ pub use ssh::{HostKeyVerifier, SshAuth, SshTunnelConfig, SshTunnelHandle};
 pub use tls::{build_rustls_config, ensure_rustls_ring_provider, TlsConfig};
 
 /// Strip any leading `EXPLAIN ...` (including `EXPLAIN QUERY PLAN`, `EXPLAIN (FORMAT JSON)`,
-/// `EXPLAIN FORMAT=JSON`, `EXPLAIN ANALYZE`) prefix from a SQL statement so drivers never
-/// double-prefix `EXPLAIN EXPLAIN ...`.
+/// `EXPLAIN FORMAT=JSON`, `EXPLAIN ANALYZE`, and MariaDB `ANALYZE [FORMAT=JSON] SELECT/WITH`)
+/// prefix from a SQL statement so drivers never double-prefix `EXPLAIN EXPLAIN ...`.
 pub fn strip_leading_explain_prefix(sql: &str) -> &str {
-    let mut rest = sql.trim();
-    let Some(after_explain) = strip_keyword_ci(rest, "EXPLAIN") else {
-        return rest;
+    let trimmed = sql.trim();
+    let (mut rest, from_analyze) = if let Some(after) = strip_keyword_ci(trimmed, "EXPLAIN") {
+        (after.trim_start(), false)
+    } else if let Some(after) = strip_keyword_ci(trimmed, "ANALYZE") {
+        (after.trim_start(), true)
+    } else {
+        return trimmed;
     };
-    rest = after_explain.trim_start();
 
     loop {
         if rest.starts_with('(') {
@@ -74,8 +77,17 @@ pub fn strip_leading_explain_prefix(sql: &str) -> &str {
         }
     }
 
+    if from_analyze {
+        let is_query_body = ["SELECT", "WITH", "VALUES"]
+            .iter()
+            .any(|kw| strip_keyword_ci(rest, kw).is_some());
+        if !is_query_body {
+            return trimmed;
+        }
+    }
+
     if rest.is_empty() {
-        sql.trim()
+        trimmed
     } else {
         rest
     }

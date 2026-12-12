@@ -1485,7 +1485,7 @@ impl SpannerSession {
         analyze: bool,
         cancel: &CancellationToken,
     ) -> Result<serde_json::Value, HttpJsonError> {
-        let cleaned = sql.trim();
+        let cleaned = strip_spanner_explain_prefix(sql);
         let query_mode = if analyze { "PROFILE" } else { "PLAN" };
         match &self.backend {
             SessionBackend::Rest(rest) => {
@@ -1585,6 +1585,46 @@ impl SpannerSession {
             )
             .await;
         }
+    }
+}
+
+fn strip_spanner_explain_prefix(sql: &str) -> &str {
+    let trimmed = sql.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("EXPLAIN") {
+        return trimmed;
+    }
+    let after_explain = &trimmed[7..];
+    if !after_explain.starts_with(|c: char| c.is_ascii_whitespace() || c == '(') {
+        return trimmed;
+    }
+    let mut rest = after_explain.trim_start();
+    loop {
+        if rest.starts_with('(') {
+            if let Some(close_idx) = rest.find(')') {
+                rest = rest[close_idx + 1..].trim_start();
+                continue;
+            }
+            break;
+        }
+        let mut matched = false;
+        for kw in ["ANALYZE", "ANALYSE", "VERBOSE"] {
+            if rest.len() >= kw.len() && rest[..kw.len()].eq_ignore_ascii_case(kw) {
+                let tail = &rest[kw.len()..];
+                if tail.is_empty() || tail.starts_with(|c: char| c.is_ascii_whitespace()) {
+                    rest = tail.trim_start();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    if rest.is_empty() {
+        trimmed
+    } else {
+        rest
     }
 }
 
@@ -2307,5 +2347,21 @@ mod tests {
         .unwrap();
         let sess = SpannerSession::connect(mock_params).await.unwrap();
         assert!(matches!(sess.backend, SessionBackend::Mock { .. }));
+    }
+
+    #[test]
+    fn spanner_explain_prefix_stripper_avoids_invalid_explain_keyword() {
+        assert_eq!(
+            strip_spanner_explain_prefix("EXPLAIN SELECT * FROM Singers"),
+            "SELECT * FROM Singers"
+        );
+        assert_eq!(
+            strip_spanner_explain_prefix("EXPLAIN (ANALYZE) SELECT 1"),
+            "SELECT 1"
+        );
+        assert_eq!(
+            strip_spanner_explain_prefix("SELECT * FROM Singers"),
+            "SELECT * FROM Singers"
+        );
     }
 }

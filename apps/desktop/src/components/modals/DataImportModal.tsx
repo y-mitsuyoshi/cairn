@@ -34,6 +34,9 @@ export interface DataImportModalProps {
     | undefined;
 }
 
+export const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
+const LARGE_TEXTAREA_THRESHOLD = 256 * 1024;
+
 export function DataImportModal({
   open,
   mode,
@@ -54,6 +57,7 @@ export function DataImportModal({
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [content, setContent] = useState("");
+  const [loadedFileMeta, setLoadedFileMeta] = useState<{ name: string; size: number } | null>(null);
   const [formatOverride, setFormatOverride] = useState<"" | "csv" | "tsv" | "json" | "ndjson">("");
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [namespace, setNamespace] = useState(initialNamespace);
@@ -73,6 +77,7 @@ export function DataImportModal({
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setStep(1);
       setContent("");
+      setLoadedFileMeta(null);
       setFormatOverride("");
       setPreview(null);
       setNamespace(initialNamespace);
@@ -107,12 +112,23 @@ export function DataImportModal({
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > MAX_IMPORT_BYTES) {
+      setError(
+        `File "${file.name}" is ${(file.size / (1024 * 1024)).toFixed(1)} MiB, exceeding the 16 MiB import limit.`,
+      );
+      e.target.value = "";
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
         setContent(reader.result);
+        setLoadedFileMeta({ name: file.name, size: file.size });
         setError(null);
       }
+    };
+    reader.onerror = () => {
+      setError(`Failed to read file "${file.name}".`);
     };
     reader.readAsText(file);
   };
@@ -120,6 +136,10 @@ export function DataImportModal({
   const handlePreview = async () => {
     if (!content.trim()) {
       setError("Paste data or choose a file to preview.");
+      return;
+    }
+    if (new TextEncoder().encode(content).byteLength > MAX_IMPORT_BYTES) {
+      setError("Import payload exceeds the 16 MiB maximum size limit.");
       return;
     }
     setIsBusy(true);
@@ -137,6 +157,8 @@ export function DataImportModal({
       }
       setColumnMapping(initialMap);
       setStep(2);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsBusy(false);
     }
@@ -151,6 +173,13 @@ export function DataImportModal({
           setError("Target table name is required.");
           return;
         }
+        let targetNs = namespace.trim();
+        let targetTbl = table.trim();
+        if (!targetNs && targetTbl.includes(".")) {
+          const dot = targetTbl.indexOf(".");
+          targetNs = targetTbl.slice(0, dot).trim();
+          targetTbl = targetTbl.slice(dot + 1).trim();
+        }
         const detectedFmt =
           (formatOverride || preview?.detectedFormat || "csv") as
             | "csv"
@@ -164,8 +193,8 @@ export function DataImportModal({
           }
         }
         const res = await onImportRelational({
-          ...(namespace.trim() ? { namespace: namespace.trim() } : {}),
-          table: table.trim(),
+          ...(targetNs ? { namespace: targetNs } : {}),
+          table: targetTbl,
           content,
           format: detectedFmt,
           columnMapping: filteredMapping,
@@ -191,7 +220,11 @@ export function DataImportModal({
         }
         const rawFmt = formatOverride || preview?.detectedFormat || "json";
         const docFmt: "json" | "ndjson" | "csv" =
-          rawFmt === "ndjson" || rawFmt === "csv" ? rawFmt : "json";
+          rawFmt === "ndjson"
+            ? "ndjson"
+            : rawFmt === "csv" || rawFmt === "tsv"
+              ? "csv"
+              : "json";
         const res = await onImportDocuments({
           database: database.trim(),
           collection: collection.trim(),
@@ -317,19 +350,48 @@ export function DataImportModal({
                 </label>
               </div>
 
-              <label className="block space-y-1">
-                <span className="text-slate-600 dark:text-slate-400">
-                  Or paste CSV / TSV / JSON / NDJSON content directly:
-                </span>
-                <textarea
-                  aria-label="Import content"
-                  rows={10}
-                  value={content}
-                  onChange={(e) => setContent(e.target.value)}
-                  placeholder={'id,name,email\n1,Alice,alice@example.com\n2,Bob,bob@example.com'}
-                  className="w-full rounded border border-slate-300 bg-slate-50 p-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                />
-              </label>
+              {content.length > LARGE_TEXTAREA_THRESHOLD ? (
+                <div className="space-y-2 rounded border border-emerald-500/40 bg-emerald-50/50 p-3 dark:bg-emerald-950/20">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono font-semibold text-emerald-800 dark:text-emerald-200">
+                      Loaded {loadedFileMeta?.name ?? "large payload"} (
+                      {(content.length / 1024).toFixed(0)} KiB) — direct textarea editing disabled
+                      for smooth performance
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContent("");
+                        setLoadedFileMeta(null);
+                      }}
+                      className="rounded border border-slate-300 px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      Clear File
+                    </button>
+                  </div>
+                  <pre className="max-h-40 overflow-auto rounded border border-slate-200 bg-white p-2 font-mono text-[11px] text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
+                    {content.slice(0, 4096)}
+                    {"\n... (preview truncated to first 4 KiB)"}
+                  </pre>
+                </div>
+              ) : (
+                <label className="block space-y-1">
+                  <span className="text-slate-600 dark:text-slate-400">
+                    Or paste CSV / TSV / JSON / NDJSON content directly (max 16 MiB):
+                  </span>
+                  <textarea
+                    aria-label="Import content"
+                    rows={10}
+                    value={content}
+                    onChange={(e) => {
+                      setContent(e.target.value);
+                      setLoadedFileMeta(null);
+                    }}
+                    placeholder={'id,name,email\n1,Alice,alice@example.com\n2,Bob,bob@example.com'}
+                    className="w-full rounded border border-slate-300 bg-slate-50 p-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </label>
+              )}
             </>
           ) : step === 2 && preview ? (
             <>
@@ -356,6 +418,17 @@ export function DataImportModal({
                 </label>
               </div>
 
+              {preview.warnings && preview.warnings.length > 0 ? (
+                <div className="space-y-1 rounded border border-amber-500/40 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-950/35 dark:text-amber-200">
+                  <div className="font-semibold">Import Preview Warnings:</div>
+                  {preview.warnings.map((w, idx) => (
+                    <div key={idx} className="font-mono text-[11px]">
+                      • {w}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
               {mode === "relational" ? (
                 <div className="grid gap-2 sm:grid-cols-2">
                   <label className="space-y-1">
@@ -378,7 +451,16 @@ export function DataImportModal({
                       aria-label="Import target table"
                       list="cairn-import-tables"
                       value={table}
-                      onChange={(e) => setTable(e.target.value)}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (!namespace.trim() && raw.includes(".") && tableNames.includes(raw)) {
+                          const dot = raw.indexOf(".");
+                          setNamespace(raw.slice(0, dot));
+                          setTable(raw.slice(dot + 1));
+                        } else {
+                          setTable(raw);
+                        }
+                      }}
                       placeholder="users"
                       className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     />

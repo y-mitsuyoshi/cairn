@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import type { EngineId, EnvironmentTag } from "../ipc/tauriClient";
 import {
   type RedisTopologyMode,
   type SpannerDialect,
   isReadOnlyForcedByPolicy,
+  normalizeSqlitePath,
   useSessionStore,
 } from "../store/sessionStore";
 import { sanitizeUriList, sanitizeUriPassword } from "../utils/uriUtils";
@@ -30,6 +31,7 @@ const ENGINE_OPTIONS: ReadonlyArray<{ id: EngineId; label: string }> = [
 
 export interface ConnectionBarProps {
   store?: typeof useSessionStore | undefined;
+  openConfigTrigger?: number | undefined;
   onOpenKnownHosts?: (() => void) | undefined;
   onOpenServerMonitor?: (() => void) | undefined;
   onOpenSecurityUpdates?: (() => void) | undefined;
@@ -37,6 +39,7 @@ export interface ConnectionBarProps {
 
 export function ConnectionBar({
   store = useSessionStore,
+  openConfigTrigger = 0,
   onOpenKnownHosts,
   onOpenServerMonitor,
   onOpenSecurityUpdates,
@@ -117,6 +120,15 @@ export function ConnectionBar({
 
   const [panelOpen, setPanelOpen] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (openConfigTrigger > 0) {
+      setPanelOpen(true);
+    }
+  }, [openConfigTrigger]);
+
+  const isWindowsHost =
+    typeof navigator !== "undefined" && /win/i.test(navigator.platform || navigator.userAgent);
 
   const activeEnv = connection?.environment ?? environment;
   const effectiveReadOnly = connection ? connection.readOnly : readOnly;
@@ -235,12 +247,22 @@ export function ConnectionBar({
             aria-label="SQLite path"
             value={filePath}
             onChange={(e) => setFilePath(e.target.value)}
+            onBlur={() => {
+              const cleaned = normalizeSqlitePath(filePath);
+              if (cleaned !== filePath) {
+                setFilePath(cleaned);
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !connection) {
                 void connect();
               }
             }}
-            placeholder=":memory: or /path/to/database.db"
+            placeholder={
+              isWindowsHost
+                ? "C:\\data\\app.db or :memory:"
+                : ":memory: or /path/to/database.db"
+            }
             className="min-w-36 flex-1 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
           />
         ) : (
@@ -254,8 +276,11 @@ export function ConnectionBar({
           </button>
         )}
 
-        {/* Quick Database Switcher when connected */}
-        {connection && databases.length > 0 ? (
+        {/* Quick Database Switcher when connected (hidden for single-DB SQLite / Spanner / Cluster) */}
+        {connection &&
+        connection.engine !== "sqlite" &&
+        connection.engine !== "cloud_spanner" &&
+        databases.length > 1 ? (
           <select
             aria-label="Active database switcher"
             value={activeDatabase ?? ""}

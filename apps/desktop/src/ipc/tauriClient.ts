@@ -47,6 +47,25 @@ export interface ConnectSqliteRequest {
   readOnly?: boolean;
 }
 
+export interface ConnectDemoSqliteRequest {
+  reset?: boolean;
+  readOnly?: boolean;
+}
+
+export interface ConnectDemoSqliteResponse {
+  connection: ConnectResponse;
+  schema: RelationalSchema;
+  starterSql: string;
+  seededQueryCount: number;
+  demoPath: string;
+}
+
+export interface SqlitePathHints {
+  dataDir: string;
+  scratchDbPath: string;
+  demoDbPath: string;
+}
+
 export interface ConnectPostgresRequest {
   profileId?: string;
   host: string;
@@ -283,6 +302,7 @@ export interface ExplainSqlRequest {
   analyze?: boolean;
   confirmedDangerous?: boolean;
   requestId?: string;
+  params?: Record<string, ParamBindValue>;
 }
 
 export interface ExplainWarning {
@@ -400,6 +420,7 @@ export interface ImportPreview {
   sampleRows: (string | null)[][];
   estimatedRows: number;
   byteSize?: number;
+  warnings?: string[];
 }
 
 export interface ImportDataToTableRequest {
@@ -742,6 +763,8 @@ export async function decodeArrowIpcBytesLazy(
 
 export interface CairnIpcClient {
   connectSqlite(req: ConnectSqliteRequest): Promise<ConnectResponse>;
+  connectDemoSqlite?(req?: ConnectDemoSqliteRequest): Promise<ConnectDemoSqliteResponse>;
+  getSqlitePathHints?(): Promise<SqlitePathHints>;
   connectPostgres?(req: ConnectPostgresRequest): Promise<ConnectResponse>;
   connectMysql?(req: ConnectMysqlRequest): Promise<ConnectResponse>;
   connectSpannerSidecar?(req: ConnectSpannerSidecarRequest): Promise<ConnectResponse>;
@@ -831,6 +854,12 @@ export interface CairnIpcClient {
 export const tauriIpcClient: CairnIpcClient = {
   connectSqlite(req) {
     return invoke<ConnectResponse>("connect_sqlite", { req });
+  },
+  connectDemoSqlite(req = {}) {
+    return invoke<ConnectDemoSqliteResponse>("connect_demo_sqlite", { req });
+  },
+  getSqlitePathHints() {
+    return invoke<SqlitePathHints>("get_sqlite_path_hints");
   },
   connectPostgres(req) {
     return invoke<ConnectResponse>("connect_postgres", { req });
@@ -928,6 +957,7 @@ export const tauriIpcClient: CairnIpcClient = {
         ? { confirmedDangerous: req.confirmedDangerous }
         : {}),
       ...(req.requestId !== undefined ? { requestId: req.requestId } : {}),
+      ...(req.params !== undefined ? { params: req.params } : {}),
     });
   },
   computeColumnStats(resultId, columnIndex, topK) {

@@ -329,6 +329,7 @@ async fn live_postgres_e2e_binary_types_introspection_ro_cancel_and_arrow_spill(
         Some(true),
         Some(false),
         None,
+        None,
     )
     .await
     .unwrap();

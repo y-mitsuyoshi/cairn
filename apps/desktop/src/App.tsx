@@ -5,9 +5,10 @@ import { SchemaExplorer } from "./components/SchemaExplorer";
 import { SqlEditor, type SqlEditorHandle } from "./components/SqlEditor";
 import { ToastContainer } from "./components/ToastContainer";
 import { VirtualResultGrid } from "./components/VirtualResultGrid";
+import { WelcomeWorkspace } from "./components/WelcomeWorkspace";
 import type { PaletteCommand } from "./components/palette/CommandPalette";
-import type { ParamBindValue, QueryParamSpec } from "./ipc/tauriClient";
-import { useSessionStore } from "./store/sessionStore";
+import type { EngineId, ParamBindValue, QueryParamSpec } from "./ipc/tauriClient";
+import { type ActiveParadigm, useSessionStore } from "./store/sessionStore";
 import { useStagingStore } from "./store/stagingStore";
 import { quoteQualifiedTableName } from "./utils/exportData";
 
@@ -293,7 +294,11 @@ const SqlEditorSection = memo(function SqlEditorSection({
   store: typeof useSessionStore;
   heightPx: number;
   onOpenSavedQueries: () => void;
-  onPromptParams: (sql: string, specs: QueryParamSpec[], isSelection: boolean) => void;
+  onPromptParams: (
+    sql: string,
+    specs: QueryParamSpec[],
+    mode: "execute" | "explain" | "explain_analyze",
+  ) => void;
 }) {
   const editorRef = useRef<SqlEditorHandle | null>(null);
   const activeTabId = store((s) => s.activeTabId);
@@ -318,13 +323,20 @@ const SqlEditorSection = memo(function SqlEditorSection({
 
   const handleRun = useCallback(
     (selectedSql?: string) => {
+      const cur = store.getState();
+      if (!cur.connection || cur.isExecuting) {
+        return;
+      }
       const sel = selectedSql ?? editorRef.current?.getSelectedSql() ?? "";
       const isSelection = sel.trim().length > 0;
-      const sqlToRun = isSelection ? sel : store.getState().sql;
+      const sqlToRun = isSelection ? sel : cur.sql;
+      if (!sqlToRun.trim()) {
+        return;
+      }
 
       void extractSqlParams(sqlToRun).then((specs) => {
         if (specs.length > 0) {
-          onPromptParams(sqlToRun, specs, isSelection);
+          onPromptParams(sqlToRun, specs, "execute");
         } else if (isSelection) {
           void executeSqlText(sel);
         } else {
@@ -333,6 +345,23 @@ const SqlEditorSection = memo(function SqlEditorSection({
       });
     },
     [executeQuery, executeSqlText, extractSqlParams, onPromptParams, store],
+  );
+
+  const handleExplain = useCallback(
+    (analyze: boolean) => {
+      const cur = store.getState();
+      if (!cur.connection || cur.isExecuting || !cur.sql.trim()) {
+        return;
+      }
+      void extractSqlParams(cur.sql).then((specs) => {
+        if (specs.length > 0) {
+          onPromptParams(cur.sql, specs, analyze ? "explain_analyze" : "explain");
+        } else {
+          void explainActiveSql(analyze);
+        }
+      });
+    },
+    [explainActiveSql, extractSqlParams, onPromptParams, store],
   );
 
   return (
@@ -358,7 +387,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
         <button
           type="button"
           disabled={!connection || !sql.trim() || isExecuting}
-          onClick={() => void explainActiveSql(false)}
+          onClick={() => handleExplain(false)}
           title="Run visual EXPLAIN query plan"
           className="rounded border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
         >
@@ -367,7 +396,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
         <button
           type="button"
           disabled={!connection || !sql.trim() || isExecuting}
-          onClick={() => void explainActiveSql(true)}
+          onClick={() => handleExplain(true)}
           title="Run EXPLAIN ANALYZE with actual runtime timings"
           className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
         >
@@ -417,13 +446,19 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   onImportTable,
   onOpenSavedQueries,
   onPromptParams,
+  onLaunchDemo,
 }: {
   store: typeof useSessionStore;
   onInspectDdl: (namespace: string, table: string) => void;
   onOpenErDiagram: () => void;
   onImportTable: (namespace: string, table: string) => void;
   onOpenSavedQueries: () => void;
-  onPromptParams: (sql: string, specs: QueryParamSpec[], isSelection: boolean) => void;
+  onPromptParams: (
+    sql: string,
+    specs: QueryParamSpec[],
+    mode: "execute" | "explain" | "explain_analyze",
+  ) => void;
+  onLaunchDemo: () => void;
 }) {
   const connection = store((s) => s.connection);
   const engine = store((s) => s.engine);
@@ -540,6 +575,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
         onInspectDdl={onInspectDdl}
         onOpenErDiagram={onOpenErDiagram}
         onOpenImport={onImportTable}
+        onLaunchDemo={onLaunchDemo}
       />
 
       {!sidebarCollapsed ? (
@@ -872,12 +908,19 @@ export function App({ store = useSessionStore }: AppProps) {
   const environment = store((s) => s.environment);
   const schema = store((s) => s.schema);
   const databases = store((s) => s.databases);
+  const docMode = store((s) => s.docMode);
   const docDatabase = store((s) => s.docDatabase);
   const docCollection = store((s) => s.docCollection);
+  const docFilterJson = store((s) => s.docFilterJson);
+  const docPipelineJson = store((s) => s.docPipelineJson);
   const sql = store((s) => s.sql);
+  const resultMeta = store((s) => s.resultMeta);
+  const errorMessage = store((s) => s.errorMessage);
   const activeTabId = store((s) => s.activeTabId);
   const profiles = store((s) => s.profiles);
+  const sqlitePathHints = store((s) => s.sqlitePathHints);
   const readOnly = store((s) => s.readOnly);
+  const isConnecting = store((s) => s.isConnecting);
   const isExecuting = store((s) => s.isExecuting);
   const appSettings = store((s) => s.appSettings);
   const securityPolicy = store((s) => s.securityPolicy);
@@ -889,16 +932,28 @@ export function App({ store = useSessionStore }: AppProps) {
   const explainPlan = store((s) => s.explainPlan);
   const serverProcesses = store((s) => s.serverProcesses);
   const serverMetrics = store((s) => s.serverMetrics);
+  const diagnosticsError = store((s) => s.diagnosticsError);
+  const securityCheckError = store((s) => s.securityCheckError);
+  const knownHostsError = store((s) => s.knownHostsError);
 
   const loadAppSettings = store((s) => s.loadAppSettings);
   const loadProfiles = store((s) => s.loadProfiles);
+  const loadSqlitePathHints = store((s) => s.loadSqlitePathHints);
   const restoreWorkspaceTabs = store((s) => s.restoreWorkspaceTabs);
+  const flushWorkspaceTabs = store((s) => s.flushWorkspaceTabs);
+  const setEngine = store((s) => s.setEngine);
+  const setFilePath = store((s) => s.setFilePath);
   const setActiveParadigm = store((s) => s.setActiveParadigm);
   const setSql = store((s) => s.setSql);
+  const setDocMode = store((s) => s.setDocMode);
+  const setDocFilterJson = store((s) => s.setDocFilterJson);
+  const setDocPipelineJson = store((s) => s.setDocPipelineJson);
   const setReadOnly = store((s) => s.setReadOnly);
   const connect = store((s) => s.connect);
+  const launchDemoDatabase = store((s) => s.launchDemoDatabase);
   const disconnect = store((s) => s.disconnect);
   const switchDatabase = store((s) => s.switchDatabase);
+  const extractSqlParams = store((s) => s.extractSqlParams);
   const executeQuery = store((s) => s.executeQuery);
   const executeSqlText = store((s) => s.executeSqlText);
   const cancelActiveQuery = store((s) => s.cancelActiveQuery);
@@ -936,6 +991,8 @@ export function App({ store = useSessionStore }: AppProps) {
     (s) => Object.keys(s.updates).length + s.inserts.length + Object.keys(s.deletes).length,
   );
 
+  const [dismissedWelcome, setDismissedWelcome] = useState(false);
+  const [configOpenTrigger, setConfigOpenTrigger] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -954,8 +1011,8 @@ export function App({ store = useSessionStore }: AppProps) {
     open: boolean;
     sql: string;
     specs: QueryParamSpec[];
-    isSelection: boolean;
-  }>({ open: false, sql: "", specs: [], isSelection: false });
+    mode: "execute" | "explain" | "explain_analyze";
+  }>({ open: false, sql: "", specs: [], mode: "execute" });
   const [recentParamsByTab, setRecentParamsByTab] = useState<
     Record<string, Record<string, ParamBindValue>>
   >({});
@@ -969,10 +1026,17 @@ export function App({ store = useSessionStore }: AppProps) {
   useEffect(() => {
     if (store === useSessionStore) {
       restoreWorkspaceTabs();
+      window.addEventListener("beforeunload", flushWorkspaceTabs);
     }
     void loadAppSettings();
     void loadProfiles();
-  }, [store, restoreWorkspaceTabs, loadAppSettings, loadProfiles]);
+    void loadSqlitePathHints();
+    return () => {
+      if (store === useSessionStore) {
+        window.removeEventListener("beforeunload", flushWorkspaceTabs);
+      }
+    };
+  }, [store, restoreWorkspaceTabs, flushWorkspaceTabs, loadAppSettings, loadProfiles, loadSqlitePathHints]);
 
   // Preload paradigm chunks proactively when user picks MongoDB / Redis / Valkey for instant switch.
   useEffect(() => {
@@ -1012,7 +1076,11 @@ export function App({ store = useSessionStore }: AppProps) {
       if (anyModalOpen) {
         return;
       }
-      if (key === "t" && !e.shiftKey) {
+      if (key === "s" && !e.shiftKey) {
+        // P1 fix: intercept Ctrl/Cmd+S globally to open Saved Queries instead of WebView2 Save Webpage dialog
+        e.preventDefault();
+        setSavedQueriesOpen(true);
+      } else if (key === "t" && !e.shiftKey) {
         e.preventDefault();
         addTab();
       } else if (key === "w" && !e.shiftKey) {
@@ -1050,11 +1118,92 @@ export function App({ store = useSessionStore }: AppProps) {
   }, []);
 
   const handlePromptParams = useCallback(
-    (targetSql: string, specs: QueryParamSpec[], isSelection: boolean) => {
-      setParamPrompt({ open: true, sql: targetSql, specs, isSelection });
+    (
+      targetSql: string,
+      specs: QueryParamSpec[],
+      mode: "execute" | "explain" | "explain_analyze",
+    ) => {
+      setParamPrompt({ open: true, sql: targetSql, specs, mode });
     },
     [],
   );
+
+  const runActiveSqlWithParams = useCallback(() => {
+    const cur = store.getState();
+    if (!cur.connection || cur.isExecuting || !cur.sql.trim()) {
+      return;
+    }
+    void extractSqlParams(cur.sql).then((specs) => {
+      if (specs.length > 0) {
+        handlePromptParams(cur.sql, specs, "execute");
+      } else {
+        void executeQuery(false);
+      }
+    });
+  }, [executeQuery, extractSqlParams, handlePromptParams, store]);
+
+  const handleLoadSnippetText = useCallback(
+    (snippetText: string, targetParadigm: ActiveParadigm = "relational") => {
+      setDismissedWelcome(true);
+      setActiveParadigm(targetParadigm);
+      if (targetParadigm === "document") {
+        const trimmed = snippetText.trim();
+        if (trimmed.startsWith("[")) {
+          setDocMode("aggregate");
+          setDocPipelineJson(snippetText);
+        } else {
+          setDocMode("find");
+          setDocFilterJson(snippetText);
+        }
+      } else if (targetParadigm === "relational") {
+        setSql(snippetText);
+      }
+    },
+    [setActiveParadigm, setDocFilterJson, setDocMode, setDocPipelineJson, setSql],
+  );
+
+  const handleOpenSnippetInNewTab = useCallback(
+    (snippetText: string, title: string, targetParadigm: ActiveParadigm = "relational") => {
+      setDismissedWelcome(true);
+      addTab(targetParadigm, title);
+      handleLoadSnippetText(snippetText, targetParadigm);
+    },
+    [addTab, handleLoadSnippetText],
+  );
+
+  const handleSelectWelcomeEngine = useCallback(
+    (eng: EngineId) => {
+      setEngine(eng);
+      setDismissedWelcome(true);
+      if (eng === "mongo_db") {
+        setActiveParadigm("document");
+      } else if (eng === "redis" || eng === "valkey") {
+        setActiveParadigm("key_value");
+      } else {
+        setActiveParadigm("relational");
+      }
+      if (eng !== "sqlite") {
+        setConfigOpenTrigger((n) => n + 1);
+      }
+    },
+    [setActiveParadigm, setEngine],
+  );
+
+  const handleConnectSqlitePath = useCallback(
+    (path: string) => {
+      setEngine("sqlite");
+      setFilePath(path);
+      setActiveParadigm("relational");
+      setDismissedWelcome(true);
+      void connect();
+    },
+    [connect, setActiveParadigm, setEngine, setFilePath],
+  );
+
+  const handleLaunchDemo = useCallback(() => {
+    setDismissedWelcome(true);
+    void launchDemoDatabase();
+  }, [launchDemoDatabase]);
 
   const isRelationalConnected = Boolean(
     connection &&
@@ -1076,7 +1225,7 @@ export function App({ store = useSessionStore }: AppProps) {
           category: "Query",
           label: "Execute Active SQL Statement",
           shortcut: "Cmd/Ctrl+Enter",
-          action: () => void executeQuery(false),
+          action: runActiveSqlWithParams,
         },
         {
           id: "format-sql",
@@ -1109,6 +1258,21 @@ export function App({ store = useSessionStore }: AppProps) {
     }
 
     base.push(
+      {
+        id: "launch-demo",
+        category: "Demo",
+        label: "Launch Interactive Demo Database (SQLite)",
+        action: handleLaunchDemo,
+      },
+      {
+        id: "reset-demo",
+        category: "Demo",
+        label: "Reset Demo Database (SQLite)",
+        action: () => {
+          setDismissedWelcome(true);
+          void launchDemoDatabase({ reset: true });
+        },
+      },
       {
         id: "new-tab",
         category: "Tabs",
@@ -1293,13 +1457,19 @@ export function App({ store = useSessionStore }: AppProps) {
         });
       }
 
-      for (const db of databases) {
-        base.push({
-          id: `switch-db-${db}`,
-          category: "Database",
-          label: `Switch Database: ${db}`,
-          action: () => void switchDatabase(db),
-        });
+      if (
+        connection.engine !== "sqlite" &&
+        connection.engine !== "cloud_spanner" &&
+        databases.length > 1
+      ) {
+        for (const db of databases) {
+          base.push({
+            id: `switch-db-${db}`,
+            category: "Database",
+            label: `Switch Database: ${db}`,
+            action: () => void switchDatabase(db),
+          });
+        }
       }
     }
 
@@ -1348,16 +1518,18 @@ export function App({ store = useSessionStore }: AppProps) {
     disconnect,
     effectiveRo,
     engine,
-    executeQuery,
     explainActiveSql,
     exportCurrentResult,
     exportCurrentResultToFile,
     formatActiveSql,
+    handleLaunchDemo,
     isExecuting,
     isRelationalConnected,
+    launchDemoDatabase,
     profiles,
     refreshCollections,
     refreshSchema,
+    runActiveSqlWithParams,
     scanKvKeys,
     schema,
     securityPolicy?.managedByEnterprisePolicy,
@@ -1372,10 +1544,25 @@ export function App({ store = useSessionStore }: AppProps) {
     updatesCount,
   ]);
 
+  const showWelcome =
+    paradigm === "relational" &&
+    !connection &&
+    !resultMeta &&
+    !errorMessage &&
+    !dismissedWelcome;
+
+  const activeSnippetDraft =
+    paradigm === "document"
+      ? docMode === "aggregate"
+        ? docPipelineJson
+        : docFilterJson
+      : sql;
+
   return (
     <div className="flex h-screen flex-col bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <ConnectionBar
         store={store}
+        openConfigTrigger={configOpenTrigger}
         onOpenKnownHosts={() => setKnownHostsOpen(true)}
         onOpenServerMonitor={() => setServerMonitorOpen(true)}
         onOpenSecurityUpdates={() => setSecurityModalOpen(true)}
@@ -1398,6 +1585,22 @@ export function App({ store = useSessionStore }: AppProps) {
         />
       ) : paradigm === "key_value" ? (
         <KeyValueWorkspace store={store} />
+      ) : showWelcome ? (
+        <WelcomeWorkspace
+          profiles={profiles}
+          sqlitePathHints={sqlitePathHints}
+          isConnecting={isConnecting}
+          onLaunchDemo={handleLaunchDemo}
+          onConnectSqlitePath={handleConnectSqlitePath}
+          onSelectEngine={handleSelectWelcomeEngine}
+          onSelectProfile={(prof) => {
+            selectProfile(prof);
+            setDismissedWelcome(true);
+            setConfigOpenTrigger((n) => n + 1);
+          }}
+          onDismiss={() => setDismissedWelcome(true)}
+          onOpenPalette={() => setPaletteOpen(true)}
+        />
       ) : (
         <RelationalWorkspace
           store={store}
@@ -1406,6 +1609,7 @@ export function App({ store = useSessionStore }: AppProps) {
           onImportTable={handleImportTable}
           onOpenSavedQueries={() => setSavedQueriesOpen(true)}
           onPromptParams={handlePromptParams}
+          onLaunchDemo={handleLaunchDemo}
         />
       )}
 
@@ -1455,21 +1659,15 @@ export function App({ store = useSessionStore }: AppProps) {
             open={savedQueriesOpen}
             queries={savedQueries}
             folders={savedQueryFolders}
-            currentSql={sql}
+            currentSql={activeSnippetDraft}
             activeEngine={activeEngine}
             activeParadigm={paradigm}
             onClose={() => setSavedQueriesOpen(false)}
-            onRefresh={(opts) => void loadSavedQueries(opts)}
+            onRefresh={loadSavedQueries}
             onSaveSnippet={saveQuerySnippet}
             onDeleteSnippet={deleteQuerySnippet}
-            onLoadIntoCurrentTab={(snippetSql) => {
-              setActiveParadigm("relational");
-              setSql(snippetSql);
-            }}
-            onOpenInNewTab={(snippetSql, title) => {
-              addTab("relational", title);
-              setSql(snippetSql);
-            }}
+            onLoadIntoCurrentTab={handleLoadSnippetText}
+            onOpenInNewTab={handleOpenSnippetInNewTab}
           />
         </Suspense>
       ) : null}
@@ -1479,22 +1677,11 @@ export function App({ store = useSessionStore }: AppProps) {
           <LazyKnownHostsModal
             open={knownHostsOpen}
             hosts={knownHosts}
+            errorMessage={knownHostsError}
             onClose={() => setKnownHostsOpen(false)}
-            onRefresh={() => void loadKnownHosts()}
+            onRefresh={loadKnownHosts}
             onTrustHost={(host, fingerprint, opts) => trustKnownHost(host, fingerprint, opts)}
             onRemoveHost={(hostPort) => void removeKnownHost(hostPort)}
-          />
-        </Suspense>
-      ) : null}
-
-      {ddlModal.open ? (
-        <Suspense fallback={null}>
-          <LazyTableDdlModal
-            open={ddlModal.open}
-            title={ddlModal.title}
-            ddl={ddlModal.ddl}
-            isLoading={ddlModal.isLoading}
-            onClose={() => setDdlModal((prev) => ({ ...prev, open: false }))}
           />
         </Suspense>
       ) : null}
@@ -1513,6 +1700,18 @@ export function App({ store = useSessionStore }: AppProps) {
               void executeQuery(false);
             }}
             onInspectDdl={handleInspectDdl}
+          />
+        </Suspense>
+      ) : null}
+
+      {ddlModal.open ? (
+        <Suspense fallback={null}>
+          <LazyTableDdlModal
+            open={ddlModal.open}
+            title={ddlModal.title}
+            ddl={ddlModal.ddl}
+            isLoading={ddlModal.isLoading}
+            onClose={() => setDdlModal((prev) => ({ ...prev, open: false }))}
           />
         </Suspense>
       ) : null}
@@ -1540,8 +1739,15 @@ export function App({ store = useSessionStore }: AppProps) {
             onExecute={(params) => {
               setRecentParamsByTab((prev) => ({ ...prev, [activeTabId]: params }));
               const targetSql = paramPrompt.sql;
+              const mode = paramPrompt.mode;
               setParamPrompt((prev) => ({ ...prev, open: false }));
-              void executeSqlText(targetSql, { params });
+              if (mode === "explain") {
+                void explainActiveSql(false, false, params);
+              } else if (mode === "explain_analyze") {
+                void explainActiveSql(true, false, params);
+              } else {
+                void executeSqlText(targetSql, { params });
+              }
             }}
           />
         </Suspense>
@@ -1572,12 +1778,14 @@ export function App({ store = useSessionStore }: AppProps) {
           <LazyServerMonitorModal
             open={serverMonitorOpen}
             connected={Boolean(connection)}
+            connectionId={connection?.connectionId ?? null}
             readOnly={effectiveRo}
             environment={effectiveEnv}
             processes={serverProcesses}
             metrics={serverMetrics}
+            errorMessage={diagnosticsError}
             onClose={() => setServerMonitorOpen(false)}
-            onRefresh={() => loadServerDiagnostics()}
+            onRefresh={loadServerDiagnostics}
             onKillProcess={killServerProcess}
           />
         </Suspense>
@@ -1589,6 +1797,7 @@ export function App({ store = useSessionStore }: AppProps) {
             open={securityModalOpen}
             policy={securityPolicy}
             updateStatus={updateCheckStatus}
+            errorMessage={securityCheckError}
             onClose={() => setSecurityModalOpen(false)}
             onCheckUpdates={checkForUpdates}
           />

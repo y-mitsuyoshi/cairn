@@ -440,3 +440,51 @@ fn format_sql_preserves_params_numbers_prefixed_literals_table_star_and_left_rig
     assert!(fmt_sf.contains("\nLEFT JOIN u"), "{fmt_sf}");
     assert!(fmt_sf.contains("\nRIGHT OUTER JOIN v"), "{fmt_sf}");
 }
+
+#[test]
+fn classifies_mariadb_analyze_queries_as_read_and_table_analyze_as_ddl() {
+    for read_sql in [
+        "ANALYZE SELECT * FROM orders",
+        "ANALYZE WITH recent AS (SELECT id FROM orders) SELECT * FROM recent",
+        "ANALYZE FORMAT=JSON SELECT * FROM orders WHERE id = 1",
+        "ANALYZE FORMAT = JSON WITH c AS (SELECT 1) SELECT * FROM c",
+    ] {
+        let stmts = split_statements(read_sql, SqlDialect::Mysql);
+        assert_eq!(stmts.len(), 1, "expected 1 stmt for `{read_sql}`");
+        assert_eq!(
+            stmts[0].kind,
+            StatementKind::Read,
+            "MariaDB query-plan ANALYZE must be Read: `{read_sql}`"
+        );
+    }
+
+    // Mutating inner queries under ANALYZE must still fail closed as Write.
+    let mut_cte = split_statements(
+        "ANALYZE WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d",
+        SqlDialect::Postgres,
+    );
+    assert_eq!(mut_cte[0].kind, StatementKind::Write);
+
+    let sel_into = split_statements(
+        "ANALYZE SELECT * INTO orders_bak FROM orders",
+        SqlDialect::Postgres,
+    );
+    assert_eq!(sel_into[0].kind, StatementKind::Write);
+
+    // Table statistics ANALYZE remains DDL across MySQL/Postgres/SQLite.
+    for ddl_sql in [
+        "ANALYZE TABLE orders",
+        "ANALYZE LOCAL TABLE orders",
+        "ANALYZE orders",
+        "ANALYZE VERBOSE orders",
+        "ANALYZE",
+    ] {
+        let stmts = split_statements(ddl_sql, SqlDialect::Mysql);
+        assert_eq!(stmts.len(), 1, "expected 1 stmt for `{ddl_sql}`");
+        assert_eq!(
+            stmts[0].kind,
+            StatementKind::Ddl,
+            "table-stats ANALYZE must remain DDL: `{ddl_sql}`"
+        );
+    }
+}

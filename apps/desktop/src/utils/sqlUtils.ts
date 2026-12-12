@@ -320,7 +320,7 @@ export function extractSqlParamsLocal(sql: string): QueryParamSpec[] {
     // :param placeholder (skip :: cast and := assignment)
     if (ch === ":" && next !== ":" && next !== "=") {
       const prev = i > 0 ? (sql[i - 1] ?? "") : "";
-      if (prev !== ":" && /[A-Za-z_]/.test(next)) {
+      if (prev !== ":" && !/[A-Za-z0-9_\])]/.test(prev) && /[A-Za-z_]/.test(next)) {
         let end = i + 1;
         while (end < len && /[A-Za-z0-9_]/.test(sql[end] ?? "")) {
           end += 1;
@@ -413,7 +413,7 @@ export function previewBindSqlParams(
     }
     if (ch === ":" && next !== ":" && next !== "=") {
       const prev = i > 0 ? (sql[i - 1] ?? "") : "";
-      if (prev !== ":" && /[A-Za-z_]/.test(next)) {
+      if (prev !== ":" && !/[A-Za-z0-9_\])]/.test(prev) && /[A-Za-z_]/.test(next)) {
         let end = i + 1;
         while (end < len && /[A-Za-z0-9_]/.test(sql[end] ?? "")) end += 1;
         const name = sql.slice(i + 1, end);

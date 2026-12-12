@@ -717,6 +717,18 @@ fn mysql_use_parser_broken_conn_classifier_and_explain_prefix_stripper() {
         "SELECT * FROM orders"
     );
     assert_eq!(
+        strip_leading_explain_prefix("ANALYZE SELECT * FROM orders"),
+        "SELECT * FROM orders"
+    );
+    assert_eq!(
+        strip_leading_explain_prefix("ANALYZE FORMAT=JSON SELECT * FROM orders"),
+        "SELECT * FROM orders"
+    );
+    assert_eq!(
+        strip_leading_explain_prefix("ANALYZE TABLE orders"),
+        "ANALYZE TABLE orders"
+    );
+    assert_eq!(
         strip_leading_explain_prefix("SELECT * FROM orders"),
         "SELECT * FROM orders"
     );

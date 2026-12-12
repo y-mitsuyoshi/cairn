@@ -9,10 +9,12 @@ import type {
 export interface ServerMonitorModalProps {
   open: boolean;
   connected: boolean;
+  connectionId?: string | null | undefined;
   readOnly: boolean;
   environment: EnvironmentTag;
   processes: ServerProcessEntry[];
   metrics: ServerMetricsSnapshot | null;
+  errorMessage?: string | null | undefined;
   onClose: () => void;
   onRefresh: () => Promise<void> | void;
   onKillProcess: (processId: string, confirmedDangerous?: boolean) => Promise<boolean>;
@@ -56,20 +58,30 @@ function MetricSparkline({ samples }: { samples: number[] }) {
 export function ServerMonitorModal({
   open,
   connected,
+  connectionId = null,
   readOnly,
   environment,
   processes,
   metrics,
+  errorMessage = null,
   onClose,
   onRefresh,
   onKillProcess,
 }: ServerMonitorModalProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
 
   const [autoRefresh, setAutoRefresh] = useState(false);
   const [confirmKillId, setConfirmKillId] = useState<string | null>(null);
   const [metricHistory, setMetricHistory] = useState<number[]>([]);
+
+  // Reset sparkline history whenever connection changes
+  useEffect(() => {
+    setMetricHistory([]);
+    setConfirmKillId(null);
+  }, [connectionId]);
 
   useEffect(() => {
     if (open) {
@@ -77,27 +89,29 @@ export function ServerMonitorModal({
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setConfirmKillId(null);
       if (connected) {
-        void onRefresh();
+        void onRefreshRef.current();
       }
     } else if (previouslyFocusedRef.current) {
       previouslyFocusedRef.current.focus();
       previouslyFocusedRef.current = null;
     }
-  }, [open, connected, onRefresh]);
+  }, [open, connected]);
 
   useEffect(() => {
     if (!open || !connected || !autoRefresh) {
       return;
     }
     const timer = window.setInterval(() => {
-      void onRefresh();
+      void onRefreshRef.current();
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [open, connected, autoRefresh, onRefresh]);
+  }, [open, connected, autoRefresh]);
 
   useEffect(() => {
     if (!metrics) return;
-    const firstNumeric = metrics.metrics.find((m) => Number.isFinite(Number(m.value)));
+    const firstNumeric = metrics.metrics.find(
+      (m) => m.value.trim() !== "" && Number.isFinite(Number(m.value)),
+    );
     if (firstNumeric) {
       const val = Number(firstNumeric.value);
       setMetricHistory((prev) => [...prev.slice(-19), val]);
@@ -105,7 +119,9 @@ export function ServerMonitorModal({
   }, [metrics]);
 
   const primaryMetricLabel = useMemo(() => {
-    const firstNumeric = metrics?.metrics.find((m) => Number.isFinite(Number(m.value)));
+    const firstNumeric = metrics?.metrics.find(
+      (m) => m.value.trim() !== "" && Number.isFinite(Number(m.value)),
+    );
     return firstNumeric ? `${firstNumeric.label} trend` : "Activity trend";
   }, [metrics]);
 
@@ -190,6 +206,14 @@ export function ServerMonitorModal({
         </div>
 
         <div className="min-h-0 flex-1 space-y-4 overflow-auto p-4 text-xs">
+          {errorMessage ? (
+            <div
+              role="alert"
+              className="rounded border border-red-500/40 bg-red-50 px-3 py-2 font-mono text-xs text-red-800 dark:bg-red-950/40 dark:text-red-200"
+            >
+              {errorMessage}
+            </div>
+          ) : null}
           {!connected ? (
             <p className="py-8 text-center text-slate-500">
               Connect to a database server to view live metrics and active sessions.

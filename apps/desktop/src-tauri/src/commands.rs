@@ -10,16 +10,17 @@ use std::time::{Duration, Instant};
 use arrow_array::{RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use cairn_core::{
-    all_credential_kinds, bind_query_params, extract_query_params, format_sql, format_sql_literal,
-    lex_sql, parse_import_json_documents, parse_import_rows, preview_import_text,
-    quote_sql_identifier, split_statements, ArrowPageWriter, AuditOutcome, CairnError, CairnResult,
-    CollectionMeta, ColumnStats, ColumnSummary, ConnectionConfig, CredentialKind, DataSourceDriver,
-    DocumentOpKind, DocumentQuerySpec, EngineId, EnvironmentTag, ExecutionContext, ExecutionIntent,
-    ExplainPlanResult, ExportFormat, ExportOptions, HealthStatus, ImportFormat, ImportPreview,
-    KvCommandOutcome, KvScanPage, KvTopology, KvValueEntry, KvValueType, ParamBindValue,
-    PolicyDecision, QueryParamSpec, QueryResultMeta, RedactedAuditEvent, Redactor,
-    RelationalExecutionOutcome, RelationalSchema, SecretString, ServerMetricsSnapshot,
-    ServerProcessEntry, SqlDialect, SqlStatement, SqlToken, SqlTokenKind,
+    all_credential_kinds, bind_query_params, extract_query_params, format_sql,
+    format_typed_sql_literal, lex_sql, parse_import_json_documents, parse_import_rows,
+    preview_import_text, quote_sql_identifier, split_statements, ArrowPageWriter, AuditOutcome,
+    CairnError, CairnResult, CollectionMeta, ColumnStats, ColumnSummary, ConnectionConfig,
+    CredentialKind, DataSourceDriver, DocumentOpKind, DocumentQuerySpec, EngineId, EnvironmentTag,
+    ExecutionContext, ExecutionIntent, ExplainPlanResult, ExportFormat, ExportOptions,
+    HealthStatus, ImportFormat, ImportPreview, KvCommandOutcome, KvScanPage, KvTopology,
+    KvValueEntry, KvValueType, ParamBindValue, PolicyDecision, QueryParamSpec, QueryResultMeta,
+    RedactedAuditEvent, Redactor, RelationalExecutionOutcome, RelationalSchema, SecretString,
+    ServerMetricsSnapshot, ServerProcessEntry, SqlDialect, SqlStatement, SqlToken, SqlTokenKind,
+    MAX_IMPORT_BYTES,
 };
 use cairn_drivers_nosql::{
     build_prefix_tree, MongoConnectOptions, MongoDriver, PrefixTreeNode, RedisConnectOptions,
@@ -40,6 +41,10 @@ use tauri_plugin_updater::UpdaterExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::demo::{
+    connect_demo_sqlite_impl, get_sqlite_path_hints_impl, normalize_sqlite_path, user_home_dir,
+    ConnectDemoSqliteRequest, ConnectDemoSqliteResponse, SqlitePathHintsResponse,
+};
 use crate::state::{ActiveConnection, AppState};
 use crate::updater::{evaluate_update_check_preflight, EffectiveSecurityPolicy, UpdateCheckStatus};
 
@@ -738,6 +743,16 @@ async fn maybe_open_ssh_tunnel(
     Ok(Some(tunnel))
 }
 
+pub(crate) async fn register_connection_pub(
+    state: &AppState,
+    profile_id: Uuid,
+    environment: EnvironmentTag,
+    read_only: bool,
+    driver: Arc<dyn DataSourceDriver>,
+) -> CairnResult<ConnectResponse> {
+    register_connection(state, profile_id, environment, read_only, driver).await
+}
+
 async fn register_connection(
     state: &AppState,
     profile_id: Uuid,
@@ -989,7 +1004,8 @@ pub async fn connect_sqlite_impl(
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let spill_dir = Some(state.spill_dir.clone());
 
-    let driver = match req.file_path.as_deref().map(str::trim) {
+    let normalized = req.file_path.as_deref().map(normalize_sqlite_path);
+    let driver = match normalized.as_deref() {
         None | Some("") | Some(":memory:") => SqliteDriver::open_in_memory(read_only, spill_dir)?,
         Some(path) => SqliteDriver::open_file(path, read_only, spill_dir)?,
     };
@@ -1880,10 +1896,11 @@ pub fn sanitize_export_filename(raw: &str) -> CairnResult<String> {
         || trimmed.contains('\\')
         || trimmed.contains(':')
         || trimmed.contains("..")
+        || trimmed.contains(['<', '>', '"', '|', '?', '*'])
         || trimmed.chars().any(|c| c == '\0' || c.is_control())
     {
         return Err(CairnError::invalid_input(
-            "export file name must be a plain basename without path separators or traversal segments",
+            "export file name must be a plain basename without path separators, traversal segments, or NTFS-illegal characters",
         ));
     }
     if trimmed == "." || trimmed == ".." || trimmed.starts_with('.') || trimmed.ends_with('.') {
@@ -1936,12 +1953,10 @@ pub fn sanitize_export_filename(raw: &str) -> CairnResult<String> {
     }
 }
 
-/// Resolve the default user export directory (`<home>/Downloads/cairn-exports` or `<home>/cairn-exports`).
+/// Resolve the default user export directory (`<home>/Downloads/cairn-exports` or `<home>/cairn-exports`),
+/// preferring `USERPROFILE` on Windows so Git Bash/MSYS2 `HOME` never redirects native exports.
 pub fn default_export_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    if let Some(home_dir) = home {
+    if let Some(home_dir) = user_home_dir() {
         let downloads = home_dir.join("Downloads");
         if downloads.is_dir() {
             return downloads.join("cairn-exports");
@@ -1994,6 +2009,118 @@ fn parse_import_format(raw: Option<&str>) -> CairnResult<Option<ImportFormat>> {
     }
 }
 
+/// Split a schema-qualified table pick (e.g. `analytics.events`) into `(namespace, table)` when
+/// an explicit `namespace` was not separately provided.
+pub fn split_qualified_table_name(
+    namespace: Option<&str>,
+    table: &str,
+) -> (Option<String>, String) {
+    let tbl = table.trim();
+    if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty()) {
+        return (Some(ns.to_string()), tbl.to_string());
+    }
+    if let Some((left, right)) = tbl.split_once('.') {
+        let l = left.trim();
+        let r = right.trim();
+        if !l.is_empty() && !r.is_empty() && !r.contains('.') {
+            return (Some(l.to_string()), r.to_string());
+        }
+    }
+    (None, tbl.to_string())
+}
+
+fn lookup_schema_column_types(
+    schema: &RelationalSchema,
+    namespace: Option<&str>,
+    table: &str,
+) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let table_lower = table.to_ascii_lowercase();
+    let ns_lower = namespace.map(str::to_ascii_lowercase);
+
+    let matched_table = if let Some(target_ns) = ns_lower.as_deref() {
+        schema
+            .namespaces
+            .iter()
+            .find(|ns| ns.name.to_ascii_lowercase() == target_ns)
+            .and_then(|ns| {
+                ns.tables
+                    .iter()
+                    .find(|t| t.name.to_ascii_lowercase() == table_lower)
+            })
+    } else {
+        schema
+            .namespaces
+            .iter()
+            .find(|ns| {
+                let n = ns.name.to_ascii_lowercase();
+                n == "main" || n == "public"
+            })
+            .and_then(|ns| {
+                ns.tables
+                    .iter()
+                    .find(|t| t.name.to_ascii_lowercase() == table_lower)
+            })
+            .or_else(|| {
+                schema.namespaces.iter().find_map(|ns| {
+                    ns.tables
+                        .iter()
+                        .find(|t| t.name.to_ascii_lowercase() == table_lower)
+                })
+            })
+    };
+
+    if let Some(tbl) = matched_table {
+        for col in &tbl.columns {
+            map.insert(col.name.to_ascii_lowercase(), col.data_type.clone());
+        }
+    }
+    map
+}
+
+fn infer_fallback_type_from_rows(
+    rows: &[Vec<Option<String>>],
+    src_idx: usize,
+) -> Option<&'static str> {
+    let mut saw_any = false;
+    let mut all_int = true;
+    let mut all_float = true;
+    let mut all_bool = true;
+
+    for row in rows.iter().take(64) {
+        let Some(raw) = row
+            .get(src_idx)
+            .and_then(|c| c.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        saw_any = true;
+        if raw.parse::<i64>().is_err() {
+            all_int = false;
+        }
+        if !raw.parse::<f64>().is_ok_and(f64::is_finite) {
+            all_float = false;
+        }
+        if !raw.eq_ignore_ascii_case("true") && !raw.eq_ignore_ascii_case("false") {
+            all_bool = false;
+        }
+    }
+
+    if !saw_any {
+        None
+    } else if all_int {
+        Some("integer")
+    } else if all_float {
+        Some("float")
+    } else if all_bool {
+        Some("boolean")
+    } else {
+        None
+    }
+}
+
 pub async fn explain_sql_structured_impl(
     state: &AppState,
     connection_id: Uuid,
@@ -2001,6 +2128,7 @@ pub async fn explain_sql_structured_impl(
     analyze: Option<bool>,
     confirmed_dangerous: Option<bool>,
     request_id: Option<Uuid>,
+    params: Option<HashMap<String, ParamBindValue>>,
 ) -> CairnResult<ExplainPlanResult> {
     let (driver, profile_id, environment, conn_read_only) =
         lookup_connection(state, connection_id).await?;
@@ -2012,7 +2140,13 @@ pub async fn explain_sql_structured_impl(
     let engine = driver.engine_id();
     let dialect = rel.dialect();
 
-    let statements = split_statements(&sql, dialect);
+    let effective_sql = if let Some(param_map) = params.as_ref() {
+        bind_query_params(&sql, dialect, param_map)?
+    } else {
+        sql
+    };
+
+    let statements = split_statements(&effective_sql, dialect);
     if statements.is_empty() {
         return Err(CairnError::invalid_input(
             "EXPLAIN input contains no executable SQL statement",
@@ -2037,7 +2171,8 @@ pub async fn explain_sql_structured_impl(
         ));
     }
 
-    let use_analyze = analyze.unwrap_or(false);
+    // SQLite only runs read-only `EXPLAIN QUERY PLAN` and never executes the query.
+    let use_analyze = analyze.unwrap_or(false) && engine != EngineId::Sqlite;
     let req_id = request_id.unwrap_or_else(Uuid::new_v4);
     let cancel_token = CancellationToken::new();
     let mut ctx = ExecutionContext::new(profile_id, environment, read_only)
@@ -2169,6 +2304,7 @@ pub async fn explain_sql_impl(
             Some(use_analyze),
             confirmed_dangerous,
             Some(req_id),
+            None,
         )
         .await?;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2230,7 +2366,11 @@ pub async fn explain_sql_impl(
         });
     }
 
-    if use_analyze && environment.is_production() && !confirmed_dangerous.unwrap_or(false) {
+    if use_analyze
+        && engine != EngineId::Sqlite
+        && environment.is_production()
+        && !confirmed_dangerous.unwrap_or(false)
+    {
         let ctx = ExecutionContext::new(profile_id, environment, read_only)
             .with_confirmed_dangerous(false);
         let audit_cmd = format!("EXPLAIN ANALYZE {target_sql}");
@@ -3021,6 +3161,13 @@ pub async fn preview_import_content_impl(
     format: Option<String>,
     sample_rows: Option<usize>,
 ) -> CairnResult<ImportPreview> {
+    if content.len() > MAX_IMPORT_BYTES {
+        return Err(CairnError::invalid_input(format!(
+            "import payload exceeds maximum allowed size of {} MiB ({} bytes)",
+            MAX_IMPORT_BYTES / (1024 * 1024),
+            content.len()
+        )));
+    }
     let parsed_format = parse_import_format(format.as_deref())?;
     let limit = sample_rows.unwrap_or(20).clamp(1, 200);
     tokio::task::spawn_blocking(move || preview_import_text(&content, parsed_format, limit))
@@ -3041,8 +3188,8 @@ pub async fn import_data_to_table_impl(
     confirmed_dangerous: Option<bool>,
     request_id: Option<Uuid>,
 ) -> CairnResult<ImportExecutionResponse> {
-    let table_trimmed = table.trim().to_string();
-    if table_trimmed.is_empty() {
+    let (resolved_ns, resolved_table) = split_qualified_table_name(namespace.as_deref(), &table);
+    if resolved_table.is_empty() {
         return Err(CairnError::invalid_input(
             "import target table name must not be empty",
         ));
@@ -3051,6 +3198,13 @@ pub async fn import_data_to_table_impl(
         return Err(CairnError::invalid_input(
             "import content must not be empty",
         ));
+    }
+    if content.len() > MAX_IMPORT_BYTES {
+        return Err(CairnError::invalid_input(format!(
+            "import payload exceeds maximum allowed size of {} MiB ({} bytes)",
+            MAX_IMPORT_BYTES / (1024 * 1024),
+            content.len()
+        )));
     }
 
     let parsed_format = parse_import_format(format.as_deref())?;
@@ -3091,17 +3245,13 @@ pub async fn import_data_to_table_impl(
         ));
     }
 
-    let ns_trimmed = namespace
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let qualified_table = match ns_trimmed {
+    let qualified_table = match resolved_ns.as_deref() {
         Some(ns) => format!(
             "{}.{}",
             quote_sql_identifier(ns, dialect),
-            quote_sql_identifier(&table_trimmed, dialect)
+            quote_sql_identifier(&resolved_table, dialect)
         ),
-        None => quote_sql_identifier(&table_trimmed, dialect),
+        None => quote_sql_identifier(&resolved_table, dialect),
     };
     let col_list = mapped_cols
         .iter()
@@ -3152,6 +3302,24 @@ pub async fn import_data_to_table_impl(
         });
     }
 
+    let schema_col_types = rel
+        .introspect_schema(&ctx)
+        .await
+        .ok()
+        .map(|sch| lookup_schema_column_types(&sch, resolved_ns.as_deref(), &resolved_table))
+        .unwrap_or_default();
+    let col_type_hints: Vec<Option<String>> = mapped_cols
+        .iter()
+        .map(|(src_idx, dst)| {
+            schema_col_types
+                .get(&dst.to_ascii_lowercase())
+                .cloned()
+                .or_else(|| {
+                    infer_fallback_type_from_rows(&batch.rows, *src_idx).map(str::to_string)
+                })
+        })
+        .collect();
+
     let effective_batch_size = batch_size
         .unwrap_or(DEFAULT_IMPORT_BATCH_SIZE)
         .clamp(1, MAX_SQL_IMPORT_BATCH_SIZE);
@@ -3185,7 +3353,8 @@ pub async fn import_data_to_table_impl(
                         values_sql.push_str(", ");
                     }
                     let cell = row.get(*src_idx).and_then(|v| v.as_deref());
-                    values_sql.push_str(&format_sql_literal(cell, dialect));
+                    let hint = col_type_hints.get(col_pos).and_then(|h| h.as_deref());
+                    values_sql.push_str(&format_typed_sql_literal(cell, hint, dialect));
                 }
                 values_sql.push(')');
             }
@@ -3278,6 +3447,13 @@ pub async fn import_documents_impl(
         return Err(CairnError::invalid_input(
             "import content must not be empty",
         ));
+    }
+    if content.len() > MAX_IMPORT_BYTES {
+        return Err(CairnError::invalid_input(format!(
+            "import payload exceeds maximum allowed size of {} MiB ({} bytes)",
+            MAX_IMPORT_BYTES / (1024 * 1024),
+            content.len()
+        )));
     }
 
     let parsed_format = parse_import_format(format.as_deref())?;
@@ -4641,6 +4817,21 @@ pub async fn connect_sqlite(
 }
 
 #[tauri::command]
+pub async fn connect_demo_sqlite(
+    state: State<'_, AppState>,
+    req: Option<ConnectDemoSqliteRequest>,
+) -> Result<ConnectDemoSqliteResponse, IpcError> {
+    connect_demo_sqlite_impl(&state, req.unwrap_or_default())
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn get_sqlite_path_hints(state: State<'_, AppState>) -> SqlitePathHintsResponse {
+    get_sqlite_path_hints_impl(&state)
+}
+
+#[tauri::command]
 pub async fn connect_postgres(
     state: State<'_, AppState>,
     req: ConnectPostgresRequest,
@@ -4916,6 +5107,7 @@ pub async fn explain_sql_structured(
     analyze: Option<bool>,
     confirmed_dangerous: Option<bool>,
     request_id: Option<Uuid>,
+    params: Option<HashMap<String, ParamBindValue>>,
 ) -> Result<ExplainPlanResult, IpcError> {
     explain_sql_structured_impl(
         &state,
@@ -4924,6 +5116,7 @@ pub async fn explain_sql_structured(
         analyze,
         confirmed_dangerous,
         request_id,
+        params,
     )
     .await
     .map_err(Into::into)

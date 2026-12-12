@@ -410,12 +410,14 @@ async fn sqlite_list_databases_server_metrics_and_structured_explain() {
     assert!(metrics.metrics.iter().any(|m| m.key == "page_size"));
     assert!(metrics.metrics.iter().any(|m| m.key == "journal_mode"));
 
-    // Unindexed query triggers FULL_TABLE_SCAN warning
+    // Unindexed query triggers FULL_TABLE_SCAN warning; SQLite EXPLAIN QUERY PLAN never
+    // executes the query so `analyzed` MUST remain `false` even when caller passes `true`.
     let scan_plan = rel
-        .explain_structured(&ctx, "SELECT * FROM orders WHERE total > 10", false)
+        .explain_structured(&ctx, "SELECT * FROM orders WHERE total > 10", true)
         .await
         .unwrap();
     assert_eq!(scan_plan.engine, EngineId::Sqlite);
+    assert!(!scan_plan.analyzed);
     assert!(!scan_plan.root_nodes.is_empty());
     assert!(scan_plan
         .warnings

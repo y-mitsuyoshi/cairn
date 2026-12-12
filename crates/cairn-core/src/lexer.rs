@@ -674,11 +674,14 @@ fn classify_statement(
     let first_kw = sql[first.start..first.end].to_ascii_uppercase();
     let tail = &tokens[lead_idx..];
 
-    // Resolve main verb if statement starts with `WITH [RECURSIVE] ...` or `EXPLAIN ...`.
+    // Resolve main verb if statement starts with `WITH [RECURSIVE] ...`, `EXPLAIN ...`, or
+    // MariaDB query-plan `ANALYZE [FORMAT=JSON] SELECT/WITH ...`.
     let (effective_start, effective_end, effective_kw) = if first_kw == "WITH" {
         find_cte_main_verb(sql, tail).unwrap_or((0usize, tail.len(), first_kw.clone()))
     } else if first_kw == "EXPLAIN" {
         classify_explain(sql, tail)
+    } else if first_kw == "ANALYZE" {
+        classify_analyze(sql, tail)
     } else {
         (0usize, tail.len(), first_kw.clone())
     };
@@ -918,6 +921,56 @@ fn classify_explain(sql: &str, tokens: &[&SqlToken]) -> (usize, usize, String) {
     } else {
         (0, tokens.len(), "EXPLAIN".to_string())
     }
+}
+
+/// Classifies `ANALYZE ...`, distinguishing MariaDB query-plan analysis (`ANALYZE SELECT ...`,
+/// `ANALYZE WITH ...`, `ANALYZE FORMAT=JSON SELECT/WITH ...`) from table statistics DDL
+/// (`ANALYZE TABLE ...`, `ANALYZE <ident>`, `ANALYZE VERBOSE ...`).
+fn classify_analyze(sql: &str, tokens: &[&SqlToken]) -> (usize, usize, String) {
+    let mut idx = 1usize;
+    let mut saw_format = false;
+
+    if let Some(tok) = tokens.get(idx) {
+        if tok.kind == SqlTokenKind::Word && sql[tok.start..tok.end].eq_ignore_ascii_case("FORMAT")
+        {
+            saw_format = true;
+            idx += 1;
+            if let Some(eq_tok) = tokens.get(idx) {
+                if eq_tok.kind == SqlTokenKind::Operator && &sql[eq_tok.start..eq_tok.end] == "=" {
+                    idx += 1;
+                }
+            }
+            if tokens
+                .get(idx)
+                .is_some_and(|t| t.kind == SqlTokenKind::Word)
+            {
+                idx += 1;
+            }
+        }
+    }
+
+    let Some(next) = tokens.get(idx) else {
+        return (0, tokens.len(), "ANALYZE".to_string());
+    };
+    if next.kind != SqlTokenKind::Word {
+        return (0, tokens.len(), "ANALYZE".to_string());
+    }
+
+    let word = sql[next.start..next.end].to_ascii_uppercase();
+    if word == "SELECT" {
+        return (idx, tokens.len(), word);
+    }
+    if word == "WITH" {
+        if let Some((rel_start, rel_end, verb)) = find_cte_main_verb(sql, &tokens[idx..]) {
+            return (idx + rel_start, idx + rel_end, verb);
+        }
+        return (idx, tokens.len(), "UNKNOWN".to_string());
+    }
+    if saw_format {
+        return (idx, tokens.len(), word);
+    }
+
+    (0, tokens.len(), "ANALYZE".to_string())
 }
 
 /// SQLite PRAGMA classification using an explicit read-only allowlist.

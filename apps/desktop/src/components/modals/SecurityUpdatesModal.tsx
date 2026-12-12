@@ -9,6 +9,7 @@ export interface SecurityUpdatesModalProps {
   open: boolean;
   policy: EffectiveSecurityPolicy | null;
   updateStatus: UpdateCheckStatus | null;
+  errorMessage?: string | null | undefined;
   onClose: () => void;
   onCheckUpdates: () => Promise<UpdateCheckStatus | null>;
 }
@@ -17,6 +18,7 @@ export function SecurityUpdatesModal({
   open,
   policy,
   updateStatus,
+  errorMessage = null,
   onClose,
   onCheckUpdates,
 }: SecurityUpdatesModalProps) {
@@ -95,35 +97,50 @@ export function SecurityUpdatesModal({
         </div>
 
         <div className="space-y-4 p-4 text-xs">
+          {errorMessage ? (
+            <div
+              role="alert"
+              className="rounded border border-red-500/40 bg-red-50 px-3 py-2 font-mono text-xs text-red-800 dark:bg-red-950/40 dark:text-red-200"
+            >
+              {errorMessage}
+            </div>
+          ) : null}
+
           {/* Security Policy Invariants */}
-          <div className="grid grid-cols-2 gap-2 font-mono">
-            <div className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
-              <div className="text-[10px] text-slate-500">Air-Gapped Offline Mode</div>
-              <div className="mt-0.5 font-semibold text-slate-900 dark:text-slate-100">
-                {policy?.airGapped ? "ENABLED (Zero Outbound)" : "Disabled"}
+          {policy === null ? (
+            <div className="rounded border border-slate-200 bg-slate-50 p-3 text-center font-mono text-slate-500 dark:border-slate-800 dark:bg-slate-950/60">
+              Loading effective security policy...
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-2 font-mono">
+              <div className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="text-[10px] text-slate-500">Air-Gapped Offline Mode</div>
+                <div className="mt-0.5 font-semibold text-slate-900 dark:text-slate-100">
+                  {policy.airGapped ? "ENABLED (Zero Outbound)" : "Disabled"}
+                </div>
+              </div>
+              <div className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="text-[10px] text-slate-500">Enterprise Policy Lock</div>
+                <div className="mt-0.5 font-semibold text-slate-900 dark:text-slate-100">
+                  {policy.managedByEnterprisePolicy ? "Managed (Locked)" : "Local User Control"}
+                </div>
+              </div>
+              <div className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="text-[10px] text-slate-500">Signed Release Verification</div>
+                <div className="mt-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
+                  {policy.requireSignedVersion
+                    ? "Enforced (requireSignedVersion)"
+                    : "Relaxed"}
+                </div>
+              </div>
+              <div className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="text-[10px] text-slate-500">Telemetry / Analytics</div>
+                <div className="mt-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
+                  {policy.telemetryEnabled ? "Enabled" : "Zero Telemetry (Hard Disabled)"}
+                </div>
               </div>
             </div>
-            <div className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
-              <div className="text-[10px] text-slate-500">Enterprise Policy Lock</div>
-              <div className="mt-0.5 font-semibold text-slate-900 dark:text-slate-100">
-                {policy?.managedByEnterprisePolicy ? "Managed (Locked)" : "Local User Control"}
-              </div>
-            </div>
-            <div className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
-              <div className="text-[10px] text-slate-500">Signed Release Verification</div>
-              <div className="mt-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
-                {policy?.requireSignedVersion !== false
-                  ? "Enforced (requireSignedVersion)"
-                  : "Relaxed"}
-              </div>
-            </div>
-            <div className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/60">
-              <div className="text-[10px] text-slate-500">Telemetry / Analytics</div>
-              <div className="mt-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
-                {policy?.telemetryEnabled ? "Enabled" : "Zero Telemetry (Hard Disabled)"}
-              </div>
-            </div>
-          </div>
+          )}
 
           {/* Signed Updater Section */}
           <div className="space-y-2 rounded border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60">

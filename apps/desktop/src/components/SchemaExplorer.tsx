@@ -19,6 +19,7 @@ export interface SchemaExplorerProps {
   onInspectDdl?: ((namespace: string, table: string) => void) | undefined;
   onOpenErDiagram?: (() => void) | undefined;
   onOpenImport?: ((namespace: string, table: string) => void) | undefined;
+  onLaunchDemo?: (() => void) | undefined;
 }
 
 export const SchemaExplorer = memo(function SchemaExplorer({
@@ -35,6 +36,7 @@ export const SchemaExplorer = memo(function SchemaExplorer({
   onInspectDdl,
   onOpenErDiagram,
   onOpenImport,
+  onLaunchDemo,
 }: SchemaExplorerProps) {
   const [search, setSearch] = useState("");
   const [collapsedNs, setCollapsedNs] = useState<Record<string, boolean>>({});
@@ -289,7 +291,18 @@ export const SchemaExplorer = memo(function SchemaExplorer({
 
       <div className="min-h-0 flex-1 overflow-auto p-2.5">
         {!connected ? (
-          <p className="text-slate-500">Not connected.</p>
+          <div className="space-y-2">
+            <p className="text-slate-500">Not connected.</p>
+            {onLaunchDemo ? (
+              <button
+                type="button"
+                onClick={onLaunchDemo}
+                className="w-full rounded border border-emerald-600/50 bg-emerald-50 px-2.5 py-1.5 text-center text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-200 dark:hover:bg-emerald-900/60"
+              >
+                Try Demo DB (SQLite)
+              </button>
+            ) : null}
+          </div>
         ) : !schema || filteredNamespaces.every((ns) => ns.tables.length === 0) ? (
           <p className="text-slate-500">
             {search.trim() ? "No matching schema objects." : "No tables in schema."}

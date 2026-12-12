@@ -77,6 +77,7 @@ impl SqliteDriver {
         read_only: bool,
         spill_dir: Option<PathBuf>,
     ) -> CairnResult<Self> {
+        let _ = conn.busy_timeout(Duration::from_millis(5_000));
         if read_only {
             conn.pragma_update(None, "query_only", true)
                 .map_err(map_sqlite_error)?;
@@ -704,9 +705,10 @@ impl RelationalDriver for SqliteDriver {
         &self,
         ctx: &ExecutionContext,
         sql: &str,
-        analyze: bool,
+        _analyze: bool,
     ) -> CairnResult<ExplainPlanResult> {
         let rows = self.fetch_explain_query_plan_rows(ctx, sql).await?;
-        Ok(parse_sqlite_explain_rows(&rows, analyze))
+        // SQLite EXPLAIN QUERY PLAN never executes the statement, so `analyzed` is always false.
+        Ok(parse_sqlite_explain_rows(&rows, false))
     }
 }

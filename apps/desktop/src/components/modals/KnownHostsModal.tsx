@@ -5,6 +5,7 @@ import type { KnownHostEntry } from "../../ipc/tauriClient";
 export interface KnownHostsModalProps {
   open: boolean;
   hosts: KnownHostEntry[];
+  errorMessage?: string | null | undefined;
   onClose: () => void;
   onRefresh: () => void;
   onTrustHost?:
@@ -20,6 +21,7 @@ export interface KnownHostsModalProps {
 export function KnownHostsModal({
   open,
   hosts,
+  errorMessage = null,
   onClose,
   onRefresh,
   onTrustHost,
@@ -33,6 +35,10 @@ export function KnownHostsModal({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) {
@@ -45,17 +51,16 @@ export function KnownHostsModal({
     }
     previouslyFocusedRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    onRefresh();
+    onRefreshRef.current();
     requestAnimationFrame(() => closeBtnRef.current?.focus());
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   if (!open) {
@@ -128,6 +133,15 @@ export function KnownHostsModal({
             Close
           </button>
         </div>
+
+        {errorMessage ? (
+          <div
+            role="alert"
+            className="border-b border-red-500/40 bg-red-50 px-4 py-2 font-mono text-xs text-red-800 dark:bg-red-950/40 dark:text-red-200"
+          >
+            {errorMessage}
+          </div>
+        ) : null}
 
         {/* P1 #6: Wire trust_known_host ("+ Trust Host") */}
         {onTrustHost ? (
