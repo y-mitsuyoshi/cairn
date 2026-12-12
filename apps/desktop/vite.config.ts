@@ -9,4 +9,22 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("apache-arrow")) {
+            return "vendor-arrow";
+          }
+          if (id.includes("@codemirror")) {
+            return "vendor-codemirror";
+          }
+          if (id.includes("node_modules/react")) {
+            return "vendor-react";
+          }
+          return undefined;
+        },
+      },
+    },
+  },
 });
