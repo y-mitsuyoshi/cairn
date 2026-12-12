@@ -1,13 +1,19 @@
-//! Local metadata persistence store backed by bundled SQLite (`rusqlite`).
+//! Local metadata persistence store backed by bundled SQLite (`rusqlite`),
+//! plus OS Keychain (`keyring` v3) separation and redacted local audit sink.
 //!
 //! Security boundary:
-//! - Only non-secret connection metadata, redacted query history, and app settings
-//!   are stored here. Passwords, API tokens, and SSH private keys MUST NEVER enter
-//!   this database (they belong strictly in `CredentialProvider` / OS keychain).
+//! - Only non-secret connection metadata, TTL schema cache, SSH `known_hosts`
+//!   fingerprints, redacted query history, and app settings live in SQLite.
+//! - Passwords, API tokens, and SSH private keys MUST NEVER enter SQLite;
+//!   they are stored exclusively via `KeyringCredentialProvider` / `CredentialProvider`.
 
+pub mod audit_sink;
 pub mod history_repo;
+pub mod keychain;
+pub mod known_hosts_repo;
 pub mod migrations;
 pub mod profile_repo;
+pub mod schema_cache_repo;
 pub mod settings_repo;
 
 use std::fs;
@@ -17,8 +23,12 @@ use std::sync::{Arc, Mutex};
 use cairn_core::{CairnError, CairnResult};
 use rusqlite::Connection;
 
+pub use audit_sink::StoreAuditSink;
 pub use history_repo::{HistoryEntry, HistoryRepo};
+pub use keychain::{KeyringCredentialProvider, DEFAULT_KEYRING_SERVICE};
+pub use known_hosts_repo::{HostKeyCheckResult, KnownHostEntry, KnownHostsRepo};
 pub use profile_repo::ProfileRepo;
+pub use schema_cache_repo::{SchemaCacheRepo, DEFAULT_SCHEMA_CACHE_TTL_SECS};
 pub use settings_repo::{AppSettings, SettingsRepo};
 
 /// Thread-safe handle to the local `cairn-store` SQLite database.
@@ -86,6 +96,14 @@ impl Store {
 
     pub fn settings(&self) -> SettingsRepo {
         SettingsRepo::new(Arc::clone(&self.conn))
+    }
+
+    pub fn schema_cache(&self) -> SchemaCacheRepo {
+        SchemaCacheRepo::new(Arc::clone(&self.conn))
+    }
+
+    pub fn known_hosts(&self) -> KnownHostsRepo {
+        KnownHostsRepo::new(Arc::clone(&self.conn))
     }
 }
 

@@ -30,8 +30,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
         .invoke_handler(tauri::generate_handler![
             commands::connect_sqlite,
+            commands::connect_postgres,
+            commands::connect_mysql,
             commands::disconnect_source,
+            commands::introspect_schema,
             commands::introspect_sqlite,
+            commands::get_cached_schema,
+            commands::save_profile,
+            commands::list_profiles,
+            commands::delete_profile,
+            commands::get_app_settings,
+            commands::update_app_settings,
             commands::execute_sql,
             commands::fetch_arrow_page,
             commands::cancel_query,

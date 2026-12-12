@@ -1,14 +1,46 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { SQLite, sql as sqlLang } from "@codemirror/lang-sql";
+import { MySQL, PostgreSQL, SQLite, sql as sqlLang } from "@codemirror/lang-sql";
 import { defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language";
-import { EditorState } from "@codemirror/state";
+import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
+
+import type { EngineId, RelationalSchema } from "../ipc/client";
 
 interface SqlEditorProps {
   value: string;
+  engine?: EngineId | undefined;
+  schema?: RelationalSchema | null | undefined;
   onChange: (nextValue: string) => void;
   onExecute: () => void;
+}
+
+function buildSqlSchemaMap(schema: RelationalSchema | null | undefined): Record<string, string[]> {
+  const map: Record<string, string[]> = {};
+  if (!schema) {
+    return map;
+  }
+  for (const ns of schema.namespaces) {
+    for (const table of ns.tables) {
+      const cols = table.columns.map((c) => c.name);
+      map[table.name] = cols;
+      map[`${ns.name}.${table.name}`] = cols;
+    }
+  }
+  return map;
+}
+
+function selectSqlDialect(engine: EngineId | undefined) {
+  switch (engine) {
+    case "postgres":
+      return PostgreSQL;
+    case "mysql":
+    case "maria_db":
+    case "ti_db":
+      return MySQL;
+    default:
+      return SQLite;
+  }
 }
 
 const editorTheme = EditorView.theme(
@@ -36,14 +68,17 @@ const editorTheme = EditorView.theme(
   { dark: true },
 );
 
-export function SqlEditor({ value, onChange, onExecute }: SqlEditorProps) {
+export function SqlEditor({ value, engine, schema, onChange, onExecute }: SqlEditorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const langCompartmentRef = useRef(new Compartment());
   const onChangeRef = useRef(onChange);
   const onExecuteRef = useRef(onExecute);
 
   onChangeRef.current = onChange;
   onExecuteRef.current = onExecute;
+
+  const schemaMap = useMemo(() => buildSqlSchemaMap(schema), [schema]);
 
   useEffect(() => {
     const parent = hostRef.current;
@@ -55,7 +90,9 @@ export function SqlEditor({ value, onChange, onExecute }: SqlEditorProps) {
       doc: value,
       extensions: [
         history(),
-        sqlLang({ dialect: SQLite }),
+        langCompartmentRef.current.of(
+          sqlLang({ dialect: selectSqlDialect(engine), schema: schemaMap }),
+        ),
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         editorTheme,
         placeholder("-- Enter SQL query (Cmd/Ctrl + Enter to run)"),
@@ -85,9 +122,21 @@ export function SqlEditor({ value, onChange, onExecute }: SqlEditorProps) {
       view.destroy();
       viewRef.current = null;
     };
-    // Initialize CodeMirror instance once; external text sync is handled below.
+    // Initialize CodeMirror instance once; text & schema updates use dispatches below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) {
+      return;
+    }
+    view.dispatch({
+      effects: langCompartmentRef.current.reconfigure(
+        sqlLang({ dialect: selectSqlDialect(engine), schema: schemaMap }),
+      ),
+    });
+  }, [engine, schemaMap]);
 
   useEffect(() => {
     const view = viewRef.current;

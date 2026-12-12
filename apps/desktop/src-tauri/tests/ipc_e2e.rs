@@ -2,10 +2,12 @@ use std::io::Cursor;
 
 use arrow_array::{Int64Array, StringArray};
 use arrow_ipc::reader::StreamReader;
-use cairn_core::{CairnError, EnvironmentTag};
+use cairn_core::{CairnError, ConnectionConfig, CredentialKind, EngineId, EnvironmentTag};
 use cairn_desktop_lib::commands::{
-    close_result_session_impl, connect_sqlite_impl, disconnect_source_impl, execute_sql_impl,
-    fetch_arrow_page_impl, introspect_sqlite_impl, ConnectSqliteRequest, ExecuteSqlRequest,
+    close_result_session_impl, connect_sqlite_impl, delete_profile_impl, disconnect_source_impl,
+    execute_sql_impl, fetch_arrow_page_impl, get_cached_schema_impl, introspect_sqlite_impl,
+    list_profiles_impl, save_profile_impl, ConnectSqliteRequest, ExecuteSqlRequest,
+    SaveProfileRequest,
 };
 use cairn_desktop_lib::state::AppState;
 use tempfile::tempdir;
@@ -21,6 +23,7 @@ async fn tauri_ipc_service_sqlite_e2e_binary_arrow_and_cleanup() {
         &state,
         ConnectSqliteRequest {
             file_path: Some(":memory:".to_string()),
+            profile_id: None,
             environment: Some(EnvironmentTag::Development),
             read_only: Some(false),
         },
@@ -127,6 +130,7 @@ async fn tauri_ipc_service_enforces_production_confirmation_and_read_only() {
         &state,
         ConnectSqliteRequest {
             file_path: Some(":memory:".to_string()),
+            profile_id: None,
             environment: Some(EnvironmentTag::Production),
             read_only: Some(true),
         },
@@ -152,6 +156,7 @@ async fn tauri_ipc_service_enforces_production_confirmation_and_read_only() {
         &state,
         ConnectSqliteRequest {
             file_path: Some(":memory:".to_string()),
+            profile_id: None,
             environment: Some(EnvironmentTag::Production),
             read_only: Some(false),
         },
@@ -184,4 +189,88 @@ async fn tauri_ipc_service_enforces_production_confirmation_and_read_only() {
     )
     .await;
     assert!(ok.is_ok());
+}
+
+#[tokio::test]
+async fn tauri_ipc_isolates_credentials_from_profile_store_and_caches_schema() {
+    let dir = tempdir().unwrap();
+    let state = AppState::in_memory_for_test(dir.path().to_path_buf()).unwrap();
+    let profile_id = uuid::Uuid::new_v4();
+
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile: ConnectionConfig {
+                profile_id,
+                name: "Prod PG".to_string(),
+                engine: EngineId::Postgres,
+                environment: EnvironmentTag::Production,
+                read_only: true,
+                host: Some("pg.internal".to_string()),
+                port: Some(5432),
+                database: Some("app".to_string()),
+                username: Some("readonly_user".to_string()),
+                file_path: None,
+                tls_enabled: true,
+                ssh_enabled: false,
+            },
+            password: Some("vault-only-secret".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Password must live exclusively in CredentialProvider
+    let profiles = list_profiles_impl(&state).unwrap();
+    assert_eq!(profiles.len(), 1);
+    let stored_pw = state
+        .credentials
+        .resolve_secret(profile_id, CredentialKind::DatabasePassword)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_pw.expose(), "vault-only-secret");
+
+    // Connecting SQLite under profile_id populates schema cache on introspect
+    let conn = connect_sqlite_impl(
+        &state,
+        ConnectSqliteRequest {
+            file_path: Some(":memory:".to_string()),
+            profile_id: Some(profile_id),
+            environment: Some(EnvironmentTag::Development),
+            read_only: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+
+    execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "CREATE TABLE cached_tbl (id INTEGER PRIMARY KEY, label TEXT)".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let _ = introspect_sqlite_impl(&state, conn.connection_id)
+        .await
+        .unwrap();
+    let cached = get_cached_schema_impl(&state, profile_id).unwrap().unwrap();
+    assert_eq!(cached.namespaces[0].tables[0].name, "cached_tbl");
+
+    // Deleting profile removes secret and invalidates schema cache
+    assert!(delete_profile_impl(&state, profile_id).await.unwrap());
+    assert!(state
+        .credentials
+        .resolve_secret(profile_id, CredentialKind::DatabasePassword)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(get_cached_schema_impl(&state, profile_id)
+        .unwrap()
+        .is_none());
 }

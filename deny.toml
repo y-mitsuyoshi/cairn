@@ -45,6 +45,12 @@ unused-allowed-license = "allow"
 allow = ["Apache-2.0 WITH LLVM-exception"]
 crate = "target-lexicon"
 
+# Crate-scoped exception strictly for Mozilla root CA bundle data `webpki-roots`
+# required by pure-Rust TLS drivers (`mysql_async` rustls-tls, `tokio-postgres-rustls`).
+[[licenses.exceptions]]
+allow = ["CDLA-Permissive-2.0"]
+crate = "webpki-roots"
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

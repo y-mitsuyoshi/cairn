@@ -21,14 +21,55 @@ export interface HealthStatus {
   detail: string | null;
 }
 
+export interface TlsConfig {
+  enabled: boolean;
+  caCertPem?: string;
+  clientCertPem?: string;
+  clientKeyPem?: string;
+  acceptInvalidCerts?: boolean;
+}
+
 export interface ConnectSqliteRequest {
   filePath?: string;
+  profileId?: string;
   environment?: EnvironmentTag;
   readOnly?: boolean;
 }
 
+export interface ConnectPostgresRequest {
+  profileId?: string;
+  host: string;
+  port?: number;
+  database: string;
+  username: string;
+  password?: string;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+}
+
+export interface ConnectMysqlRequest {
+  profileId?: string;
+  engine?: EngineId;
+  host: string;
+  port?: number;
+  database?: string;
+  username: string;
+  password?: string;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+}
+
+export interface AppSettings {
+  air_gapped: boolean;
+  default_page_size: number;
+  theme: string;
+}
+
 export interface ConnectResponse {
   connectionId: string;
+  profileId?: string;
   engine: EngineId;
   environment: EnvironmentTag;
   readOnly: boolean;
@@ -194,8 +235,13 @@ export function decodeArrowIpcBytes(bytes: ArrayBuffer | Uint8Array): DecodedArr
 
 export interface CairnIpcClient {
   connectSqlite(req: ConnectSqliteRequest): Promise<ConnectResponse>;
+  connectPostgres?(req: ConnectPostgresRequest): Promise<ConnectResponse>;
+  connectMysql?(req: ConnectMysqlRequest): Promise<ConnectResponse>;
   disconnectSource(connectionId: string): Promise<void>;
   introspectSqlite(connectionId: string): Promise<RelationalSchema>;
+  introspectSchema?(connectionId: string): Promise<RelationalSchema>;
+  getAppSettings?(): Promise<AppSettings>;
+  updateAppSettings?(settings: AppSettings): Promise<void>;
   executeSql(req: ExecuteSqlRequest): Promise<ExecuteSqlResponse>;
   fetchArrowPage(sessionId: string, offset: number, limit: number): Promise<Uint8Array>;
   cancelQuery(requestId: string): Promise<void>;
@@ -206,11 +252,26 @@ export const tauriIpcClient: CairnIpcClient = {
   connectSqlite(req) {
     return invoke<ConnectResponse>("connect_sqlite", { req });
   },
+  connectPostgres(req) {
+    return invoke<ConnectResponse>("connect_postgres", { req });
+  },
+  connectMysql(req) {
+    return invoke<ConnectResponse>("connect_mysql", { req });
+  },
   disconnectSource(connectionId) {
     return invoke<void>("disconnect_source", { connectionId });
   },
   introspectSqlite(connectionId) {
     return invoke<RelationalSchema>("introspect_sqlite", { connectionId });
+  },
+  introspectSchema(connectionId) {
+    return invoke<RelationalSchema>("introspect_schema", { connectionId });
+  },
+  getAppSettings() {
+    return invoke<AppSettings>("get_app_settings");
+  },
+  updateAppSettings(settings) {
+    return invoke<void>("update_app_settings", { settings });
   },
   executeSql(req) {
     return invoke<ExecuteSqlResponse>("execute_sql", { req });

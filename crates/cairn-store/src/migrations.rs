@@ -48,13 +48,29 @@ CREATE TABLE IF NOT EXISTS app_settings (
 );
 "#;
 
-pub fn run_migrations(conn: &Connection) -> CairnResult<()> {
-    conn.execute_batch(MIGRATION_V1).map_err(map_store_err)?;
+const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS schema_cache (
+    profile_id TEXT PRIMARY KEY,
+    schema_json TEXT NOT NULL,
+    cached_at_ms INTEGER NOT NULL,
+    ttl_secs INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ssh_known_hosts (
+    host_port TEXT PRIMARY KEY,
+    key_type TEXT NOT NULL,
+    sha256_fingerprint TEXT NOT NULL,
+    verified_at_ms INTEGER NOT NULL
+);
+"#;
+
+fn apply_version(conn: &Connection, version: i64, sql: &str) -> CairnResult<()> {
+    conn.execute_batch(sql).map_err(map_store_err)?;
 
     let already_applied: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 1)",
-            [],
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+            rusqlite::params![version],
             |row| row.get::<_, i64>(0),
         )
         .map_err(map_store_err)?
@@ -64,10 +80,16 @@ pub fn run_migrations(conn: &Connection) -> CairnResult<()> {
         let now = cairn_core::now_epoch_ms() as i64;
         conn.execute(
             "INSERT INTO schema_migrations(version, applied_at_ms) VALUES (?1, ?2)",
-            rusqlite::params![1i64, now],
+            rusqlite::params![version, now],
         )
         .map_err(map_store_err)?;
     }
 
+    Ok(())
+}
+
+pub fn run_migrations(conn: &Connection) -> CairnResult<()> {
+    apply_version(conn, 1, MIGRATION_V1)?;
+    apply_version(conn, 2, MIGRATION_V2)?;
     Ok(())
 }

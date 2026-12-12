@@ -1,13 +1,19 @@
 //! Tauri v2 IPC command handlers and testable service implementations.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use cairn_core::{
-    split_statements, AuditOutcome, CairnError, CairnResult, DataSourceDriver, EngineId,
-    EnvironmentTag, ExecutionContext, ExecutionIntent, HealthStatus, PolicyDecision,
-    QueryResultMeta, RedactedAuditEvent, RelationalExecutionOutcome, RelationalSchema, SqlDialect,
+    split_statements, AuditOutcome, CairnError, CairnResult, ConnectionConfig, CredentialKind,
+    DataSourceDriver, EngineId, EnvironmentTag, ExecutionContext, ExecutionIntent, HealthStatus,
+    PolicyDecision, QueryResultMeta, RedactedAuditEvent, RelationalExecutionOutcome,
+    RelationalSchema, SecretString, SqlDialect,
 };
-use cairn_drivers_sql::SqliteDriver;
+use cairn_drivers_sql::{
+    HostKeyVerifier, MysqlConnectOptions, MysqlDriver, PostgresConnectOptions, PostgresDriver,
+    SqliteDriver, SshAuth, SshTunnelConfig, SshTunnelHandle, TlsConfig,
+};
+use cairn_store::{AppSettings, HostKeyCheckResult, Store, DEFAULT_SCHEMA_CACHE_TTL_SECS};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use tokio_util::sync::CancellationToken;
@@ -32,17 +38,62 @@ impl From<CairnError> for IpcError {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SshConnectInput {
+    pub ssh_host: String,
+    pub ssh_port: Option<u16>,
+    pub username: String,
+    pub password: Option<String>,
+    pub private_key_pem: Option<String>,
+    pub passphrase: Option<String>,
+    pub trust_on_first_use: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConnectSqliteRequest {
     /// File path to SQLite DB, or `":memory:"` / omitted for an in-memory database.
     pub file_path: Option<String>,
+    pub profile_id: Option<Uuid>,
     pub environment: Option<EnvironmentTag>,
     pub read_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectPostgresRequest {
+    pub profile_id: Option<Uuid>,
+    pub host: String,
+    pub port: Option<u16>,
+    pub database: String,
+    pub username: String,
+    pub password: Option<String>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    pub ssh: Option<SshConnectInput>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectMysqlRequest {
+    pub profile_id: Option<Uuid>,
+    pub engine: Option<EngineId>,
+    pub host: String,
+    pub port: Option<u16>,
+    pub database: Option<String>,
+    pub username: String,
+    pub password: Option<String>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    pub ssh: Option<SshConnectInput>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectResponse {
     pub connection_id: Uuid,
+    pub profile_id: Uuid,
     pub engine: EngineId,
     pub environment: EnvironmentTag,
     pub read_only: bool,
@@ -65,12 +116,154 @@ pub struct ExecuteSqlResponse {
     pub result: QueryResultMeta,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveProfileRequest {
+    pub profile: ConnectionConfig,
+    /// Optional password stored exclusively in `CredentialProvider` (never in SQLite).
+    pub password: Option<String>,
+}
+
+struct StoreHostKeyVerifier {
+    store: Store,
+    trust_on_first_use: bool,
+}
+
+impl HostKeyVerifier for StoreHostKeyVerifier {
+    fn verify_host_key(
+        &self,
+        host_port: &str,
+        key_type: &str,
+        sha256_fingerprint: &str,
+    ) -> CairnResult<()> {
+        match self.store.known_hosts().verify_or_pin(
+            host_port,
+            key_type,
+            sha256_fingerprint,
+            self.trust_on_first_use,
+        )? {
+            HostKeyCheckResult::Trusted | HostKeyCheckResult::NewlyTrusted => Ok(()),
+            HostKeyCheckResult::Mismatch { expected, actual } => Err(CairnError::tls(format!(
+                "SSH host key mismatch for `{host_port}` (possible MITM): expected {expected}, got {actual}"
+            ))),
+        }
+    }
+}
+
+async fn resolve_password(
+    state: &AppState,
+    profile_id: Uuid,
+    inline: Option<String>,
+    kind: CredentialKind,
+) -> CairnResult<Option<SecretString>> {
+    if let Some(pw) = inline.filter(|s| !s.is_empty()) {
+        return Ok(Some(SecretString::new(pw)));
+    }
+    state.credentials.resolve_secret(profile_id, kind).await
+}
+
+async fn maybe_open_ssh_tunnel(
+    state: &AppState,
+    profile_id: Uuid,
+    ssh_opt: Option<SshConnectInput>,
+    target_host: &str,
+    target_port: u16,
+) -> CairnResult<Option<SshTunnelHandle>> {
+    let Some(ssh) = ssh_opt else {
+        return Ok(None);
+    };
+
+    let auth = if let Some(key_pem) = resolve_password(
+        state,
+        profile_id,
+        ssh.private_key_pem,
+        CredentialKind::SshPrivateKey,
+    )
+    .await?
+    {
+        let passphrase = resolve_password(
+            state,
+            profile_id,
+            ssh.passphrase,
+            CredentialKind::SshPassphrase,
+        )
+        .await?;
+        SshAuth::PrivateKeyPem {
+            key_pem,
+            passphrase,
+        }
+    } else if let Some(pw) =
+        resolve_password(state, profile_id, ssh.password, CredentialKind::SshPassword).await?
+    {
+        SshAuth::Password(pw)
+    } else {
+        return Err(CairnError::auth_failed(
+            "SSH tunnel requires either an SSH private key or password",
+        ));
+    };
+
+    let verifier: Arc<dyn HostKeyVerifier> = Arc::new(StoreHostKeyVerifier {
+        store: state.store.clone(),
+        trust_on_first_use: ssh.trust_on_first_use.unwrap_or(false),
+    });
+
+    let tunnel = SshTunnelHandle::open(
+        SshTunnelConfig {
+            ssh_host: ssh.ssh_host,
+            ssh_port: ssh.ssh_port.unwrap_or(22),
+            username: ssh.username,
+            auth,
+            target_host: target_host.to_string(),
+            target_port,
+            connect_timeout: Duration::from_secs(15),
+        },
+        verifier,
+    )
+    .await?;
+
+    Ok(Some(tunnel))
+}
+
+async fn register_connection(
+    state: &AppState,
+    profile_id: Uuid,
+    environment: EnvironmentTag,
+    read_only: bool,
+    driver: Arc<dyn DataSourceDriver>,
+) -> CairnResult<ConnectResponse> {
+    let connection_id = Uuid::new_v4();
+    let ctx = ExecutionContext::new(profile_id, environment, read_only);
+    let health = driver.ping(&ctx).await?;
+    let engine = driver.engine_id();
+
+    let mut conns = state.connections.write().await;
+    conns.insert(
+        connection_id,
+        ActiveConnection {
+            profile_id,
+            environment,
+            read_only,
+            driver,
+        },
+    );
+
+    Ok(ConnectResponse {
+        connection_id,
+        profile_id,
+        engine,
+        environment,
+        read_only,
+        health,
+    })
+}
+
 pub async fn connect_sqlite_impl(
     state: &AppState,
     req: ConnectSqliteRequest,
 ) -> CairnResult<ConnectResponse> {
     let environment = req.environment.unwrap_or(EnvironmentTag::Development);
     let read_only = req.read_only.unwrap_or(false);
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let spill_dir = Some(state.spill_dir.clone());
 
     let driver = match req.file_path.as_deref().map(str::trim) {
@@ -78,29 +271,82 @@ pub async fn connect_sqlite_impl(
         Some(path) => SqliteDriver::open_file(path, read_only, spill_dir)?,
     };
 
-    let connection_id = Uuid::new_v4();
-    let ctx = ExecutionContext::new(connection_id, environment, read_only);
-    let health = driver.ping(&ctx).await?;
+    register_connection(state, profile_id, environment, read_only, Arc::new(driver)).await
+}
 
-    let arc_driver: Arc<dyn DataSourceDriver> = Arc::new(driver);
-    let mut conns = state.connections.write().await;
-    conns.insert(
-        connection_id,
-        ActiveConnection {
-            profile_id: connection_id,
-            environment,
+pub async fn connect_postgres_impl(
+    state: &AppState,
+    req: ConnectPostgresRequest,
+) -> CairnResult<ConnectResponse> {
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let read_only = req.read_only.unwrap_or(false);
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let port = req.port.unwrap_or(5432);
+
+    let password = resolve_password(
+        state,
+        profile_id,
+        req.password,
+        CredentialKind::DatabasePassword,
+    )
+    .await?;
+    let tunnel = maybe_open_ssh_tunnel(state, profile_id, req.ssh, &req.host, port).await?;
+
+    let driver = PostgresDriver::connect(
+        PostgresConnectOptions {
+            host: req.host,
+            port,
+            database: req.database,
+            username: req.username,
+            password,
             read_only,
-            driver: arc_driver,
+            tls: req.tls.unwrap_or_default(),
+            spill_dir: Some(state.spill_dir.clone()),
         },
-    );
+        tunnel,
+    )
+    .await?;
 
-    Ok(ConnectResponse {
-        connection_id,
-        engine: EngineId::Sqlite,
-        environment,
-        read_only,
-        health,
-    })
+    register_connection(state, profile_id, environment, read_only, Arc::new(driver)).await
+}
+
+pub async fn connect_mysql_impl(
+    state: &AppState,
+    req: ConnectMysqlRequest,
+) -> CairnResult<ConnectResponse> {
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let read_only = req.read_only.unwrap_or(false);
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let engine = req.engine.unwrap_or(EngineId::Mysql);
+    let default_port = if engine == EngineId::TiDb { 4000 } else { 3306 };
+    let port = req.port.unwrap_or(default_port);
+
+    let password = resolve_password(
+        state,
+        profile_id,
+        req.password,
+        CredentialKind::DatabasePassword,
+    )
+    .await?;
+    let tunnel = maybe_open_ssh_tunnel(state, profile_id, req.ssh, &req.host, port).await?;
+
+    let driver = MysqlDriver::connect(
+        MysqlConnectOptions {
+            engine,
+            host: req.host,
+            port,
+            database: req.database,
+            username: req.username,
+            password,
+            read_only,
+            tls: req.tls.unwrap_or_default(),
+            spill_dir: Some(state.spill_dir.clone()),
+        },
+        tunnel,
+    )
+    .await?;
+
+    register_connection(state, profile_id, environment, read_only, Arc::new(driver)).await
 }
 
 pub async fn disconnect_source_impl(state: &AppState, connection_id: Uuid) -> CairnResult<()> {
@@ -114,7 +360,7 @@ pub async fn disconnect_source_impl(state: &AppState, connection_id: Uuid) -> Ca
     Ok(())
 }
 
-pub async fn introspect_sqlite_impl(
+pub async fn introspect_schema_impl(
     state: &AppState,
     connection_id: Uuid,
 ) -> CairnResult<RelationalSchema> {
@@ -135,7 +381,62 @@ pub async fn introspect_sqlite_impl(
         .relational()
         .ok_or_else(|| CairnError::invalid_input("driver does not support relational paradigm"))?;
     let ctx = ExecutionContext::new(profile_id, environment, read_only);
-    rel.introspect_schema(&ctx).await
+    let schema = rel.introspect_schema(&ctx).await?;
+    let _ = state
+        .store
+        .schema_cache()
+        .put(profile_id, &schema, DEFAULT_SCHEMA_CACHE_TTL_SECS);
+    Ok(schema)
+}
+
+pub async fn introspect_sqlite_impl(
+    state: &AppState,
+    connection_id: Uuid,
+) -> CairnResult<RelationalSchema> {
+    introspect_schema_impl(state, connection_id).await
+}
+
+pub fn get_cached_schema_impl(
+    state: &AppState,
+    profile_id: Uuid,
+) -> CairnResult<Option<RelationalSchema>> {
+    state.store.schema_cache().get_fresh(profile_id)
+}
+
+pub async fn save_profile_impl(state: &AppState, req: SaveProfileRequest) -> CairnResult<()> {
+    state.store.profiles().upsert(&req.profile)?;
+    if let Some(pw) = req.password.filter(|s| !s.is_empty()) {
+        state
+            .credentials
+            .store_secret(
+                req.profile.profile_id,
+                CredentialKind::DatabasePassword,
+                SecretString::new(pw),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+pub fn list_profiles_impl(state: &AppState) -> CairnResult<Vec<ConnectionConfig>> {
+    state.store.profiles().list()
+}
+
+pub async fn delete_profile_impl(state: &AppState, profile_id: Uuid) -> CairnResult<bool> {
+    let _ = state
+        .credentials
+        .delete_secret(profile_id, CredentialKind::DatabasePassword)
+        .await;
+    let _ = state.store.schema_cache().invalidate(profile_id);
+    state.store.profiles().delete(profile_id)
+}
+
+pub fn get_app_settings_impl(state: &AppState) -> CairnResult<AppSettings> {
+    state.store.settings().get()
+}
+
+pub fn update_app_settings_impl(state: &AppState, settings: AppSettings) -> CairnResult<()> {
+    state.store.settings().set(&settings)
 }
 
 pub async fn execute_sql_impl(
@@ -298,15 +599,6 @@ pub async fn execute_sql_impl(
                     None,
                 ))
                 .await;
-            let _ = state.store.history().record(
-                profile_id,
-                engine,
-                environment,
-                &req.sql,
-                "succeeded",
-                meta.elapsed_ms,
-                rows_for_audit,
-            );
             Ok(ExecuteSqlResponse {
                 request_id,
                 result: meta,
@@ -367,7 +659,6 @@ pub async fn cancel_query_impl(state: &AppState, request_id: Uuid) -> CairnResul
 
 pub async fn close_result_session_impl(state: &AppState, session_id: Uuid) -> CairnResult<()> {
     let mut sessions = state.result_sessions.write().await;
-    // Dropping the last Arc<ArrowPageHandle> triggers RAII removal of the 0600 spill file.
     sessions.remove(&session_id);
     Ok(())
 }
@@ -381,11 +672,37 @@ pub async fn connect_sqlite(
 }
 
 #[tauri::command]
+pub async fn connect_postgres(
+    state: State<'_, AppState>,
+    req: ConnectPostgresRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_postgres_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_mysql(
+    state: State<'_, AppState>,
+    req: ConnectMysqlRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_mysql_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn disconnect_source(
     state: State<'_, AppState>,
     connection_id: Uuid,
 ) -> Result<(), IpcError> {
     disconnect_source_impl(&state, connection_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn introspect_schema(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+) -> Result<RelationalSchema, IpcError> {
+    introspect_schema_impl(&state, connection_id)
         .await
         .map_err(Into::into)
 }
@@ -398,6 +715,50 @@ pub async fn introspect_sqlite(
     introspect_sqlite_impl(&state, connection_id)
         .await
         .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn get_cached_schema(
+    state: State<'_, AppState>,
+    profile_id: Uuid,
+) -> Result<Option<RelationalSchema>, IpcError> {
+    get_cached_schema_impl(&state, profile_id).map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn save_profile(
+    state: State<'_, AppState>,
+    req: SaveProfileRequest,
+) -> Result<(), IpcError> {
+    save_profile_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn list_profiles(state: State<'_, AppState>) -> Result<Vec<ConnectionConfig>, IpcError> {
+    list_profiles_impl(&state).map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn delete_profile(
+    state: State<'_, AppState>,
+    profile_id: Uuid,
+) -> Result<bool, IpcError> {
+    delete_profile_impl(&state, profile_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings, IpcError> {
+    get_app_settings_impl(&state).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn update_app_settings(
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<(), IpcError> {
+    update_app_settings_impl(&state, settings).map_err(Into::into)
 }
 
 #[tauri::command]

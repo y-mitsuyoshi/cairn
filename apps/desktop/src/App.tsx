@@ -79,6 +79,8 @@ export function App() {
 
           <SqlEditor
             value={sql}
+            engine={connection?.engine}
+            schema={schema}
             onChange={setSql}
             onExecute={() => void executeQuery(false)}
           />
