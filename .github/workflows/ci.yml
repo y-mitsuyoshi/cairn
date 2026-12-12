@@ -36,9 +36,10 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check --hide-inclusion-graph
-      - uses: rustsec/audit-check@v2
+      - uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      - run: cargo audit
 
   rust-3os:
     name: Rust Workspace, Sidecar & Tauri Bundle (${{ matrix.os }})
@@ -49,6 +50,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
       - uses: pnpm/action-setup@v4
         with:
           version: 9.15.4
@@ -97,6 +104,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace tests (including Spanner Sidecar E2E & Security Audit)
         run: cargo test --workspace
+      - name: Clean debug target before release bundle (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          rm -rf target/debug
+          df -h
       - name: Build Tauri desktop bundle (${{ matrix.os }})
         shell: bash
         env:
