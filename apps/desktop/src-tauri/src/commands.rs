@@ -26,6 +26,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::state::{ActiveConnection, AppState};
+use crate::updater::{
+    default_enterprise_policy_path, load_enterprise_policy, EffectiveSecurityPolicy,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcError {
@@ -563,6 +566,17 @@ pub fn get_app_settings_impl(state: &AppState) -> CairnResult<AppSettings> {
 
 pub fn update_app_settings_impl(state: &AppState, settings: AppSettings) -> CairnResult<()> {
     state.store.settings().set(&settings)
+}
+
+pub fn get_effective_security_policy_impl(
+    state: &AppState,
+) -> CairnResult<EffectiveSecurityPolicy> {
+    let settings = state.store.settings().get()?;
+    let enterprise = load_enterprise_policy(&default_enterprise_policy_path())?;
+    Ok(EffectiveSecurityPolicy::resolve(
+        &settings,
+        enterprise.as_ref(),
+    ))
 }
 
 pub async fn execute_sql_impl(
@@ -1137,6 +1151,13 @@ pub fn update_app_settings(
     settings: AppSettings,
 ) -> Result<(), IpcError> {
     update_app_settings_impl(&state, settings).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn get_effective_security_policy(
+    state: State<'_, AppState>,
+) -> Result<EffectiveSecurityPolicy, IpcError> {
+    get_effective_security_policy_impl(&state).map_err(Into::into)
 }
 
 #[tauri::command]

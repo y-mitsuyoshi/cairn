@@ -23,6 +23,7 @@ cairn-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true
+tauri-plugin-updater.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true

@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod state;
+pub mod updater;
 
 use std::time::Duration;
 
@@ -10,8 +11,15 @@ use cairn_store::Store;
 use tauri::Manager;
 
 use crate::state::AppState;
+use crate::updater::{
+    default_enterprise_policy_path, load_enterprise_policy, EffectiveSecurityPolicy,
+};
 
 /// Build and run the Tauri v2 desktop application.
+///
+/// Air-Gapped invariant: when user settings OR the optional read-only enterprise
+/// policy enables Air-Gapped mode (or disables updates), `tauri-plugin-updater`
+/// is intentionally never registered so zero outbound network traffic occurs.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let spill_dir = default_spill_dir();
     let _ = sweep_orphan_spill_files(&spill_dir, Duration::ZERO);
@@ -24,6 +32,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Err(_) => Store::open_in_memory()?,
             };
+            let settings = store.settings().get().unwrap_or_default();
+            let enterprise = load_enterprise_policy(&default_enterprise_policy_path())
+                .ok()
+                .flatten();
+            let effective = EffectiveSecurityPolicy::resolve(&settings, enterprise.as_ref());
+
+            if effective.updater_enabled {
+                app.handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
+
             let state = AppState::default_oss(store, Some(spill_dir.clone()));
             app.manage(state);
             Ok(())
@@ -42,6 +61,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::delete_profile,
             commands::get_app_settings,
             commands::update_app_settings,
+            commands::get_effective_security_policy,
             commands::execute_sql,
             commands::fetch_arrow_page,
             commands::cancel_query,
