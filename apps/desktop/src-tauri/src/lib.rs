@@ -32,6 +32,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::connect_sqlite,
             commands::connect_postgres,
             commands::connect_mysql,
+            commands::connect_spanner_sidecar,
             commands::disconnect_source,
             commands::introspect_schema,
             commands::introspect_sqlite,

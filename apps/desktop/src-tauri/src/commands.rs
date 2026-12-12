@@ -18,6 +18,7 @@ use cairn_drivers_sql::{
     HostKeyVerifier, MysqlConnectOptions, MysqlDriver, PostgresConnectOptions, PostgresDriver,
     SqliteDriver, SshAuth, SshTunnelConfig, SshTunnelHandle, TlsConfig,
 };
+use cairn_plugin_host::{PluginManifest, SidecarDriver};
 use cairn_store::{AppSettings, HostKeyCheckResult, Store, DEFAULT_SCHEMA_CACHE_TTL_SECS};
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -177,6 +178,22 @@ pub struct ExecuteKvCommandRequest {
     pub connection_id: Uuid,
     pub command: Vec<String>,
     pub confirmed_dangerous: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectSpannerSidecarRequest {
+    pub profile_id: Option<Uuid>,
+    pub binary_path: String,
+    pub expected_sha256: Option<String>,
+    pub project_id: String,
+    pub instance_id: String,
+    pub database_id: String,
+    pub dialect: Option<String>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub stale_read_secs: Option<u64>,
+    pub emulator_host: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -406,6 +423,52 @@ pub async fn connect_mysql_impl(
             spill_dir: Some(state.spill_dir.clone()),
         },
         tunnel,
+    )
+    .await?;
+
+    register_connection(state, profile_id, environment, read_only, Arc::new(driver)).await
+}
+
+pub async fn connect_spanner_sidecar_impl(
+    state: &AppState,
+    req: ConnectSpannerSidecarRequest,
+) -> CairnResult<ConnectResponse> {
+    let settings = state.store.settings().get()?;
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let read_only = req.read_only.unwrap_or(false);
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let is_emulator = req
+        .emulator_host
+        .as_deref()
+        .is_some_and(|h| !h.trim().is_empty());
+
+    let manifest = PluginManifest {
+        plugin_id: "cairn-plugin-spanner".to_string(),
+        binary_path: std::path::PathBuf::from(&req.binary_path),
+        expected_sha256: req.expected_sha256,
+        engine: EngineId::CloudSpanner,
+        requires_external_network: !is_emulator,
+    };
+
+    let core_dialect = match req.dialect.as_deref() {
+        Some("postgres") => SqlDialect::Postgres,
+        _ => SqlDialect::SpannerGoogleSql,
+    };
+
+    let driver = SidecarDriver::spawn_and_connect(
+        manifest,
+        settings.air_gapped,
+        serde_json::json!({
+            "projectId": req.project_id,
+            "instanceId": req.instance_id,
+            "databaseId": req.database_id,
+            "dialect": req.dialect.unwrap_or_else(|| "google_sql".to_string()),
+            "readOnly": read_only,
+            "staleReadSecs": req.stale_read_secs,
+            "emulatorHost": req.emulator_host,
+        }),
+        core_dialect,
+        Some(state.spill_dir.clone()),
     )
     .await?;
 
@@ -990,6 +1053,16 @@ pub async fn connect_mysql(
     req: ConnectMysqlRequest,
 ) -> Result<ConnectResponse, IpcError> {
     connect_mysql_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_spanner_sidecar(
+    state: State<'_, AppState>,
+    req: ConnectSpannerSidecarRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_spanner_sidecar_impl(&state, req)
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]

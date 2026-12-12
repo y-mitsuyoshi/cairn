@@ -4,7 +4,9 @@ members = [
     "crates/cairn-core",
     "crates/cairn-drivers-sql",
     "crates/cairn-drivers-nosql",
+    "crates/cairn-plugin-host",
     "crates/cairn-store",
+    "plugins/cairn-plugin-spanner",
     "apps/desktop/src-tauri",
 ]
 
@@ -19,6 +21,7 @@ rust-version = "1.85"
 cairn-core = { path = "crates/cairn-core", version = "0.1.0" }
 cairn-drivers-nosql = { path = "crates/cairn-drivers-nosql", version = "0.1.0" }
 cairn-drivers-sql = { path = "crates/cairn-drivers-sql", version = "0.1.0" }
+cairn-plugin-host = { path = "crates/cairn-plugin-host", version = "0.1.0" }
 cairn-store = { path = "crates/cairn-store", version = "0.1.0" }
 
 arrow-array = { version = "60.2.0", default-features = false }
@@ -44,7 +47,7 @@ tauri = { version = "2.13.0", features = [] }
 tauri-build = { version = "2.8.0", features = [] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util", "io-std", "process"] }
 tokio-postgres = "0.7.19"
 tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring", "webpki-roots"] }
 tokio-util = "0.7.20"
