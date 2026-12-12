@@ -117,7 +117,20 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
-      - run: cargo audit --deny warnings
+      - name: RustSec advisory audit (vulnerabilities, unsound, yanked & new warnings denied)
+        shell: bash
+        run: |
+          # Documented allowlist strictly limited to upstream-unfixable transitive `unmaintained`
+          # warnings (0 vulnerabilities). Remove entries once upstream dependencies upgrade:
+          # - RUSTSEC-2026-0543: chrono 0.4.x (transitive via arrow-*, mongodb, mysql_async, tokio-postgres)
+          # - RUSTSEC-2026-0370: zvariant 4.2.0 (transitive via keyring -> secret-service -> zbus)
+          # - RUSTSEC-2026-0371: zbus_names 3.0.0 (transitive via keyring -> secret-service -> zbus)
+          # - RUSTSEC-2026-0372: zvariant_derive 4.2.0 (transitive via keyring -> secret-service -> zbus)
+          cargo audit --deny warnings \
+            --ignore RUSTSEC-2026-0543 \
+            --ignore RUSTSEC-2026-0370 \
+            --ignore RUSTSEC-2026-0371 \
+            --ignore RUSTSEC-2026-0372
 
   live-db-integration:
     name: Live Database Integration Tests (PostgreSQL 17 + Valkey 8)
@@ -273,10 +286,15 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          DEB_FILE=$(ls target/release/bundle/deb/*.deb | head -n 1)
-          dpkg-deb -c "$DEB_FILE" | grep -q "cairn-plugin-spanner"
+          DEB_FILES=(target/release/bundle/deb/*.deb)
+          DEB_FILE="${DEB_FILES[0]}"
+          test -f "$DEB_FILE"
+          DEB_LISTING=$(dpkg-deb -c "$DEB_FILE")
+          grep -q "cairn-plugin-spanner" <<< "$DEB_LISTING"
           echo "Verified cairn-plugin-spanner inside $DEB_FILE"
-          APPIMAGE_FILE=$(ls target/release/bundle/appimage/*.AppImage | head -n 1)
+          APPIMAGE_FILES=(target/release/bundle/appimage/*.AppImage)
+          APPIMAGE_FILE="${APPIMAGE_FILES[0]}"
+          test -x "$APPIMAGE_FILE"
           TMP_DIR=$(mktemp -d)
           (cd "$TMP_DIR" && "$GITHUB_WORKSPACE/$APPIMAGE_FILE" --appimage-extract >/dev/null)
           test -x "$TMP_DIR/squashfs-root/usr/bin/cairn-plugin-spanner"
