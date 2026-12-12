@@ -51,6 +51,18 @@ crate = "target-lexicon"
 allow = ["CDLA-Permissive-2.0"]
 crate = "webpki-roots"
 
+# Crate-scoped exception strictly for compile-time proc-macro dependency of `mongodb >= 3.10.2`
+# (`CC0-1.0` public domain dedication, non-copyleft).
+[[licenses.exceptions]]
+allow = ["CC0-1.0"]
+crate = "tiny-keccak"
+
+# Crate-scoped exception strictly for direct hashing dependency of `redis >= 1.7`
+# (`BSL-1.0` Boost Software License, OSI-approved permissive non-copyleft).
+[[licenses.exceptions]]
+allow = ["BSL-1.0"]
+crate = "xxhash-rust"
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

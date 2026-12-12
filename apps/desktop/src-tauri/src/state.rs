@@ -7,7 +7,7 @@ use std::sync::Arc;
 use cairn_core::{
     default_spill_dir, ArrowPageHandle, AuditSink, CairnResult, CredentialProvider,
     DataSourceDriver, DefaultSafetyPolicy, EnvironmentTag, MemoryCredentialProvider,
-    PreExecutionPolicy,
+    NdjsonPageHandle, PreExecutionPolicy,
 };
 use cairn_store::{KeyringCredentialProvider, Store, StoreAuditSink};
 use tokio::sync::RwLock;
@@ -25,6 +25,7 @@ pub struct ActiveConnection {
 pub struct AppState {
     pub connections: RwLock<HashMap<Uuid, ActiveConnection>>,
     pub result_sessions: RwLock<HashMap<Uuid, Arc<ArrowPageHandle>>>,
+    pub ndjson_sessions: RwLock<HashMap<Uuid, Arc<NdjsonPageHandle>>>,
     pub active_cancels: RwLock<HashMap<Uuid, CancellationToken>>,
     pub credentials: Arc<dyn CredentialProvider>,
     pub policy: Arc<dyn PreExecutionPolicy>,
@@ -44,6 +45,7 @@ impl AppState {
         Self {
             connections: RwLock::new(HashMap::new()),
             result_sessions: RwLock::new(HashMap::new()),
+            ndjson_sessions: RwLock::new(HashMap::new()),
             active_cancels: RwLock::new(HashMap::new()),
             credentials,
             policy,

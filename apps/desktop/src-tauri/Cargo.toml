@@ -16,6 +16,7 @@ tauri-build.workspace = true
 
 [dependencies]
 cairn-core.workspace = true
+cairn-drivers-nosql.workspace = true
 cairn-drivers-sql.workspace = true
 cairn-store.workspace = true
 serde.workspace = true

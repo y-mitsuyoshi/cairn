@@ -45,6 +45,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::fetch_arrow_page,
             commands::cancel_query,
             commands::close_result_session,
+            commands::connect_mongodb,
+            commands::list_collections,
+            commands::execute_document_find,
+            commands::fetch_ndjson_page,
+            commands::close_ndjson_session,
+            commands::connect_redis,
+            commands::scan_kv_keys,
+            commands::get_kv_value,
+            commands::execute_kv_command,
         ]);
 
     builder.run(tauri::generate_context!())?;

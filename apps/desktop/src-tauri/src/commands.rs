@@ -4,10 +4,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cairn_core::{
-    split_statements, AuditOutcome, CairnError, CairnResult, ConnectionConfig, CredentialKind,
-    DataSourceDriver, EngineId, EnvironmentTag, ExecutionContext, ExecutionIntent, HealthStatus,
+    split_statements, AuditOutcome, CairnError, CairnResult, CollectionMeta, ConnectionConfig,
+    CredentialKind, DataSourceDriver, DocumentOpKind, DocumentQuerySpec, EngineId, EnvironmentTag,
+    ExecutionContext, ExecutionIntent, HealthStatus, KvCommandOutcome, KvScanPage, KvValueEntry,
     PolicyDecision, QueryResultMeta, RedactedAuditEvent, RelationalExecutionOutcome,
     RelationalSchema, SecretString, SqlDialect,
+};
+use cairn_drivers_nosql::{
+    build_prefix_tree, MongoConnectOptions, MongoDriver, PrefixTreeNode, RedisConnectOptions,
+    RedisDriver, RedisTopologyConfig,
 };
 use cairn_drivers_sql::{
     HostKeyVerifier, MysqlConnectOptions, MysqlDriver, PostgresConnectOptions, PostgresDriver,
@@ -114,6 +119,64 @@ pub struct ExecuteSqlRequest {
 pub struct ExecuteSqlResponse {
     pub request_id: Uuid,
     pub result: QueryResultMeta,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectMongodbRequest {
+    pub profile_id: Option<Uuid>,
+    pub connection_uri: String,
+    pub default_database: String,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub prefer_secondary_read: Option<bool>,
+    pub default_max_time_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectRedisRequest {
+    pub profile_id: Option<Uuid>,
+    pub engine: Option<EngineId>,
+    pub topology: RedisTopologyConfig,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteDocumentFindRequest {
+    pub connection_id: Uuid,
+    pub database: String,
+    pub collection: String,
+    pub filter_json: String,
+    pub projection_json: Option<String>,
+    pub sort_json: Option<String>,
+    pub limit: Option<u64>,
+    pub max_time_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentResultMeta {
+    pub session_id: Uuid,
+    pub total_items: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KvScanResponse {
+    pub page: KvScanPage,
+    pub tree: Vec<PrefixTreeNode>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteKvCommandRequest {
+    pub connection_id: Uuid,
+    pub command: Vec<String>,
+    pub confirmed_dangerous: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -663,6 +726,248 @@ pub async fn close_result_session_impl(state: &AppState, session_id: Uuid) -> Ca
     Ok(())
 }
 
+pub async fn connect_mongodb_impl(
+    state: &AppState,
+    req: ConnectMongodbRequest,
+) -> CairnResult<ConnectResponse> {
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let read_only = req.read_only.unwrap_or(false);
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+
+    let driver = MongoDriver::connect(MongoConnectOptions {
+        connection_uri: req.connection_uri,
+        default_database: req.default_database,
+        read_only,
+        prefer_secondary_read: req.prefer_secondary_read.unwrap_or(false),
+        default_max_time_ms: req.default_max_time_ms,
+        spill_dir: Some(state.spill_dir.clone()),
+    })
+    .await?;
+
+    register_connection(state, profile_id, environment, read_only, Arc::new(driver)).await
+}
+
+pub async fn list_collections_impl(
+    state: &AppState,
+    connection_id: Uuid,
+) -> CairnResult<Vec<CollectionMeta>> {
+    let (driver, profile_id, environment, read_only) = {
+        let conns = state.connections.read().await;
+        let conn = conns
+            .get(&connection_id)
+            .ok_or_else(|| CairnError::not_found("connection not found"))?;
+        (
+            Arc::clone(&conn.driver),
+            conn.profile_id,
+            conn.environment,
+            conn.read_only,
+        )
+    };
+    let doc_driver = driver
+        .document()
+        .ok_or_else(|| CairnError::invalid_input("driver does not support document paradigm"))?;
+    let ctx = ExecutionContext::new(profile_id, environment, read_only);
+    doc_driver.list_collections(&ctx).await
+}
+
+pub async fn execute_document_find_impl(
+    state: &AppState,
+    req: ExecuteDocumentFindRequest,
+) -> CairnResult<DocumentResultMeta> {
+    let (driver, profile_id, environment, read_only) = {
+        let conns = state.connections.read().await;
+        let conn = conns
+            .get(&req.connection_id)
+            .ok_or_else(|| CairnError::not_found("connection not found"))?;
+        (
+            Arc::clone(&conn.driver),
+            conn.profile_id,
+            conn.environment,
+            conn.read_only,
+        )
+    };
+    let doc_driver = driver
+        .document()
+        .ok_or_else(|| CairnError::invalid_input("driver does not support document paradigm"))?;
+    let ctx = ExecutionContext::new(profile_id, environment, read_only);
+
+    let decision = state
+        .policy
+        .evaluate(&ExecutionIntent::DocumentOperation {
+            context: ctx.clone(),
+            engine: driver.engine_id(),
+            database: req.database.clone(),
+            collection: req.collection.clone(),
+            operation: DocumentOpKind::Find,
+            empty_filter: req.filter_json.trim().is_empty() || req.filter_json.trim() == "{}",
+        })
+        .await?;
+    if let PolicyDecision::Deny { reason } = decision {
+        return Err(CairnError::policy_denied(reason));
+    }
+
+    let outcome = doc_driver
+        .execute_find(
+            &ctx,
+            DocumentQuerySpec {
+                database: req.database,
+                collection: req.collection,
+                filter_json: req.filter_json,
+                projection_json: req.projection_json,
+                sort_json: req.sort_json,
+                limit: req.limit,
+                max_time_ms: req.max_time_ms,
+            },
+        )
+        .await?;
+
+    let session_id = outcome.handle.session_id;
+    let total_items = outcome.handle.total_items;
+    let mut sessions = state.ndjson_sessions.write().await;
+    sessions.insert(session_id, Arc::new(outcome.handle));
+
+    Ok(DocumentResultMeta {
+        session_id,
+        total_items,
+        elapsed_ms: outcome.elapsed_ms,
+    })
+}
+
+pub async fn fetch_ndjson_page_impl(
+    state: &AppState,
+    session_id: Uuid,
+    offset: u64,
+    limit: usize,
+) -> CairnResult<Vec<u8>> {
+    let handle = {
+        let sessions = state.ndjson_sessions.read().await;
+        sessions
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| CairnError::not_found("document result session not found"))?
+    };
+    tokio::task::spawn_blocking(move || handle.read_slice_bytes(offset, limit))
+        .await
+        .map_err(|e| CairnError::internal(format!("ndjson slice task failed: {e}")))?
+}
+
+pub async fn close_ndjson_session_impl(state: &AppState, session_id: Uuid) -> CairnResult<()> {
+    let mut sessions = state.ndjson_sessions.write().await;
+    sessions.remove(&session_id);
+    Ok(())
+}
+
+pub async fn connect_redis_impl(
+    state: &AppState,
+    req: ConnectRedisRequest,
+) -> CairnResult<ConnectResponse> {
+    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
+    let read_only = req.read_only.unwrap_or(false);
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+
+    let driver = RedisDriver::connect(RedisConnectOptions {
+        engine: req.engine.unwrap_or(EngineId::Redis),
+        topology: req.topology,
+        read_only,
+    })
+    .await?;
+
+    register_connection(state, profile_id, environment, read_only, Arc::new(driver)).await
+}
+
+pub async fn scan_kv_keys_impl(
+    state: &AppState,
+    connection_id: Uuid,
+    cursor: u64,
+    pattern: Option<String>,
+    count: u32,
+    delimiter: Option<String>,
+) -> CairnResult<KvScanResponse> {
+    let (driver, profile_id, environment, read_only) = {
+        let conns = state.connections.read().await;
+        let conn = conns
+            .get(&connection_id)
+            .ok_or_else(|| CairnError::not_found("connection not found"))?;
+        (
+            Arc::clone(&conn.driver),
+            conn.profile_id,
+            conn.environment,
+            conn.read_only,
+        )
+    };
+    let kv = driver
+        .key_value()
+        .ok_or_else(|| CairnError::invalid_input("driver does not support key-value paradigm"))?;
+    let ctx = ExecutionContext::new(profile_id, environment, read_only);
+    let page = kv
+        .scan_keys(&ctx, cursor, pattern.as_deref(), count)
+        .await?;
+    let key_names: Vec<String> = page.keys.iter().map(|k| k.key.clone()).collect();
+    let tree = build_prefix_tree(&key_names, delimiter.as_deref().unwrap_or(":"));
+    Ok(KvScanResponse { page, tree })
+}
+
+pub async fn get_kv_value_impl(
+    state: &AppState,
+    connection_id: Uuid,
+    key: String,
+) -> CairnResult<KvValueEntry> {
+    let (driver, profile_id, environment, read_only) = {
+        let conns = state.connections.read().await;
+        let conn = conns
+            .get(&connection_id)
+            .ok_or_else(|| CairnError::not_found("connection not found"))?;
+        (
+            Arc::clone(&conn.driver),
+            conn.profile_id,
+            conn.environment,
+            conn.read_only,
+        )
+    };
+    let kv = driver
+        .key_value()
+        .ok_or_else(|| CairnError::invalid_input("driver does not support key-value paradigm"))?;
+    let ctx = ExecutionContext::new(profile_id, environment, read_only);
+    kv.get_value(&ctx, &key).await
+}
+
+pub async fn execute_kv_command_impl(
+    state: &AppState,
+    req: ExecuteKvCommandRequest,
+) -> CairnResult<KvCommandOutcome> {
+    let (driver, profile_id, environment, read_only) = {
+        let conns = state.connections.read().await;
+        let conn = conns
+            .get(&req.connection_id)
+            .ok_or_else(|| CairnError::not_found("connection not found"))?;
+        (
+            Arc::clone(&conn.driver),
+            conn.profile_id,
+            conn.environment,
+            conn.read_only,
+        )
+    };
+    let kv = driver
+        .key_value()
+        .ok_or_else(|| CairnError::invalid_input("driver does not support key-value paradigm"))?;
+    let ctx = ExecutionContext::new(profile_id, environment, read_only)
+        .with_confirmed_dangerous(req.confirmed_dangerous.unwrap_or(false));
+    let outcome = kv.execute_command(&ctx, &req.command).await?;
+    let _ = state
+        .audit
+        .record(RedactedAuditEvent::new(
+            &ctx,
+            driver.engine_id(),
+            &req.command.join(" "),
+            AuditOutcome::Succeeded,
+            outcome.elapsed_ms,
+            None,
+            None,
+        ))
+        .await;
+    Ok(outcome)
+}
+
 #[tauri::command]
 pub async fn connect_sqlite(
     state: State<'_, AppState>,
@@ -796,6 +1101,100 @@ pub async fn close_result_session(
     session_id: Uuid,
 ) -> Result<(), IpcError> {
     close_result_session_impl(&state, session_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_mongodb(
+    state: State<'_, AppState>,
+    req: ConnectMongodbRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_mongodb_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_collections(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+) -> Result<Vec<CollectionMeta>, IpcError> {
+    list_collections_impl(&state, connection_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn execute_document_find(
+    state: State<'_, AppState>,
+    req: ExecuteDocumentFindRequest,
+) -> Result<DocumentResultMeta, IpcError> {
+    execute_document_find_impl(&state, req)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn fetch_ndjson_page(
+    state: State<'_, AppState>,
+    session_id: Uuid,
+    offset: u64,
+    limit: usize,
+) -> Result<tauri::ipc::Response, IpcError> {
+    let bytes = fetch_ndjson_page_impl(&state, session_id, offset, limit)
+        .await
+        .map_err(IpcError::from)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn close_ndjson_session(
+    state: State<'_, AppState>,
+    session_id: Uuid,
+) -> Result<(), IpcError> {
+    close_ndjson_session_impl(&state, session_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_redis(
+    state: State<'_, AppState>,
+    req: ConnectRedisRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_redis_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn scan_kv_keys(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+    cursor: u64,
+    pattern: Option<String>,
+    count: u32,
+    delimiter: Option<String>,
+) -> Result<KvScanResponse, IpcError> {
+    scan_kv_keys_impl(&state, connection_id, cursor, pattern, count, delimiter)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_kv_value(
+    state: State<'_, AppState>,
+    connection_id: Uuid,
+    key: String,
+) -> Result<KvValueEntry, IpcError> {
+    get_kv_value_impl(&state, connection_id, key)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn execute_kv_command(
+    state: State<'_, AppState>,
+    req: ExecuteKvCommandRequest,
+) -> Result<KvCommandOutcome, IpcError> {
+    execute_kv_command_impl(&state, req)
         .await
         .map_err(Into::into)
 }

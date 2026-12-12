@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/cairn-core",
     "crates/cairn-drivers-sql",
+    "crates/cairn-drivers-nosql",
     "crates/cairn-store",
     "apps/desktop/src-tauri",
 ]
@@ -16,6 +17,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 cairn-core = { path = "crates/cairn-core", version = "0.1.0" }
+cairn-drivers-nosql = { path = "crates/cairn-drivers-nosql", version = "0.1.0" }
 cairn-drivers-sql = { path = "crates/cairn-drivers-sql", version = "0.1.0" }
 cairn-store = { path = "crates/cairn-store", version = "0.1.0" }
 
@@ -24,9 +26,12 @@ arrow-ipc = { version = "60.2.0", default-features = false }
 arrow-schema = { version = "60.2.0", default-features = false }
 async-trait = "0.1.92"
 base64 = "0.23.1"
+bson = { version = "3.1.0", features = ["serde_json-1"] }
 futures-util = "0.3.34"
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "tokio", "crypto-rust"] }
+mongodb = { version = "3.11.0", default-features = false, features = ["compat-3-3-0", "rustls-tls", "dns-resolver", "bson-3"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["default-rustls-ring"] }
+redis = { version = "1.8.4", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "cluster-async", "sentinel", "streams", "acl"] }
 rusqlite = { version = "0.44.0", features = ["bundled", "column_decltype"] }
 russh = { version = "0.66.1", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-dh", "key-ecdsa", "key-rsa", "key-encryption"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "logging", "std", "tls12"] }

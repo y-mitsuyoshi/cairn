@@ -1,0 +1,24 @@
+[package]
+name = "cairn-drivers-nosql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Built-in pure-Rust NoSQL drivers for cairn: MongoDB (DocumentDriver) and Redis/Valkey (KeyValueDriver)"
+
+[dependencies]
+async-trait.workspace = true
+bson.workspace = true
+cairn-core.workspace = true
+futures-util.workspace = true
+mongodb.workspace = true
+redis.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
