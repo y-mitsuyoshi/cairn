@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { tableFromIPC } from "apache-arrow";
 
+import { parseNdjsonSlice } from "../utils/documentUtils";
+
 export type EngineId =
   | "postgres"
   | "mysql"
@@ -29,6 +31,16 @@ export interface TlsConfig {
   acceptInvalidCerts?: boolean;
 }
 
+export interface SshConnectInput {
+  sshHost: string;
+  sshPort?: number;
+  username: string;
+  password?: string;
+  privateKeyPem?: string;
+  passphrase?: string;
+  trustOnFirstUse?: boolean;
+}
+
 export interface ConnectSqliteRequest {
   filePath?: string;
   profileId?: string;
@@ -46,6 +58,7 @@ export interface ConnectPostgresRequest {
   environment?: EnvironmentTag;
   readOnly?: boolean;
   tls?: TlsConfig;
+  ssh?: SshConnectInput;
 }
 
 export interface ConnectMysqlRequest {
@@ -59,12 +72,85 @@ export interface ConnectMysqlRequest {
   environment?: EnvironmentTag;
   readOnly?: boolean;
   tls?: TlsConfig;
+  ssh?: SshConnectInput;
+}
+
+export interface ConnectSpannerSidecarRequest {
+  profileId?: string;
+  binaryPath?: string;
+  expectedSha256?: string;
+  projectId: string;
+  instanceId: string;
+  databaseId: string;
+  dialect?: "google_sql" | "postgres";
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  staleReadSecs?: number;
+  emulatorHost?: string;
+}
+
+export interface ConnectMongodbRequest {
+  profileId?: string;
+  connectionUri: string;
+  defaultDatabase: string;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  preferSecondaryRead?: boolean;
+  defaultMaxTimeMs?: number;
+}
+
+export type RedisTopologyConfig =
+  | { mode: "standalone"; url: string }
+  | { mode: "cluster"; nodes: string[] }
+  | {
+      mode: "sentinel";
+      sentinels: string[];
+      service_name: string;
+      username?: string;
+      password?: string;
+    };
+
+export interface ConnectRedisRequest {
+  profileId?: string;
+  engine?: "redis" | "valkey";
+  topology: RedisTopologyConfig;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+}
+
+export interface ConnectionConfig {
+  profile_id: string;
+  name: string;
+  engine: EngineId;
+  environment: EnvironmentTag;
+  read_only: boolean;
+  host: string | null;
+  port: number | null;
+  database: string | null;
+  username: string | null;
+  file_path: string | null;
+  tls_enabled: boolean;
+  ssh_enabled: boolean;
+}
+
+export interface SaveProfileRequest {
+  profile: ConnectionConfig;
+  password?: string;
 }
 
 export interface AppSettings {
   air_gapped: boolean;
   default_page_size: number;
   theme: string;
+}
+
+export interface EffectiveSecurityPolicy {
+  airGapped: boolean;
+  updaterEnabled: boolean;
+  requireSignedVersion: boolean;
+  enforceReadOnlyProduction: boolean;
+  managedByEnterprisePolicy: boolean;
+  telemetryEnabled: boolean;
 }
 
 export interface ConnectResponse {
@@ -131,6 +217,80 @@ export interface ExecuteSqlRequest {
 export interface ExecuteSqlResponse {
   requestId: string;
   result: QueryResultMeta;
+}
+
+export interface CollectionMeta {
+  database: string;
+  name: string;
+  estimated_document_count: number | null;
+}
+
+export interface ExecuteDocumentFindRequest {
+  connectionId: string;
+  database: string;
+  collection: string;
+  filterJson: string;
+  projectionJson?: string;
+  sortJson?: string;
+  limit?: number;
+  maxTimeMs?: number;
+}
+
+export interface DocumentResultMeta {
+  sessionId: string;
+  totalItems: number;
+  elapsedMs: number;
+}
+
+export type KvValueType =
+  | "string"
+  | "hash"
+  | "list"
+  | "set"
+  | "z_set"
+  | "stream"
+  | "unknown";
+
+export interface KvKeySummary {
+  key: string;
+  value_type: KvValueType | null;
+  ttl_seconds: number | null;
+}
+
+export interface KvScanPage {
+  next_cursor: number;
+  keys: KvKeySummary[];
+}
+
+export interface KvTreeNode {
+  segment: string;
+  full_prefix: string;
+  is_leaf_key: boolean;
+  key_count: number;
+  children: KvTreeNode[];
+}
+
+export interface KvScanResponse {
+  page: KvScanPage;
+  tree: KvTreeNode[];
+}
+
+export interface KvValueEntry {
+  key: string;
+  value_type: KvValueType;
+  ttl_seconds: number | null;
+  payload_json: string;
+}
+
+export interface ExecuteKvCommandRequest {
+  connectionId: string;
+  command: string[];
+  confirmedDangerous?: boolean;
+}
+
+export interface KvCommandOutcome {
+  reply_text: string;
+  elapsed_ms: number;
 }
 
 export interface IpcError {
@@ -237,15 +397,40 @@ export interface CairnIpcClient {
   connectSqlite(req: ConnectSqliteRequest): Promise<ConnectResponse>;
   connectPostgres?(req: ConnectPostgresRequest): Promise<ConnectResponse>;
   connectMysql?(req: ConnectMysqlRequest): Promise<ConnectResponse>;
+  connectSpannerSidecar?(req: ConnectSpannerSidecarRequest): Promise<ConnectResponse>;
+  connectMongodb?(req: ConnectMongodbRequest): Promise<ConnectResponse>;
+  connectRedis?(req: ConnectRedisRequest): Promise<ConnectResponse>;
   disconnectSource(connectionId: string): Promise<void>;
   introspectSqlite(connectionId: string): Promise<RelationalSchema>;
   introspectSchema?(connectionId: string): Promise<RelationalSchema>;
+  getCachedSchema?(profileId: string): Promise<RelationalSchema | null>;
+  saveProfile?(req: SaveProfileRequest): Promise<void>;
+  listProfiles?(): Promise<ConnectionConfig[]>;
+  deleteProfile?(profileId: string): Promise<boolean>;
   getAppSettings?(): Promise<AppSettings>;
   updateAppSettings?(settings: AppSettings): Promise<void>;
+  getEffectiveSecurityPolicy?(): Promise<EffectiveSecurityPolicy>;
   executeSql(req: ExecuteSqlRequest): Promise<ExecuteSqlResponse>;
   fetchArrowPage(sessionId: string, offset: number, limit: number): Promise<Uint8Array>;
   cancelQuery(requestId: string): Promise<void>;
   closeResultSession(sessionId: string): Promise<void>;
+  listCollections?(connectionId: string): Promise<CollectionMeta[]>;
+  executeDocumentFind?(req: ExecuteDocumentFindRequest): Promise<DocumentResultMeta>;
+  fetchNdjsonPage?(
+    sessionId: string,
+    offset: number,
+    limit: number,
+  ): Promise<Record<string, unknown>[]>;
+  closeNdjsonSession?(sessionId: string): Promise<void>;
+  scanKvKeys?(
+    connectionId: string,
+    cursor: number,
+    pattern: string | null,
+    count: number,
+    delimiter: string | null,
+  ): Promise<KvScanResponse>;
+  getKvValue?(connectionId: string, key: string): Promise<KvValueEntry>;
+  executeKvCommand?(req: ExecuteKvCommandRequest): Promise<KvCommandOutcome>;
 }
 
 export const tauriIpcClient: CairnIpcClient = {
@@ -258,6 +443,15 @@ export const tauriIpcClient: CairnIpcClient = {
   connectMysql(req) {
     return invoke<ConnectResponse>("connect_mysql", { req });
   },
+  connectSpannerSidecar(req) {
+    return invoke<ConnectResponse>("connect_spanner_sidecar", { req });
+  },
+  connectMongodb(req) {
+    return invoke<ConnectResponse>("connect_mongodb", { req });
+  },
+  connectRedis(req) {
+    return invoke<ConnectResponse>("connect_redis", { req });
+  },
   disconnectSource(connectionId) {
     return invoke<void>("disconnect_source", { connectionId });
   },
@@ -267,11 +461,26 @@ export const tauriIpcClient: CairnIpcClient = {
   introspectSchema(connectionId) {
     return invoke<RelationalSchema>("introspect_schema", { connectionId });
   },
+  getCachedSchema(profileId) {
+    return invoke<RelationalSchema | null>("get_cached_schema", { profileId });
+  },
+  saveProfile(req) {
+    return invoke<void>("save_profile", { req });
+  },
+  listProfiles() {
+    return invoke<ConnectionConfig[]>("list_profiles");
+  },
+  deleteProfile(profileId) {
+    return invoke<boolean>("delete_profile", { profileId });
+  },
   getAppSettings() {
     return invoke<AppSettings>("get_app_settings");
   },
   updateAppSettings(settings) {
     return invoke<void>("update_app_settings", { settings });
+  },
+  getEffectiveSecurityPolicy() {
+    return invoke<EffectiveSecurityPolicy>("get_effective_security_policy");
   },
   executeSql(req) {
     return invoke<ExecuteSqlResponse>("execute_sql", { req });
@@ -292,5 +501,39 @@ export const tauriIpcClient: CairnIpcClient = {
   },
   closeResultSession(sessionId) {
     return invoke<void>("close_result_session", { sessionId });
+  },
+  listCollections(connectionId) {
+    return invoke<CollectionMeta[]>("list_collections", { connectionId });
+  },
+  executeDocumentFind(req) {
+    return invoke<DocumentResultMeta>("execute_document_find", { req });
+  },
+  async fetchNdjsonPage(sessionId, offset, limit) {
+    const raw = await invoke<ArrayBuffer | number[]>("fetch_ndjson_page", {
+      sessionId,
+      offset,
+      limit,
+    });
+    const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : new Uint8Array(raw);
+    const text = new TextDecoder().decode(bytes);
+    return parseNdjsonSlice(text);
+  },
+  closeNdjsonSession(sessionId) {
+    return invoke<void>("close_ndjson_session", { sessionId });
+  },
+  scanKvKeys(connectionId, cursor = 0, pattern = null, count = 200, delimiter = null) {
+    return invoke<KvScanResponse>("scan_kv_keys", {
+      connectionId,
+      cursor,
+      pattern,
+      count,
+      delimiter,
+    });
+  },
+  getKvValue(connectionId, key) {
+    return invoke<KvValueEntry>("get_kv_value", { connectionId, key });
+  },
+  executeKvCommand(req) {
+    return invoke<KvCommandOutcome>("execute_kv_command", { req });
   },
 };

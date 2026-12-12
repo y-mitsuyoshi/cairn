@@ -12,14 +12,18 @@ use tauri::Manager;
 
 use crate::state::AppState;
 use crate::updater::{
-    default_enterprise_policy_path, load_enterprise_policy, EffectiveSecurityPolicy,
+    default_enterprise_policy_path, load_enterprise_policy, should_initialize_updater,
+    EffectiveSecurityPolicy,
 };
 
 /// Build and run the Tauri v2 desktop application.
 ///
-/// Air-Gapped invariant: when user settings OR the optional read-only enterprise
-/// policy enables Air-Gapped mode (or disables updates), `tauri-plugin-updater`
-/// is intentionally never registered so zero outbound network traffic occurs.
+/// Air-Gapped & Key Guard invariants:
+/// - When user settings OR the optional read-only enterprise policy enables
+///   Air-Gapped mode (or disables updates), `tauri-plugin-updater` is intentionally
+///   never registered so zero outbound network traffic occurs.
+/// - When `plugins.updater.pubkey` is unset, empty, malformed, or a placeholder,
+///   `tauri-plugin-updater` initialization is safely skipped without panicking.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let spill_dir = default_spill_dir();
     let _ = sweep_orphan_spill_files(&spill_dir, Duration::ZERO);
@@ -38,7 +42,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .flatten();
             let effective = EffectiveSecurityPolicy::resolve(&settings, enterprise.as_ref());
 
-            if effective.updater_enabled {
+            let updater_pubkey = app
+                .config()
+                .plugins
+                .0
+                .get("updater")
+                .and_then(|v| v.get("pubkey"))
+                .and_then(|v| v.as_str());
+
+            if should_initialize_updater(&effective, updater_pubkey) {
                 app.handle()
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
             }

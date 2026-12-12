@@ -36,8 +36,18 @@
     }
   },
   "bundle": {
-    "active": false,
-    "createUpdaterArtifacts": true,
-    "icon": ["icons/icon.png"]
+    "active": true,
+    "createUpdaterArtifacts": false,
+    "externalBin": [
+      "binaries/cairn-plugin-spanner"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
   }
 }

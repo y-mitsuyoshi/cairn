@@ -1,30 +1,41 @@
 import { useState } from "react";
 
-export interface KvTreeNode {
-  segment: string;
-  full_prefix: string;
-  is_leaf_key: boolean;
-  key_count: number;
-  children: KvTreeNode[];
-}
+import type { KvTreeNode, KvValueEntry } from "../../ipc/client";
+import type { PendingKvConfirmation } from "../../store/sessionStore";
 
-export interface KvInspectedValue {
-  key: string;
-  value_type: string;
-  ttl_seconds: number | null;
-  payload_json: string;
-}
+export type { KvTreeNode };
+export type KvInspectedValue = KvValueEntry;
 
-interface KeyValueBrowserProps {
+export interface KeyValueBrowserProps {
   tree: KvTreeNode[];
   nextCursor: number;
+  pattern?: string | undefined;
   delimiter: string;
   selectedValue: KvInspectedValue | null;
   cliOutput: string[];
+  connected?: boolean | undefined;
+  isLoading?: boolean | undefined;
+  errorMessage?: string | null | undefined;
+  pendingConfirmation?: PendingKvConfirmation | null | undefined;
+  onPatternChange?: ((pattern: string) => void) | undefined;
   onDelimiterChange: (delimiter: string) => void;
   onScanNext: (cursor: number) => void;
   onSelectKey: (key: string) => void;
   onRunCommand: (parts: string[]) => void;
+  onConfirmCommand?: (() => void) | undefined;
+  onDismissConfirmation?: (() => void) | undefined;
+}
+
+function formatPayloadDisplay(payloadJson: string): string {
+  const trimmed = payloadJson.trim();
+  if (!trimmed) {
+    return "";
+  }
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2);
+  } catch {
+    return payloadJson;
+  }
 }
 
 function TreeBranch({
@@ -83,13 +94,21 @@ function TreeBranch({
 export function KeyValueBrowser({
   tree,
   nextCursor,
+  pattern = "",
   delimiter,
   selectedValue,
   cliOutput,
+  connected = true,
+  isLoading = false,
+  errorMessage = null,
+  pendingConfirmation = null,
+  onPatternChange,
   onDelimiterChange,
   onScanNext,
   onSelectKey,
   onRunCommand,
+  onConfirmCommand,
+  onDismissConfirmation,
 }: KeyValueBrowserProps) {
   const [cliInput, setCliInput] = useState("");
   const [history, setHistory] = useState<string[]>([]);
@@ -109,31 +128,88 @@ export function KeyValueBrowser({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/60 px-3 py-1.5 text-xs">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/60 px-3 py-1.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="font-semibold text-emerald-300">Redis / Valkey SCAN Browser</span>
+          <label className="flex items-center gap-1 text-slate-400">
+            <span>Pattern:</span>
+            <input
+              type="text"
+              aria-label="SCAN pattern"
+              value={pattern}
+              onChange={(e) => onPatternChange?.(e.target.value)}
+              placeholder="*"
+              className="w-32 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-slate-100"
+            />
+          </label>
           <label className="flex items-center gap-1 text-slate-400">
             <span>Delimiter:</span>
             <input
               type="text"
+              aria-label="Key delimiter"
               value={delimiter}
               onChange={(e) => onDelimiterChange(e.target.value)}
               className="w-10 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-slate-100"
             />
           </label>
         </div>
-        <button
-          type="button"
-          onClick={() => onScanNext(nextCursor)}
-          className="rounded border border-emerald-600/60 bg-emerald-950/60 px-2.5 py-0.5 font-mono text-emerald-200 hover:bg-emerald-900/60"
-        >
-          SCAN cursor={nextCursor}
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={!connected || isLoading}
+            onClick={() => onScanNext(0)}
+            className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-slate-300 hover:bg-slate-800 disabled:opacity-40"
+          >
+            Reset
+          </button>
+          <button
+            type="button"
+            disabled={!connected || isLoading}
+            onClick={() => onScanNext(nextCursor)}
+            className="rounded border border-emerald-600/60 bg-emerald-950/60 px-2.5 py-0.5 font-mono text-emerald-200 hover:bg-emerald-900/60 disabled:opacity-40"
+          >
+            {isLoading ? "Scanning..." : `SCAN cursor=${nextCursor}`}
+          </button>
+        </div>
       </div>
+
+      {errorMessage ? (
+        <div className="border-b border-red-500/40 bg-red-950/40 px-4 py-2 font-mono text-xs text-red-200">
+          {errorMessage}
+        </div>
+      ) : null}
+
+      {pendingConfirmation ? (
+        <div className="flex items-center justify-between gap-3 border-b border-amber-500/50 bg-amber-950/40 px-4 py-2 text-xs text-amber-200">
+          <span>
+            {pendingConfirmation.reason} ({pendingConfirmation.command.join(" ")})
+          </span>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onDismissConfirmation?.()}
+              className="rounded border border-slate-600 px-2.5 py-1 text-slate-200 hover:bg-slate-800"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => onConfirmCommand?.()}
+              className="rounded bg-amber-600 px-2.5 py-1 font-semibold text-white hover:bg-amber-500"
+            >
+              Confirm &amp; Execute
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       <div className="flex min-h-0 flex-1">
         <div className="w-72 shrink-0 overflow-auto border-r border-slate-800 py-1">
-          {tree.length === 0 ? (
+          {!connected ? (
+            <p className="p-3 text-xs text-slate-500">
+              Connect to Redis or Valkey to browse keys via cursor SCAN.
+            </p>
+          ) : tree.length === 0 ? (
             <p className="p-3 text-xs text-slate-500">
               Click SCAN to browse keys safely without blocking production.
             </p>
@@ -161,11 +237,14 @@ export function KeyValueBrowser({
                     {selectedValue.value_type}
                   </span>
                   <span className="text-slate-400">
-                    TTL: {selectedValue.ttl_seconds === null ? "persistent" : `${selectedValue.ttl_seconds}s`}
+                    TTL:{" "}
+                    {selectedValue.ttl_seconds === null
+                      ? "persistent"
+                      : `${selectedValue.ttl_seconds}s`}
                   </span>
                 </div>
                 <pre className="rounded border border-slate-800 bg-slate-950 p-3 text-slate-200">
-                  {selectedValue.payload_json}
+                  {formatPayloadDisplay(selectedValue.payload_json)}
                 </pre>
               </div>
             ) : (
@@ -174,7 +253,7 @@ export function KeyValueBrowser({
           </div>
 
           <div className="border-t border-slate-800 bg-slate-950 p-2 font-mono text-xs">
-            <div className="mb-1.5 max-h-24 overflow-auto space-y-0.5 text-[11px] text-slate-400">
+            <div className="mb-1.5 max-h-24 space-y-0.5 overflow-auto text-[11px] text-slate-400">
               {cliOutput.map((line, idx) => (
                 <div key={idx}>{line}</div>
               ))}
@@ -183,7 +262,9 @@ export function KeyValueBrowser({
               <span className="text-emerald-400">&gt;</span>
               <input
                 type="text"
+                aria-label="Redis CLI command"
                 value={cliInput}
+                disabled={!connected}
                 onChange={(e) => setCliInput(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
@@ -199,8 +280,16 @@ export function KeyValueBrowser({
                   }
                 }}
                 placeholder="Enter Redis/Valkey command (guarded by PreExecutionPolicy)..."
-                className="flex-1 bg-transparent text-slate-100 placeholder:text-slate-600 focus:outline-none"
+                className="flex-1 bg-transparent text-slate-100 placeholder:text-slate-600 focus:outline-none disabled:opacity-40"
               />
+              <button
+                type="button"
+                disabled={!connected || !cliInput.trim()}
+                onClick={submitCli}
+                className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+              >
+                Run
+              </button>
             </div>
           </div>
         </div>

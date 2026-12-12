@@ -15,6 +15,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build.workspace = true
 
 [dependencies]
+base64.workspace = true
 cairn-core.workspace = true
 cairn-drivers-nosql.workspace = true
 cairn-drivers-sql.workspace = true

@@ -10,37 +10,88 @@ import { CommandPalette, type PaletteCommand } from "./components/palette/Comman
 import { useSessionStore } from "./store/sessionStore";
 import { useStagingStore } from "./store/stagingStore";
 
-type ActiveParadigm = "relational" | "document" | "key_value";
+export interface AppProps {
+  store?: typeof useSessionStore | undefined;
+}
 
-export function App() {
-  const connection = useSessionStore((s) => s.connection);
-  const schema = useSessionStore((s) => s.schema);
-  const sql = useSessionStore((s) => s.sql);
-  const readOnly = useSessionStore((s) => s.readOnly);
-  const isExecuting = useSessionStore((s) => s.isExecuting);
-  const resultMeta = useSessionStore((s) => s.resultMeta);
-  const pageData = useSessionStore((s) => s.pageData);
-  const pageOffset = useSessionStore((s) => s.pageOffset);
-  const pageSize = useSessionStore((s) => s.pageSize);
-  const pendingConfirmation = useSessionStore((s) => s.pendingConfirmation);
-  const errorMessage = useSessionStore((s) => s.errorMessage);
-  const setSql = useSessionStore((s) => s.setSql);
-  const setReadOnly = useSessionStore((s) => s.setReadOnly);
-  const connect = useSessionStore((s) => s.connect);
-  const disconnect = useSessionStore((s) => s.disconnect);
-  const executeQuery = useSessionStore((s) => s.executeQuery);
-  const loadPage = useSessionStore((s) => s.loadPage);
-  const cancelActiveQuery = useSessionStore((s) => s.cancelActiveQuery);
-  const dismissConfirmation = useSessionStore((s) => s.dismissConfirmation);
+export function App({ store = useSessionStore }: AppProps) {
+  const engine = store((s) => s.engine);
+  const paradigm = store((s) => s.activeParadigm);
+  const connection = store((s) => s.connection);
+  const schema = store((s) => s.schema);
+  const sql = store((s) => s.sql);
+  const readOnly = store((s) => s.readOnly);
+  const isExecuting = store((s) => s.isExecuting);
+  const resultMeta = store((s) => s.resultMeta);
+  const pageData = store((s) => s.pageData);
+  const pageOffset = store((s) => s.pageOffset);
+  const pageSize = store((s) => s.pageSize);
+  const pendingConfirmation = store((s) => s.pendingConfirmation);
+  const errorMessage = store((s) => s.errorMessage);
+
+  const collections = store((s) => s.collections);
+  const docDatabase = store((s) => s.docDatabase);
+  const docCollection = store((s) => s.docCollection);
+  const docFilterJson = store((s) => s.docFilterJson);
+  const docProjectionJson = store((s) => s.docProjectionJson);
+  const docSortJson = store((s) => s.docSortJson);
+  const docLimit = store((s) => s.docLimit);
+  const documents = store((s) => s.documents);
+  const docTotalItems = store((s) => s.docTotalItems);
+  const docPageOffset = store((s) => s.docPageOffset);
+  const docPageSize = store((s) => s.docPageSize);
+  const docElapsedMs = store((s) => s.docElapsedMs);
+  const isDocLoading = store((s) => s.isDocLoading);
+
+  const kvTree = store((s) => s.kvTree);
+  const kvNextCursor = store((s) => s.kvNextCursor);
+  const kvPattern = store((s) => s.kvPattern);
+  const kvDelimiter = store((s) => s.kvDelimiter);
+  const kvSelectedValue = store((s) => s.kvSelectedValue);
+  const kvCliOutput = store((s) => s.kvCliOutput);
+  const isKvLoading = store((s) => s.isKvLoading);
+  const pendingKvConfirmation = store((s) => s.pendingKvConfirmation);
+
+  const setActiveParadigm = store((s) => s.setActiveParadigm);
+  const setSql = store((s) => s.setSql);
+  const setReadOnly = store((s) => s.setReadOnly);
+  const connect = store((s) => s.connect);
+  const disconnect = store((s) => s.disconnect);
+  const executeQuery = store((s) => s.executeQuery);
+  const loadPage = store((s) => s.loadPage);
+  const cancelActiveQuery = store((s) => s.cancelActiveQuery);
+  const dismissConfirmation = store((s) => s.dismissConfirmation);
+  const loadAppSettings = store((s) => s.loadAppSettings);
+  const loadProfiles = store((s) => s.loadProfiles);
+
+  const setDocDatabase = store((s) => s.setDocDatabase);
+  const setDocCollection = store((s) => s.setDocCollection);
+  const setDocFilterJson = store((s) => s.setDocFilterJson);
+  const setDocProjectionJson = store((s) => s.setDocProjectionJson);
+  const setDocSortJson = store((s) => s.setDocSortJson);
+  const setDocLimit = store((s) => s.setDocLimit);
+  const refreshCollections = store((s) => s.refreshCollections);
+  const executeDocumentFind = store((s) => s.executeDocumentFind);
+  const loadDocumentPage = store((s) => s.loadDocumentPage);
+
+  const setKvPattern = store((s) => s.setKvPattern);
+  const setKvDelimiter = store((s) => s.setKvDelimiter);
+  const scanKvKeys = store((s) => s.scanKvKeys);
+  const selectKvKey = store((s) => s.selectKvKey);
+  const runKvCommand = store((s) => s.runKvCommand);
+  const dismissKvConfirmation = store((s) => s.dismissKvConfirmation);
 
   const updatesCount = useStagingStore(
     (s) => Object.keys(s.updates).length + s.inserts.length + Object.keys(s.deletes).length,
   );
 
-  const [paradigm, setParadigm] = useState<ActiveParadigm>("relational");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
-  const [kvDelimiter, setKvDelimiter] = useState(":");
+
+  useEffect(() => {
+    void loadAppSettings();
+    void loadProfiles();
+  }, [loadAppSettings, loadProfiles]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -78,19 +129,19 @@ export function App() {
         id: "mode-relational",
         category: "Paradigm",
         label: "Switch to Relational SQL Workspace",
-        action: () => setParadigm("relational"),
+        action: () => setActiveParadigm("relational"),
       },
       {
         id: "mode-document",
         category: "Paradigm",
         label: "Switch to Document (MongoDB) Workspace",
-        action: () => setParadigm("document"),
+        action: () => setActiveParadigm("document"),
       },
       {
         id: "mode-kv",
         category: "Paradigm",
         label: "Switch to Key-Value (Redis / Valkey) Workspace",
-        action: () => setParadigm("key_value"),
+        action: () => setActiveParadigm("key_value"),
       },
       connection
         ? {
@@ -102,7 +153,7 @@ export function App() {
         : {
             id: "connect",
             category: "Connection",
-            label: "Connect to SQLite Data Source",
+            label: `Connect to ${engine} Data Source`,
             action: () => void connect(),
           },
     ];
@@ -115,7 +166,7 @@ export function App() {
             category: "Schema",
             label: `SELECT * FROM ${table.name} LIMIT 100`,
             action: () => {
-              setParadigm("relational");
+              setActiveParadigm("relational");
               setSql(`SELECT * FROM "${table.name}" LIMIT 100;`);
             },
           });
@@ -123,11 +174,23 @@ export function App() {
       }
     }
     return base;
-  }, [connection, connect, disconnect, executeQuery, readOnly, schema, setReadOnly, setSql, updatesCount]);
+  }, [
+    connection,
+    connect,
+    disconnect,
+    engine,
+    executeQuery,
+    readOnly,
+    schema,
+    setActiveParadigm,
+    setReadOnly,
+    setSql,
+    updatesCount,
+  ]);
 
   return (
     <div className="flex h-screen flex-col bg-slate-950 text-slate-100">
-      <ConnectionBar />
+      <ConnectionBar store={store} />
 
       <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/70 px-3 py-1 text-xs">
         <div className="flex items-center gap-1">
@@ -141,7 +204,7 @@ export function App() {
             <button
               key={id}
               type="button"
-              onClick={() => setParadigm(id)}
+              onClick={() => setActiveParadigm(id)}
               className={`rounded px-2.5 py-1 font-medium ${
                 paradigm === id
                   ? "bg-emerald-600/25 text-emerald-200"
@@ -174,18 +237,61 @@ export function App() {
       </div>
 
       {paradigm === "document" ? (
-        <DocumentViewer documents={[]} totalItems={0} />
+        <DocumentViewer
+          collections={collections}
+          database={docDatabase}
+          collection={docCollection}
+          filterJson={docFilterJson}
+          projectionJson={docProjectionJson}
+          sortJson={docSortJson}
+          limit={docLimit}
+          documents={documents}
+          totalItems={docTotalItems}
+          pageOffset={docPageOffset}
+          pageSize={docPageSize}
+          elapsedMs={docElapsedMs}
+          connected={Boolean(connection && connection.engine === "mongo_db")}
+          isLoading={isDocLoading}
+          errorMessage={errorMessage}
+          onDatabaseChange={setDocDatabase}
+          onCollectionChange={setDocCollection}
+          onSelectCollection={(db, col) => {
+            setDocDatabase(db);
+            setDocCollection(col);
+          }}
+          onFilterChange={setDocFilterJson}
+          onProjectionChange={setDocProjectionJson}
+          onSortChange={setDocSortJson}
+          onLimitChange={setDocLimit}
+          onRefreshCollections={() => void refreshCollections()}
+          onRunFind={() => void executeDocumentFind()}
+          onPageChange={(offset) => void loadDocumentPage(offset)}
+        />
       ) : paradigm === "key_value" ? (
         <KeyValueBrowser
-          tree={[]}
-          nextCursor={0}
+          tree={kvTree}
+          nextCursor={kvNextCursor}
+          pattern={kvPattern}
           delimiter={kvDelimiter}
-          selectedValue={null}
-          cliOutput={[]}
+          selectedValue={kvSelectedValue}
+          cliOutput={kvCliOutput}
+          connected={Boolean(
+            connection && (connection.engine === "redis" || connection.engine === "valkey"),
+          )}
+          isLoading={isKvLoading}
+          errorMessage={errorMessage}
+          pendingConfirmation={pendingKvConfirmation}
+          onPatternChange={setKvPattern}
           onDelimiterChange={setKvDelimiter}
-          onScanNext={() => undefined}
-          onSelectKey={() => undefined}
-          onRunCommand={() => undefined}
+          onScanNext={(cursor) => void scanKvKeys(cursor)}
+          onSelectKey={(key) => void selectKvKey(key)}
+          onRunCommand={(parts) => void runKvCommand(parts, false)}
+          onConfirmCommand={() => {
+            if (pendingKvConfirmation) {
+              void runKvCommand(pendingKvConfirmation.command, true);
+            }
+          }}
+          onDismissConfirmation={dismissKvConfirmation}
         />
       ) : (
         <div className="flex min-h-0 flex-1">

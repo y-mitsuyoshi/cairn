@@ -1,5 +1,6 @@
 //! Tauri v2 IPC command handlers and testable service implementations.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -187,7 +188,8 @@ pub struct ExecuteKvCommandRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ConnectSpannerSidecarRequest {
     pub profile_id: Option<Uuid>,
-    pub binary_path: String,
+    #[serde(default)]
+    pub binary_path: Option<String>,
     pub expected_sha256: Option<String>,
     pub project_id: String,
     pub instance_id: String,
@@ -432,6 +434,240 @@ pub async fn connect_mysql_impl(
     register_connection(state, profile_id, environment, read_only, Arc::new(driver)).await
 }
 
+fn host_target_triples() -> &'static [&'static str] {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => &["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"],
+        ("aarch64", "linux") => &["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"],
+        ("x86_64", "macos") => &["x86_64-apple-darwin"],
+        ("aarch64", "macos") => &["aarch64-apple-darwin"],
+        ("x86_64", "windows") => &["x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"],
+        ("aarch64", "windows") => &["aarch64-pc-windows-msvc"],
+        _ => &[],
+    }
+}
+
+fn find_tripled_sidecar_in_dir(dir: &Path) -> Option<PathBuf> {
+    let exe_suffix = std::env::consts::EXE_SUFFIX;
+    if let Some(triple) = option_env!("TAURI_ENV_TARGET_TRIPLE") {
+        let candidate = dir.join(format!("cairn-plugin-spanner-{triple}{exe_suffix}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    for triple in host_target_triples() {
+        let candidate = dir.join(format!("cairn-plugin-spanner-{triple}{exe_suffix}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut matches: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .filter(|p| {
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    return false;
+                };
+                if !name.starts_with("cairn-plugin-spanner-") {
+                    return false;
+                }
+                if !exe_suffix.is_empty() {
+                    name.ends_with(exe_suffix)
+                } else {
+                    !name.ends_with(".d") && !name.ends_with(".pdb")
+                }
+            })
+            .collect();
+        matches.sort();
+        if let Some(first) = matches.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
+/// Resolve the `cairn-plugin-spanner` sidecar binary path from explicit override or
+/// standard bundled/development locations.
+pub fn resolve_spanner_sidecar_binary_from_dirs(
+    explicit: Option<&str>,
+    exe_dir: Option<&Path>,
+    manifest_binaries_dir: &Path,
+) -> CairnResult<PathBuf> {
+    if let Some(path) = explicit.map(str::trim).filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
+
+    let exe_suffix = std::env::consts::EXE_SUFFIX;
+    let plain_name = format!("cairn-plugin-spanner{exe_suffix}");
+
+    if let Some(dir) = exe_dir {
+        let direct = dir.join(&plain_name);
+        if direct.is_file() {
+            return Ok(direct);
+        }
+
+        if let Some(tripled) = find_tripled_sidecar_in_dir(dir) {
+            return Ok(tripled);
+        }
+
+        if let Some(parent) = dir.parent() {
+            let parent_direct = parent.join(&plain_name);
+            if parent_direct.is_file() {
+                return Ok(parent_direct);
+            }
+            if let Some(parent_tripled) = find_tripled_sidecar_in_dir(parent) {
+                return Ok(parent_tripled);
+            }
+        }
+    }
+
+    if let Some(staged_tripled) = find_tripled_sidecar_in_dir(manifest_binaries_dir) {
+        return Ok(staged_tripled);
+    }
+    let staged_plain = manifest_binaries_dir.join(&plain_name);
+    if staged_plain.is_file() {
+        return Ok(staged_plain);
+    }
+
+    Err(CairnError::not_found(
+        "unable to locate cairn-plugin-spanner sidecar binary; stage binary or provide binaryPath",
+    ))
+}
+
+pub fn resolve_spanner_sidecar_binary(explicit: Option<&str>) -> CairnResult<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let manifest_binaries = Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
+    resolve_spanner_sidecar_binary_from_dirs(explicit, exe_dir.as_deref(), &manifest_binaries)
+}
+
+/// Percent-encode a URI userinfo component per RFC 3986
+/// (`ALPHA / DIGIT / "-" / "." / "_" / "~"` unreserved).
+pub fn percent_encode_userinfo(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Encode unreserved-outside bytes in an existing URI userinfo component while preserving
+/// already-valid `%XX` percent-encoded triplets (avoiding double-encoding `%40` -> `%2540`).
+fn percent_encode_userinfo_preserving_escapes(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1] as char);
+            out.push(bytes[i + 2] as char);
+            i += 3;
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+            i += 1;
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn split_uri_authority(uri: &str) -> Option<(&str, &str, &str, &str)> {
+    let sep_idx = uri.find("://")?;
+    let scheme = &uri[..sep_idx];
+    let scheme_prefix = &uri[..sep_idx + 3];
+    let after_scheme = &uri[sep_idx + 3..];
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let rest = &after_scheme[auth_end..];
+    Some((scheme, scheme_prefix, authority, rest))
+}
+
+fn uri_has_password(uri: &str) -> bool {
+    let Some((_scheme, _prefix, authority, _rest)) = split_uri_authority(uri) else {
+        return false;
+    };
+    let Some(at_pos) = authority.rfind('@') else {
+        return false;
+    };
+    let userinfo = &authority[..at_pos];
+    matches!(userinfo.find(':'), Some(colon_pos) if !userinfo[colon_pos + 1..].is_empty())
+}
+
+/// Inject percent-encoded credentials into a URI if its authority does not already
+/// specify a non-empty password.
+pub fn inject_uri_credentials(uri: &str, username: Option<&str>, password: Option<&str>) -> String {
+    let Some((scheme, scheme_prefix, authority, rest)) = split_uri_authority(uri) else {
+        return uri.to_string();
+    };
+    let Some(pass) = password.filter(|p| !p.is_empty()) else {
+        return uri.to_string();
+    };
+
+    let (existing_user, host_part) = if let Some(at_pos) = authority.rfind('@') {
+        let userinfo = &authority[..at_pos];
+        let host = &authority[at_pos + 1..];
+        if let Some(colon_pos) = userinfo.find(':') {
+            let existing_pass = &userinfo[colon_pos + 1..];
+            if !existing_pass.is_empty() {
+                return uri.to_string();
+            }
+            let u = &userinfo[..colon_pos];
+            (if u.is_empty() { None } else { Some(u) }, host)
+        } else {
+            (
+                if userinfo.is_empty() {
+                    None
+                } else {
+                    Some(userinfo)
+                },
+                host,
+            )
+        }
+    } else {
+        (None, authority)
+    };
+
+    let encoded_user = existing_user
+        .map(percent_encode_userinfo_preserving_escapes)
+        .or_else(|| {
+            username
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(percent_encode_userinfo)
+        });
+    let encoded_pass = percent_encode_userinfo(pass);
+    let is_redis_scheme =
+        scheme.eq_ignore_ascii_case("redis") || scheme.eq_ignore_ascii_case("rediss");
+
+    match encoded_user {
+        Some(user) => format!("{scheme_prefix}{user}:{encoded_pass}@{host_part}{rest}"),
+        None if is_redis_scheme => format!("{scheme_prefix}:{encoded_pass}@{host_part}{rest}"),
+        None => uri.to_string(),
+    }
+}
+
 pub async fn connect_spanner_sidecar_impl(
     state: &AppState,
     req: ConnectSpannerSidecarRequest,
@@ -444,10 +680,11 @@ pub async fn connect_spanner_sidecar_impl(
         .emulator_host
         .as_deref()
         .is_some_and(|h| !h.trim().is_empty());
+    let binary_path = resolve_spanner_sidecar_binary(req.binary_path.as_deref())?;
 
     let manifest = PluginManifest {
         plugin_id: "cairn-plugin-spanner".to_string(),
-        binary_path: std::path::PathBuf::from(&req.binary_path),
+        binary_path,
         expected_sha256: req.expected_sha256,
         engine: EngineId::CloudSpanner,
         requires_external_network: !is_emulator,
@@ -811,8 +1048,26 @@ pub async fn connect_mongodb_impl(
     let read_only = req.read_only.unwrap_or(false);
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
 
+    let connection_uri = if let Some(pid) = req
+        .profile_id
+        .filter(|_| !uri_has_password(&req.connection_uri))
+    {
+        let profile_user = state.store.profiles().get(pid)?.and_then(|p| p.username);
+        let secret = state
+            .credentials
+            .resolve_secret(pid, CredentialKind::DatabasePassword)
+            .await?;
+        let pw_opt = secret
+            .as_ref()
+            .map(|s| s.expose())
+            .filter(|s| !s.is_empty());
+        inject_uri_credentials(&req.connection_uri, profile_user.as_deref(), pw_opt)
+    } else {
+        req.connection_uri
+    };
+
     let driver = MongoDriver::connect(MongoConnectOptions {
-        connection_uri: req.connection_uri,
+        connection_uri,
         default_database: req.default_database,
         read_only,
         prefer_secondary_read: req.prefer_secondary_read.unwrap_or(false),
@@ -942,9 +1197,74 @@ pub async fn connect_redis_impl(
     let read_only = req.read_only.unwrap_or(false);
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
 
+    let mut topology = req.topology;
+    if let Some(pid) = req.profile_id {
+        let needs_password = match &topology {
+            RedisTopologyConfig::Standalone { url } => !uri_has_password(url),
+            RedisTopologyConfig::Cluster { nodes } => {
+                nodes.iter().any(|node| !uri_has_password(node))
+            }
+            RedisTopologyConfig::Sentinel { password, .. } => {
+                password.as_deref().is_none_or(str::is_empty)
+            }
+        };
+        let needs_profile_user = match &topology {
+            RedisTopologyConfig::Standalone { url } => !uri_has_password(url),
+            RedisTopologyConfig::Cluster { nodes } => {
+                nodes.iter().any(|node| !uri_has_password(node))
+            }
+            RedisTopologyConfig::Sentinel { username, .. } => {
+                username.as_deref().map(str::trim).is_none_or(str::is_empty)
+            }
+        };
+
+        let profile_user = if needs_profile_user {
+            state.store.profiles().get(pid)?.and_then(|p| p.username)
+        } else {
+            None
+        };
+        let secret = if needs_password {
+            state
+                .credentials
+                .resolve_secret(pid, CredentialKind::DatabasePassword)
+                .await?
+        } else {
+            None
+        };
+        let pw_opt = secret
+            .as_ref()
+            .map(|s| s.expose())
+            .filter(|s| !s.is_empty());
+
+        match &mut topology {
+            RedisTopologyConfig::Standalone { url } => {
+                *url = inject_uri_credentials(url, profile_user.as_deref(), pw_opt);
+            }
+            RedisTopologyConfig::Cluster { nodes } => {
+                for node in nodes.iter_mut() {
+                    *node = inject_uri_credentials(node, profile_user.as_deref(), pw_opt);
+                }
+            }
+            RedisTopologyConfig::Sentinel {
+                username, password, ..
+            } => {
+                if username.as_deref().map(str::trim).is_none_or(str::is_empty) {
+                    if let Some(pu) = profile_user.filter(|u| !u.trim().is_empty()) {
+                        *username = Some(pu);
+                    }
+                }
+                if password.as_deref().is_none_or(str::is_empty) {
+                    if let Some(pw) = pw_opt {
+                        *password = Some(pw.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     let driver = RedisDriver::connect(RedisConnectOptions {
         engine: req.engine.unwrap_or(EngineId::Redis),
-        topology: req.topology,
+        topology,
         read_only,
     })
     .await?;
