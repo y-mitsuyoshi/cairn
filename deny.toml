@@ -1,0 +1,59 @@
+# deny.toml — cargo-deny dependency, license, ban, and advisory policy for cairn
+# Compatible with cargo-deny v0.16+ (v2 schema)
+
+[graph]
+# Inspect workspace dependencies with default features cleanly across platforms.
+targets = []
+all-features = false
+no-default-features = false
+
+[advisories]
+# RustSec advisory database configuration (v2 schema, compatible across cargo-deny v0.16–v0.18+).
+# In cargo-deny v0.16+, vulnerability, unsound, unmaintained, and notice advisories are
+# handled/denied by default without legacy v1 keys (`vulnerability`, etc.) or version-specific
+# `unmaintained` keys, and individual advisories can be selectively suppressed via `ignore`.
+db-path = "~/.cargo/advisory-dbs"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Strict Apache-2.0 open-core compatible allowlist.
+# Any license not listed here (including copyleft licenses such as GPL-*, AGPL-*, LGPL-*)
+# is rejected as an error by cargo-deny.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+# Explicitly forbid C OpenSSL bindings (use pure Rust rustls without brotli)
+# and forbid sqlx crates across the workspace.
+deny = [
+    { crate = "openssl", reason = "cairn standardizes on pure Rust TLS (rustls without brotli); OpenSSL is prohibited" },
+    { crate = "openssl-sys", reason = "C OpenSSL system bindings are prohibited; use pure Rust rustls" },
+    { crate = "openssl-src", reason = "Bundled C OpenSSL builds are prohibited; use pure Rust rustls" },
+    { crate = "sqlx", reason = "sqlx is prohibited by cairn architecture policy; use dedicated drivers (tokio-postgres, mysql_async, rusqlite)" },
+    { crate = "sqlx-core", reason = "sqlx-core is prohibited by cairn architecture policy" },
+    { crate = "sqlx-macros", reason = "sqlx-macros is prohibited by cairn architecture policy" },
+    { crate = "sqlx-postgres", reason = "sqlx-postgres is prohibited; use tokio-postgres with tokio-postgres-rustls" },
+    { crate = "sqlx-mysql", reason = "sqlx-mysql is prohibited; use mysql_async with rustls-tls" },
+    { crate = "sqlx-sqlite", reason = "sqlx-sqlite is prohibited; use rusqlite with bundled feature" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust/crates.io-index"]
