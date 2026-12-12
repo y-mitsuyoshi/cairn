@@ -1,0 +1,31 @@
+[package]
+name = "cairn-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Tauri v2 thin desktop shell and Binary IPC host for cairn"
+
+[lib]
+name = "cairn_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+cairn-core.workspace = true
+cairn-drivers-sql.workspace = true
+cairn-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+arrow-array.workspace = true
+arrow-ipc.workspace = true
+tempfile.workspace = true

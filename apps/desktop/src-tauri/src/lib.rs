@@ -1,0 +1,43 @@
+//! Tauri v2 desktop application library entrypoint for `cairn`.
+
+pub mod commands;
+pub mod state;
+
+use std::time::Duration;
+
+use cairn_core::{default_spill_dir, sweep_orphan_spill_files};
+use cairn_store::Store;
+use tauri::Manager;
+
+use crate::state::AppState;
+
+/// Build and run the Tauri v2 desktop application.
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let spill_dir = default_spill_dir();
+    let _ = sweep_orphan_spill_files(&spill_dir, Duration::ZERO);
+
+    let builder = tauri::Builder::default()
+        .setup(move |app| {
+            let store = match app.path().app_data_dir() {
+                Ok(dir) => {
+                    Store::open(dir.join("cairn.sqlite")).or_else(|_| Store::open_in_memory())?
+                }
+                Err(_) => Store::open_in_memory()?,
+            };
+            let state = AppState::default_oss(store, Some(spill_dir.clone()));
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::connect_sqlite,
+            commands::disconnect_source,
+            commands::introspect_sqlite,
+            commands::execute_sql,
+            commands::fetch_arrow_page,
+            commands::cancel_query,
+            commands::close_result_session,
+        ]);
+
+    builder.run(tauri::generate_context!())?;
+    Ok(())
+}

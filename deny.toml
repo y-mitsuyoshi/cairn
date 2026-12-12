@@ -2,8 +2,13 @@
 # Compatible with cargo-deny v0.16+ (v2 schema)
 
 [graph]
-# Inspect workspace dependencies with default features cleanly across platforms.
-targets = []
+# Inspect workspace dependencies across cairn's supported desktop targets (Linux, Windows, macOS).
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
 all-features = false
 no-default-features = false
 
@@ -34,6 +39,12 @@ allow = [
 confidence-threshold = 0.8
 unused-allowed-license = "allow"
 
+# Crate-scoped exception strictly for Tauri Linux build-dependency `target-lexicon`
+# (Apache-2.0 with permissive LLVM exception; build-time only, non-copyleft).
+[[licenses.exceptions]]
+allow = ["Apache-2.0 WITH LLVM-exception"]
+crate = "target-lexicon"
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
@@ -56,4 +67,4 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-registry = ["https://github.com/rust/crates.io-index"]
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

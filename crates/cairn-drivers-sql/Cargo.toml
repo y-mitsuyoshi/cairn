@@ -1,0 +1,22 @@
+[package]
+name = "cairn-drivers-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Built-in pure-Rust relational SQL drivers for cairn (SQLite in Milestone 1)"
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+async-trait.workspace = true
+cairn-core.workspace = true
+rusqlite.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+arrow-ipc.workspace = true
+tempfile.workspace = true

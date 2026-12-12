@@ -1,0 +1,29 @@
+# Build outputs
+/target/
+**/target/
+dist/
+build/
+
+# Node / pnpm
+node_modules/
+.pnpm-store/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Runtime temp spill files & local DBs
+*.arrow
+*.ndjson
+*.idx
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+
+# Tauri generated / local env
+.env
+.env.local
+apps/desktop/src-tauri/gen/
