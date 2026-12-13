@@ -13,7 +13,7 @@ export function Footer({ repoUrl, releaseNotesUrl, checksumsUrl, t }: FooterProp
     <footer className="border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] py-8">
       <div className="mx-auto flex max-w-5xl flex-col items-start justify-between gap-4 px-4 text-xs text-[var(--text-secondary)] sm:flex-row sm:items-center sm:px-6">
         <div className="flex items-center gap-2 text-[var(--text-primary)]">
-          <CairnLogoMark size={16} />
+          <CairnLogoMark size={20} />
           <span className="font-semibold">cairn</span>
           <span aria-hidden="true" className="text-[var(--border-strong)]">
             ·

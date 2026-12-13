@@ -29,7 +29,7 @@ export function Header({
           href="#top"
           className="flex shrink-0 items-center gap-2 text-[var(--text-primary)] no-underline"
         >
-          <CairnLogoMark size={20} />
+          <CairnLogoMark size={26} />
           <span className="text-[15px] font-semibold tracking-tight">cairn</span>
         </a>
 
