@@ -3,7 +3,7 @@
 
 /* ==========================================================================
    Warm Cairn Studio Design System (Light + Dark)
-   Matched verbatim to apps/desktop/src/index.css
+   Matched to apps/desktop/src/index.css with refined editorial polish
    ========================================================================== */
 
 :root {
@@ -11,6 +11,7 @@
 
   /* Surfaces */
   --bg-canvas: #f7f4ee;
+  --bg-canvas-translucent: rgba(247, 244, 238, 0.84);
   --bg-surface: #ffffff;
   --bg-elevated: #efece4;
   --bg-hover: #eae6dc;
@@ -20,49 +21,52 @@
   --bg-zebra: #faf8f4;
 
   /* Borders */
-  --border-subtle: #e4dfd4;
+  --border-subtle: #e5e0d5;
   --border-strong: #cfc7b8;
 
   /* Text */
-  --text-primary: #1f1c18;
-  --text-secondary: #665f56;
+  --text-primary: #1c1915;
+  --text-secondary: #5e574e;
   --text-muted: #7d756a;
 
-  /* Brand Accent (Terracotta / Warm Amber-Clay) */
+  /* Brand Accent (Terracotta / Warm Clay) */
   --accent: #c25934;
-  --accent-hover: #a94a29;
+  --accent-hover: #a84928;
   --accent-solid: #c25934;
-  --accent-solid-hover: #a94a29;
-  --accent-soft: rgba(194, 89, 52, 0.12);
+  --accent-solid-hover: #a84928;
+  --accent-soft: rgba(194, 89, 52, 0.1);
   --accent-fg: #fffbf7;
 
   /* Semantic / Environment */
-  --env-dev: #2f7d57;
-  --env-dev-soft: rgba(47, 125, 87, 0.12);
-  --env-staging: #b7791f;
-  --env-staging-soft: rgba(183, 121, 31, 0.12);
-  --env-prod: #c53b3b;
-  --env-prod-soft: rgba(197, 59, 59, 0.12);
+  --env-dev: #2a7852;
+  --env-dev-soft: rgba(42, 120, 82, 0.11);
+  --env-staging: #b3741c;
+  --env-staging-soft: rgba(179, 116, 28, 0.11);
+  --env-prod: #c23a3a;
+  --env-prod-soft: rgba(194, 58, 58, 0.11);
 
-  /* Status */
-  --status-info: #2f6f8f;
-  --status-info-soft: rgba(47, 111, 143, 0.12);
-
-  /* 8 Harmonized Connection Color Tags */
+  /* Status & Tags */
+  --status-info: #2d6c8c;
+  --status-info-soft: rgba(45, 108, 140, 0.11);
   --tag-terracotta: #c25934;
-  --tag-sage: #2f7d57;
-  --tag-ocean: #2f6f8f;
-  --tag-ochre: #b7791f;
+  --tag-sage: #2a7852;
+  --tag-ocean: #2d6c8c;
+  --tag-ochre: #b3741c;
   --tag-plum: #7d4b6e;
   --tag-teal: #2a7a76;
-  --tag-crimson: #c53b3b;
-  --tag-stone: #665f56;
+  --tag-crimson: #c23a3a;
+  --tag-stone: #5e574e;
+
+  /* Elevation */
+  --shadow-window: 0 24px 60px -20px rgba(28, 25, 21, 0.16), 0 4px 16px -4px rgba(28, 25, 21, 0.06);
+  --shadow-cta: 0 2px 10px -2px rgba(194, 89, 52, 0.35), 0 1px 2px rgba(28, 25, 21, 0.08);
+  --dot-pattern: rgba(125, 117, 106, 0.18);
 
   /* Scrollbars */
   --cairn-scrollbar-track: #f1ede5;
   --cairn-scrollbar-thumb: #d1c9ba;
 
-  /* Typography (Latin + CJK system stack, zero external font requests) */
+  /* Typography */
   --font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont,
     "Hiragino Sans", "Yu Gothic UI", "Meiryo", "PingFang SC", "Microsoft YaHei",
     "Noto Sans CJK JP", "Noto Sans CJK SC", sans-serif;
@@ -73,30 +77,31 @@
   color-scheme: dark;
 
   /* Surfaces */
-  --bg-canvas: #151412;
-  --bg-surface: #1e1c19;
-  --bg-elevated: #272420;
-  --bg-hover: #2f2b26;
-  --bg-editor: #1a1815;
-  --bg-editor-gutter: #151412;
+  --bg-canvas: #141311;
+  --bg-canvas-translucent: rgba(20, 19, 17, 0.84);
+  --bg-surface: #1c1a17;
+  --bg-elevated: #25221e;
+  --bg-hover: #2d2924;
+  --bg-editor: #191714;
+  --bg-editor-gutter: #141311;
   --bg-editor-active: rgba(242, 238, 231, 0.045);
-  --bg-zebra: #1b1916;
+  --bg-zebra: #1a1815;
 
   /* Borders */
-  --border-subtle: #35302a;
-  --border-strong: #4a433b;
+  --border-subtle: #312c26;
+  --border-strong: #474038;
 
   /* Text */
-  --text-primary: #f2eee7;
+  --text-primary: #f3efe8;
   --text-secondary: #a8a095;
-  --text-muted: #8b8378;
+  --text-muted: #867e73;
 
   /* Brand Accent */
-  --accent: #e27b52;
-  --accent-hover: #eb8d67;
-  --accent-solid: #c85e37;
-  --accent-solid-hover: #d66b43;
-  --accent-soft: rgba(226, 123, 82, 0.15);
+  --accent: #e0784f;
+  --accent-hover: #eb8a64;
+  --accent-solid: #c95d36;
+  --accent-solid-hover: #d86a42;
+  --accent-soft: rgba(224, 120, 79, 0.14);
   --accent-fg: #fffbf7;
 
   /* Semantic / Environment */
@@ -107,12 +112,10 @@
   --env-prod: #e86464;
   --env-prod-soft: rgba(232, 100, 100, 0.16);
 
-  /* Status */
+  /* Status & Tags */
   --status-info: #62a8c9;
   --status-info-soft: rgba(98, 168, 201, 0.15);
-
-  /* 8 Harmonized Connection Color Tags */
-  --tag-terracotta: #e27b52;
+  --tag-terracotta: #e0784f;
   --tag-sage: #5eb384;
   --tag-ocean: #62a8c9;
   --tag-ochre: #e0a44b;
@@ -121,9 +124,14 @@
   --tag-crimson: #e86464;
   --tag-stone: #a8a095;
 
+  /* Elevation */
+  --shadow-window: 0 28px 70px -18px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.03);
+  --shadow-cta: 0 2px 14px -2px rgba(224, 120, 79, 0.35), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --dot-pattern: rgba(134, 126, 115, 0.16);
+
   /* Scrollbars */
-  --cairn-scrollbar-track: #151412;
-  --cairn-scrollbar-thumb: #3f3932;
+  --cairn-scrollbar-track: #141311;
+  --cairn-scrollbar-thumb: #3c362f;
 }
 
 html {
@@ -132,7 +140,14 @@ html {
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
   overflow-x: clip;
+}
+
+html[lang="ja"] h1,
+html[lang="ja"] h2,
+html[lang="ja"] h3 {
+  font-feature-settings: "palt" 1;
 }
 
 body {
@@ -150,6 +165,11 @@ pre,
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.cairn-dot-canvas {
+  background-image: radial-gradient(var(--dot-pattern) 1px, transparent 1px);
+  background-size: 18px 18px;
 }
 
 * {

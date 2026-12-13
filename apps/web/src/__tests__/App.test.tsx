@@ -89,14 +89,14 @@ describe("cairn Landing Page (App.tsx)", () => {
 
     const select = container.querySelector<HTMLSelectElement>("#cairn-lang-select");
     expect(select).not.toBeNull();
-    expect(container.textContent).toContain("One calm desktop client for twenty databases.");
+    expect(container.textContent).toContain("One fast desktop client for all your databases.");
 
     act(() => {
       setSelectValue(select!, "ja");
     });
 
     expect(document.documentElement.lang).toBe("ja");
-    expect(container.textContent).toContain("20種類のデータベースを、静かな一つのデスクトップで。");
+    expect(container.textContent).toContain("20種のDBを、1つの軽量アプリで。");
     expect(container.textContent).toContain("macOS 版をダウンロード (.dmg)");
   });
 
@@ -152,5 +152,31 @@ describe("cairn Landing Page (App.tsx)", () => {
     for (const engine of allEngines) {
       expect(container.textContent, `missing database ${engine.name}`).toContain(engine.name);
     }
+
+    // Verify interactive workspace preview tabs (SQL -> ER Diagram -> Document & KV)
+    const erTab = container.querySelector<HTMLButtonElement>('[data-testid="preview-tab-er"]');
+    expect(erTab).not.toBeNull();
+    act(() => {
+      erTab!.click();
+    });
+    expect(container.textContent).toContain("4 tables");
+    expect(container.textContent).toContain("order_items");
+
+    const nosqlTab = container.querySelector<HTMLButtonElement>('[data-testid="preview-tab-nosql"]');
+    expect(nosqlTab).not.toBeNull();
+    act(() => {
+      nosqlTab!.click();
+    });
+    expect(container.textContent).toContain("Extended JSON");
+    expect(container.textContent).toContain("session:usr_4192");
+
+    // Verify database category filter narrows list cleanly
+    const kvFilter = container.querySelector<HTMLButtonElement>('[data-testid="db-filter-keyValue"]');
+    expect(kvFilter).not.toBeNull();
+    act(() => {
+      kvFilter!.click();
+    });
+    expect(container.textContent).toContain("Redis");
+    expect(container.textContent).toContain("Memcached");
   });
 });

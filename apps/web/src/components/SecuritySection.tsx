@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { MessageKey } from "../i18n";
 import { copyToClipboard } from "../lib/downloads";
 import type { DetectedOs } from "../lib/platform";
-import { IconCheck, IconCopy, IconShield } from "./Icons";
+import { IconCheck, IconCopy } from "./Icons";
 
 export interface SecuritySectionProps {
   readonly detectedOs: DetectedOs;
@@ -18,26 +18,31 @@ const VERIFY_COMMANDS: Readonly<Record<DetectedOs, string>> = {
 
 const SECURITY_ITEMS: readonly {
   readonly id: string;
+  readonly index: string;
   readonly titleKey: MessageKey;
   readonly bodyKey: MessageKey;
 }[] = [
   {
     id: "rustls",
+    index: "01",
     titleKey: "security.item.rustls.title",
     bodyKey: "security.item.rustls.body",
   },
   {
     id: "keychain",
+    index: "02",
     titleKey: "security.item.keychain.title",
     bodyKey: "security.item.keychain.body",
   },
   {
     id: "guardrails",
+    index: "03",
     titleKey: "security.item.guardrails.title",
     bodyKey: "security.item.guardrails.body",
   },
   {
     id: "offline",
+    index: "04",
     titleKey: "security.item.offline.title",
     bodyKey: "security.item.offline.body",
   },
@@ -66,45 +71,39 @@ export function SecuritySection({ detectedOs, checksumsUrl, t }: SecuritySection
   return (
     <section
       id="security"
-      className="scroll-mt-16 border-t border-[var(--border-subtle)] py-16 sm:py-20"
+      className="scroll-mt-16 border-t border-[var(--border-subtle)] py-16 sm:py-24"
     >
       <div className="mx-auto max-w-5xl px-4 sm:px-6">
-        <div className="max-w-2xl">
-          <p className="font-mono text-xs uppercase tracking-wider text-[var(--text-muted)]">
-            {t("security.eyebrow")}
-          </p>
-          <h2 className="mt-2 text-2xl font-semibold tracking-tight text-[var(--text-primary)] sm:text-3xl">
+        <div className="max-w-xl">
+          <h2 className="text-2xl font-semibold tracking-[-0.025em] text-[var(--text-primary)] sm:text-3xl">
             {t("security.title")}
           </h2>
-          <p className="mt-3 text-sm leading-relaxed text-[var(--text-secondary)] sm:text-base">
+          <p className="mt-3 text-sm leading-relaxed text-[var(--text-secondary)] sm:text-[15px]">
             {t("security.subtitle")}
           </p>
         </div>
 
-        {/* 4-point factual security checklist */}
-        <div className="mt-10 grid grid-cols-1 gap-4 md:grid-cols-2">
+        {/* Clean numbered editorial ledger — no repetitive shield icon cards */}
+        <dl className="mt-10 grid grid-cols-1 gap-x-10 gap-y-8 border-t border-[var(--border-subtle)] pt-8 md:grid-cols-2">
           {SECURITY_ITEMS.map((item) => (
-            <div
-              key={item.id}
-              className="flex items-start gap-3.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5"
-            >
-              <div className="mt-0.5 text-[var(--accent)]">
-                <IconShield size={17} />
-              </div>
+            <div key={item.id} className="flex items-start gap-4">
+              <span className="mt-0.5 shrink-0 font-mono text-xs tabular-nums text-[var(--accent)]">
+                {item.index}
+              </span>
               <div>
-                <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+                <dt className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
                   {t(item.titleKey)}
-                </h3>
-                <p className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
+                </dt>
+                <dd className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
                   {t(item.bodyKey)}
-                </p>
+                </dd>
               </div>
             </div>
           ))}
-        </div>
+        </dl>
 
-        {/* SHA-256 verification commands per OS */}
-        <div className="mt-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
+        {/* Compact SHA-256 verification terminal block */}
+        <div className="mt-12 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 sm:p-6">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <div>
               <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
@@ -125,7 +124,7 @@ export function SecuritySection({ detectedOs, checksumsUrl, t }: SecuritySection
           <div
             role="tablist"
             aria-label={t("security.verify.title")}
-            className="mt-4 flex flex-wrap gap-1.5 border-b border-[var(--border-subtle)] pb-3"
+            className="mt-4 flex flex-wrap gap-1.5"
           >
             {tabs.map((tab) => {
               const active = selectedOs === tab.os;
@@ -141,8 +140,8 @@ export function SecuritySection({ detectedOs, checksumsUrl, t }: SecuritySection
                   }}
                   className={
                     active
-                      ? "rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)]"
-                      : "rounded-md border border-transparent px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      ? "rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)]"
+                      : "rounded-lg border border-transparent px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }
                 >
                   {t(tab.labelKey)}
@@ -151,14 +150,14 @@ export function SecuritySection({ detectedOs, checksumsUrl, t }: SecuritySection
             })}
           </div>
 
-          <div className="mt-3 flex flex-col gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="mt-3 flex flex-col gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between">
             <pre className="m-0 overflow-x-auto font-mono text-xs text-[var(--text-primary)]">
               <code>{command}</code>
             </pre>
             <button
               type="button"
               onClick={() => void handleCopyCommand()}
-              className="inline-flex shrink-0 items-center justify-center gap-1.5 self-start rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] sm:self-center"
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 self-start rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] sm:self-center"
             >
               {copiedCmd ? <IconCheck size={13} /> : <IconCopy size={13} />}
               <span>{copiedCmd ? t("hero.copied") : t("security.verify.copyCommand")}</span>

@@ -20,7 +20,10 @@ export function Header({
   t,
 }: HeaderProps) {
   return (
-    <header className="sticky top-0 z-20 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+    <header
+      className="sticky top-0 z-30 border-b border-[var(--border-subtle)] backdrop-blur-md"
+      style={{ backgroundColor: "var(--bg-canvas-translucent)" }}
+    >
       <div className="mx-auto flex h-14 max-w-5xl items-center justify-between gap-3 px-4 sm:px-6">
         <a
           href="#top"
@@ -32,35 +35,35 @@ export function Header({
 
         <nav
           aria-label={t("a11y.primaryNav")}
-          className="hidden items-center gap-6 text-[13px] text-[var(--text-secondary)] md:flex"
+          className="hidden items-center gap-1 text-[13px] text-[var(--text-secondary)] md:flex"
         >
           <a
             href="#features"
-            className="transition-colors hover:text-[var(--text-primary)]"
+            className="rounded-md px-3 py-1.5 transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
           >
             {t("nav.features")}
           </a>
           <a
             href="#databases"
-            className="transition-colors hover:text-[var(--text-primary)]"
+            className="rounded-md px-3 py-1.5 transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
           >
             {t("nav.databases")}
           </a>
           <a
             href="#security"
-            className="transition-colors hover:text-[var(--text-primary)]"
+            className="rounded-md px-3 py-1.5 transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
           >
             {t("nav.security")}
           </a>
           <a
             href="#downloads"
-            className="transition-colors hover:text-[var(--text-primary)]"
+            className="rounded-md px-3 py-1.5 transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
           >
             {t("nav.downloads")}
           </a>
         </nav>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
           <label className="sr-only" htmlFor="cairn-lang-select">
             {t("a11y.languageSelect")}
           </label>
@@ -69,7 +72,7 @@ export function Header({
             aria-label={t("a11y.languageSelect")}
             value={locale}
             onChange={(event) => onLocaleChange(event.target.value as Locale)}
-            className="h-8 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]"
+            className="h-8 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]"
           >
             {SUPPORTED_LOCALES.map((code) => (
               <option key={code} value={code}>
@@ -84,7 +87,7 @@ export function Header({
             aria-label={theme === "dark" ? t("a11y.switchToLight") : t("a11y.switchToDark")}
             aria-pressed={theme === "dark"}
             data-testid="theme-toggle"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
           >
             {theme === "dark" ? <IconSun size={15} /> : <IconMoon size={15} />}
           </button>
@@ -94,7 +97,7 @@ export function Header({
             target="_blank"
             rel="noopener noreferrer"
             aria-label={t("nav.github")}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
           >
             <IconGitHub size={14} />
             <span className="hidden sm:inline">{t("nav.github")}</span>

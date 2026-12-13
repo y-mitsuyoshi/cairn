@@ -32,6 +32,7 @@ export interface Messages {
   readonly "hero.checksumsLink": string;
   readonly "hero.checksumsPending": string;
   readonly "hero.allPlatformsTitle": string;
+  readonly "hero.downloadsSubtitle": string;
   readonly "hero.platform.winExe": string;
   readonly "hero.platform.winMsi": string;
   readonly "hero.platform.macDmg": string;
@@ -45,37 +46,41 @@ export interface Messages {
   readonly "hero.platform.linuxAppImageSub": string;
   readonly "hero.platform.checksumsSub": string;
 
-  // Workspace Preview Card
+  // Interactive Workspace Showcase
+  readonly "preview.tabSql": string;
+  readonly "preview.tabEr": string;
+  readonly "preview.tabNosql": string;
   readonly "preview.badgeProd": string;
   readonly "preview.badgeReadOnly": string;
   readonly "preview.schemaTitle": string;
   readonly "preview.explainTitle": string;
   readonly "preview.explainNode": string;
   readonly "preview.explainMeta": string;
+  readonly "preview.erSummary": string;
+  readonly "preview.nosqlScanNote": string;
   readonly "preview.statusRows": string;
   readonly "preview.statusEngine": string;
 
-  // Features Section (6 factual cards)
-  readonly "features.eyebrow": string;
+  // Features (Bento)
   readonly "features.title": string;
   readonly "features.subtitle": string;
-  readonly "features.multiTab.title": string;
-  readonly "features.multiTab.body": string;
   readonly "features.stageEdit.title": string;
   readonly "features.stageEdit.body": string;
+  readonly "features.stageEdit.badge": string;
   readonly "features.queryExplain.title": string;
   readonly "features.queryExplain.body": string;
+  readonly "features.queryExplain.badge": string;
+  readonly "features.multiTab.title": string;
+  readonly "features.multiTab.body": string;
   readonly "features.nosql.title": string;
   readonly "features.nosql.body": string;
   readonly "features.updates.title": string;
   readonly "features.updates.body": string;
-  readonly "features.native.title": string;
-  readonly "features.native.body": string;
 
-  // Supported Databases Section (20 engines, 4 columns)
-  readonly "databases.eyebrow": string;
+  // Supported Databases (20 engines + filter)
   readonly "databases.title": string;
   readonly "databases.subtitle": string;
+  readonly "databases.filterAll": string;
   readonly "databases.group.relational": string;
   readonly "databases.group.analytical": string;
   readonly "databases.group.document": string;
@@ -83,8 +88,7 @@ export interface Messages {
   readonly "databases.note.spanner": string;
   readonly "databases.note.redis": string;
 
-  // Security & Verification Section
-  readonly "security.eyebrow": string;
+  // Security & Verification
   readonly "security.title": string;
   readonly "security.subtitle": string;
   readonly "security.item.rustls.title": string;

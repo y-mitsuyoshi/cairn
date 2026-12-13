@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { DatabasesSection } from "./components/DatabasesSection";
+import { DownloadsSection } from "./components/DownloadsSection";
 import { FeaturesSection } from "./components/FeaturesSection";
 import { Footer } from "./components/Footer";
 import { Header } from "./components/Header";
@@ -110,6 +111,7 @@ export function App({
         <FeaturesSection t={t} />
         <DatabasesSection t={t} />
         <SecuritySection detectedOs={detectedOs} checksumsUrl={checksumsUrl} t={t} />
+        <DownloadsSection manifest={manifest} detectedOs={detectedOs} t={t} />
       </main>
 
       <Footer
