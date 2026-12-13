@@ -608,6 +608,7 @@ jobs:
             -IdentityName "${{ vars.MSIX_IDENTITY_NAME }}" `
             -Publisher "${{ vars.MSIX_PUBLISHER }}" `
             -PublisherDisplayName "${{ vars.MSIX_PUBLISHER_DISPLAY_NAME || 'cairn' }}" `
+            -DisplayName "${{ vars.MSIX_DISPLAY_NAME || 'cairn DB' }}" `
             -Version "${{ needs.verify.outputs.version }}" `
             -OutFile "msix-store/cairn-windows-x64.msix"
       - name: Upload Microsoft Store MSIX artifact

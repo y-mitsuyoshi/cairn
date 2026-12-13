@@ -1,0 +1,82 @@
+name: Build Microsoft Store MSIX (Windows x64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-msix-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  msix:
+    name: Build Microsoft Store MSIX (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify MSIX repository variables are configured
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace("${{ vars.MSIX_IDENTITY_NAME }}") -or [string]::IsNullOrWhiteSpace("${{ vars.MSIX_PUBLISHER }}")) {
+            Write-Error "MSIX_IDENTITY_NAME and MSIX_PUBLISHER repository variables must be set."
+            exit 1
+          }
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install frontend dependencies & build desktop bundle
+        shell: bash
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @cairn/desktop build
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and stage Cloud Spanner sidecar binary
+        shell: bash
+        run: |
+          cargo build --release -p cairn-plugin-spanner
+          TARGET_TRIPLE=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
+          mkdir -p apps/desktop/src-tauri/binaries
+          cp "${CARGO_TARGET_DIR:-target}/release/cairn-plugin-spanner.exe" \
+            "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}.exe"
+
+      - name: Build cairn-desktop.exe (Tauri v2 release, --no-bundle)
+        shell: bash
+        env:
+          CI: "true"
+        run: |
+          pnpm --filter @cairn/desktop exec tauri build --no-bundle --config '{"build":{"beforeBuildCommand":""}}'
+
+      - name: Package unsigned Store-ready MSIX
+        shell: pwsh
+        run: |
+          .\scripts\build-msix.ps1 `
+            -IdentityName "${{ vars.MSIX_IDENTITY_NAME }}" `
+            -Publisher "${{ vars.MSIX_PUBLISHER }}" `
+            -PublisherDisplayName "${{ vars.MSIX_PUBLISHER_DISPLAY_NAME || 'Yuma Mitsuyoshi' }}" `
+            -DisplayName "${{ vars.MSIX_DISPLAY_NAME || 'cairn DB' }}" `
+            -OutFile "msix-store/cairn-windows-x64.msix"
+
+      - name: Upload Microsoft Store MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cairn-msix-store-windows-x64
+          if-no-files-found: error
+          retention-days: 14
+          path: msix-store/cairn-windows-x64.msix
