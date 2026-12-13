@@ -1015,3 +1015,121 @@ async fn round4_engine_id_paradigm_dialects_and_default_get_table_info() {
         "UNSUPPORTED"
     );
 }
+
+#[tokio::test]
+async fn round5_redactor_new_keys_memcached_stats_and_sqlite_attach_policy() {
+    // P0 #3: secretAccessKey, serviceAccountJson, Cookie, Set-Cookie, Proxy-Authorization, X-Amz-Signature
+    for key in [
+        "secretAccessKey",
+        "serviceAccountJson",
+        "credentials",
+        "Cookie",
+        "Set-Cookie",
+        "Proxy-Authorization",
+        "X-Amz-Signature",
+        "customAccessKey",
+        "cloudCredentials",
+    ] {
+        assert!(
+            Redactor::is_secret_key(key),
+            "expected Redactor::is_secret_key({key:?}) == true"
+        );
+    }
+
+    let raw = r#"{"secretAccessKey":"aws_sec_99","Cookie":"AuthSession=couch_tok_88"}"#;
+    let redacted = Redactor::redact(raw);
+    assert!(!redacted.contains("aws_sec_99"), "{redacted}");
+    assert!(!redacted.contains("couch_tok_88"), "{redacted}");
+
+    // P1 #7: Memcached STATS subcommand allowlist
+    let policy = DefaultSafetyPolicy::new();
+    let pid = Uuid::new_v4();
+    let prod_ro = ExecutionContext::new(pid, EnvironmentTag::Production, true);
+    let prod_rw = ExecutionContext::new(pid, EnvironmentTag::Production, false);
+    let dev_rw = ExecutionContext::new(pid, EnvironmentTag::Development, false);
+
+    for safe_stats in [
+        vec!["STATS"],
+        vec!["STATS", "items"],
+        vec!["STATS", "slabs"],
+        vec!["STATS", "settings"],
+        vec!["STATS", "sizes"],
+        vec!["STATS", "conns"],
+        vec!["STATS", "cachedump", "1", "100"],
+    ] {
+        let dec = policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: prod_ro.clone(),
+                engine: EngineId::Memcached,
+                command: safe_stats.iter().map(|s| s.to_string()).collect(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(dec, PolicyDecision::Allow, "{safe_stats:?}");
+    }
+
+    for mut_stats in [
+        vec!["STATS", "RESET"],
+        vec!["STATS", "DETAIL", "ON"],
+        vec!["STATS", "SIZES_ENABLE"],
+    ] {
+        let command: Vec<String> = mut_stats.iter().map(|s| s.to_string()).collect();
+        let ro_dec = policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: prod_ro.clone(),
+                engine: EngineId::Memcached,
+                command: command.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(ro_dec, PolicyDecision::Deny { .. }),
+            "{mut_stats:?}"
+        );
+
+        let prod_dec = policy
+            .evaluate(&ExecutionIntent::KeyValueCommand {
+                context: prod_rw.clone(),
+                engine: EngineId::Memcached,
+                command,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(prod_dec, PolicyDecision::RequireConfirmation { .. }),
+            "{mut_stats:?}"
+        );
+    }
+
+    // P0 #1: ATTACH DATABASE and VACUUM INTO blocked in RO and require confirmation in Dev RW
+    for dangerous_sqlite in [
+        "ATTACH DATABASE '/tmp/cairn.sqlite' AS s",
+        "VACUUM INTO '/tmp/pwn.db'",
+    ] {
+        let stmts = split_statements(dangerous_sqlite, SqlDialect::Sqlite);
+        let ro_dec = policy
+            .evaluate(&ExecutionIntent::RelationalSql {
+                context: prod_ro.clone(),
+                engine: EngineId::Sqlite,
+                sql: dangerous_sqlite.to_string(),
+                statements: stmts.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(ro_dec, PolicyDecision::Deny { .. }));
+
+        let dev_dec = policy
+            .evaluate(&ExecutionIntent::RelationalSql {
+                context: dev_rw.clone(),
+                engine: EngineId::Sqlite,
+                sql: dangerous_sqlite.to_string(),
+                statements: stmts,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            dev_dec,
+            PolicyDecision::RequireConfirmation { .. }
+        ));
+    }
+}

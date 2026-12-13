@@ -24,6 +24,9 @@ pub const WINDOWS_KEYRING_CHUNK_BYTES: usize = 1_000;
 /// Safety cap on the maximum number of chunks per credential entry (~64 KiB).
 pub const MAX_KEYRING_CHUNKS: usize = 64;
 
+/// Cross-platform hard cap on secret byte length stored in OS Keychain (~64 KiB).
+pub const MAX_KEYRING_SECRET_BYTES: usize = MAX_KEYRING_CHUNKS * WINDOWS_KEYRING_CHUNK_BYTES;
+
 const CHUNK_MANIFEST_PREFIX: &str = "__cairn_chunked_v1__:";
 
 /// Build the account key for chunk `index` of a chunked credential.
@@ -149,6 +152,12 @@ pub fn store_secret_chunked(
     max_chunk_bytes: Option<usize>,
 ) -> CairnResult<()> {
     let raw = secret.expose();
+    if raw.len() > MAX_KEYRING_SECRET_BYTES {
+        return Err(CairnError::invalid_input(format!(
+            "secret exceeds maximum supported keyring size ({} bytes > {MAX_KEYRING_SECRET_BYTES} bytes)",
+            raw.len()
+        )));
+    }
     let prev_chunk_count = store
         .get_slot(account)
         .ok()

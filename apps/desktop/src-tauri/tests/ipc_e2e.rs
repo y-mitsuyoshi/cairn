@@ -281,12 +281,40 @@ async fn tauri_ipc_isolates_credentials_from_profile_store_and_caches_schema() {
         .unwrap();
     assert_eq!(stored_pw.expose(), "vault-only-secret");
 
-    // Connecting SQLite under profile_id populates schema cache on introspect
+    // Connecting SQLite under a dedicated RW SQLite profile populates schema cache on introspect
+    // (the saved Production Read-Only Postgres profile above cannot be downgraded to RW).
+    let sqlite_profile_id = uuid::Uuid::new_v4();
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile: ConnectionConfig {
+                profile_id: sqlite_profile_id,
+                name: "Dev SQLite".to_string(),
+                engine: EngineId::Sqlite,
+                environment: EnvironmentTag::Development,
+                read_only: false,
+                host: None,
+                port: None,
+                database: None,
+                username: None,
+                file_path: Some(":memory:".to_string()),
+                tls_enabled: false,
+                ssh_enabled: false,
+                extra_options_json: None,
+            },
+            password: None,
+            secrets: None,
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+
     let conn = connect_sqlite_impl(
         &state,
         ConnectSqliteRequest {
             file_path: Some(":memory:".to_string()),
-            profile_id: Some(profile_id),
+            profile_id: Some(sqlite_profile_id),
             environment: Some(EnvironmentTag::Development),
             read_only: Some(false),
         },
@@ -310,10 +338,12 @@ async fn tauri_ipc_isolates_credentials_from_profile_store_and_caches_schema() {
     let _ = introspect_sqlite_impl(&state, conn.connection_id)
         .await
         .unwrap();
-    let cached = get_cached_schema_impl(&state, profile_id).unwrap().unwrap();
+    let cached = get_cached_schema_impl(&state, sqlite_profile_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(cached.namespaces[0].tables[0].name, "cached_tbl");
 
-    // Deleting profile removes secret and invalidates schema cache
+    // Deleting profiles removes secrets and invalidates schema cache
     assert!(delete_profile_impl(&state, profile_id).await.unwrap());
     assert!(state
         .credentials
@@ -321,7 +351,10 @@ async fn tauri_ipc_isolates_credentials_from_profile_store_and_caches_schema() {
         .await
         .unwrap()
         .is_none());
-    assert!(get_cached_schema_impl(&state, profile_id)
+    assert!(delete_profile_impl(&state, sqlite_profile_id)
+        .await
+        .unwrap());
+    assert!(get_cached_schema_impl(&state, sqlite_profile_id)
         .unwrap()
         .is_none());
 }
@@ -342,6 +375,10 @@ async fn tauri_ipc_app_settings_and_effective_security_policy() {
             default_page_size: 500,
             theme: "light".to_string(),
             locale: "en".to_string(),
+            auto_check_updates: false,
+            update_channel: "beta".to_string(),
+            update_feed_url: Some("https://cairn.example.workers.dev/".to_string()),
+            skipped_update_version: Some("0.2.0".to_string()),
         },
     )
     .unwrap();
@@ -350,6 +387,13 @@ async fn tauri_ipc_app_settings_and_effective_security_policy() {
     assert!(updated.air_gapped);
     assert_eq!(updated.default_page_size, 500);
     assert_eq!(updated.theme, "light");
+    assert!(!updated.auto_check_updates);
+    assert_eq!(updated.update_channel, "beta");
+    assert_eq!(
+        updated.update_feed_url.as_deref(),
+        Some("https://cairn.example.workers.dev")
+    );
+    assert_eq!(updated.skipped_update_version.as_deref(), Some("0.2.0"));
 
     let policy = get_effective_security_policy_impl(&state).unwrap();
     assert!(policy.air_gapped);

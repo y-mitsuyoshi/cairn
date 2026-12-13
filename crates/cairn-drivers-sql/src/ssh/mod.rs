@@ -85,7 +85,7 @@ impl fmt::Debug for SshTunnelConfig {
 
 impl SshTunnelConfig {
     pub fn host_port_key(&self) -> String {
-        format!("{}:{}", self.ssh_host, self.ssh_port)
+        crate::format_host_port(&self.ssh_host, self.ssh_port)
     }
 }
 
@@ -161,9 +161,11 @@ impl SshTunnelHandle {
             cfg.connect_timeout
         };
 
+        let dial_host = crate::strip_ipv6_brackets(&cfg.ssh_host).to_string();
+
         let mut handle = tokio::time::timeout(
             dial_timeout,
-            client::connect(client_cfg, (cfg.ssh_host.as_str(), cfg.ssh_port), handler),
+            client::connect(client_cfg, (dial_host.as_str(), cfg.ssh_port), handler),
         )
         .await
         .map_err(|_| CairnError::timeout(format!("SSH handshake to {host_port} timed out")))?
@@ -179,12 +181,17 @@ impl SshTunnelHandle {
         let auth_res = match &cfg.auth {
             SshAuth::Password(password) => {
                 let pw_copy = Zeroizing::new(password.expose().to_string());
-                handle
-                    .authenticate_password(cfg.username.clone(), pw_copy.as_str())
-                    .await
-                    .map_err(|e| {
-                        CairnError::auth_failed(format!("SSH password auth failed: {e}"))
-                    })?
+                tokio::time::timeout(
+                    dial_timeout,
+                    handle.authenticate_password(cfg.username.clone(), pw_copy.as_str()),
+                )
+                .await
+                .map_err(|_| {
+                    CairnError::timeout(format!(
+                        "SSH password authentication to {host_port} timed out"
+                    ))
+                })?
+                .map_err(|e| CairnError::auth_failed(format!("SSH password auth failed: {e}")))?
             }
             SshAuth::PrivateKeyPem {
                 key_pem,
@@ -196,12 +203,13 @@ impl SshTunnelHandle {
                 )
                 .map_err(|e| CairnError::auth_failed(format!("invalid SSH private key: {e}")))?;
 
-                let negotiated_hash = handle
-                    .best_supported_rsa_hash()
-                    .await
-                    .ok()
-                    .flatten()
-                    .flatten();
+                let negotiated_hash =
+                    tokio::time::timeout(dial_timeout, handle.best_supported_rsa_hash())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                        .flatten();
                 let is_rsa = private_key
                     .algorithm()
                     .to_string()
@@ -213,15 +221,20 @@ impl SshTunnelHandle {
                     None
                 };
 
-                handle
-                    .authenticate_publickey(
+                tokio::time::timeout(
+                    dial_timeout,
+                    handle.authenticate_publickey(
                         cfg.username.clone(),
                         PrivateKeyWithHashAlg::new(Arc::new(private_key), hash_alg),
-                    )
-                    .await
-                    .map_err(|e| {
-                        CairnError::auth_failed(format!("SSH publickey auth failed: {e}"))
-                    })?
+                    ),
+                )
+                .await
+                .map_err(|_| {
+                    CairnError::timeout(format!(
+                        "SSH publickey authentication to {host_port} timed out"
+                    ))
+                })?
+                .map_err(|e| CairnError::auth_failed(format!("SSH publickey auth failed: {e}")))?
             }
         };
 
@@ -239,7 +252,7 @@ impl SshTunnelHandle {
         let cancel_loop = cancel.clone();
         let session = Arc::new(RwLock::new(Some(handle)));
         let session_loop = Arc::clone(&session);
-        let target_host = cfg.target_host.clone();
+        let target_host = crate::strip_ipv6_brackets(&cfg.target_host).to_string();
         let target_port = u32::from(cfg.target_port);
 
         let accept_task = tokio::spawn(async move {
@@ -260,13 +273,21 @@ impl SshTunnelHandle {
                                 let guard = session_ref.read().await;
                                 match guard.as_ref() {
                                     Some(h) => {
-                                        h.channel_open_direct_tcpip(
-                                            target_host,
-                                            target_port,
-                                            peer.ip().to_string(),
-                                            u32::from(peer.port()),
-                                        )
-                                        .await
+                                        tokio::select! {
+                                            () = conn_cancel.cancelled() => return,
+                                            res = tokio::time::timeout(
+                                                dial_timeout,
+                                                h.channel_open_direct_tcpip(
+                                                    target_host,
+                                                    target_port,
+                                                    peer.ip().to_string(),
+                                                    u32::from(peer.port()),
+                                                ),
+                                            ) => match res {
+                                                Ok(r) => r,
+                                                Err(_) => return,
+                                            }
+                                        }
                                     }
                                     None => return,
                                 }
@@ -303,13 +324,15 @@ impl SshTunnelHandle {
         self.cancel.cancel();
         let mut guard = self.session.write().await;
         if let Some(handle) = guard.take() {
-            let _ = handle
-                .disconnect(
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                handle.disconnect(
                     russh::Disconnect::ByApplication,
                     "cairn tunnel closed",
                     "en",
-                )
-                .await;
+                ),
+            )
+            .await;
         }
         drop(guard);
         self.accept_task.abort();

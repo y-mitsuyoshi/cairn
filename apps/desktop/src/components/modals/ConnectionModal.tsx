@@ -1,5 +1,6 @@
-import { type ChangeEvent, type FormEvent, useMemo, useRef, useState } from "react";
+import { type ChangeEvent, type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import type { StoreApi, UseBoundStore } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 
 import { useI18n } from "../../i18n";
 import type { ConnectionConfig, EngineId, EnvironmentTag, HealthStatus } from "../../ipc/tauriClient";
@@ -19,6 +20,7 @@ import {
   parseProfileExtra,
 } from "../../utils/engineCatalog";
 import {
+  IconClose,
   IconCopy,
   IconDownload,
   IconFolder,
@@ -45,7 +47,85 @@ const GROUP_ORDER: readonly EngineGroupId[] = [
 
 export function ConnectionModal({ open, onClose, store = useSessionStore }: ConnectionModalProps) {
   const { t } = useI18n();
-  const s = store();
+  const s = store(
+    useShallow((st) => ({
+      connection: st.connection,
+      isConnecting: st.isConnecting,
+      errorMessage: st.errorMessage,
+      engine: st.engine,
+      environment: st.environment,
+      readOnly: st.readOnly,
+      securityPolicy: st.securityPolicy,
+      profiles: st.profiles,
+      selectedProfileId: st.selectedProfileId,
+      profileName: st.profileName,
+      profileFolder: st.profileFolder,
+      profileColorTag: st.profileColorTag,
+      profileFavorite: st.profileFavorite,
+      filePath: st.filePath,
+      host: st.host,
+      port: st.port,
+      database: st.database,
+      username: st.username,
+      password: st.password,
+      endpointUrl: st.endpointUrl,
+      cloudApiToken: st.cloudApiToken,
+      awsRegion: st.awsRegion,
+      awsAccessKeyId: st.awsAccessKeyId,
+      awsSecretAccessKey: st.awsSecretAccessKey,
+      awsSessionToken: st.awsSessionToken,
+      bigqueryProjectId: st.bigqueryProjectId,
+      bigqueryDataset: st.bigqueryDataset,
+      bigqueryLocation: st.bigqueryLocation,
+      bigqueryEndpointUrl: st.bigqueryEndpointUrl,
+      cassandraKeyspace: st.cassandraKeyspace,
+      tlsEnabled: st.tlsEnabled,
+      tlsAcceptInvalidCerts: st.tlsAcceptInvalidCerts,
+      tlsCaCertPem: st.tlsCaCertPem,
+      sshEnabled: st.sshEnabled,
+      sshHost: st.sshHost,
+      sshPort: st.sshPort,
+      sshUsername: st.sshUsername,
+      sshPassword: st.sshPassword,
+      sshPrivateKeyPem: st.sshPrivateKeyPem,
+      sshPassphrase: st.sshPassphrase,
+      sshTrustOnFirstUse: st.sshTrustOnFirstUse,
+      spannerProjectId: st.spannerProjectId,
+      spannerInstanceId: st.spannerInstanceId,
+      spannerDatabaseId: st.spannerDatabaseId,
+      spannerDialect: st.spannerDialect,
+      spannerEmulatorHost: st.spannerEmulatorHost,
+      spannerAccessToken: st.spannerAccessToken,
+      mongoUri: st.mongoUri,
+      mongoDefaultDatabase: st.mongoDefaultDatabase,
+      mongoPreferSecondaryRead: st.mongoPreferSecondaryRead,
+      mongoTlsEnabled: st.mongoTlsEnabled,
+      redisTopologyMode: st.redisTopologyMode,
+      redisUrl: st.redisUrl,
+      redisNodes: st.redisNodes,
+      redisSentinelServiceName: st.redisSentinelServiceName,
+      redisUsername: st.redisUsername,
+      redisPassword: st.redisPassword,
+      redisTlsEnabled: st.redisTlsEnabled,
+      setEngine: st.setEngine,
+      setEnvironment: st.setEnvironment,
+      setReadOnly: st.setReadOnly,
+      setProfileName: st.setProfileName,
+      setFilePath: st.setFilePath,
+      updateConnectionForm: st.updateConnectionForm,
+      selectProfile: st.selectProfile,
+      clearSelectedProfile: st.clearSelectedProfile,
+      duplicateProfile: st.duplicateProfile,
+      deleteProfile: st.deleteProfile,
+      saveCurrentProfile: st.saveCurrentProfile,
+      exportProfilesJson: st.exportProfilesJson,
+      importProfilesJson: st.importProfilesJson,
+      connect: st.connect,
+      connectInNewTab: st.connectInNewTab,
+      testConnection: st.testConnection,
+      clearError: st.clearError,
+    })),
+  );
 
   const [profileSearch, setProfileSearch] = useState("");
   const [onlyFavorites, setOnlyFavorites] = useState(false);
@@ -53,6 +133,16 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const prevOpenRef = useRef(open);
+
+  useEffect(() => {
+    if (open && !prevOpenRef.current) {
+      s.clearError();
+      setTestResult(null);
+      setConfirmDeleteId(null);
+    }
+    prevOpenRef.current = open;
+  }, [open, s.clearError]);
 
   const isConnected = Boolean(s.connection);
   const forcedRo = isReadOnlyForcedByPolicy(s.environment, s.securityPolicy);
@@ -125,10 +215,12 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
     if (health) {
       setTestResult({
         ok: health.ok,
-        text: `${health.latency_ms}ms${health.server_version ? ` · ${health.server_version}` : ""}`,
+        text: health.ok
+          ? `${health.latency_ms}ms${health.server_version ? ` · ${health.server_version}` : ""}`
+          : health.detail || t("conn.testFailed"),
       });
     } else {
-      setTestResult({ ok: false, text: "Test failed" });
+      setTestResult({ ok: false, text: t("conn.testFailed") });
     }
   };
 
@@ -171,18 +263,15 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
         {/* Left Sidebar: Saved Connections */}
         <aside className="flex flex-col border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3 md:border-r md:border-b-0">
           <div className="flex items-center gap-1.5">
-            <div className="relative flex-1">
-              <IconSearch
-                size={13}
-                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[var(--text-muted)]"
-              />
+            <div className="flex flex-1 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 focus-within:border-[var(--accent)]">
+              <IconSearch size={13} className="shrink-0 text-[var(--text-muted)]" />
               <input
                 type="text"
                 value={profileSearch}
                 onChange={(e) => setProfileSearch(e.target.value)}
                 placeholder={t("conn.searchProfiles")}
                 aria-label="Search saved connections"
-                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pr-2 pl-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                className="min-w-0 flex-1 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
             </div>
             <button
@@ -382,6 +471,23 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
         {/* Right Panel: 20-Engine Connection Form */}
         <form onSubmit={(e) => void handleConnect(e)} className="flex flex-col p-4">
           <div className="space-y-4">
+            {s.errorMessage && (
+              <div
+                role="alert"
+                className="flex items-start justify-between gap-2 rounded-lg border border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] px-3 py-2 text-xs text-[var(--env-prod)]"
+              >
+                <span className="min-w-0 break-words">{s.errorMessage}</span>
+                <button
+                  type="button"
+                  aria-label={t("error.dismiss")}
+                  onClick={() => s.clearError()}
+                  className="shrink-0 rounded p-0.5 text-[var(--env-prod)] hover:bg-[var(--env-prod)]/15"
+                >
+                  <IconClose size={13} />
+                </button>
+              </div>
+            )}
+
             {/* Engine + Environment + Name Row */}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
@@ -390,9 +496,12 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                 </label>
                 <select
                   aria-label="Database engine"
-                  disabled={isConnected}
                   value={s.engine}
-                  onChange={(e) => s.setEngine(e.target.value as EngineId)}
+                  onChange={(e) => {
+                    s.setEngine(e.target.value as EngineId);
+                    s.clearError();
+                    setTestResult(null);
+                  }}
                   className={inputClass}
                 >
                   {GROUP_ORDER.map((grp) => (
@@ -405,7 +514,9 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                     </optgroup>
                   ))}
                 </select>
-                <p className="mt-1 text-[10px] text-[var(--text-muted)]">{engineMeta.description}</p>
+                <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+                  {t(`engineDesc.${engineMeta.id}`)}
+                </p>
               </div>
 
               <div>
@@ -415,14 +526,13 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                 <div className="flex items-center gap-2">
                   <select
                     aria-label="Environment tag"
-                    disabled={isConnected}
                     value={s.environment}
                     onChange={(e) => s.setEnvironment(e.target.value as EnvironmentTag)}
                     className={inputClass}
                   >
-                    <option value="development">Development</option>
-                    <option value="staging">Staging</option>
-                    <option value="production">Production</option>
+                    <option value="development">{t("conn.envDev")}</option>
+                    <option value="staging">{t("conn.envStaging")}</option>
+                    <option value="production">{t("conn.envProd")}</option>
                   </select>
                   <label className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)]">
                     <input
@@ -604,7 +714,7 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    Instance ID
+                    {t("conn.instanceId")}
                   </label>
                   <input
                     type="text"
@@ -615,7 +725,7 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    Database ID
+                    {t("conn.databaseId")}
                   </label>
                   <input
                     type="text"
@@ -626,7 +736,7 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    Spanner Dialect
+                    {t("conn.spannerDialect")}
                   </label>
                   <select
                     aria-label="Spanner Dialect"
@@ -642,7 +752,7 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    Emulator Host
+                    {t("conn.emulatorHost")}
                   </label>
                   <input
                     type="text"
@@ -655,7 +765,7 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    Access Token
+                    {t("conn.accessToken")}
                   </label>
                   <input
                     type="password"
@@ -675,8 +785,9 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                   </label>
                   <input
                     type="text"
-                    value={s.spannerProjectId}
-                    onChange={(e) => s.updateConnectionForm({ spannerProjectId: e.target.value })}
+                    aria-label="BigQuery Project ID"
+                    value={s.bigqueryProjectId}
+                    onChange={(e) => s.updateConnectionForm({ bigqueryProjectId: e.target.value })}
                     placeholder="my-gcp-project"
                     className={inputClass}
                   />
@@ -707,7 +818,7 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    Location / Custom Endpoint
+                    {t("conn.location")}
                   </label>
                   <input
                     type="text"
@@ -715,6 +826,21 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                     onChange={(e) => s.updateConnectionForm({ bigqueryLocation: e.target.value })}
                     placeholder="US / EU"
                     className={inputClass}
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.endpointUrl")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="BigQuery Endpoint URL"
+                    value={s.bigqueryEndpointUrl}
+                    onChange={(e) =>
+                      s.updateConnectionForm({ bigqueryEndpointUrl: e.target.value })
+                    }
+                    placeholder="Optional (e.g. https://bigquery.googleapis.com)"
+                    className={`${inputClass} font-mono`}
                   />
                 </div>
               </div>
@@ -740,6 +866,21 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                     className={`${inputClass} font-mono`}
                   />
                 </div>
+                {s.engine === "couch_db" && (
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                      {t("conn.defaultDatabase")}
+                    </label>
+                    <input
+                      type="text"
+                      aria-label="CouchDB Default Database"
+                      value={s.database}
+                      onChange={(e) => s.updateConnectionForm({ database: e.target.value })}
+                      placeholder="Optional default database"
+                      className={inputClass}
+                    />
+                  </div>
+                )}
                 {s.engine !== "libsql" && (
                   <>
                     <div>
@@ -810,10 +951,11 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    AWS Access Key ID
+                    {t("conn.awsAccessKey")}
                   </label>
                   <input
                     type="text"
+                    aria-label="AWS Access Key ID"
                     value={s.awsAccessKeyId}
                     onChange={(e) => s.updateConnectionForm({ awsAccessKeyId: e.target.value })}
                     className={`${inputClass} font-mono`}
@@ -821,12 +963,26 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    AWS Secret Access Key
+                    {t("conn.awsSecretKey")}
                   </label>
                   <input
                     type="password"
+                    aria-label="AWS Secret Access Key"
                     value={s.awsSecretAccessKey}
                     onChange={(e) => s.updateConnectionForm({ awsSecretAccessKey: e.target.value })}
+                    className={inputClass}
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.awsSessionToken")}
+                  </label>
+                  <input
+                    type="password"
+                    aria-label="AWS Session Token"
+                    value={s.awsSessionToken}
+                    onChange={(e) => s.updateConnectionForm({ awsSessionToken: e.target.value })}
+                    placeholder="STS temporary session token"
                     className={inputClass}
                   />
                 </div>
@@ -837,7 +993,7 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="sm:col-span-2">
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    Connection URI
+                    {t("conn.connectionUri")}
                   </label>
                   <input
                     type="text"
@@ -847,15 +1003,27 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                     className={`${inputClass} font-mono`}
                   />
                 </div>
-                <div>
+                <div className="sm:col-span-2">
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    Default Database
+                    {t("conn.defaultDatabase")}
                   </label>
                   <input
                     type="text"
                     value={s.mongoDefaultDatabase}
                     onChange={(e) => s.updateConnectionForm({ mongoDefaultDatabase: e.target.value })}
                     placeholder="app"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.username")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="MongoDB username"
+                    value={s.username}
+                    onChange={(e) => s.updateConnectionForm({ username: e.target.value })}
                     className={inputClass}
                   />
                 </div>
@@ -886,7 +1054,7 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                       s.updateConnectionForm({ mongoPreferSecondaryRead: e.target.checked })
                     }
                   />
-                  Prefer Secondary Read
+                  {t("conn.preferSecondary")}
                 </label>
               </div>
             )}
@@ -895,7 +1063,7 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
-                    Topology
+                    {t("conn.topology")}
                   </label>
                   <select
                     value={s.redisTopologyMode}
@@ -926,6 +1094,23 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                     className={`${inputClass} font-mono`}
                   />
                 </div>
+                {s.redisTopologyMode === "sentinel" && (
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                      {t("conn.sentinelService")}
+                    </label>
+                    <input
+                      type="text"
+                      aria-label="Redis Sentinel Service Name"
+                      value={s.redisSentinelServiceName}
+                      onChange={(e) =>
+                        s.updateConnectionForm({ redisSentinelServiceName: e.target.value })
+                      }
+                      placeholder="mymaster"
+                      className={`${inputClass} font-mono`}
+                    />
+                  </div>
+                )}
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                     {t("conn.username")}
@@ -986,7 +1171,7 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                             s.updateConnectionForm({ tlsAcceptInvalidCerts: e.target.checked })
                           }
                         />
-                        Allow self-signed cert (dev only)
+                        {t("conn.allowInvalidCerts")}
                       </label>
                     </div>
                     {s.tlsEnabled && (
@@ -1017,52 +1202,64 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                     {t("conn.enableSsh")}
                   </label>
                   {s.sshEnabled && (
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                      <input
-                        type="text"
-                        placeholder="Bastion Host"
-                        value={s.sshHost}
-                        onChange={(e) => s.updateConnectionForm({ sshHost: e.target.value })}
-                        className={`${inputClass} font-mono`}
-                      />
-                      <input
-                        type="text"
-                        placeholder="22"
-                        value={s.sshPort}
-                        onChange={(e) => s.updateConnectionForm({ sshPort: e.target.value })}
-                        className={`${inputClass} font-mono`}
-                      />
-                      <input
-                        type="text"
-                        placeholder="SSH Username"
-                        value={s.sshUsername}
-                        onChange={(e) => s.updateConnectionForm({ sshUsername: e.target.value })}
-                        className={inputClass}
-                      />
-                      <input
-                        type="password"
-                        placeholder="SSH Password"
-                        value={s.sshPassword}
-                        onChange={(e) => s.updateConnectionForm({ sshPassword: e.target.value })}
-                        className={inputClass}
-                      />
-                      <input
-                        type="password"
-                        placeholder="Key Passphrase"
-                        value={s.sshPassphrase}
-                        onChange={(e) => s.updateConnectionForm({ sshPassphrase: e.target.value })}
-                        className={inputClass}
-                      />
-                      <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                         <input
-                          type="checkbox"
-                          checked={s.sshTrustOnFirstUse}
-                          onChange={(e) =>
-                            s.updateConnectionForm({ sshTrustOnFirstUse: e.target.checked })
-                          }
+                          type="text"
+                          placeholder="Bastion Host"
+                          value={s.sshHost}
+                          onChange={(e) => s.updateConnectionForm({ sshHost: e.target.value })}
+                          className={`${inputClass} font-mono`}
                         />
-                        Trust On First Use
-                      </label>
+                        <input
+                          type="text"
+                          placeholder="22"
+                          value={s.sshPort}
+                          onChange={(e) => s.updateConnectionForm({ sshPort: e.target.value })}
+                          className={`${inputClass} font-mono`}
+                        />
+                        <input
+                          type="text"
+                          placeholder="SSH Username"
+                          value={s.sshUsername}
+                          onChange={(e) => s.updateConnectionForm({ sshUsername: e.target.value })}
+                          className={inputClass}
+                        />
+                        <input
+                          type="password"
+                          placeholder="SSH Password"
+                          value={s.sshPassword}
+                          onChange={(e) => s.updateConnectionForm({ sshPassword: e.target.value })}
+                          className={inputClass}
+                        />
+                        <input
+                          type="password"
+                          placeholder={t("conn.sshPassphrase")}
+                          value={s.sshPassphrase}
+                          onChange={(e) => s.updateConnectionForm({ sshPassphrase: e.target.value })}
+                          className={inputClass}
+                        />
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                          <input
+                            type="checkbox"
+                            checked={s.sshTrustOnFirstUse}
+                            onChange={(e) =>
+                              s.updateConnectionForm({ sshTrustOnFirstUse: e.target.checked })
+                            }
+                          />
+                          {t("conn.trustOnFirstUse")}
+                        </label>
+                      </div>
+                      <textarea
+                        rows={2}
+                        aria-label="SSH Private Key PEM"
+                        value={s.sshPrivateKeyPem}
+                        onChange={(e) =>
+                          s.updateConnectionForm({ sshPrivateKeyPem: e.target.value })
+                        }
+                        placeholder={`${t("conn.sshPrivateKey")} (-----BEGIN OPENSSH PRIVATE KEY-----)`}
+                        className={`${inputClass} font-mono text-[11px]`}
+                      />
                     </div>
                   )}
                 </div>

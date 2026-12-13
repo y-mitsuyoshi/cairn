@@ -137,50 +137,145 @@ impl BqArrowKind {
     }
 }
 
+#[derive(Debug, Clone)]
+struct BqFieldSchema {
+    name: String,
+    field_type: String,
+    repeated: bool,
+    subfields: Vec<BqFieldSchema>,
+}
+
+impl BqFieldSchema {
+    fn from_json(item: &serde_json::Value, idx: usize) -> Self {
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("col_{idx}"));
+        let field_type = item
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("STRING")
+            .to_string();
+        let mode = item
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("NULLABLE");
+        let repeated = mode.eq_ignore_ascii_case("REPEATED");
+        let subfields = item
+            .get("fields")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .map(|(i, sub)| Self::from_json(sub, i))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            name,
+            field_type,
+            repeated,
+            subfields,
+        }
+    }
+
+    fn is_record(&self) -> bool {
+        let u = self.field_type.to_ascii_uppercase();
+        u == "RECORD" || u == "STRUCT"
+    }
+}
+
+fn decode_bq_nested_json(val: &serde_json::Value, field: &BqFieldSchema) -> serde_json::Value {
+    if val.is_null() {
+        return serde_json::Value::Null;
+    }
+    if field.repeated {
+        let single = BqFieldSchema {
+            name: field.name.clone(),
+            field_type: field.field_type.clone(),
+            repeated: false,
+            subfields: field.subfields.clone(),
+        };
+        if let Some(arr) = val.as_array() {
+            let items: Vec<serde_json::Value> = arr
+                .iter()
+                .map(|entry| {
+                    let inner = entry.get("v").unwrap_or(entry);
+                    decode_bq_nested_json(inner, &single)
+                })
+                .collect();
+            return serde_json::Value::Array(items);
+        }
+    }
+    if field.is_record() {
+        if let Some(cells) = val.get("f").and_then(serde_json::Value::as_array) {
+            let mut map = serde_json::Map::new();
+            for (idx, cell) in cells.iter().enumerate() {
+                let inner = cell.get("v").unwrap_or(&serde_json::Value::Null);
+                if let Some(sub) = field.subfields.get(idx) {
+                    map.insert(sub.name.clone(), decode_bq_nested_json(inner, sub));
+                } else {
+                    map.insert(format!("f_{idx}"), inner.clone());
+                }
+            }
+            return serde_json::Value::Object(map);
+        }
+    }
+    match field.field_type.to_ascii_uppercase().as_str() {
+        "BOOL" | "BOOLEAN" => match val {
+            serde_json::Value::Bool(b) => serde_json::Value::Bool(*b),
+            serde_json::Value::String(s) => serde_json::Value::Bool(s.eq_ignore_ascii_case("true")),
+            other => other.clone(),
+        },
+        _ => val.clone(),
+    }
+}
+
 fn parse_bq_schema(
     schema_obj: &serde_json::Value,
-) -> (Arc<Schema>, Vec<ColumnSummary>, Vec<BqArrowKind>) {
+) -> (
+    Arc<Schema>,
+    Vec<ColumnSummary>,
+    Vec<BqArrowKind>,
+    Vec<BqFieldSchema>,
+) {
     let raw_fields = schema_obj
         .get("fields")
         .and_then(serde_json::Value::as_array);
     let mut fields = Vec::new();
     let mut summaries = Vec::new();
     let mut kinds = Vec::new();
+    let mut field_schemas = Vec::new();
 
     if let Some(list) = raw_fields {
         for (idx, item) in list.iter().enumerate() {
-            let name = item
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("col_{idx}"));
-            let ftype = item
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("STRING");
+            let fs = BqFieldSchema::from_json(item, idx);
             let mode = item
                 .get("mode")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("NULLABLE");
-            let kind = BqArrowKind::from_bq_field(ftype, mode);
+            let kind = BqArrowKind::from_bq_field(&fs.field_type, mode);
             let nullable = !mode.eq_ignore_ascii_case("REQUIRED");
-            let display_type = if mode.eq_ignore_ascii_case("REPEATED") {
-                format!("ARRAY<{ftype}>")
+            let display_type = if fs.repeated {
+                format!("ARRAY<{}>", fs.field_type)
             } else {
-                ftype.to_string()
+                fs.field_type.clone()
             };
-            fields.push(Field::new(&name, kind.arrow_type(), true));
+            fields.push(Field::new(&fs.name, kind.arrow_type(), true));
             summaries.push(ColumnSummary {
-                name,
+                name: fs.name.clone(),
                 data_type: display_type,
                 nullable,
             });
             kinds.push(kind);
+            field_schemas.push(fs);
         }
     }
 
-    (Arc::new(Schema::new(fields)), summaries, kinds)
+    let schema = Arc::new(Schema::new(fields));
+    (schema, summaries, kinds, field_schemas)
 }
 
 fn bq_cell_at(row: &serde_json::Value, col_idx: usize) -> Option<&serde_json::Value> {
@@ -193,6 +288,7 @@ fn bq_cell_at(row: &serde_json::Value, col_idx: usize) -> Option<&serde_json::Va
 fn build_bq_batch(
     schema: &Arc<Schema>,
     kinds: &[BqArrowKind],
+    field_schemas: &[BqFieldSchema],
     rows: &[serde_json::Value],
 ) -> CairnResult<RecordBatch> {
     let n = rows.len();
@@ -285,21 +381,35 @@ fn build_bq_batch(
                     match bq_cell_at(row, col_idx) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
                         Some(serde_json::Value::String(s)) => {
-                            let bytes = BASE64_STANDARD
-                                .decode(s)
-                                .unwrap_or_else(|_| s.as_bytes().to_vec());
+                            let bytes = BASE64_STANDARD.decode(s).map_err(|e| {
+                                CairnError::protocol(format!(
+                                    "invalid BigQuery BYTES base64 payload: {e}"
+                                ))
+                            })?;
                             b.append_value(bytes);
                         }
-                        Some(other) => b.append_value(other.to_string().as_bytes()),
+                        Some(other) => {
+                            return Err(CairnError::protocol(format!(
+                                "unexpected BigQuery BYTES value: {other}"
+                            )));
+                        }
                     }
                 }
                 Arc::new(b.finish())
             }
             BqArrowKind::Utf8 => {
                 let mut b = StringBuilder::with_capacity(n, n * 16);
+                let fschema = field_schemas.get(col_idx);
                 for row in rows {
                     match bq_cell_at(row, col_idx) {
                         None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(val) if fschema.is_some_and(|fs| fs.repeated || fs.is_record()) => {
+                            if let Some(fs) = fschema {
+                                b.append_value(decode_bq_nested_json(val, fs).to_string());
+                            } else {
+                                b.append_value(val.to_string());
+                            }
+                        }
                         Some(serde_json::Value::String(s)) => b.append_value(s),
                         Some(other) => b.append_value(other.to_string()),
                     }
@@ -517,7 +627,7 @@ impl BigQueryDriver {
         access_token: Option<SecretString>,
         job_id: String,
         location: Option<String>,
-    ) {
+    ) -> CairnResult<()> {
         let mut sub_path = format!(
             "/bigquery/v2/projects/{}/jobs/{}/cancel",
             percent_encode_path_segment(&project_id),
@@ -542,7 +652,13 @@ impl BigQueryDriver {
             }
         }
         let cancel = CancellationToken::new();
-        let _ = client.send(&req, &cancel).await;
+        let resp = tokio::time::timeout(Duration::from_secs(5), client.send(&req, &cancel))
+            .await
+            .map_err(|_| CairnError::timeout("BigQuery job cancel RPC timed out after 5s"))??;
+        if !resp.is_success() {
+            return Err(map_bq_http_error(resp.status, &resp.body_string_lossy()));
+        }
+        Ok(())
     }
 
     async fn fetch_table_resource(
@@ -600,7 +716,7 @@ impl DataSourceDriver for BigQueryDriver {
             .map(|mut g| g.drain().map(|(_, v)| v).collect())
             .unwrap_or_default();
         for (job_id, loc) in jobs {
-            Self::cancel_job_on_server(
+            let _ = Self::cancel_job_on_server(
                 self.client.clone(),
                 self.base_path.clone(),
                 self.project_id.clone(),
@@ -638,26 +754,43 @@ impl RelationalDriver for BigQueryDriver {
             if ctx.cancel.is_cancelled() {
                 return Err(CairnError::Cancelled);
             }
-            let list_path = format!(
-                "/bigquery/v2/projects/{}/datasets/{}/tables?maxResults=500",
-                percent_encode_path_segment(&self.project_id),
-                percent_encode_path_segment(&ds)
-            );
-            let list_val = self.rest_json("GET", &list_path, None, &ctx.cancel).await?;
-            let table_ids: Vec<String> = list_val
-                .get("tables")
-                .and_then(serde_json::Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|t| {
-                            t.get("tableReference")
-                                .and_then(|r| r.get("tableId"))
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_string)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut table_ids: Vec<String> = Vec::new();
+            let mut next_token: Option<String> = None;
+            for _ in 0..200 {
+                let mut list_path = format!(
+                    "/bigquery/v2/projects/{}/datasets/{}/tables?maxResults=500",
+                    percent_encode_path_segment(&self.project_id),
+                    percent_encode_path_segment(&ds)
+                );
+                if let Some(ref pt) = next_token {
+                    let _ = write!(
+                        &mut list_path,
+                        "&pageToken={}",
+                        percent_encode_query_component(pt)
+                    );
+                }
+                let list_val = self.rest_json("GET", &list_path, None, &ctx.cancel).await?;
+                if let Some(arr) = list_val.get("tables").and_then(serde_json::Value::as_array) {
+                    for t in arr {
+                        if let Some(tid) = t
+                            .get("tableReference")
+                            .and_then(|r| r.get("tableId"))
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            table_ids.push(tid.to_string());
+                        }
+                    }
+                }
+                let next = list_val
+                    .get("nextPageToken")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if next.is_none() || next == next_token {
+                    break;
+                }
+                next_token = next;
+            }
 
             let ds_ref = ds.clone();
             let cancel_ref = ctx.cancel.clone();
@@ -826,7 +959,7 @@ impl RelationalDriver for BigQueryDriver {
         let watcher = tokio::spawn(async move {
             tokio::select! {
                 () = cancel_watch.cancelled() => {
-                    Self::cancel_job_on_server(c_client, c_base, c_proj, c_tok, c_jid, c_loc).await;
+                    let _ = Self::cancel_job_on_server(c_client, c_base, c_proj, c_tok, c_jid, c_loc).await;
                 }
                 () = watcher_done_child.cancelled() => {}
             }
@@ -838,15 +971,23 @@ impl RelationalDriver for BigQueryDriver {
             let mut schema_opt: Option<Arc<Schema>> = None;
             let mut summaries: Vec<ColumnSummary> = Vec::new();
             let mut kinds: Vec<BqArrowKind> = Vec::new();
+            let mut field_schemas: Vec<BqFieldSchema> = Vec::new();
             let mut is_result_set = false;
             let mut rows_affected = 0u64;
+            let max_wait = Duration::from_secs(300);
 
             loop {
                 if ctx.cancel.is_cancelled() {
                     return Err(CairnError::Cancelled);
                 }
+                if started.elapsed() > max_wait {
+                    return Err(CairnError::timeout(format!(
+                        "BigQuery query job `{job_id}` exceeded {}s wait limit",
+                        max_wait.as_secs()
+                    )));
+                }
                 let mut res_path = format!(
-                    "/bigquery/v2/projects/{}/queries/{}?maxResults={BQ_MAX_RESULTS_PAGE}",
+                    "/bigquery/v2/projects/{}/queries/{}?maxResults={BQ_MAX_RESULTS_PAGE}&timeoutMs=10000",
                     percent_encode_path_segment(&self.project_id),
                     percent_encode_path_segment(&job_id)
                 );
@@ -866,6 +1007,15 @@ impl RelationalDriver for BigQueryDriver {
                 }
 
                 let page_val = self.rest_json("GET", &res_path, None, &ctx.cancel).await?;
+                if let Some(errs) = page_val.get("errors").and_then(serde_json::Value::as_array) {
+                    if let Some(first_err) = errs.first() {
+                        let msg = first_err
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("BigQuery query job returned errors");
+                        return Err(CairnError::protocol(format!("BigQuery query error: {msg}")));
+                    }
+                }
                 let complete = page_val
                     .get("jobComplete")
                     .and_then(serde_json::Value::as_bool)
@@ -887,7 +1037,7 @@ impl RelationalDriver for BigQueryDriver {
 
                 if schema_opt.is_none() {
                     if let Some(schema_obj) = page_val.get("schema") {
-                        let (schema, cols, bq_kinds) = parse_bq_schema(schema_obj);
+                        let (schema, cols, bq_kinds, bq_fields) = parse_bq_schema(schema_obj);
                         if !cols.is_empty() {
                             is_result_set = true;
                             let writer =
@@ -895,6 +1045,7 @@ impl RelationalDriver for BigQueryDriver {
                             schema_opt = Some(schema);
                             summaries = cols;
                             kinds = bq_kinds;
+                            field_schemas = bq_fields;
                             writer_opt = Some(writer);
                         }
                     }
@@ -906,16 +1057,22 @@ impl RelationalDriver for BigQueryDriver {
                     writer_opt.as_mut(),
                 ) {
                     if !rows_arr.is_empty() {
-                        let batch = build_bq_batch(schema, &kinds, rows_arr)?;
+                        let batch = build_bq_batch(schema, &kinds, &field_schemas, rows_arr)?;
                         writer.write_batch(&batch)?;
                     }
                 }
 
-                page_token = page_val
+                let next_token = page_val
                     .get("pageToken")
                     .and_then(serde_json::Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                if next_token.is_some() && next_token == page_token {
+                    return Err(CairnError::protocol(
+                        "BigQuery getQueryResults repeated identical pageToken",
+                    ));
+                }
+                page_token = next_token;
                 if page_token.is_none() {
                     break;
                 }
@@ -956,7 +1113,7 @@ impl RelationalDriver for BigQueryDriver {
             .ok()
             .and_then(|g| g.get(&request_id).cloned());
         if let Some((job_id, loc)) = entry {
-            Self::cancel_job_on_server(
+            let _ = Self::cancel_job_on_server(
                 self.client.clone(),
                 self.base_path.clone(),
                 self.project_id.clone(),
@@ -1046,25 +1203,42 @@ impl RelationalDriver for BigQueryDriver {
         if ctx.cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
-        let path = format!(
-            "/bigquery/v2/projects/{}/datasets?maxResults=500",
-            percent_encode_path_segment(&self.project_id)
-        );
-        let val = self.rest_json("GET", &path, None, &ctx.cancel).await?;
-        let mut dbs: Vec<String> = val
-            .get("datasets")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        item.get("datasetReference")
-                            .and_then(|r| r.get("datasetId"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut dbs: Vec<String> = Vec::new();
+        let mut next_token: Option<String> = None;
+        for _ in 0..200 {
+            let mut path = format!(
+                "/bigquery/v2/projects/{}/datasets?maxResults=500",
+                percent_encode_path_segment(&self.project_id)
+            );
+            if let Some(ref pt) = next_token {
+                let _ = write!(
+                    &mut path,
+                    "&pageToken={}",
+                    percent_encode_query_component(pt)
+                );
+            }
+            let val = self.rest_json("GET", &path, None, &ctx.cancel).await?;
+            if let Some(arr) = val.get("datasets").and_then(serde_json::Value::as_array) {
+                for item in arr {
+                    if let Some(id) = item
+                        .get("datasetReference")
+                        .and_then(|r| r.get("datasetId"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        dbs.push(id.to_string());
+                    }
+                }
+            }
+            let next = val
+                .get("nextPageToken")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if next.is_none() || next == next_token {
+                break;
+            }
+            next_token = next;
+        }
         dbs.sort();
         Ok(dbs)
     }
@@ -1149,7 +1323,7 @@ impl RelationalDriver for BigQueryDriver {
             jid.to_string(),
             self.location.clone(),
         )
-        .await;
+        .await?;
         Ok(true)
     }
 
@@ -1259,9 +1433,81 @@ impl RelationalDriver for BigQueryDriver {
         }
 
         let job_body = self.build_query_job_body(cleaned, false);
-        let job_resp = self
+        let mut job_resp = self
             .rest_json("POST", &jobs_path, Some(&job_body), &ctx.cancel)
             .await?;
+
+        let has_plan_already = job_resp
+            .get("statistics")
+            .and_then(|s| s.get("query"))
+            .and_then(|q| q.get("queryPlan"))
+            .and_then(serde_json::Value::as_array)
+            .is_some();
+
+        if !has_plan_already {
+            let job_id = job_resp
+                .get("jobReference")
+                .and_then(|r| r.get("jobId"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let job_loc = job_resp
+                .get("jobReference")
+                .and_then(|r| r.get("location"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .or_else(|| self.location.clone());
+            if let Some(jid) = job_id {
+                let poll_started = Instant::now();
+                let max_wait = Duration::from_secs(300);
+                loop {
+                    let state = job_resp
+                        .get("status")
+                        .and_then(|s| s.get("state"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if state.eq_ignore_ascii_case("DONE") {
+                        break;
+                    }
+                    if ctx.cancel.is_cancelled() {
+                        return Err(CairnError::Cancelled);
+                    }
+                    if poll_started.elapsed() > max_wait {
+                        return Err(CairnError::timeout(format!(
+                            "BigQuery EXPLAIN ANALYZE job `{jid}` timed out after {}s",
+                            max_wait.as_secs()
+                        )));
+                    }
+                    tokio::select! {
+                        () = ctx.cancel.cancelled() => return Err(CairnError::Cancelled),
+                        () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    }
+                    let mut get_path = format!(
+                        "/bigquery/v2/projects/{}/jobs/{}",
+                        percent_encode_path_segment(&self.project_id),
+                        percent_encode_path_segment(&jid)
+                    );
+                    if let Some(ref loc) = job_loc {
+                        let _ = write!(
+                            &mut get_path,
+                            "?location={}",
+                            percent_encode_query_component(loc)
+                        );
+                    }
+                    job_resp = self.rest_json("GET", &get_path, None, &ctx.cancel).await?;
+                }
+            }
+        }
+
+        if let Some(err_msg) = job_resp
+            .get("status")
+            .and_then(|s| s.get("errorResult"))
+            .and_then(|e| e.get("message"))
+            .and_then(serde_json::Value::as_str)
+        {
+            return Err(CairnError::protocol(format!(
+                "BigQuery EXPLAIN ANALYZE job failed: {err_msg}"
+            )));
+        }
 
         let stages = job_resp
             .get("statistics")

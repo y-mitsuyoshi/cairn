@@ -18,10 +18,69 @@ pub struct DynamoFindRequest {
     pub body: Map<String, Value>,
 }
 
-/// Returns `true` if `val` looks like a single-key DynamoDB typed `AttributeValue` object
+/// Maximum recursive nesting depth for DynamoDB `M`/`L` AttributeValue validation (matches AWS limit).
+const MAX_DYNAMO_ATTR_DEPTH: usize = 32;
+
+/// Validate that `s` is a well-formed DynamoDB numeric string (optional sign, digits, optional
+/// decimal fraction, optional scientific exponent; no whitespace, no `NaN`/`Infinity`).
+pub fn is_valid_dynamodb_number_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    if matches!(bytes[i], b'-' | b'+') {
+        i += 1;
+        if i >= bytes.len() {
+            return false;
+        }
+    }
+    let mut saw_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        }
+    }
+    if !saw_digit {
+        return false;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'-' | b'+') {
+            i += 1;
+        }
+        let mut saw_exp_digit = false;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_exp_digit = true;
+            i += 1;
+        }
+        if !saw_exp_digit {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
+/// Returns `true` if `val` is a valid DynamoDB typed `AttributeValue` object
 /// (`{"S": "..."}`, `{"N": "..."}`, `{"BOOL": true}`, `{"NULL": true}`, `{"B": "..."}`,
 /// `{"M": {...}}`, `{"L": [...]}`, `{"SS": [...]}`, `{"NS": [...]}`, `{"BS": [...]}`).
+///
+/// Validates recursively into `M` and `L` (bounded by `MAX_DYNAMO_ATTR_DEPTH`) and rejects
+/// empty `SS`/`NS`/`BS` sets so plain JSON maps/lists are not misclassified as typed wire values.
 pub fn is_typed_attribute_value(val: &Value) -> bool {
+    is_typed_attribute_value_depth(val, 0)
+}
+
+fn is_typed_attribute_value_depth(val: &Value, depth: usize) -> bool {
+    if depth > MAX_DYNAMO_ATTR_DEPTH {
+        return false;
+    }
     let Some(obj) = val.as_object() else {
         return false;
     };
@@ -32,13 +91,26 @@ pub fn is_typed_attribute_value(val: &Value) -> bool {
         return false;
     };
     match k.as_str() {
-        "S" | "N" | "B" => v.is_string(),
+        "S" | "B" => v.is_string(),
+        "N" => v.as_str().is_some_and(is_valid_dynamodb_number_str),
         "BOOL" | "NULL" => v.is_boolean(),
-        "M" => v.is_object(),
-        "L" => v.is_array(),
-        "SS" | "NS" | "BS" => v
+        "M" => v.as_object().is_some_and(|map| {
+            map.values()
+                .all(|child| is_typed_attribute_value_depth(child, depth + 1))
+        }),
+        "L" => v.as_array().is_some_and(|arr| {
+            arr.iter()
+                .all(|child| is_typed_attribute_value_depth(child, depth + 1))
+        }),
+        "SS" | "BS" => v
             .as_array()
-            .is_some_and(|arr| arr.iter().all(Value::is_string)),
+            .is_some_and(|arr| !arr.is_empty() && arr.iter().all(Value::is_string)),
+        "NS" => v.as_array().is_some_and(|arr| {
+            !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|item| item.as_str().is_some_and(is_valid_dynamodb_number_str))
+        }),
         _ => false,
     }
 }
@@ -64,21 +136,25 @@ pub fn decode_attribute_value(val: &Value) -> Value {
         "S" => inner.clone(),
         "N" => {
             if let Some(s) = inner.as_str() {
-                if let Ok(i) = s.parse::<i64>() {
-                    return Value::Number(serde_json::Number::from(i));
-                }
-                if let Ok(u) = s.parse::<u64>() {
-                    return Value::Number(serde_json::Number::from(u));
-                }
-                if let Ok(f) = s.parse::<f64>() {
-                    if let Some(num) = serde_json::Number::from_f64(f) {
-                        // Guard against precision loss on high-precision decimals (> 15 digits).
-                        if s.len() <= 15 {
+                // Guard against precision loss in IEEE-754 / JS JSON (> 15 chars): wrap high-precision
+                // numbers in {"$number": "<raw>"} so they round-trip back to DynamoDB `N` instead of
+                // being silently corrupted into `S` on write-back.
+                if s.len() <= 15 {
+                    if let Ok(i) = s.parse::<i64>() {
+                        return Value::Number(serde_json::Number::from(i));
+                    }
+                    if let Ok(u) = s.parse::<u64>() {
+                        return Value::Number(serde_json::Number::from(u));
+                    }
+                    if let Ok(f) = s.parse::<f64>() {
+                        if let Some(num) = serde_json::Number::from_f64(f) {
                             return Value::Number(num);
                         }
                     }
                 }
-                Value::String(s.to_string())
+                let mut m = Map::new();
+                m.insert("$number".to_string(), Value::String(s.to_string()));
+                Value::Object(m)
             } else {
                 inner.clone()
             }
@@ -161,12 +237,31 @@ pub fn encode_attribute_value(val: &Value) -> CairnResult<Value> {
         }
         Value::Object(map) => {
             if map.len() == 1 {
+                if let Some(raw_num) = map.get("$number") {
+                    let num_str = match raw_num {
+                        Value::String(s) if is_valid_dynamodb_number_str(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        _ => {
+                            return Err(CairnError::invalid_input(
+                                "$number must be a valid finite decimal numeric string",
+                            ));
+                        }
+                    };
+                    let mut m = Map::new();
+                    m.insert("N".to_string(), Value::String(num_str));
+                    return Ok(Value::Object(m));
+                }
                 if let Some(Value::String(b64)) = map.get("$binary") {
                     let mut m = Map::new();
                     m.insert("B".to_string(), Value::String(b64.clone()));
                     return Ok(Value::Object(m));
                 }
                 if let Some(Value::Array(ss)) = map.get("$stringSet") {
+                    if ss.is_empty() {
+                        return Err(CairnError::invalid_input(
+                            "DynamoDB $stringSet cannot be empty",
+                        ));
+                    }
                     let vals = ss
                         .iter()
                         .map(|v| {
@@ -184,13 +279,20 @@ pub fn encode_attribute_value(val: &Value) -> CairnResult<Value> {
                     return Ok(Value::Object(m));
                 }
                 if let Some(Value::Array(ns)) = map.get("$numberSet") {
+                    if ns.is_empty() {
+                        return Err(CairnError::invalid_input(
+                            "DynamoDB $numberSet cannot be empty",
+                        ));
+                    }
                     let vals = ns
                         .iter()
                         .map(|v| match v {
-                            Value::String(s) => Ok(Value::String(s.clone())),
+                            Value::String(s) if is_valid_dynamodb_number_str(s) => {
+                                Ok(Value::String(s.clone()))
+                            }
                             Value::Number(n) => Ok(Value::String(n.to_string())),
                             _ => Err(CairnError::invalid_input(
-                                "$numberSet elements must be numbers or numeric strings",
+                                "$numberSet elements must be valid numbers or numeric strings",
                             )),
                         })
                         .collect::<CairnResult<Vec<_>>>()?;
@@ -199,6 +301,11 @@ pub fn encode_attribute_value(val: &Value) -> CairnResult<Value> {
                     return Ok(Value::Object(m));
                 }
                 if let Some(Value::Array(bs)) = map.get("$binarySet") {
+                    if bs.is_empty() {
+                        return Err(CairnError::invalid_input(
+                            "DynamoDB $binarySet cannot be empty",
+                        ));
+                    }
                     let vals = bs
                         .iter()
                         .map(|v| {
@@ -323,9 +430,6 @@ pub fn build_dynamodb_find_request(
         Value::String(table_name.to_string()),
     );
 
-    if let Some(lim) = page_limit.filter(|&n| n > 0) {
-        body.insert("Limit".to_string(), Value::Number(lim.into()));
-    }
     if let Some(esk) = exclusive_start_key {
         body.insert("ExclusiveStartKey".to_string(), esk.clone());
     }
@@ -420,6 +524,15 @@ pub fn build_dynamodb_find_request(
         }
     }
 
+    // Only pass DynamoDB `Limit` when no `FilterExpression` is active: DynamoDB applies `Limit`
+    // BEFORE `FilterExpression`, which starves filtered queries (returning empty pages even when
+    // matching items exist). The caller's post-filter limit is enforced by `execute_find`.
+    if let Some(lim) = page_limit.filter(|&n| n > 0) {
+        if !body.contains_key("FilterExpression") {
+            body.insert("Limit".to_string(), Value::Number(lim.into()));
+        }
+    }
+
     // Optional sort direction for Query (`{"scanIndexForward": false}` or `{"sk": -1}`)
     if is_query && !body.contains_key("ScanIndexForward") {
         if let Some(sort_raw) = spec
@@ -441,18 +554,25 @@ pub fn build_dynamodb_find_request(
         }
     }
 
-    // Optional projection (`{"id": 1, "name": 1}` or comma-separated `"id, name"`)
+    // Optional projection (`{"id": 1, "name": 1}`, `["id", "name"]`, or `"id, name"`)
     if let Some(proj_raw) = spec
         .projection_json
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "{}")
+        .filter(|s| !s.is_empty() && *s != "{}" && *s != "[]")
     {
         let fields = parse_projection_fields(proj_raw)?;
         if !fields.is_empty() {
             let mut proj_parts = Vec::with_capacity(fields.len());
-            for (i, field) in fields.into_iter().enumerate() {
-                let placeholder = format!("#p{i}");
+            let mut next_idx = 0usize;
+            for field in fields {
+                let placeholder = loop {
+                    let cand = format!("#cairn_p{next_idx}");
+                    next_idx += 1;
+                    if !expr_names.contains_key(&cand) {
+                        break cand;
+                    }
+                };
                 expr_names.insert(placeholder.clone(), Value::String(field));
                 proj_parts.push(placeholder);
             }
@@ -499,19 +619,34 @@ fn normalize_expr_attr_values(vals: &Map<String, Value>) -> CairnResult<Map<Stri
 }
 
 fn parse_projection_fields(proj_raw: &str) -> CairnResult<Vec<String>> {
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(proj_raw) {
-        let mut fields = Vec::new();
-        for (k, v) in map {
-            let include = match v {
-                Value::Bool(b) => b,
-                Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
-                _ => true,
-            };
-            if include && !k.trim().is_empty() {
-                fields.push(k);
+    if let Ok(parsed) = serde_json::from_str::<Value>(proj_raw) {
+        match parsed {
+            Value::Object(map) => {
+                let mut fields = Vec::new();
+                for (k, v) in map {
+                    let include = match v {
+                        Value::Bool(b) => b,
+                        Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+                        _ => true,
+                    };
+                    if include && !k.trim().is_empty() {
+                        fields.push(k);
+                    }
+                }
+                return Ok(fields);
             }
+            Value::Array(arr) => {
+                let fields: Vec<String> = arr
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        Value::String(s) if !s.trim().is_empty() => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+                return Ok(fields);
+            }
+            _ => {}
         }
-        return Ok(fields);
     }
     let fields: Vec<String> = proj_raw
         .split(',')

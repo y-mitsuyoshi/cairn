@@ -16,7 +16,9 @@ export interface CreateTableModalProps {
   spannerDialect?: SpannerDialectKind | undefined;
   readOnly: boolean;
   onClose: () => void;
-  onExecuteDdl: (sql: string) => Promise<{ ok: boolean; error?: string | undefined }>;
+  onExecuteDdl: (
+    sql: string,
+  ) => Promise<{ ok: boolean; needsConfirmation?: boolean | undefined; error?: string | undefined }>;
 }
 
 const DEFAULT_COLUMNS: DdlColumnDraft[] = [
@@ -71,7 +73,7 @@ export function CreateTableModal({
     setError(null);
     const res = await onExecuteDdl(previewSql);
     setExecuting(false);
-    if (res.ok) {
+    if (res.ok || res.needsConfirmation) {
       onClose();
     } else if (res.error) {
       setError(res.error);

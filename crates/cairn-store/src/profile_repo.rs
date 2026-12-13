@@ -20,6 +20,9 @@ pub const MAX_PROFILES_IMPORT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum number of profiles accepted in a single `ProfileRepo::import_profiles_json` call.
 pub const MAX_PROFILES_IMPORT_COUNT: usize = 500;
 
+/// Maximum serialized byte size of `ConnectionConfig.extra_options_json` (64 KiB).
+pub const MAX_PROFILE_EXTRA_OPTIONS_BYTES: usize = 64 * 1024;
+
 const MAX_JSON_NESTING_DEPTH: usize = 16;
 
 /// Summary returned by `ProfileRepo::import_profiles_json`.
@@ -58,6 +61,12 @@ pub fn validate_profile_has_no_secrets(cfg: &ConnectionConfig) -> CairnResult<()
     }
 
     if let Some(extra_raw) = cfg.extra_options_json.as_deref() {
+        if extra_raw.len() > MAX_PROFILE_EXTRA_OPTIONS_BYTES {
+            return Err(CairnError::invalid_input(format!(
+                "profile extra_options_json exceeds {} KiB safety limit",
+                MAX_PROFILE_EXTRA_OPTIONS_BYTES / 1024
+            )));
+        }
         let trimmed = extra_raw.trim();
         if !trimmed.is_empty() {
             let parsed: Value = serde_json::from_str(trimmed).map_err(|_| {
@@ -177,51 +186,7 @@ impl ProfileRepo {
             .lock()
             .map_err(|_| CairnError::storage("store lock poisoned"))?;
 
-        let engine_json = serde_json::to_string(&cfg.engine)?;
-        let env_json = serde_json::to_string(&cfg.environment)?;
-        let now = now_epoch_ms() as i64;
-
-        guard
-            .execute(
-                "INSERT INTO connection_profiles (
-                    profile_id, name, engine, environment, read_only,
-                    host, port, database_name, username, file_path,
-                    tls_enabled, ssh_enabled, extra_options_json, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                 ON CONFLICT(profile_id) DO UPDATE SET
-                    name = excluded.name,
-                    engine = excluded.engine,
-                    environment = excluded.environment,
-                    read_only = excluded.read_only,
-                    host = excluded.host,
-                    port = excluded.port,
-                    database_name = excluded.database_name,
-                    username = excluded.username,
-                    file_path = excluded.file_path,
-                    tls_enabled = excluded.tls_enabled,
-                    ssh_enabled = excluded.ssh_enabled,
-                    extra_options_json = excluded.extra_options_json,
-                    updated_at_ms = excluded.updated_at_ms",
-                params![
-                    cfg.profile_id.to_string(),
-                    cfg.name,
-                    engine_json,
-                    env_json,
-                    i64::from(cfg.read_only),
-                    cfg.host,
-                    cfg.port.map(i64::from),
-                    cfg.database,
-                    cfg.username,
-                    cfg.file_path,
-                    i64::from(cfg.tls_enabled),
-                    i64::from(cfg.ssh_enabled),
-                    cfg.extra_options_json,
-                    now,
-                ],
-            )
-            .map_err(map_store_err)?;
-
-        Ok(())
+        upsert_profile_locked(&guard, cfg)
     }
 
     pub fn get(&self, profile_id: Uuid) -> CairnResult<Option<ConnectionConfig>> {
@@ -348,10 +313,7 @@ impl ProfileRepo {
             )));
         }
 
-        let mut existing_ids: HashSet<Uuid> =
-            self.list()?.into_iter().map(|p| p.profile_id).collect();
-
-        let mut imported_count = 0usize;
+        let mut prepared = Vec::with_capacity(incoming.len());
         let mut skipped_count = 0usize;
         let mut warnings = Vec::new();
 
@@ -370,27 +332,113 @@ impl ProfileRepo {
                 profile.extra_options_json.as_deref(),
                 &mut warnings,
             )?;
-
-            if profile.profile_id.is_nil() || existing_ids.contains(&profile.profile_id) {
-                let new_id = Uuid::new_v4();
-                warnings.push(format!(
-                    "Profile `{}` conflicted with an existing or nil ID; assigned new ID {new_id}.",
-                    profile.name
-                ));
-                profile.profile_id = new_id;
-            }
-
-            existing_ids.insert(profile.profile_id);
-            self.upsert(&profile)?;
-            imported_count += 1;
+            validate_profile_has_no_secrets(&profile)?;
+            prepared.push(profile);
         }
 
-        Ok(ImportProfilesResult {
-            imported_count,
-            skipped_count,
-            warnings,
-        })
+        // Persist all sanitized profiles atomically in a single SQLite write transaction.
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| CairnError::storage("store lock poisoned"))?;
+        guard
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(map_store_err)?;
+
+        let tx_result = (|| -> CairnResult<usize> {
+            let mut existing_ids: HashSet<Uuid> = {
+                let mut stmt = guard
+                    .prepare("SELECT profile_id FROM connection_profiles")
+                    .map_err(map_store_err)?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(map_store_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_store_err)?;
+                rows.into_iter()
+                    .filter_map(|raw_id| Uuid::parse_str(&raw_id).ok())
+                    .collect()
+            };
+
+            let mut imported_count = 0usize;
+            for mut profile in prepared {
+                if profile.profile_id.is_nil() || existing_ids.contains(&profile.profile_id) {
+                    let new_id = Uuid::new_v4();
+                    warnings.push(format!(
+                        "Profile `{}` conflicted with an existing or nil ID; assigned new ID {new_id}.",
+                        profile.name
+                    ));
+                    profile.profile_id = new_id;
+                }
+                existing_ids.insert(profile.profile_id);
+                upsert_profile_locked(&guard, &profile)?;
+                imported_count += 1;
+            }
+            Ok(imported_count)
+        })();
+
+        match tx_result {
+            Ok(imported_count) => {
+                guard.execute_batch("COMMIT").map_err(map_store_err)?;
+                Ok(ImportProfilesResult {
+                    imported_count,
+                    skipped_count,
+                    warnings,
+                })
+            }
+            Err(err) => {
+                let _ = guard.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
     }
+}
+
+fn upsert_profile_locked(conn: &Connection, cfg: &ConnectionConfig) -> CairnResult<()> {
+    let engine_json = serde_json::to_string(&cfg.engine)?;
+    let env_json = serde_json::to_string(&cfg.environment)?;
+    let now = now_epoch_ms() as i64;
+
+    conn.execute(
+        "INSERT INTO connection_profiles (
+            profile_id, name, engine, environment, read_only,
+            host, port, database_name, username, file_path,
+            tls_enabled, ssh_enabled, extra_options_json, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT(profile_id) DO UPDATE SET
+            name = excluded.name,
+            engine = excluded.engine,
+            environment = excluded.environment,
+            read_only = excluded.read_only,
+            host = excluded.host,
+            port = excluded.port,
+            database_name = excluded.database_name,
+            username = excluded.username,
+            file_path = excluded.file_path,
+            tls_enabled = excluded.tls_enabled,
+            ssh_enabled = excluded.ssh_enabled,
+            extra_options_json = excluded.extra_options_json,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            cfg.profile_id.to_string(),
+            cfg.name,
+            engine_json,
+            env_json,
+            i64::from(cfg.read_only),
+            cfg.host,
+            cfg.port.map(i64::from),
+            cfg.database,
+            cfg.username,
+            cfg.file_path,
+            i64::from(cfg.tls_enabled),
+            i64::from(cfg.ssh_enabled),
+            cfg.extra_options_json,
+            now,
+        ],
+    )
+    .map_err(map_store_err)?;
+
+    Ok(())
 }
 
 fn sanitize_imported_extra_options(
@@ -430,6 +478,18 @@ fn sanitize_imported_extra_options(
                     "Profile `{profile_name}`: stripped insecure TLS/SSH bypass flag `{key}`."
                 ));
             }
+            continue;
+        }
+
+        // Strip custom CA / client certificate PEM bundles on import so shared profile JSON
+        // cannot silently inject a rogue root CA into TLS trust stores.
+        if matches!(
+            canonical.as_str(),
+            "cacertpem" | "tlscacertpem" | "clientcertpem" | "tlsclientcertpem"
+        ) {
+            warnings.push(format!(
+                "Profile `{profile_name}`: stripped custom TLS certificate field `{key}` on import; configure custom CAs manually."
+            ));
             continue;
         }
 
@@ -546,10 +606,6 @@ fn is_allowed_non_secret_engine_option(canonical_key: &str) -> bool {
             | "authmode"
             | "sslmode"
             | "tlsservername"
-            | "cacertpem"
-            | "clientcertpem"
-            | "tlscacertpem"
-            | "tlsclientcertpem"
             | "connecttimeoutsecs"
             | "readonlyintent"
             | "usehttps"

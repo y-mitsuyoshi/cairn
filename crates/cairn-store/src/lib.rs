@@ -27,20 +27,23 @@ use cairn_core::{ensure_spill_dir, is_symlink_or_reparse_point, CairnError, Cair
 use rusqlite::Connection;
 
 pub use audit_sink::StoreAuditSink;
-pub use history_repo::{HistoryEntry, HistoryRepo, MAX_HISTORY_ENTRIES};
+pub use history_repo::{HistoryEntry, HistoryRepo, MAX_HISTORY_ENTRIES, MAX_HISTORY_SQL_BYTES};
 pub use keychain::{
     chunk_account_key, delete_secret_chunked, resolve_secret_chunked, split_secret_utf8_chunks,
     store_secret_chunked, KeyringCredentialProvider, KeyringSlotStore, DEFAULT_KEYRING_SERVICE,
-    MAX_KEYRING_CHUNKS, WINDOWS_KEYRING_CHUNK_BYTES,
+    MAX_KEYRING_CHUNKS, MAX_KEYRING_SECRET_BYTES, WINDOWS_KEYRING_CHUNK_BYTES,
 };
 pub use known_hosts_repo::{HostKeyCheckResult, KnownHostEntry, KnownHostsRepo};
 pub use profile_repo::{
     validate_profile_has_no_secrets, ImportProfilesResult, ProfileRepo, MAX_PROFILES_IMPORT_BYTES,
-    MAX_PROFILES_IMPORT_COUNT,
+    MAX_PROFILES_IMPORT_COUNT, MAX_PROFILE_EXTRA_OPTIONS_BYTES,
 };
-pub use saved_queries_repo::{SavedQuery, SavedQueryRepo};
+pub use saved_queries_repo::{SavedQuery, SavedQueryRepo, MAX_SAVED_QUERY_TEXT_BYTES};
 pub use schema_cache_repo::{SchemaCacheRepo, DEFAULT_SCHEMA_CACHE_TTL_SECS};
-pub use settings_repo::{normalize_locale, AppSettings, SettingsRepo, SUPPORTED_LOCALES};
+pub use settings_repo::{
+    normalize_locale, normalize_update_channel, validate_update_feed_url, AppSettings,
+    SettingsRepo, SUPPORTED_LOCALES, SUPPORTED_UPDATE_CHANNELS,
+};
 
 /// Thread-safe handle to the local `cairn-store` SQLite database.
 #[derive(Clone)]
@@ -164,7 +167,78 @@ fn ensure_store_parent_dir(parent: &Path) -> CairnResult<()> {
     }
 }
 
+#[cfg(unix)]
+fn unix_o_nofollow() -> i32 {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0o100_000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0o400_000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+fn sidecar_path(base: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+fn verify_sqlite_sidecars_not_symlinks(path: &Path) -> CairnResult<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let candidate = sidecar_path(path, suffix);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(CairnError::storage(format!(
+                        "refusing to follow symlinked or reparse SQLite sidecar `{}`",
+                        candidate.display()
+                    )));
+                }
+                if !meta.is_file() {
+                    return Err(CairnError::storage(format!(
+                        "SQLite sidecar path `{}` is not a regular file",
+                        candidate.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(CairnError::io(err)),
+        }
+    }
+    Ok(())
+}
+
 fn prepare_secure_db_file(path: &Path) -> CairnResult<()> {
+    verify_sqlite_sidecars_not_symlinks(path)?;
+
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if is_symlink_or_reparse_point(&meta) {
@@ -179,56 +253,75 @@ fn prepare_secure_db_file(path: &Path) -> CairnResult<()> {
                     path.display()
                 )));
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(unix_o_nofollow())
+                    .open(path)
+                    .map_err(|err| {
+                        CairnError::storage(format!(
+                            "failed to safely open store database `{}`: {err}",
+                            path.display()
+                        ))
+                    })?;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let mut opts = OpenOptions::new();
             opts.create_new(true).read(true).write(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                opts.mode(0o600).custom_flags(unix_o_nofollow());
+                let file = opts.open(path)?;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
-            let _file = opts.open(path)?;
+            #[cfg(not(unix))]
+            {
+                let _file = opts.open(path)?;
+            }
         }
         Err(err) => return Err(CairnError::io(err)),
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
 
     Ok(())
 }
 
-#[cfg(unix)]
-fn sidecar_path(base: &Path, suffix: &str) -> std::path::PathBuf {
-    let mut os = base.as_os_str().to_os_string();
-    os.push(suffix);
-    std::path::PathBuf::from(os)
-}
-
 fn tighten_sqlite_file_permissions(path: &Path) -> CairnResult<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let perms = fs::Permissions::from_mode(0o600);
         for candidate in [
             path.to_path_buf(),
             sidecar_path(path, "-wal"),
             sidecar_path(path, "-shm"),
+            sidecar_path(path, "-journal"),
         ] {
             if let Ok(meta) = fs::symlink_metadata(&candidate) {
-                if meta.is_file() && !is_symlink_or_reparse_point(&meta) {
-                    fs::set_permissions(&candidate, perms.clone())?;
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(CairnError::storage(format!(
+                        "refusing to modify symlinked SQLite file `{}`",
+                        candidate.display()
+                    )));
+                }
+                if meta.is_file() {
+                    let file = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(unix_o_nofollow())
+                        .open(&candidate)?;
+                    file.set_permissions(perms.clone())?;
                 }
             }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        verify_sqlite_sidecars_not_symlinks(path)?;
     }
     Ok(())
 }

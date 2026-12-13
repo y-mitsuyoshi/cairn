@@ -53,32 +53,48 @@ export function DataDiffModal({
   const leftDs = datasets.find((d) => d.id === leftId) ?? datasets[0] ?? null;
   const rightDs = datasets.find((d) => d.id === rightId) ?? datasets[1] ?? datasets[0] ?? null;
 
-  const { mergedColumns, diffRows } = useMemo(() => {
+  const { mergedColumns, effectiveKeyCol, diffRows, duplicateKeyCount } = useMemo(() => {
     if (!leftDs || !rightDs) {
-      return { mergedColumns: [] as string[], diffRows: [] as Array<{
-        key: string;
-        status: "same" | "changed" | "added" | "removed";
-        cells: Array<{ left: string | null; right: string | null; changed: boolean }>;
-      }> };
+      return {
+        mergedColumns: [] as string[],
+        effectiveKeyCol: "__index__",
+        diffRows: [] as Array<{
+          key: string;
+          status: "same" | "changed" | "added" | "removed";
+          cells: Array<{ left: string | null; right: string | null; changed: boolean }>;
+        }>,
+        duplicateKeyCount: 0,
+      };
     }
 
     const colSet = new Set<string>();
     leftDs.page.columns.forEach((c) => colSet.add(c.name));
     rightDs.page.columns.forEach((c) => colSet.add(c.name));
     const cols = Array.from(colSet);
+    const resolvedKeyCol =
+      keyCol === "__index__" || cols.includes(keyCol) ? keyCol : "__index__";
 
     const leftIdxMap = new Map(leftDs.page.columns.map((c, i) => [c.name, i]));
     const rightIdxMap = new Map(rightDs.page.columns.map((c, i) => [c.name, i]));
 
+    let dupCount = 0;
     const buildRowMap = (
       page: DecodedArrowPage,
       idxMap: Map<string, number>,
     ): Map<string, (string | null)[]> => {
       const m = new Map<string, (string | null)[]>();
-      const kIdx = keyCol === "__index__" ? -1 : (idxMap.get(keyCol) ?? -1);
+      const seenCounts = new Map<string, number>();
+      const kIdx = resolvedKeyCol === "__index__" ? -1 : (idxMap.get(resolvedKeyCol) ?? -1);
       page.rows.slice(0, 2000).forEach((row, rIdx) => {
-        const k = kIdx >= 0 ? String(row[kIdx] ?? `NULL#${rIdx}`) : `Row #${rIdx + 1}`;
-        m.set(k, row);
+        const baseKey = kIdx >= 0 ? String(row[kIdx] ?? `NULL#${rIdx}`) : `Row #${rIdx + 1}`;
+        const prevCount = seenCounts.get(baseKey) ?? 0;
+        seenCounts.set(baseKey, prevCount + 1);
+        if (prevCount > 0) {
+          dupCount += 1;
+          m.set(`${baseKey} (dup #${prevCount + 1})`, row);
+        } else {
+          m.set(baseKey, row);
+        }
       });
       return m;
     };
@@ -104,7 +120,12 @@ export function DataDiffModal({
       return { key: k, status, cells };
     });
 
-    return { mergedColumns: cols, diffRows: out };
+    return {
+      mergedColumns: cols,
+      effectiveKeyCol: resolvedKeyCol,
+      diffRows: out,
+      duplicateKeyCount: dupCount,
+    };
   }, [leftDs, rightDs, keyCol]);
 
   const visibleRows = diffsOnly ? diffRows.filter((r) => r.status !== "same") : diffRows;
@@ -165,7 +186,7 @@ export function DataDiffModal({
                 </label>
                 <select
                   aria-label="Match key column"
-                  value={keyCol}
+                  value={effectiveKeyCol}
                   onChange={(e) => setKeyCol(e.target.value)}
                   className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs"
                 >
@@ -193,6 +214,17 @@ export function DataDiffModal({
                 {diffRows.length}
               </span>
             </div>
+
+            {duplicateKeyCount > 0 ? (
+              <div
+                role="alert"
+                className="rounded-lg border border-[var(--env-staging)]/40 bg-[var(--env-staging-soft)] px-3 py-1.5 text-[11px] text-[var(--text-primary)]"
+              >
+                Warning: {duplicateKeyCount} duplicate value(s) detected in match key column{" "}
+                <span className="font-mono font-semibold">{effectiveKeyCol}</span> — duplicates are
+                disambiguated with <span className="font-mono">(dup #N)</span> suffixes.
+              </div>
+            ) : null}
 
             <div className="max-h-[52vh] overflow-auto rounded-xl border border-[var(--border-subtle)]">
               <table className="w-max min-w-full border-collapse text-left font-mono text-xs">
@@ -258,6 +290,11 @@ export function DataDiffModal({
                 </tbody>
               </table>
             </div>
+            {visibleRows.length > 500 ? (
+              <div className="text-right text-[11px] text-[var(--text-muted)]">
+                Showing first 500 of {visibleRows.length.toLocaleString()} matching rows.
+              </div>
+            ) : null}
           </>
         )}
       </div>

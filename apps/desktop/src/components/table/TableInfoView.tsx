@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { TableInfoSummary, TableMeta } from "../../ipc/tauriClient";
@@ -15,7 +15,9 @@ export interface TableInfoViewProps {
   onRefresh: () => void;
   onExportSqlDump: () => void;
   onBuildDdl: (op: LocalDdlOperation) => Promise<string>;
-  onExecuteDdl: (sql: string) => Promise<{ ok: boolean; error?: string | undefined }>;
+  onExecuteDdl: (
+    sql: string,
+  ) => Promise<{ ok: boolean; needsConfirmation?: boolean | undefined; error?: string | undefined }>;
 }
 
 function formatBytes(bytes?: number | null): string {
@@ -40,6 +42,12 @@ export function TableInfoView({
   const { t } = useI18n();
   const [confirmName, setConfirmName] = useState("");
   const [busyDanger, setBusyDanger] = useState(false);
+  const [dangerError, setDangerError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setConfirmName("");
+    setDangerError(null);
+  }, [table?.name, namespace]);
 
   if (!table) {
     return (
@@ -63,11 +71,14 @@ export function TableInfoView({
   const runDanger = async (kind: "truncate_table" | "drop_table") => {
     if (!confirmedMatch || readOnly) return;
     setBusyDanger(true);
+    setDangerError(null);
     const sql = await onBuildDdl({ kind, namespace, table: table.name });
     const res = await onExecuteDdl(sql);
     setBusyDanger(false);
-    if (res.ok) {
+    if (res.ok || res.needsConfirmation) {
       setConfirmName("");
+    } else if (res.error) {
+      setDangerError(res.error);
     }
   };
 
@@ -169,31 +180,41 @@ export function TableInfoView({
             : t("table.typeToConfirm", { name: table.name })}
         </p>
         {!readOnly && (
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <input
-              type="text"
-              aria-label="Confirm destructive table name"
-              value={confirmName}
-              onChange={(e) => setConfirmName(e.target.value)}
-              placeholder={table.name}
-              className="w-56 rounded-lg border border-[var(--env-prod)]/40 bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs"
-            />
-            <button
-              type="button"
-              disabled={!confirmedMatch || busyDanger}
-              onClick={() => void runDanger("truncate_table")}
-              className="rounded-lg border border-[var(--env-prod)]/60 bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--env-prod)] hover:bg-[var(--env-prod-soft)] disabled:opacity-40"
-            >
-              {t("table.truncateTable")}
-            </button>
-            <button
-              type="button"
-              disabled={!confirmedMatch || busyDanger}
-              onClick={() => void runDanger("drop_table")}
-              className="rounded-lg bg-[var(--env-prod)] px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-40"
-            >
-              {t("table.dropTable")}
-            </button>
+          <div className="mt-3 space-y-2">
+            {dangerError ? (
+              <div
+                role="alert"
+                className="rounded-lg border border-[var(--env-prod)]/40 bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--env-prod)]"
+              >
+                {dangerError}
+              </div>
+            ) : null}
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                aria-label="Confirm destructive table name"
+                value={confirmName}
+                onChange={(e) => setConfirmName(e.target.value)}
+                placeholder={table.name}
+                className="w-56 rounded-lg border border-[var(--env-prod)]/40 bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs"
+              />
+              <button
+                type="button"
+                disabled={!confirmedMatch || busyDanger}
+                onClick={() => void runDanger("truncate_table")}
+                className="rounded-lg border border-[var(--env-prod)]/60 bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-semibold text-[var(--env-prod)] hover:bg-[var(--env-prod-soft)] disabled:opacity-40"
+              >
+                {t("table.truncateTable")}
+              </button>
+              <button
+                type="button"
+                disabled={!confirmedMatch || busyDanger}
+                onClick={() => void runDanger("drop_table")}
+                className="rounded-lg bg-[var(--env-prod)] px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-40"
+              >
+                {t("table.dropTable")}
+              </button>
+            </div>
           </div>
         )}
       </section>

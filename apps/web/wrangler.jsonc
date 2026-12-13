@@ -1,0 +1,47 @@
+{
+  // Cloudflare Workers Static Assets + Instant Release Download & Auto-Updater Feed for cairn
+  "name": "cairn-web",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-01-15",
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.05
+    }
+  },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/download/*",
+      "/api/*",
+      "/latest.json",
+      "/downloads.json",
+      "/SHA256SUMS.txt"
+    ]
+  },
+  "vars": {
+    "GITHUB_REPO": "y-mitsuyoshi/cairn"
+  }
+  // Optional: bind a Cloudflare R2 bucket for zero-GitHub-rate-limit CDN installer delivery
+  // and private-repository releases. Create once with:
+  //   npx wrangler r2 bucket create cairn-releases
+  // Then uncomment below and upload releases via scripts/publish-cloudflare-release.sh:
+  //
+  // "r2_buckets": [
+  //   {
+  //     "binding": "RELEASES_BUCKET",
+  //     "bucket_name": "cairn-releases"
+  //   }
+  // ]
+  //
+  // Optional: if serving directly from a private GitHub repository without R2, set a
+  // read-only release token as a Wrangler secret (never in vars):
+  //   npx wrangler secret put GITHUB_TOKEN
+}

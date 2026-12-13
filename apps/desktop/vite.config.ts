@@ -18,8 +18,16 @@ export default defineConfig({
           if (normalized.includes("/node_modules/apache-arrow/")) {
             return "vendor-arrow";
           }
-          if (normalized.includes("/node_modules/@codemirror/")) {
+          if (
+            /\/node_modules\/(@codemirror|@lezer|style-mod|w3c-keyname|crelt)\//.test(normalized)
+          ) {
             return "vendor-codemirror";
+          }
+          if (normalized.includes("/node_modules/@tanstack/")) {
+            return "vendor-virtual";
+          }
+          if (normalized.includes("/node_modules/zustand/")) {
+            return "vendor-state";
           }
           if (/\/node_modules\/(react|react-dom|scheduler)\//.test(normalized)) {
             return "vendor-react";

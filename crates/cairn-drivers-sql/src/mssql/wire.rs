@@ -70,6 +70,17 @@ pub fn decode_utf16le(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// Strictly decode UTF-16LE bytes, rejecting odd byte lengths that indicate protocol corruption.
+pub fn decode_utf16le_checked(bytes: &[u8]) -> CairnResult<String> {
+    if bytes.len() % 2 != 0 {
+        return Err(CairnError::protocol(format!(
+            "invalid TDS UTF-16LE payload with odd byte length {}",
+            bytes.len()
+        )));
+    }
+    Ok(decode_utf16le(bytes))
+}
+
 /// Obfuscate a SQL Server `LOGIN7` password per MS-TDS §2.2.6.4:
 /// UTF-16LE bytes, swap high/low nibbles of each byte, then XOR with `0xA5`.
 pub fn obfuscate_tds_password(password: &str) -> Zeroizing<Vec<u8>> {
@@ -263,9 +274,10 @@ pub fn decode_prelogin_encryption(payload: &[u8]) -> CairnResult<u8> {
 pub struct TdsTlsHandshakeStream<S> {
     inner: S,
     passthrough: Arc<AtomicBool>,
-    // Buffered TDS PRELOGIN packet ready to write during handshake
+    // Buffered TDS PRELOGIN packet(s) ready to write during handshake
     write_buf: Vec<u8>,
     write_pos: usize,
+    write_payload_len: usize,
     // Buffered decrypted/unwrapped TLS record bytes extracted from server PRELOGIN packets
     read_header: [u8; 8],
     read_header_pos: usize,
@@ -279,6 +291,7 @@ impl<S> TdsTlsHandshakeStream<S> {
             passthrough,
             write_buf: Vec::new(),
             write_pos: 0,
+            write_payload_len: 0,
             read_header: [0u8; 8],
             read_header_pos: 0,
             read_payload_rem: 0,
@@ -354,21 +367,42 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TdsTlsHandshakeStream<S> {
         }
 
         if this.write_buf.is_empty() {
-            let chunk_len = buf.len().min(TDS_DEFAULT_PACKET_SIZE - 8);
-            let total_len = (8 + chunk_len) as u16;
-            this.write_buf.reserve(8 + chunk_len);
-            this.write_buf.extend_from_slice(&[
-                TDS_PACKET_PRELOGIN,
-                TDS_STATUS_EOM,
-                (total_len >> 8) as u8,
-                (total_len & 0xFF) as u8,
-                0x00,
-                0x00,
-                0x01,
-                0x00,
-            ]);
-            this.write_buf.extend_from_slice(&buf[..chunk_len]);
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let max_chunk = TDS_DEFAULT_PACKET_SIZE - 8;
+            let num_packets = buf.len().div_ceil(max_chunk);
+            this.write_buf.reserve(buf.len() + num_packets * 8);
+            let mut offset = 0usize;
+            let mut packet_id = 1u8;
+            while offset < buf.len() {
+                let end = (offset + max_chunk).min(buf.len());
+                let chunk = &buf[offset..end];
+                let status = if end == buf.len() {
+                    TDS_STATUS_EOM
+                } else {
+                    TDS_STATUS_NORMAL
+                };
+                let total_len = (8 + chunk.len()) as u16;
+                this.write_buf.extend_from_slice(&[
+                    TDS_PACKET_PRELOGIN,
+                    status,
+                    (total_len >> 8) as u8,
+                    (total_len & 0xFF) as u8,
+                    0x00,
+                    0x00,
+                    packet_id,
+                    0x00,
+                ]);
+                this.write_buf.extend_from_slice(chunk);
+                offset = end;
+                packet_id = packet_id.wrapping_add(1);
+                if packet_id == 0 {
+                    packet_id = 1;
+                }
+            }
             this.write_pos = 0;
+            this.write_payload_len = buf.len();
         }
 
         while this.write_pos < this.write_buf.len() {
@@ -387,9 +421,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TdsTlsHandshakeStream<S> {
             }
         }
 
-        let payload_written = this.write_buf.len().saturating_sub(8);
+        let payload_written = this.write_payload_len;
         this.write_buf.clear();
         this.write_pos = 0;
+        this.write_payload_len = 0;
         Poll::Ready(Ok(payload_written))
     }
 
@@ -429,20 +464,13 @@ pub fn encode_login7(params: &Login7Params<'_>) -> CairnResult<Zeroizing<Vec<u8>
     header[24] = 0xE0;
     // OptionFlags2: fODBC (0x02) | fInitLangFatal (0x01)
     header[25] = 0x03;
-    // TypeFlags
-    header[26] = 0x00;
-    // OptionFlags3: fExtension (0x10) when FEDAUTH present, fReadOnlyIntent (0x20) when RO
+    // TypeFlags (header[26]): fReadOnlyIntent (0x20) per MS-TDS §2.2.6.4
+    header[26] = if params.read_only_intent { 0x20 } else { 0x00 };
+    // OptionFlags3 (header[27]): fExtension (0x10) when FEDAUTH present
     let has_fedauth = params
         .access_token
         .is_some_and(|t| !t.expose().trim().is_empty());
-    let mut opt3 = 0u8;
-    if has_fedauth {
-        opt3 |= 0x10;
-    }
-    if params.read_only_intent {
-        opt3 |= 0x20;
-    }
-    header[27] = opt3;
+    header[27] = if has_fedauth { 0x10 } else { 0x00 };
     // ClientLCID = en-US (0x0409)
     header[32..36].copy_from_slice(&0x0000_0409u32.to_le_bytes());
 
@@ -1164,7 +1192,7 @@ impl<'a> TdsReader<'a> {
             TdsColType::NVarchar { is_plp, .. } => {
                 if *is_plp {
                     match self.read_plp_bytes()? {
-                        Some(bytes) => Ok(TdsValue::Text(decode_utf16le(&bytes))),
+                        Some(bytes) => Ok(TdsValue::Text(decode_utf16le_checked(&bytes)?)),
                         None => Ok(TdsValue::Null),
                     }
                 } else {
@@ -1173,12 +1201,12 @@ impl<'a> TdsReader<'a> {
                         Ok(TdsValue::Null)
                     } else {
                         let bytes = self.take(usize::from(len))?;
-                        Ok(TdsValue::Text(decode_utf16le(bytes)))
+                        Ok(TdsValue::Text(decode_utf16le_checked(bytes)?))
                     }
                 }
             }
             TdsColType::Xml => match self.read_plp_bytes()? {
-                Some(bytes) => Ok(TdsValue::Text(decode_utf16le(&bytes))),
+                Some(bytes) => Ok(TdsValue::Text(decode_utf16le_checked(&bytes)?)),
                 None => Ok(TdsValue::Null),
             },
             TdsColType::LegacyText | TdsColType::LegacyNText | TdsColType::LegacyImage => {
@@ -1192,7 +1220,7 @@ impl<'a> TdsReader<'a> {
                 let bytes = self.take(data_len)?;
                 match ty {
                     TdsColType::LegacyImage => Ok(TdsValue::Bytes(bytes.to_vec())),
-                    TdsColType::LegacyNText => Ok(TdsValue::Text(decode_utf16le(bytes))),
+                    TdsColType::LegacyNText => Ok(TdsValue::Text(decode_utf16le_checked(bytes)?)),
                     _ => Ok(TdsValue::Text(String::from_utf8_lossy(bytes).into_owned())),
                 }
             }
@@ -1308,6 +1336,9 @@ pub fn parse_tds_token_stream(payload: &[u8]) -> CairnResult<TdsParsedResponse> 
                             nullable,
                             col_type,
                         });
+                    }
+                    if out.saw_result_set {
+                        out.rows.clear();
                     }
                     out.columns = active_cols.clone();
                     out.saw_result_set = true;

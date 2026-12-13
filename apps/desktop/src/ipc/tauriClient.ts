@@ -327,11 +327,17 @@ export interface SaveProfileRequest {
   clearSecrets?: CredentialKindKey[];
 }
 
+export type UpdateChannel = "stable" | "beta";
+
 export interface AppSettings {
   air_gapped: boolean;
   default_page_size: number;
   theme: string;
   locale?: string;
+  auto_check_updates?: boolean;
+  update_channel?: UpdateChannel | string;
+  update_feed_url?: string | null;
+  skipped_update_version?: string | null;
 }
 
 export interface EffectiveSecurityPolicy {
@@ -433,7 +439,7 @@ export interface DiffTableSchemasResponse {
   targetTable: string;
   dialect: string;
   isIdentical: boolean;
-  migrationSql: string[];
+  migrationSql: string | string[];
   warnings?: string[];
 }
 
@@ -942,6 +948,8 @@ export interface DeleteKvKeysResponse {
   deletedCount: number;
 }
 
+export type UpdateCheckMode = "signed_in_app" | "manifest_notify" | "disabled";
+
 export interface UpdateCheckStatus {
   allowed: boolean;
   updateAvailable: boolean;
@@ -951,6 +959,68 @@ export interface UpdateCheckStatus {
   airGapped: boolean;
   managedByEnterprisePolicy: boolean;
   requireSignedVersion: boolean;
+  mode?: UpdateCheckMode;
+  canAutoInstall?: boolean;
+  releaseNotes?: string | null;
+  publishedAt?: string | null;
+  downloadUrl?: string | null;
+  releaseNotesUrl?: string | null;
+  checksumSha256?: string | null;
+  channel?: string;
+  feedUrl?: string;
+}
+
+export interface UpdateProgressEvent {
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  stage: "downloading" | "verifying" | "ready" | string;
+}
+
+export interface UpdateInstallResult {
+  installed: boolean;
+  version: string;
+  restartRequired: boolean;
+}
+
+/** True only when executing inside a live Tauri v2 desktop webview (false in browser/jsdom). */
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    "__TAURI_INTERNALS__" in (window as unknown as Record<string, unknown>)
+  );
+}
+
+/** Subscribe to native `cairn://update-progress` events; graceful no-op outside Tauri. */
+export async function listenUpdateProgress(
+  handler: (event: UpdateProgressEvent) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => undefined;
+  }
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen<Record<string, unknown>>("cairn://update-progress", (ev) => {
+      const p = ev.payload ?? {};
+      const downloadedBytes =
+        typeof p["downloadedBytes"] === "number"
+          ? p["downloadedBytes"]
+          : typeof p["downloaded_bytes"] === "number"
+            ? p["downloaded_bytes"]
+            : 0;
+      const totalBytes =
+        typeof p["totalBytes"] === "number"
+          ? p["totalBytes"]
+          : typeof p["total_bytes"] === "number"
+            ? p["total_bytes"]
+            : null;
+      const percent = typeof p["percent"] === "number" ? p["percent"] : null;
+      const stage = typeof p["stage"] === "string" ? p["stage"] : "downloading";
+      handler({ downloadedBytes, totalBytes, percent, stage });
+    });
+  } catch {
+    return () => undefined;
+  }
 }
 
 export interface IpcError {
@@ -1096,6 +1166,9 @@ export interface CairnIpcClient {
   updateKvTtl?(req: UpdateKvTtlRequest): Promise<UpdateKvTtlResponse>;
   deleteKvKeys?(req: DeleteKvKeysRequest): Promise<DeleteKvKeysResponse>;
   checkForUpdates?(): Promise<UpdateCheckStatus>;
+  installAvailableUpdate?(): Promise<UpdateInstallResult>;
+  relaunchApp?(): Promise<void>;
+  listenUpdateProgress?(handler: (event: UpdateProgressEvent) => void): Promise<() => void>;
 }
 
 export const tauriIpcClient: CairnIpcClient = {
@@ -1571,5 +1644,19 @@ export const tauriIpcClient: CairnIpcClient = {
   },
   checkForUpdates() {
     return invoke<UpdateCheckStatus>("check_for_updates");
+  },
+  async installAvailableUpdate() {
+    const raw = await invoke<Record<string, unknown>>("install_available_update");
+    return {
+      installed: Boolean(raw["installed"]),
+      version: typeof raw["version"] === "string" ? raw["version"] : "",
+      restartRequired: Boolean(raw["restartRequired"] ?? raw["restart_required"] ?? true),
+    };
+  },
+  relaunchApp() {
+    return invoke<void>("relaunch_app");
+  },
+  listenUpdateProgress(handler) {
+    return listenUpdateProgress(handler);
   },
 };

@@ -105,33 +105,48 @@ fn escape_cql_str(val: &str) -> String {
 
 /// Returns `true` when `cql` is strictly safe to execute in Read-Only mode.
 ///
-/// Blocks `BEGIN [UNLOGGED|COUNTER] BATCH`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `ALTER`,
+/// Splits statements first so `USE ks; DROP TABLE users;` cannot bypass the guard,
+/// and blocks `BEGIN [UNLOGGED|COUNTER] BATCH`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `ALTER`,
 /// `DROP`, `TRUNCATE`, `GRANT`, and `REVOKE`.
 pub fn is_cql_read_only_safe(cql: &str) -> bool {
-    let trimmed = strip_cql_leading_comments(cql);
-    let upper = trimmed.to_ascii_uppercase();
-    if upper.starts_with("BEGIN")
-        || upper.starts_with("APPLY")
-        || upper.starts_with("INSERT")
-        || upper.starts_with("UPDATE")
-        || upper.starts_with("DELETE")
-        || upper.starts_with("CREATE")
-        || upper.starts_with("ALTER")
-        || upper.starts_with("DROP")
-        || upper.starts_with("TRUNCATE")
-        || upper.starts_with("GRANT")
-        || upper.starts_with("REVOKE")
-    {
-        return false;
-    }
-    if upper.starts_with("USE ") || upper.starts_with("USE\t") || upper.starts_with("USE\"") {
-        return true;
-    }
     let stmts = split_statements(cql, SqlDialect::Cql);
     if stmts.is_empty() {
         return true;
     }
-    stmts.iter().all(|s| s.kind == StatementKind::Read)
+    for stmt in &stmts {
+        let trimmed = strip_cql_leading_comments(&stmt.raw_slice);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("BEGIN")
+            || upper.starts_with("APPLY")
+            || upper.starts_with("BATCH")
+            || upper.starts_with("INSERT")
+            || upper.starts_with("UPDATE")
+            || upper.starts_with("DELETE")
+            || upper.starts_with("CREATE")
+            || upper.starts_with("ALTER")
+            || upper.starts_with("DROP")
+            || upper.starts_with("TRUNCATE")
+            || upper.starts_with("GRANT")
+            || upper.starts_with("REVOKE")
+        {
+            return false;
+        }
+        if upper.starts_with("USE ")
+            || upper.starts_with("USE\t")
+            || upper.starts_with("USE\n")
+            || upper.starts_with("USE\r")
+            || upper.starts_with("USE\"")
+        {
+            continue;
+        }
+        if stmt.kind != StatementKind::Read {
+            return false;
+        }
+    }
+    true
 }
 
 fn strip_cql_leading_comments(sql: &str) -> &str {
@@ -207,6 +222,9 @@ async fn open_cql_stream(
         .filter(|d| !d.is_zero())
         .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
 
+    let dial_host = crate::strip_ipv6_brackets(&opts.host);
+    let host_display = crate::format_host_port(&opts.host, opts.port);
+
     let connect_fut = async {
         let tcp = match tunnel_local_addr {
             Some(addr) => TcpStream::connect(addr).await.map_err(|e| {
@@ -214,12 +232,11 @@ async fn open_cql_stream(
                     "failed connecting to Cassandra SSH tunnel {addr}: {e}"
                 ))
             })?,
-            None => TcpStream::connect((opts.host.as_str(), opts.port))
+            None => TcpStream::connect((dial_host, opts.port))
                 .await
                 .map_err(|e| {
                     CairnError::network(format!(
-                        "failed connecting to Cassandra {}:{}: {e}",
-                        opts.host, opts.port
+                        "failed connecting to Cassandra {host_display}: {e}"
                     ))
                 })?,
         };
@@ -228,7 +245,7 @@ async fn open_cql_stream(
         let mut stream = if opts.tls.enabled {
             let rustls_cfg = Arc::new(build_rustls_config(&opts.tls)?);
             let connector = TlsConnector::from(rustls_cfg);
-            let server_name = parse_server_name(&opts.host)?;
+            let server_name = parse_server_name(dial_host)?;
             let tls_stream = connector
                 .connect(server_name, tcp)
                 .await
@@ -482,6 +499,7 @@ impl CassandraDriver {
         let mut all_rows = Vec::new();
         let mut columns = Vec::new();
         let mut paging_state: Option<Vec<u8>> = None;
+        let mut empty_pages = 0usize;
 
         loop {
             let res = tokio::select! {
@@ -489,18 +507,30 @@ impl CassandraDriver {
                     *slot = None;
                     return Err(CairnError::Cancelled);
                 }
-                r = stream.query_page(
-                    cql,
-                    self.consistency,
-                    Some(CQL_PAGE_SIZE),
-                    paging_state.as_deref(),
-                ) => r,
+                r = tokio::time::timeout(
+                    Duration::from_secs(300),
+                    stream.query_page(
+                        cql,
+                        self.consistency,
+                        Some(CQL_PAGE_SIZE),
+                        paging_state.as_deref(),
+                    ),
+                ) => match r {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        *slot = None;
+                        return Err(CairnError::timeout("Cassandra CQL query timed out after 300s"));
+                    }
+                },
             };
             let page = match res {
                 Ok(CqlResult::Rows(p)) => p,
                 Ok(_) => break,
                 Err(err) => {
-                    if matches!(err, CairnError::Network(_)) {
+                    if matches!(
+                        err,
+                        CairnError::Network(_) | CairnError::Protocol(_) | CairnError::Timeout(_)
+                    ) {
                         *slot = None;
                     }
                     return Err(err);
@@ -509,7 +539,24 @@ impl CassandraDriver {
             if columns.is_empty() && !page.columns.is_empty() {
                 columns = page.columns;
             }
+            if page.rows.is_empty() && page.paging_state.is_some() {
+                empty_pages += 1;
+                if empty_pages > 16 {
+                    *slot = None;
+                    return Err(CairnError::protocol(
+                        "Cassandra server returned >16 consecutive empty pages with paging_state",
+                    ));
+                }
+            } else {
+                empty_pages = 0;
+            }
             all_rows.extend(page.rows);
+            if page.paging_state.is_some() && page.paging_state == paging_state {
+                *slot = None;
+                return Err(CairnError::protocol(
+                    "Cassandra server repeated identical paging_state token",
+                ));
+            }
             paging_state = page.paging_state;
             if paging_state.is_none() {
                 break;
@@ -819,6 +866,7 @@ impl RelationalDriver for CassandraDriver {
             let mut summaries: Vec<ColumnSummary> = Vec::new();
             let mut paging_state: Option<Vec<u8>> = None;
             let mut is_result_set = false;
+            let mut empty_pages = 0usize;
 
             loop {
                 let res = tokio::select! {
@@ -826,12 +874,21 @@ impl RelationalDriver for CassandraDriver {
                         *slot = None;
                         return Err(CairnError::Cancelled);
                     }
-                    r = stream.query_page(
-                        sql,
-                        self.consistency,
-                        Some(CQL_PAGE_SIZE),
-                        paging_state.as_deref(),
-                    ) => r,
+                    r = tokio::time::timeout(
+                        Duration::from_secs(300),
+                        stream.query_page(
+                            sql,
+                            self.consistency,
+                            Some(CQL_PAGE_SIZE),
+                            paging_state.as_deref(),
+                        ),
+                    ) => match r {
+                        Ok(inner) => inner,
+                        Err(_) => {
+                            *slot = None;
+                            return Err(CairnError::timeout("Cassandra CQL query timed out after 300s"));
+                        }
+                    },
                 };
 
                 match res {
@@ -857,12 +914,29 @@ impl RelationalDriver for CassandraDriver {
                             schema_opt = Some(schema);
                             writer_opt = Some(writer);
                         }
+                        if page.rows.is_empty() && page.paging_state.is_some() {
+                            empty_pages += 1;
+                            if empty_pages > 16 {
+                                *slot = None;
+                                return Err(CairnError::protocol(
+                                    "Cassandra server returned >16 consecutive empty pages with paging_state",
+                                ));
+                            }
+                        } else {
+                            empty_pages = 0;
+                        }
                         if !page.rows.is_empty() {
                             if let (Some(schema), Some(writer)) = (&schema_opt, writer_opt.as_mut())
                             {
                                 let batch = build_cql_arrow_batch(schema, &col_specs, &page.rows)?;
                                 writer.write_batch(&batch)?;
                             }
+                        }
+                        if page.paging_state.is_some() && page.paging_state == paging_state {
+                            *slot = None;
+                            return Err(CairnError::protocol(
+                                "Cassandra server repeated identical paging_state token",
+                            ));
                         }
                         paging_state = page.paging_state;
                         if paging_state.is_none() {
@@ -877,7 +951,12 @@ impl RelationalDriver for CassandraDriver {
                         break;
                     }
                     Err(err) => {
-                        if matches!(err, CairnError::Network(_)) {
+                        if matches!(
+                            err,
+                            CairnError::Network(_)
+                                | CairnError::Protocol(_)
+                                | CairnError::Timeout(_)
+                        ) {
                             *slot = None;
                         }
                         return Err(err);

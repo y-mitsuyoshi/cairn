@@ -1038,6 +1038,7 @@ impl NdjsonPageWriter {
             data_path: self.data_path.clone(),
             index_path: self.index_path.clone(),
             total_items: self.total_items,
+            readers: Mutex::new(None),
         })
     }
 }
@@ -1053,31 +1054,66 @@ impl Drop for NdjsonPageWriter {
     }
 }
 
-/// Handle to an indexed NDJSON spill file supporting O(1) seek slicing, streaming export,
-/// and RAII cleanup.
-#[derive(Debug)]
+struct NdjsonCachedReaders {
+    idx_file: File,
+    data_reader: BufReader<File>,
+}
+
+/// Handle to an indexed NDJSON spill file supporting O(1) seek slicing with cached file handles,
+/// streaming export, and deterministic RAII cleanup.
 pub struct NdjsonPageHandle {
     pub session_id: Uuid,
     pub data_path: PathBuf,
     pub index_path: PathBuf,
     pub total_items: u64,
+    readers: Mutex<Option<NdjsonCachedReaders>>,
+}
+
+impl fmt::Debug for NdjsonPageHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NdjsonPageHandle")
+            .field("session_id", &self.session_id)
+            .field("data_path", &self.data_path)
+            .field("index_path", &self.index_path)
+            .field("total_items", &self.total_items)
+            .finish()
+    }
 }
 
 impl NdjsonPageHandle {
-    fn seek_to_offset(&self, offset: u64) -> CairnResult<BufReader<File>> {
-        let mut idx_file = File::open(&self.index_path)?;
+    fn with_seeked_reader<T>(
+        &self,
+        offset: u64,
+        f: impl FnOnce(&mut BufReader<File>) -> CairnResult<T>,
+    ) -> CairnResult<T> {
         let idx_pos = offset
             .checked_mul(8)
             .ok_or_else(|| CairnError::invalid_input("ndjson offset overflow"))?;
-        idx_file.seek(SeekFrom::Start(idx_pos))?;
 
+        let mut guard = self
+            .readers
+            .lock()
+            .map_err(|_| CairnError::internal("ndjson reader lock poisoned"))?;
+        if guard.is_none() {
+            let idx_file = File::open(&self.index_path)?;
+            let data_file = File::open(&self.data_path)?;
+            *guard = Some(NdjsonCachedReaders {
+                idx_file,
+                data_reader: BufReader::new(data_file),
+            });
+        }
+
+        let Some(cached) = guard.as_mut() else {
+            return Err(CairnError::internal("ndjson cached readers unavailable"));
+        };
+
+        cached.idx_file.seek(SeekFrom::Start(idx_pos))?;
         let mut offset_buf = [0u8; 8];
-        idx_file.read_exact(&mut offset_buf)?;
+        cached.idx_file.read_exact(&mut offset_buf)?;
         let start_byte = u64::from_le_bytes(offset_buf);
 
-        let mut data_file = File::open(&self.data_path)?;
-        data_file.seek(SeekFrom::Start(start_byte))?;
-        Ok(BufReader::new(data_file))
+        cached.data_reader.seek(SeekFrom::Start(start_byte))?;
+        f(&mut cached.data_reader)
     }
 
     /// Read `[offset .. offset + limit)` JSON lines using O(1) offset index seeking.
@@ -1086,20 +1122,21 @@ impl NdjsonPageHandle {
             return Ok(Vec::new());
         }
 
-        let mut reader = self.seek_to_offset(offset)?;
-        let mut items = Vec::with_capacity(limit.min(1024));
-        for _ in 0..limit {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line)?;
-            if n == 0 {
-                break;
+        self.with_seeked_reader(offset, |reader| {
+            let mut items = Vec::with_capacity(limit.min(1024));
+            for _ in 0..limit {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line)?;
+                if n == 0 {
+                    break;
+                }
+                if line.ends_with('\n') {
+                    line.pop();
+                }
+                items.push(line);
             }
-            if line.ends_with('\n') {
-                line.pop();
-            }
-            items.push(line);
-        }
-        Ok(items)
+            Ok(items)
+        })
     }
 
     /// Read `[offset .. offset + limit)` lines directly into a single UTF-8 NDJSON byte buffer
@@ -1109,18 +1146,19 @@ impl NdjsonPageHandle {
             return Ok(Vec::new());
         }
 
-        let mut reader = self.seek_to_offset(offset)?;
-        let mut out = Vec::with_capacity(limit.min(1024) * 128);
-        for _ in 0..limit {
-            let n = reader.read_until(b'\n', &mut out)?;
-            if n == 0 {
-                break;
+        self.with_seeked_reader(offset, |reader| {
+            let mut out = Vec::with_capacity(limit.min(1024) * 128);
+            for _ in 0..limit {
+                let n = reader.read_until(b'\n', &mut out)?;
+                if n == 0 {
+                    break;
+                }
+                if !out.ends_with(b"\n") {
+                    out.push(b'\n');
+                }
             }
-            if !out.ends_with(b"\n") {
-                out.push(b'\n');
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Stream the ENTIRE NDJSON spill file to `writer` in O(1) memory as NDJSON, JSON array,
@@ -1300,6 +1338,10 @@ impl NdjsonPageHandle {
 
 impl Drop for NdjsonPageHandle {
     fn drop(&mut self) {
+        // Explicitly release cached file handles BEFORE removing files (required on Windows).
+        if let Ok(mut guard) = self.readers.lock() {
+            let _ = guard.take();
+        }
         let _ = fs::remove_file(&self.data_path);
         let _ = fs::remove_file(&self.index_path);
     }
@@ -1412,108 +1454,135 @@ pub(crate) fn arrow_cell_to_text(array: &dyn Array, row_idx: usize) -> Option<St
     }
 }
 
-fn arrow_cell_to_json_value(array: &dyn Array, row_idx: usize) -> serde_json::Value {
+fn write_arrow_cell_json<W: Write>(
+    writer: &mut W,
+    array: &dyn Array,
+    row_idx: usize,
+) -> CairnResult<()> {
     if array.is_null(row_idx) {
-        return serde_json::Value::Null;
+        writer.write_all(b"null")?;
+        return Ok(());
     }
     match array.data_type() {
-        DataType::Null => serde_json::Value::Null,
-        DataType::Boolean => array
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .map_or(serde_json::Value::Null, |a| {
-                serde_json::Value::Bool(a.value(row_idx))
-            }),
-        DataType::Int8 => array
-            .as_any()
-            .downcast_ref::<Int8Array>()
-            .map_or(serde_json::Value::Null, |a| {
-                serde_json::Value::Number(a.value(row_idx).into())
-            }),
-        DataType::Int16 => array
-            .as_any()
-            .downcast_ref::<Int16Array>()
-            .map_or(serde_json::Value::Null, |a| {
-                serde_json::Value::Number(a.value(row_idx).into())
-            }),
-        DataType::Int32 => array
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .map_or(serde_json::Value::Null, |a| {
-                serde_json::Value::Number(a.value(row_idx).into())
-            }),
-        DataType::Int64 => {
-            array
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .map_or(serde_json::Value::Null, |a| {
-                    let v = a.value(row_idx);
-                    // Preserve exact BigInt precision beyond IEEE-754 safe integer range.
-                    if v.unsigned_abs() > JS_MAX_SAFE_INTEGER {
-                        serde_json::Value::String(v.to_string())
-                    } else {
-                        serde_json::Value::Number(v.into())
-                    }
-                })
+        DataType::Null => writer.write_all(b"null")?,
+        DataType::Boolean => {
+            if let Some(a) = array.as_any().downcast_ref::<BooleanArray>() {
+                writer.write_all(if a.value(row_idx) { b"true" } else { b"false" })?;
+            } else {
+                writer.write_all(b"null")?;
+            }
         }
-        DataType::UInt8 => array
-            .as_any()
-            .downcast_ref::<UInt8Array>()
-            .map_or(serde_json::Value::Null, |a| {
-                serde_json::Value::Number(a.value(row_idx).into())
-            }),
-        DataType::UInt16 => array
-            .as_any()
-            .downcast_ref::<UInt16Array>()
-            .map_or(serde_json::Value::Null, |a| {
-                serde_json::Value::Number(a.value(row_idx).into())
-            }),
-        DataType::UInt32 => array
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .map_or(serde_json::Value::Null, |a| {
-                serde_json::Value::Number(a.value(row_idx).into())
-            }),
+        DataType::Int8 => {
+            if let Some(a) = array.as_any().downcast_ref::<Int8Array>() {
+                write!(writer, "{}", a.value(row_idx))?;
+            } else {
+                writer.write_all(b"null")?;
+            }
+        }
+        DataType::Int16 => {
+            if let Some(a) = array.as_any().downcast_ref::<Int16Array>() {
+                write!(writer, "{}", a.value(row_idx))?;
+            } else {
+                writer.write_all(b"null")?;
+            }
+        }
+        DataType::Int32 => {
+            if let Some(a) = array.as_any().downcast_ref::<Int32Array>() {
+                write!(writer, "{}", a.value(row_idx))?;
+            } else {
+                writer.write_all(b"null")?;
+            }
+        }
+        DataType::Int64 => {
+            if let Some(a) = array.as_any().downcast_ref::<Int64Array>() {
+                let v = a.value(row_idx);
+                // Preserve exact BigInt precision beyond IEEE-754 safe integer range.
+                if v.unsigned_abs() > JS_MAX_SAFE_INTEGER {
+                    write!(writer, "\"{v}\"")?;
+                } else {
+                    write!(writer, "{v}")?;
+                }
+            } else {
+                writer.write_all(b"null")?;
+            }
+        }
+        DataType::UInt8 => {
+            if let Some(a) = array.as_any().downcast_ref::<UInt8Array>() {
+                write!(writer, "{}", a.value(row_idx))?;
+            } else {
+                writer.write_all(b"null")?;
+            }
+        }
+        DataType::UInt16 => {
+            if let Some(a) = array.as_any().downcast_ref::<UInt16Array>() {
+                write!(writer, "{}", a.value(row_idx))?;
+            } else {
+                writer.write_all(b"null")?;
+            }
+        }
+        DataType::UInt32 => {
+            if let Some(a) = array.as_any().downcast_ref::<UInt32Array>() {
+                write!(writer, "{}", a.value(row_idx))?;
+            } else {
+                writer.write_all(b"null")?;
+            }
+        }
         DataType::UInt64 => {
-            array
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .map_or(serde_json::Value::Null, |a| {
-                    let v = a.value(row_idx);
-                    if v > JS_MAX_SAFE_INTEGER {
-                        serde_json::Value::String(v.to_string())
-                    } else {
-                        serde_json::Value::Number(v.into())
-                    }
-                })
+            if let Some(a) = array.as_any().downcast_ref::<UInt64Array>() {
+                let v = a.value(row_idx);
+                if v > JS_MAX_SAFE_INTEGER {
+                    write!(writer, "\"{v}\"")?;
+                } else {
+                    write!(writer, "{v}")?;
+                }
+            } else {
+                writer.write_all(b"null")?;
+            }
         }
         DataType::Float32 => {
-            array
-                .as_any()
-                .downcast_ref::<Float32Array>()
-                .map_or(serde_json::Value::Null, |a| {
-                    let v = f64::from(a.value(row_idx));
-                    serde_json::Number::from_f64(v).map_or_else(
-                        || serde_json::Value::String(v.to_string()),
-                        serde_json::Value::Number,
-                    )
-                })
+            if let Some(a) = array.as_any().downcast_ref::<Float32Array>() {
+                let v = f64::from(a.value(row_idx));
+                if v.is_finite() {
+                    serde_json::to_writer(&mut *writer, &v)?;
+                } else {
+                    serde_json::to_writer(&mut *writer, &v.to_string())?;
+                }
+            } else {
+                writer.write_all(b"null")?;
+            }
         }
         DataType::Float64 => {
-            array
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .map_or(serde_json::Value::Null, |a| {
-                    let v = a.value(row_idx);
-                    serde_json::Number::from_f64(v).map_or_else(
-                        || serde_json::Value::String(v.to_string()),
-                        serde_json::Value::Number,
-                    )
-                })
+            if let Some(a) = array.as_any().downcast_ref::<Float64Array>() {
+                let v = a.value(row_idx);
+                if v.is_finite() {
+                    serde_json::to_writer(&mut *writer, &v)?;
+                } else {
+                    serde_json::to_writer(&mut *writer, &v.to_string())?;
+                }
+            } else {
+                writer.write_all(b"null")?;
+            }
         }
-        _ => arrow_cell_to_text(array, row_idx)
-            .map_or(serde_json::Value::Null, serde_json::Value::String),
+        DataType::Utf8 => {
+            if let Some(a) = array.as_any().downcast_ref::<StringArray>() {
+                serde_json::to_writer(&mut *writer, a.value(row_idx))?;
+            } else {
+                writer.write_all(b"null")?;
+            }
+        }
+        DataType::LargeUtf8 => {
+            if let Some(a) = array.as_any().downcast_ref::<LargeStringArray>() {
+                serde_json::to_writer(&mut *writer, a.value(row_idx))?;
+            } else {
+                writer.write_all(b"null")?;
+            }
+        }
+        _ => match arrow_cell_to_text(array, row_idx) {
+            Some(text) => serde_json::to_writer(&mut *writer, &text)?,
+            None => writer.write_all(b"null")?,
+        },
     }
+    Ok(())
 }
 
 fn arrow_cell_to_sql_literal(array: &dyn Array, row_idx: usize, dialect: SqlDialect) -> String {
@@ -1525,7 +1594,14 @@ fn arrow_cell_to_sql_literal(array: &dyn Array, row_idx: usize, dialect: SqlDial
         DataType::Boolean => array.as_any().downcast_ref::<BooleanArray>().map_or_else(
             || "NULL".to_string(),
             |a| {
-                if a.value(row_idx) {
+                let v = a.value(row_idx);
+                if dialect == SqlDialect::TSql {
+                    if v {
+                        "1".to_string()
+                    } else {
+                        "0".to_string()
+                    }
+                } else if v {
                     "TRUE".to_string()
                 } else {
                     "FALSE".to_string()
@@ -1577,12 +1653,16 @@ fn write_arrow_row_json<W: Write>(
     col_names: &[&str],
     row_idx: usize,
 ) -> CairnResult<()> {
-    let mut obj = serde_json::Map::with_capacity(col_names.len());
+    writer.write_all(b"{")?;
     for (col_idx, &name) in col_names.iter().enumerate() {
-        let val = arrow_cell_to_json_value(batch.column(col_idx).as_ref(), row_idx);
-        obj.insert(name.to_string(), val);
+        if col_idx > 0 {
+            writer.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut *writer, name)?;
+        writer.write_all(b":")?;
+        write_arrow_cell_json(&mut *writer, batch.column(col_idx).as_ref(), row_idx)?;
     }
-    serde_json::to_writer(writer, &serde_json::Value::Object(obj))?;
+    writer.write_all(b"}")?;
     Ok(())
 }
 

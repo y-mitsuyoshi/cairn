@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { useI18n } from "../../i18n";
 import type { EngineId, QueryHistoryEntry } from "../../ipc/tauriClient";
 import { engineToParadigm, getEngineMeta } from "../../utils/engineCatalog";
 
@@ -26,6 +27,7 @@ export function QueryHistoryDrawer({
   onClear,
   onSelectSql,
 }: QueryHistoryDrawerProps) {
+  const { t } = useI18n();
   const [search, setSearch] = useState("");
   const [allProfiles, setAllProfiles] = useState(false);
   const [paradigmFilter, setParadigmFilter] = useState<ParadigmFilter>("all");
@@ -72,7 +74,7 @@ export function QueryHistoryDrawer({
       role="dialog"
       aria-modal="true"
       aria-label="Query History"
-      className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-xs dark:bg-slate-950/60"
+      className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[2px]"
       onClick={onClose}
       onKeyDown={(e) => {
         if (e.key === "Tab" && dialogRef.current) {
@@ -95,23 +97,24 @@ export function QueryHistoryDrawer({
     >
       <div
         ref={dialogRef}
-        className="flex h-full w-full max-w-md flex-col border-l border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        style={{ boxShadow: "var(--shadow-modal)" }}
+        className="flex h-full w-full max-w-md flex-col border-l border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Query History (Redacted)
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-4 py-3">
+          <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+            {t("modal.queryHistory")} (Redacted)
           </h3>
           <button
             type="button"
             onClick={onClose}
-            className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            Close
+            {t("common.close")}
           </button>
         </div>
 
-        <div className="space-y-2 border-b border-slate-200 px-3 py-2 text-xs dark:border-slate-800">
+        <div className="space-y-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-2 text-xs">
           <div className="flex items-center gap-2">
             <input
               ref={searchRef}
@@ -125,12 +128,12 @@ export function QueryHistoryDrawer({
                 }
               }}
               placeholder="Search history..."
-              className="min-w-0 flex-1 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-xs text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              className="min-w-0 flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             />
             <button
               type="button"
               onClick={() => onRefresh(search, allProfiles)}
-              className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               Search
             </button>
@@ -141,18 +144,18 @@ export function QueryHistoryDrawer({
                   setConfirmClear(false);
                   onClear(allProfiles);
                 }}
-                className="rounded bg-red-600 px-2 py-1 font-semibold text-white hover:bg-red-500"
+                className="rounded-md bg-[var(--env-prod)] px-2 py-1 font-semibold text-white hover:opacity-90"
               >
-                Confirm
+                {t("conn.confirmDelete")}
               </button>
             ) : (
               <button
                 type="button"
                 disabled={entries.length === 0}
                 onClick={() => setConfirmClear(true)}
-                className="rounded border border-red-500/40 px-2 py-1 text-red-600 hover:bg-red-50 disabled:opacity-40 dark:text-red-300 dark:hover:bg-red-950/40"
+                className="rounded-md border border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] px-2 py-1 text-[var(--env-prod)] hover:opacity-90 disabled:opacity-40"
               >
-                Clear
+                {t("console.clear")}
               </button>
             )}
           </div>
@@ -161,7 +164,7 @@ export function QueryHistoryDrawer({
             <div className="flex items-center gap-1">
               {(
                 [
-                  ["all", "All"],
+                  ["all", t("conn.filterAll")],
                   ["relational", "SQL"],
                   ["document", "Doc"],
                   ["key_value", "KV"],
@@ -171,23 +174,23 @@ export function QueryHistoryDrawer({
                   key={id}
                   type="button"
                   onClick={() => setParadigmFilter(id)}
-                  className={`rounded px-2 py-0.5 text-[11px] ${
+                  className={`rounded-md px-2 py-0.5 text-[11px] transition ${
                     paradigmFilter === id
-                      ? "bg-emerald-600 text-white"
-                      : "text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
+                      ? "bg-[var(--accent-solid)] text-[var(--accent-fg)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   }`}
                 >
                   {label}
                 </button>
               ))}
             </div>
-            <label className="flex cursor-pointer items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300">
+            <label className="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]">
               <input
                 type="checkbox"
                 aria-label="Show history across all profiles"
                 checked={allProfiles}
                 onChange={(e) => setAllProfiles(e.target.checked)}
-                className="h-3 w-3 accent-emerald-500"
+                className="h-3 w-3 accent-[var(--accent-solid)]"
               />
               <span>All Profiles</span>
             </label>
@@ -196,7 +199,9 @@ export function QueryHistoryDrawer({
 
         <div className="min-h-0 flex-1 overflow-auto p-3 text-xs">
           {filteredEntries.length === 0 ? (
-            <p className="py-8 text-center text-slate-500">No query history entries found.</p>
+            <p className="py-8 text-center text-[var(--text-muted)]">
+              No query history entries found.
+            </p>
           ) : (
             <ul className="space-y-2">
               {filteredEntries.map((entry) => {
@@ -204,33 +209,35 @@ export function QueryHistoryDrawer({
                 return (
                   <li
                     key={entry.id}
-                    className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/80"
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5"
                   >
-                    <div className="mb-1 flex items-center justify-between text-[10px] text-slate-500">
+                    <div className="mb-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
                       <div className="flex items-center gap-1.5">
-                        <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                        <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
                           {getEngineMeta(entry.engine).shortLabel}
                         </span>
                         <span
                           className={
                             entry.status.toLowerCase().includes("succeed") ||
                             entry.status.toLowerCase() === "ok"
-                              ? "text-emerald-600 dark:text-emerald-400"
-                              : "text-red-600 dark:text-red-400"
+                              ? "text-[var(--env-dev)]"
+                              : "text-[var(--env-prod)]"
                           }
                         >
                           {entry.status}
                         </span>
-                        <span>{entry.elapsed_ms} ms</span>
-                        {entry.row_count !== null ? <span>{entry.row_count} rows</span> : null}
+                        <span className="tabular-nums">{entry.elapsed_ms} ms</span>
+                        {entry.row_count !== null ? (
+                          <span className="tabular-nums">{entry.row_count} rows</span>
+                        ) : null}
                       </div>
-                      <span>
+                      <span className="tabular-nums">
                         {entry.executed_at_ms > 0
                           ? new Date(entry.executed_at_ms).toLocaleString()
                           : ""}
                       </span>
                     </div>
-                    <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] text-slate-800 dark:text-slate-200">
+                    <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] text-[var(--text-primary)]">
                       {entry.redacted_sql}
                     </pre>
                     {isSql ? (
@@ -241,7 +248,7 @@ export function QueryHistoryDrawer({
                             onSelectSql(entry.redacted_sql);
                             onClose();
                           }}
-                          className="rounded border border-emerald-600/50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                          className="rounded-md border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:opacity-90"
                         >
                           Load into SQL Editor
                         </button>

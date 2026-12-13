@@ -27,7 +27,6 @@ import {
   formatAsSqlInClause,
   formatAsTsv,
   formatSqlLiteral,
-  quoteQualifiedTableName,
   quoteSqlIdentifier,
 } from "../utils/exportData";
 import {
@@ -36,12 +35,14 @@ import {
   type VisualFilterCombinator,
   type VisualFilterOperator,
   type VisualSortChip,
+  buildSelectLimitSql,
   buildVisualBrowseSql,
   bytesToHexString,
   classifyCellType,
   compareGridCellValues,
   findTableMeta,
   formatFullHexDump,
+  isNumericSqlType,
   listSchemaTableNames,
 } from "../utils/sqlUtils";
 import {
@@ -478,6 +479,7 @@ export function VirtualResultGrid({
   const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const requestedPagesRef = useRef<Set<number>>(new Set());
+  const statsReqSeqRef = useRef(0);
 
   const [selectedCell, setSelectedCell] = useState<SelectedCellCoord | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -551,6 +553,7 @@ export function VirtualResultGrid({
   }, []);
 
   useEffect(() => {
+    statsReqSeqRef.current += 1;
     setSelectedCell(null);
     setQuickLookOpen(false);
     setStatsState(null);
@@ -898,20 +901,39 @@ export function VirtualResultGrid({
         const refCol = fk.referenced_columns[i] ?? srcCol;
         if (!srcCol || !refCol) continue;
         const idx = columns.findIndex((c) => c.name.toLowerCase() === srcCol.toLowerCase());
-        if (idx === -1) continue;
+        if (idx === -1) {
+          useToastStore
+            .getState()
+            .pushToast(
+              `Cannot follow composite FK: column "${srcCol}" is not in the current result projection.`,
+              "warning",
+              3500,
+            );
+          return;
+        }
+        const colType = columns[idx]?.typeLabel;
         const val = rowCells[idx] ?? null;
         const refIdent = quoteSqlIdentifier(refCol, engine, spannerDialect);
         if (val === null) {
           predicates.push(`${refIdent} IS NULL`);
-        } else if (PURE_INT_RE.test(val.trim()) && val.trim().length <= 18) {
+        } else if (
+          isNumericSqlType(colType) &&
+          PURE_INT_RE.test(val.trim()) &&
+          val.trim().length <= 18
+        ) {
           predicates.push(`${refIdent} = ${val.trim()}`);
         } else {
           predicates.push(`${refIdent} = ${formatSqlLiteral(val, engine, spannerDialect)}`);
         }
       }
       if (predicates.length === 0) return;
-      const targetIdent = quoteQualifiedTableName(fk.referenced_table, engine, spannerDialect);
-      const sql = `SELECT * FROM ${targetIdent} WHERE ${predicates.join(" AND ")} LIMIT 100;`;
+      const sql = buildSelectLimitSql({
+        engine,
+        tableName: fk.referenced_table,
+        ...(spannerDialect ? { spannerDialect } : {}),
+        whereClause: predicates.join(" AND "),
+        limit: 100,
+      });
       onNavigateFk(fk.referenced_table, sql, inNewTab);
     },
     [columns, engine, spannerDialect, onNavigateFk],
@@ -1054,9 +1076,11 @@ export function VirtualResultGrid({
     const col = columns[colIdx];
     if (!col) return;
     if (statsState?.colIdx === colIdx) {
+      statsReqSeqRef.current += 1;
       setStatsState(null);
       return;
     }
+    const seq = ++statsReqSeqRef.current;
     if (!onComputeColumnStats) {
       setStatsState({
         colIdx,
@@ -1069,6 +1093,7 @@ export function VirtualResultGrid({
     setStatsState({ colIdx, loading: true, stats: null, error: null });
     try {
       const result = await onComputeColumnStats(colIdx);
+      if (statsReqSeqRef.current !== seq) return;
       setStatsState({
         colIdx,
         loading: false,
@@ -1076,6 +1101,7 @@ export function VirtualResultGrid({
         error: null,
       });
     } catch (err) {
+      if (statsReqSeqRef.current !== seq) return;
       setStatsState({
         colIdx,
         loading: false,
@@ -1100,6 +1126,23 @@ export function VirtualResultGrid({
 
   const stepSelectedRow = (delta: -1 | 1) => {
     if (!selectedCell) return;
+    if (continuousMode) {
+      if (totalRows <= 0) return;
+      const nextAbs = Math.max(0, Math.min(totalRows - 1, selectedCell.absRowIndex + delta));
+      const nextPageIdx = Math.floor(nextAbs / Math.max(1, pageSize));
+      const nextRowInPage = nextAbs % Math.max(1, pageSize);
+      rowVirtualizer.scrollToIndex(nextAbs, { align: "auto" });
+      if (getPageByIndex(nextPageIdx)) {
+        handleSelectCell(nextAbs, nextPageIdx, nextRowInPage, selectedCell.colIdx, false);
+      } else if (onFetchCachePage) {
+        void Promise.resolve(onFetchCachePage(nextPageIdx)).then((loaded) => {
+          if (loaded) {
+            handleSelectCell(nextAbs, nextPageIdx, nextRowInPage, selectedCell.colIdx, false);
+          }
+        });
+      }
+      return;
+    }
     const curVisIdx = visibleRowIndices.indexOf(selectedCell.rowInPage);
     if (curVisIdx === -1) return;
     const nextVisIdx = Math.max(0, Math.min(visibleRowIndices.length - 1, curVisIdx + delta));
@@ -1228,6 +1271,14 @@ export function VirtualResultGrid({
     }
   };
 
+  const columnTypesMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const c of columns) {
+      map[c.name] = c.typeLabel;
+    }
+    return map;
+  }, [columns]);
+
   const visualSqlPreview = useMemo(() => {
     if (!visualBarOpen || !tableName.trim()) return "";
     return buildVisualBrowseSql({
@@ -1238,6 +1289,7 @@ export function VirtualResultGrid({
       combinator: visualCombinator,
       sorts: visualSorts,
       limit: Math.max(pageSize, 100),
+      columnTypes: columnTypesMap,
     });
   }, [
     visualBarOpen,
@@ -1248,6 +1300,7 @@ export function VirtualResultGrid({
     visualCombinator,
     visualSorts,
     pageSize,
+    columnTypesMap,
   ]);
 
   if (!meta) {
@@ -1769,9 +1822,7 @@ export function VirtualResultGrid({
       {/* PK-less Table Safety Warning */}
       {pkResolution.isPkLessTable && !readOnly ? (
         <div className="border-b border-[var(--env-staging)]/35 bg-[var(--env-staging-soft)] px-3 py-1 text-[11px] text-[var(--text-primary)]">
-          Warning: No primary key detected on{" "}
-          <span className="font-mono font-semibold">{tableName}</span> — staged UPDATE/DELETE
-          statements use fallback column matching and may affect multiple rows.
+          <span className="font-mono font-semibold">{tableName}</span> — {t("grid.noPkWarning")}
         </div>
       ) : null}
 
@@ -1982,10 +2033,13 @@ export function VirtualResultGrid({
             </span>
             <button
               type="button"
-              onClick={() => setStatsState(null)}
+              onClick={() => {
+                statsReqSeqRef.current += 1;
+                setStatsState(null);
+              }}
               className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
             >
-              Close
+              {t("common.close")}
             </button>
           </div>
           {statsState.error ? (
@@ -2095,7 +2149,17 @@ export function VirtualResultGrid({
       <div className="flex min-h-0 flex-1">
         {transposed ? (
           /* DataGrip Transposed View (Columns as rows, Loaded Rows as columns) */
-          <div className="min-h-0 flex-1 overflow-auto font-mono text-xs">
+          <div
+            tabIndex={0}
+            aria-label="Transposed results grid"
+            onKeyDown={handleGridKeyDown}
+            className="flex min-h-0 flex-1 flex-col overflow-auto font-mono text-xs focus:outline-none"
+          >
+            {visibleRowIndices.length > 50 ? (
+              <div className="sticky left-0 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-1 font-sans text-[11px] text-[var(--text-muted)]">
+                Showing first 50 of {visibleRowIndices.length.toLocaleString()} loaded rows in Transpose view.
+              </div>
+            ) : null}
             <table className="w-max min-w-full border-collapse">
               <thead className="sticky top-0 z-10 bg-[var(--bg-elevated)] text-left text-[11px]">
                 <tr className="border-b border-[var(--border-subtle)]">
@@ -2213,54 +2277,75 @@ export function VirtualResultGrid({
                       </button>
                       <span>+NEW</span>
                     </div>
-                    {[...pinnedColIndices, ...visibleUnpinnedColIndices].map((colIdx) => {
-                      const col = columns[colIdx];
-                      if (!col) return null;
-                      const width = effectiveColWidths[colIdx] ?? DEFAULT_COL_WIDTH;
-                      const isPinned = pinnedColIndices.includes(colIdx);
-                      const stickyLeft = isPinned ? pinnedLeftOffsets[colIdx] : undefined;
-                      const val = ins.values[col.name] ?? null;
-                      const isNull = val === null;
-                      return (
-                        <div
-                          key={colIdx}
-                          style={{
-                            width: `${width}px`,
-                            ...(stickyLeft !== undefined ? { left: `${stickyLeft}px` } : {}),
-                          }}
-                          className={`flex shrink-0 items-center gap-1 border-r border-[var(--env-dev)]/25 px-1.5 py-1 ${
-                            isPinned ? "sticky z-10 bg-[var(--bg-surface)]" : ""
-                          }`}
-                        >
-                          <input
-                            type="text"
-                            aria-label={`New row ${insIdx + 1} ${col.name}`}
-                            disabled={isNull}
-                            value={isNull ? "" : val}
-                            placeholder={isNull ? "NULL" : '""'}
-                            onChange={(e) =>
-                              updateRowInsertCell(ins.tempId, col.name, e.target.value)
-                            }
-                            className="min-w-0 flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)] placeholder:italic placeholder:text-[var(--text-muted)] disabled:opacity-50"
-                          />
-                          <button
-                            type="button"
-                            aria-label={`Toggle NULL for new row ${insIdx + 1} ${col.name}`}
-                            title={isNull ? "Switch to empty string" : "Set to NULL"}
-                            onClick={() =>
-                              updateRowInsertCell(ins.tempId, col.name, isNull ? "" : null)
-                            }
-                            className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-semibold ${
-                              isNull
-                                ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
-                                : "border border-[var(--border-subtle)] text-[var(--text-muted)]"
+                    {(() => {
+                      const renderInsertCell = (colIdx: number, isPinned: boolean) => {
+                        const col = columns[colIdx];
+                        if (!col) return null;
+                        const width = effectiveColWidths[colIdx] ?? DEFAULT_COL_WIDTH;
+                        const stickyLeft = isPinned ? pinnedLeftOffsets[colIdx] : undefined;
+                        const val = ins.values[col.name] ?? null;
+                        const isNull = val === null;
+                        return (
+                          <div
+                            key={colIdx}
+                            style={{
+                              width: `${width}px`,
+                              ...(stickyLeft !== undefined ? { left: `${stickyLeft}px` } : {}),
+                            }}
+                            className={`flex shrink-0 items-center gap-1 border-r border-[var(--env-dev)]/25 px-1.5 py-1 ${
+                              isPinned ? "sticky z-10 bg-[var(--bg-surface)]" : ""
                             }`}
                           >
-                            NULL
-                          </button>
-                        </div>
+                            <input
+                              type="text"
+                              aria-label={`New row ${insIdx + 1} ${col.name}`}
+                              disabled={isNull}
+                              value={isNull ? "" : val}
+                              placeholder={isNull ? "NULL" : '""'}
+                              onChange={(e) =>
+                                updateRowInsertCell(ins.tempId, col.name, e.target.value)
+                              }
+                              className="min-w-0 flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)] placeholder:italic placeholder:text-[var(--text-muted)] disabled:opacity-50"
+                            />
+                            <button
+                              type="button"
+                              aria-label={`Toggle NULL for new row ${insIdx + 1} ${col.name}`}
+                              title={isNull ? "Switch to empty string" : "Set to NULL"}
+                              onClick={() =>
+                                updateRowInsertCell(ins.tempId, col.name, isNull ? "" : null)
+                              }
+                              className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-semibold ${
+                                isNull
+                                  ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                                  : "border border-[var(--border-subtle)] text-[var(--text-muted)]"
+                              }`}
+                            >
+                              NULL
+                            </button>
+                          </div>
+                        );
+                      };
+                      return (
+                        <>
+                          {pinnedColIndices.map((colIdx) => renderInsertCell(colIdx, true))}
+                          {unpinnedLeftSpacerPx > 0 ? (
+                            <div
+                              style={{ width: `${unpinnedLeftSpacerPx}px` }}
+                              className="shrink-0"
+                            />
+                          ) : null}
+                          {visibleUnpinnedColIndices.map((colIdx) =>
+                            renderInsertCell(colIdx, false),
+                          )}
+                          {unpinnedRightSpacerPx > 0 ? (
+                            <div
+                              style={{ width: `${unpinnedRightSpacerPx}px` }}
+                              className="shrink-0"
+                            />
+                          ) : null}
+                        </>
                       );
-                    })}
+                    })()}
                   </div>
                 ))}
               </div>
@@ -2667,68 +2752,74 @@ export function VirtualResultGrid({
                   </pre>
 
                   {!readOnly ? (
-                    <div className="mt-2.5 space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
-                      <div className="flex items-center justify-between font-sans">
-                        <label className="text-[10px] font-medium uppercase text-[var(--text-muted)]">
-                          Stage Cell Edit
-                        </label>
-                        <label className="flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-secondary)]">
-                          <input
-                            type="checkbox"
-                            aria-label="Set cell to NULL"
-                            checked={draftIsNull}
-                            onChange={(e) => setDraftIsNull(e.target.checked)}
-                          />
-                          <span>NULL</span>
-                        </label>
+                    selectedCell.rawBytes ? (
+                      <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2 font-sans text-[11px] text-[var(--text-muted)]">
+                        Binary blob (read-only) — switch to the HEX tab above to inspect or copy raw bytes.
                       </div>
-                      <textarea
-                        ref={editTextareaRef}
-                        aria-label="Cell edit value"
-                        rows={3}
-                        disabled={draftIsNull}
-                        value={draftIsNull ? "" : draftEdit}
-                        placeholder={draftIsNull ? "NULL" : "Enter value…"}
-                        onChange={(e) => setDraftEdit(e.target.value)}
-                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)] disabled:opacity-50"
-                      />
-                      <div className="flex gap-1.5 font-sans">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const page = getPageByIndex(selectedCell.pageIndex);
-                            const row = page?.rows[selectedCell.rowInPage] ?? [];
-                            const orig = row[selectedCell.colIdx] ?? null;
-                            const nextVal = draftIsNull ? null : draftEdit;
-                            stageCellEdit({
-                              rowKey: selectedCell.rowKey,
-                              pkColumn: selectedCell.pkColumn,
-                              pkValue: selectedCell.pkValue,
-                              ...(selectedCell.pkValues
-                                ? { pkValues: selectedCell.pkValues }
-                                : {}),
-                              column: selectedCell.colName,
-                              originalValue: orig,
-                              nextValue: nextVal,
-                            });
-                          }}
-                          className="flex-1 rounded-lg bg-[var(--accent-solid)] px-2 py-1.5 text-xs font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)]"
-                        >
-                          Stage Change (Local Buffer)
-                        </button>
-                        {selectedStaged ? (
+                    ) : (
+                      <div className="mt-2.5 space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
+                        <div className="flex items-center justify-between font-sans">
+                          <label className="text-[10px] font-medium uppercase text-[var(--text-muted)]">
+                            Stage Cell Edit
+                          </label>
+                          <label className="flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-secondary)]">
+                            <input
+                              type="checkbox"
+                              aria-label="Set cell to NULL"
+                              checked={draftIsNull}
+                              onChange={(e) => setDraftIsNull(e.target.checked)}
+                            />
+                            <span>NULL</span>
+                          </label>
+                        </div>
+                        <textarea
+                          ref={editTextareaRef}
+                          aria-label="Cell edit value"
+                          rows={3}
+                          disabled={draftIsNull}
+                          value={draftIsNull ? "" : draftEdit}
+                          placeholder={draftIsNull ? "NULL" : "Enter value…"}
+                          onChange={(e) => setDraftEdit(e.target.value)}
+                          className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1.5 text-xs text-[var(--text-primary)] disabled:opacity-50"
+                        />
+                        <div className="flex gap-1.5 font-sans">
                           <button
                             type="button"
-                            onClick={() =>
-                              revertCellEdit(selectedCell.rowKey, selectedCell.colName)
-                            }
-                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
+                            onClick={() => {
+                              const page = getPageByIndex(selectedCell.pageIndex);
+                              const row = page?.rows[selectedCell.rowInPage] ?? [];
+                              const orig = row[selectedCell.colIdx] ?? null;
+                              const nextVal = draftIsNull ? null : draftEdit;
+                              stageCellEdit({
+                                rowKey: selectedCell.rowKey,
+                                pkColumn: selectedCell.pkColumn,
+                                pkValue: selectedCell.pkValue,
+                                ...(selectedCell.pkValues
+                                  ? { pkValues: selectedCell.pkValues }
+                                  : {}),
+                                column: selectedCell.colName,
+                                originalValue: orig,
+                                nextValue: nextVal,
+                              });
+                            }}
+                            className="flex-1 rounded-lg bg-[var(--accent-solid)] px-2 py-1.5 text-xs font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)]"
                           >
-                            Revert
+                            Stage Change (Local Buffer)
                           </button>
-                        ) : null}
+                          {selectedStaged ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                revertCellEdit(selectedCell.rowKey, selectedCell.colName)
+                              }
+                              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
+                            >
+                              Revert
+                            </button>
+                          ) : null}
+                        </div>
                       </div>
-                    </div>
+                    )
                   ) : null}
                 </>
               )}

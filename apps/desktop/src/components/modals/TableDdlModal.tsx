@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 
+import { useI18n } from "../../i18n";
 import { useToastStore } from "../../store/toastStore";
 
 export interface TableDdlModalProps {
@@ -17,6 +18,7 @@ export function TableDdlModal({
   isLoading,
   onClose,
 }: TableDdlModalProps) {
+  const { t } = useI18n();
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
@@ -53,7 +55,7 @@ export function TableDdlModal({
       role="dialog"
       aria-modal="true"
       aria-label={`Table DDL ${title}`}
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/40 p-6 backdrop-blur-xs dark:bg-slate-950/75"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-6 backdrop-blur-[2px]"
       onClick={onClose}
       onKeyDown={(e) => {
         if (e.key === "Tab" && dialogRef.current) {
@@ -76,12 +78,13 @@ export function TableDdlModal({
     >
       <div
         ref={dialogRef}
-        className="flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        style={{ boxShadow: "var(--shadow-modal)" }}
+        className="flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-          <h3 className="font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
-            DDL — {title}
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-4 py-3">
+          <h3 className="font-mono text-sm font-semibold text-[var(--text-primary)]">
+            {t("modal.tableDdl")} — {title}
           </h3>
           <div className="flex items-center gap-2">
             {ddl ? (
@@ -93,24 +96,24 @@ export function TableDdlModal({
                   }
                   useToastStore.getState().pushToast("Copied DDL to clipboard", "info", 2000);
                 }}
-                className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                Copy DDL
+                {t("common.copy")} DDL
               </button>
             ) : null}
             <button
               ref={closeBtnRef}
               type="button"
               onClick={onClose}
-              className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              Close
+              {t("common.close")}
             </button>
           </div>
         </div>
 
-        <pre className="min-h-40 flex-1 overflow-auto bg-slate-100 p-4 font-mono text-xs leading-relaxed text-slate-900 dark:bg-slate-950 dark:text-emerald-300">
-          {isLoading ? "Loading DDL..." : (ddl || "-- DDL unavailable for this table.")}
+        <pre className="min-h-40 flex-1 overflow-auto bg-[var(--bg-canvas)] p-4 font-mono text-xs leading-relaxed text-[var(--text-primary)]">
+          {isLoading ? t("common.loading") : (ddl || "-- DDL unavailable for this table.")}
         </pre>
       </div>
     </div>

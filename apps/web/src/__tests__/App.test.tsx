@@ -1,0 +1,156 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { App } from "../App";
+import { DATABASE_GROUPS, TOTAL_SUPPORTED_DATABASES } from "../data/databases";
+import { FALLBACK_MANIFEST, type DownloadsManifest } from "../lib/downloads";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const SIGNED_MANIFEST: DownloadsManifest = {
+  ...FALLBACK_MANIFEST,
+  version: "0.2.0",
+  tag: "v0.2.0",
+  platforms: {
+    ...FALLBACK_MANIFEST.platforms,
+    "windows-x64-nsis": {
+      ...FALLBACK_MANIFEST.platforms["windows-x64-nsis"]!,
+      sizeBytes: 28_500_000,
+      sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    },
+  },
+};
+
+function setSelectValue(select: HTMLSelectElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+  setter?.call(select, value);
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+describe("cairn Landing Page (App.tsx)", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    document.documentElement.classList.remove("dark");
+    document.documentElement.lang = "en";
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it("renders the OS-detected hero download CTA, version, file size, and SHA-256 copy button", () => {
+    act(() => {
+      root.render(
+        <App
+          initialLocale="en"
+          initialTheme="light"
+          initialOs="windows"
+          initialManifest={SIGNED_MANIFEST}
+          skipManifestFetch
+        />,
+      );
+    });
+
+    const cta = container.querySelector<HTMLAnchorElement>('[data-testid="primary-download-cta"]');
+    expect(cta).not.toBeNull();
+    expect(cta?.getAttribute("href")).toBe("/download/cairn-windows-x64-setup.exe");
+    expect(cta?.textContent).toContain("Download for Windows (.exe)");
+
+    expect(container.textContent).toContain("Version 0.2.0");
+    expect(container.textContent).toContain("27.2 MB");
+    expect(container.textContent).toContain("Windows 10 / 11 (64-bit)");
+
+    const shaBtn = container.querySelector<HTMLButtonElement>('[data-testid="primary-copy-sha256"]');
+    expect(shaBtn).not.toBeNull();
+    expect(shaBtn?.textContent).toContain("Copy SHA-256");
+  });
+
+  it("switches language to ja and synchronizes document.documentElement.lang", () => {
+    act(() => {
+      root.render(
+        <App
+          initialLocale="en"
+          initialTheme="light"
+          initialOs="macos"
+          initialManifest={FALLBACK_MANIFEST}
+          skipManifestFetch
+        />,
+      );
+    });
+
+    const select = container.querySelector<HTMLSelectElement>("#cairn-lang-select");
+    expect(select).not.toBeNull();
+    expect(container.textContent).toContain("One calm desktop client for twenty databases.");
+
+    act(() => {
+      setSelectValue(select!, "ja");
+    });
+
+    expect(document.documentElement.lang).toBe("ja");
+    expect(container.textContent).toContain("20種類のデータベースを、静かな一つのデスクトップで。");
+    expect(container.textContent).toContain("macOS 版をダウンロード (.dmg)");
+  });
+
+  it("toggles between light and dark themes and updates html.dark class", () => {
+    act(() => {
+      root.render(
+        <App
+          initialLocale="en"
+          initialTheme="light"
+          initialOs="linux"
+          initialManifest={FALLBACK_MANIFEST}
+          skipManifestFetch
+        />,
+      );
+    });
+
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    const toggle = container.querySelector<HTMLButtonElement>('[data-testid="theme-toggle"]');
+    expect(toggle).not.toBeNull();
+
+    act(() => {
+      toggle!.click();
+    });
+
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    expect(window.localStorage.getItem("cairn-web-theme")).toBe("dark");
+
+    act(() => {
+      toggle!.click();
+    });
+
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    expect(window.localStorage.getItem("cairn-web-theme")).toBe("light");
+  });
+
+  it("lists all 20 supported databases cleanly across 4 categories", () => {
+    expect(TOTAL_SUPPORTED_DATABASES).toBe(20);
+
+    act(() => {
+      root.render(
+        <App
+          initialLocale="en"
+          initialTheme="light"
+          initialOs="windows"
+          initialManifest={FALLBACK_MANIFEST}
+          skipManifestFetch
+        />,
+      );
+    });
+
+    const allEngines = DATABASE_GROUPS.flatMap((group) => group.engines);
+    expect(allEngines).toHaveLength(20);
+    for (const engine of allEngines) {
+      expect(container.textContent, `missing database ${engine.name}`).toContain(engine.name);
+    }
+  });
+});

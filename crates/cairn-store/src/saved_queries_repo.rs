@@ -7,13 +7,21 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use cairn_core::{now_epoch_ms, CairnError, CairnResult, EngineId, Paradigm};
+use cairn_core::{now_epoch_ms, CairnError, CairnResult, EngineId, Paradigm, Redactor};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::map_store_err;
+
+/// Maximum byte size of a saved query body (`query_text`, 256 KiB).
+pub const MAX_SAVED_QUERY_TEXT_BYTES: usize = 256 * 1024;
+const MAX_SAVED_QUERY_TITLE_BYTES: usize = 256;
+const MAX_SAVED_QUERY_DESC_BYTES: usize = 4 * 1024;
+const MAX_SAVED_QUERY_PARAMS_JSON_BYTES: usize = 64 * 1024;
+const MAX_SAVED_QUERY_TAGS: usize = 32;
+const MAX_SAVED_QUERIES_LIST_LIMIT: usize = 500;
 
 fn default_paradigm() -> Paradigm {
     Paradigm::Relational
@@ -82,10 +90,56 @@ impl SavedQueryRepo {
                 "saved query title must not be empty",
             ));
         }
+        if title.len() > MAX_SAVED_QUERY_TITLE_BYTES {
+            return Err(CairnError::invalid_input(format!(
+                "saved query title exceeds {MAX_SAVED_QUERY_TITLE_BYTES} bytes"
+            )));
+        }
         if query.query_text.trim().is_empty() {
             return Err(CairnError::invalid_input(
                 "saved query text must not be empty",
             ));
+        }
+        if query.query_text.len() > MAX_SAVED_QUERY_TEXT_BYTES {
+            return Err(CairnError::invalid_input(format!(
+                "saved query text exceeds {} KiB safety limit",
+                MAX_SAVED_QUERY_TEXT_BYTES / 1024
+            )));
+        }
+        if query
+            .description
+            .as_deref()
+            .is_some_and(|d| d.len() > MAX_SAVED_QUERY_DESC_BYTES)
+        {
+            return Err(CairnError::invalid_input(format!(
+                "saved query description exceeds {MAX_SAVED_QUERY_DESC_BYTES} bytes"
+            )));
+        }
+        if query
+            .params_schema_json
+            .as_deref()
+            .is_some_and(|p| p.len() > MAX_SAVED_QUERY_PARAMS_JSON_BYTES)
+        {
+            return Err(CairnError::invalid_input(format!(
+                "saved query params_schema_json exceeds {} KiB limit",
+                MAX_SAVED_QUERY_PARAMS_JSON_BYTES / 1024
+            )));
+        }
+        for (field, text) in [
+            ("title", title),
+            ("query_text", query.query_text.as_str()),
+            ("description", query.description.as_deref().unwrap_or("")),
+            (
+                "params_schema_json",
+                query.params_schema_json.as_deref().unwrap_or(""),
+            ),
+        ] {
+            if Redactor::contains_uri_credentials(text) || Redactor::contains_pem_private_key(text)
+            {
+                return Err(CairnError::invalid_input(format!(
+                    "saved query field `{field}` must not embed URI credentials or PEM private keys"
+                )));
+            }
         }
 
         let description = query
@@ -100,7 +154,8 @@ impl SavedQueryRepo {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let tags = normalize_tags(&query.tags);
+        let mut tags = normalize_tags(&query.tags);
+        tags.truncate(MAX_SAVED_QUERY_TAGS);
         let tags_json = serde_json::to_string(&tags)?;
         let engine_json = query
             .engine
@@ -263,7 +318,16 @@ impl SavedQueryRepo {
             next_idx += 1;
         }
 
+        let capped_limit = limit.min(MAX_SAVED_QUERIES_LIST_LIMIT);
         let tag_filter = tag.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(tag_needle) = tag_filter {
+            where_clauses.push(format!(
+                "EXISTS (SELECT 1 FROM json_each(saved_queries.tags_json) \
+                 WHERE LOWER(json_each.value) = LOWER(?{next_idx}))"
+            ));
+            bound.push(SqlValue::Text(tag_needle.to_string()));
+            next_idx += 1;
+        }
 
         let mut sql = String::from(
             "SELECT id, title, description, folder, engine, profile_id, paradigm, \
@@ -276,11 +340,8 @@ impl SavedQueryRepo {
             sql.push_str(&where_clauses.join(" AND "));
         }
         sql.push_str(" ORDER BY pinned DESC, updated_at_ms DESC, rowid DESC");
-
-        if tag_filter.is_none() {
-            sql.push_str(&format!(" LIMIT ?{next_idx}"));
-            bound.push(SqlValue::Integer(limit as i64));
-        }
+        sql.push_str(&format!(" LIMIT ?{next_idx}"));
+        bound.push(SqlValue::Integer(capped_limit as i64));
 
         let mut stmt = guard.prepare(&sql).map_err(map_store_err)?;
         let raw_rows = stmt
@@ -289,7 +350,7 @@ impl SavedQueryRepo {
             .collect::<Result<Vec<_>, _>>()
             .map_err(map_store_err)?;
 
-        let mut results = Vec::with_capacity(raw_rows.len().min(limit));
+        let mut results = Vec::with_capacity(raw_rows.len().min(capped_limit));
         for raw in raw_rows {
             let parsed = parse_raw_saved_query(raw)?;
             if let Some(tag_needle) = tag_filter {
@@ -302,7 +363,7 @@ impl SavedQueryRepo {
                 }
             }
             results.push(parsed);
-            if results.len() >= limit {
+            if results.len() >= capped_limit {
                 break;
             }
         }

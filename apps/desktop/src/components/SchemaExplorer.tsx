@@ -3,8 +3,7 @@ import { memo, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import type { EngineId, RelationalSchema, TableMeta } from "../ipc/tauriClient";
 import { useToastStore } from "../store/toastStore";
-import { quoteQualifiedTableName } from "../utils/exportData";
-import type { SpannerDialectKind } from "../utils/sqlUtils";
+import { buildSelectLimitSql, type SpannerDialectKind } from "../utils/sqlUtils";
 import {
   IconChevronDown,
   IconChevronRight,
@@ -116,8 +115,12 @@ export const SchemaExplorer = memo(function SchemaExplorer({
     const key = `${nsName}.${tbl.name}`;
     const isExpanded = Boolean(expandedTables[key]) || Boolean(search.trim());
     const qualified = buildQualified(nsName, tbl.name);
-    const quoted = quoteQualifiedTableName(qualified, engine, spannerDialect);
-    const previewSql = `SELECT * FROM ${quoted} LIMIT 100;`;
+    const previewSql = buildSelectLimitSql({
+      engine,
+      tableName: qualified,
+      spannerDialect,
+      limit: 100,
+    });
     const isView = tbl.kind.toLowerCase().includes("view");
     const foreignKeys = tbl.foreign_keys ?? [];
     const isActive =
@@ -345,18 +348,15 @@ export const SchemaExplorer = memo(function SchemaExplorer({
 
       {connected ? (
         <div className="border-b border-[var(--border-subtle)] px-2.5 py-2">
-          <div className="relative">
-            <IconSearch
-              size={12}
-              className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-[var(--text-muted)]"
-            />
+          <div className="flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 focus-within:border-[var(--accent)]">
+            <IconSearch size={12} className="shrink-0 text-[var(--text-muted)]" />
             <input
               type="text"
               aria-label="Filter schema"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={t("schema.filter")}
-              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] py-1 pr-2 pl-6 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+              className="min-w-0 flex-1 bg-transparent text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
           </div>
         </div>

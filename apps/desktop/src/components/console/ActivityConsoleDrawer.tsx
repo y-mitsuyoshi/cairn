@@ -129,7 +129,13 @@ export function ActivityConsoleDrawer({
                     {entry.summary}
                   </div>
                   {entry.detail && (
-                    <div className="truncate text-[10px] text-[var(--env-prod)]">
+                    <div
+                      className={`truncate text-[10px] ${
+                        entry.status === "error"
+                          ? "text-[var(--env-prod)]"
+                          : "text-[var(--text-muted)]"
+                      }`}
+                    >
                       {entry.detail}
                     </div>
                   )}
@@ -150,7 +156,7 @@ export function ActivityConsoleDrawer({
                 {onLoadIntoEditor && (entry.category === "query" || entry.category === "ddl") && (
                   <button
                     type="button"
-                    onClick={() => onLoadIntoEditor(entry.summary)}
+                    onClick={() => onLoadIntoEditor(entry.rawSql ?? entry.summary)}
                     className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
                   >
                     {t("console.load")}
@@ -158,7 +164,7 @@ export function ActivityConsoleDrawer({
                 )}
                 <button
                   type="button"
-                  onClick={() => copyEntry(entry.summary)}
+                  onClick={() => copyEntry(entry.rawSql ?? entry.summary)}
                   className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   title={t("console.copy")}
                 >

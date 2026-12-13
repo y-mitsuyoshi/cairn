@@ -9,7 +9,7 @@ description = "Tauri v2 thin desktop shell and Binary IPC host for cairn"
 
 [lib]
 name = "cairn_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [lints]
 workspace = true

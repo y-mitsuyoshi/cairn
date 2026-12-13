@@ -46,14 +46,15 @@ use crate::mssql::wire::{
     decode_prelogin_encryption, encode_login7, encode_prelogin, encode_sql_batch,
     parse_tds_token_stream, read_tds_message, write_tds_message, Login7Params, TdsColumnMeta,
     TdsParsedResponse, TdsServerError, TdsTlsHandshakeStream, TdsValue, PRELOGIN_ENCRYPT_NOT_SUP,
-    PRELOGIN_ENCRYPT_ON, PRELOGIN_ENCRYPT_REQ, TDS_DEFAULT_PACKET_SIZE, TDS_PACKET_ATTENTION,
-    TDS_PACKET_LOGIN7, TDS_PACKET_PRELOGIN, TDS_PACKET_SQL_BATCH,
+    PRELOGIN_ENCRYPT_OFF, PRELOGIN_ENCRYPT_ON, PRELOGIN_ENCRYPT_REQ, TDS_DEFAULT_PACKET_SIZE,
+    TDS_PACKET_ATTENTION, TDS_PACKET_LOGIN7, TDS_PACKET_PRELOGIN, TDS_PACKET_SQL_BATCH,
 };
 use crate::ssh::{SshTunnelHandle, DEFAULT_CONNECT_TIMEOUT};
 use crate::tls::{build_rustls_config, ensure_rustls_ring_provider, parse_server_name, TlsConfig};
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
 const STREAM_BATCH_ROWS: usize = 4_096;
+const DEFAULT_QUERY_IO_TIMEOUT: Duration = Duration::from_secs(300);
 
 type TableKey = (String, String);
 type FkGroupMap = HashMap<TableKey, BTreeMap<String, (String, Vec<String>, Vec<String>)>>;
@@ -106,12 +107,184 @@ fn escape_tsql_str(val: &str) -> String {
     val.replace('\'', "''")
 }
 
-fn is_tsql_read_only_safe(sql: &str) -> bool {
+/// Verify that a T-SQL batch is strictly read-only, including semicolon-free multi-statement
+/// batches such as `SELECT 1\nDROP TABLE users` and `SELECT * INTO new_tbl FROM src`.
+pub fn is_tsql_read_only_safe(sql: &str) -> bool {
     let stmts = split_statements(sql, SqlDialect::TSql);
     if stmts.is_empty() {
         return true;
     }
-    stmts.iter().all(|s| s.kind == StatementKind::Read)
+    if !stmts.iter().all(|s| s.kind == StatementKind::Read) {
+        return false;
+    }
+
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut block_comment_depth = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if block_comment_depth > 0 {
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        // Line comment -- ...
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment /* ... */ (nested in T-SQL)
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        // Single-quoted string literal ('...')
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < len && bytes[i] == b'\'' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Double-quoted identifier ("...")
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < len && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Bracketed identifier ([...])
+        if b == b'[' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b']' {
+                    i += 1;
+                    if i < len && bytes[i] == b']' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            paren_depth = paren_depth.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let kw = &sql[start..i];
+            if matches!(
+                kw.to_ascii_uppercase().as_str(),
+                "INSERT"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "MERGE"
+                    | "DROP"
+                    | "CREATE"
+                    | "ALTER"
+                    | "TRUNCATE"
+                    | "EXEC"
+                    | "EXECUTE"
+                    | "GRANT"
+                    | "REVOKE"
+                    | "DENY"
+                    | "KILL"
+                    | "BACKUP"
+                    | "RESTORE"
+                    | "BULK"
+                    | "DBCC"
+                    | "SHUTDOWN"
+                    | "RECONFIGURE"
+                    | "WRITETEXT"
+                    | "UPDATETEXT"
+                    | "READTEXT"
+                    | "SETUSER"
+                    | "REVERT"
+                    | "OPENROWSET"
+                    | "OPENDATASOURCE"
+                    | "OPENQUERY"
+                    | "SP_EXECUTESQL"
+                    | "XP_CMDSHELL"
+            ) {
+                return false;
+            }
+            if paren_depth == 0
+                && matches!(
+                    kw.to_ascii_uppercase().as_str(),
+                    "INTO"
+                        | "SET"
+                        | "USE"
+                        | "GO"
+                        | "BEGIN"
+                        | "COMMIT"
+                        | "ROLLBACK"
+                        | "SAVE"
+                        | "DECLARE"
+                        | "OPEN"
+                        | "CLOSE"
+                        | "DEALLOCATE"
+                        | "RAISERROR"
+                        | "THROW"
+                        | "WAITFOR"
+                        | "CHECKPOINT"
+                        | "ENABLE"
+                        | "DISABLE"
+                        | "SEND"
+                        | "RECEIVE"
+                )
+            {
+                return false;
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    true
 }
 
 fn map_tds_errors(errors: &[TdsServerError]) -> Option<CairnError> {
@@ -181,6 +354,9 @@ async fn open_tds_session(
         .filter(|d| !d.is_zero())
         .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
 
+    let dial_host = crate::strip_ipv6_brackets(&opts.host);
+    let host_display = crate::format_host_port(&opts.host, opts.port);
+
     let connect_fut = async {
         let mut tcp = match tunnel_local_addr {
             Some(addr) => TcpStream::connect(addr).await.map_err(|e| {
@@ -188,12 +364,11 @@ async fn open_tds_session(
                     "failed connecting to SQL Server SSH tunnel {addr}: {e}"
                 ))
             })?,
-            None => TcpStream::connect((opts.host.as_str(), opts.port))
+            None => TcpStream::connect((dial_host, opts.port))
                 .await
                 .map_err(|e| {
                     CairnError::network(format!(
-                        "failed connecting to SQL Server {}:{}: {e}",
-                        opts.host, opts.port
+                        "failed connecting to SQL Server {host_display}: {e}"
                     ))
                 })?,
         };
@@ -203,7 +378,7 @@ async fn open_tds_session(
             // TDS 8.0 strict mode: TLS handshake first, then PRELOGIN inside TLS.
             let rustls_cfg = Arc::new(build_rustls_config(&opts.tls)?);
             let connector = TlsConnector::from(rustls_cfg);
-            let server_name = parse_server_name(&opts.host)?;
+            let server_name = parse_server_name(dial_host)?;
             let mut tls_stream = connector
                 .connect(server_name, tcp)
                 .await
@@ -238,14 +413,14 @@ async fn open_tds_session(
             let srv_enc = decode_prelogin_encryption(&prelogin_resp)?;
 
             if opts.tls.enabled {
-                if srv_enc == PRELOGIN_ENCRYPT_NOT_SUP {
-                    return Err(CairnError::tls(
-                        "SQL Server reported ENCRYPT_NOT_SUP while TLS was required",
-                    ));
+                if srv_enc != PRELOGIN_ENCRYPT_ON && srv_enc != PRELOGIN_ENCRYPT_REQ {
+                    return Err(CairnError::tls(format!(
+                        "SQL Server declined TLS encryption in PRELOGIN (flag 0x{srv_enc:02x}) while TLS was required"
+                    )));
                 }
                 let rustls_cfg = Arc::new(build_rustls_config(&opts.tls)?);
                 let connector = TlsConnector::from(rustls_cfg);
-                let server_name = parse_server_name(&opts.host)?;
+                let server_name = parse_server_name(dial_host)?;
                 let passthrough = Arc::new(AtomicBool::new(false));
                 let wrapped = TdsTlsHandshakeStream::new(tcp, Arc::clone(&passthrough));
                 let tls_stream = connector
@@ -255,7 +430,7 @@ async fn open_tds_session(
                 // TLS handshake complete -> switch PRELOGIN adapter to direct passthrough.
                 passthrough.store(true, Ordering::Release);
                 TdsStream::Tls74(Box::new(tls_stream))
-            } else if srv_enc == PRELOGIN_ENCRYPT_REQ || srv_enc == PRELOGIN_ENCRYPT_ON {
+            } else if srv_enc != PRELOGIN_ENCRYPT_NOT_SUP && srv_enc != PRELOGIN_ENCRYPT_OFF {
                 return Err(CairnError::tls(
                     "SQL Server requires TLS encryption; enable TLS in connection settings",
                 ));
@@ -509,16 +684,17 @@ impl MssqlDriver {
             .ok_or_else(|| CairnError::internal("SQL Server TDS session unavailable"))
     }
 
-    async fn run_batch_cancellable(
+    async fn run_batch_locked(
         &self,
+        slot: &mut Option<TdsSession>,
         sql: &str,
         cancel: &CancellationToken,
+        io_timeout: Duration,
     ) -> CairnResult<TdsParsedResponse> {
         if cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
-        let mut slot = self.session.lock().await;
-        let sess = self.ensure_session(&mut slot).await?;
+        let sess = self.ensure_session(slot).await?;
         let batch_payload = encode_sql_batch(sql, sess.tx_descriptor);
         let pkt_sz = sess.packet_size;
 
@@ -533,28 +709,36 @@ impl MssqlDriver {
 
         let read_res = tokio::select! {
             () = cancel.cancelled() => {
-                // Send native TDS ATTENTION (0x06) cancellation packet and drain DONE_ATTN.
+                // Send native TDS ATTENTION (0x06) cancellation packet and wait briefly for ack,
+                // then always drop the session because `read_tds_message` is not cancel-safe.
                 let _ = sess.stream.write_message(TDS_PACKET_ATTENTION, &[], pkt_sz).await;
-                let drain = tokio::time::timeout(Duration::from_secs(2), async {
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
                     for _ in 0..8 {
                         let Ok((_, raw)) = sess.stream.read_message().await else {
-                            return false;
+                            return;
                         };
                         if let Ok(parsed) = parse_tds_token_stream(&raw) {
                             if parsed.saw_attn_ack {
-                                return true;
+                                return;
                             }
                         }
                     }
-                    false
                 })
                 .await;
-                if !matches!(drain, Ok(true)) {
-                    *slot = None;
-                }
+                *slot = None;
                 return Err(CairnError::Cancelled);
             }
-            r = sess.stream.read_message() => r,
+            r = tokio::time::timeout(io_timeout, sess.stream.read_message()) => match r {
+                Ok(inner) => inner,
+                Err(_) => {
+                    let _ = sess.stream.write_message(TDS_PACKET_ATTENTION, &[], pkt_sz).await;
+                    *slot = None;
+                    return Err(CairnError::timeout(format!(
+                        "SQL Server query timed out after {}s",
+                        io_timeout.as_secs()
+                    )));
+                }
+            },
         };
 
         let (_, raw_tokens) = match read_res {
@@ -586,6 +770,16 @@ impl MssqlDriver {
             return Err(err);
         }
         Ok(parsed)
+    }
+
+    async fn run_batch_cancellable(
+        &self,
+        sql: &str,
+        cancel: &CancellationToken,
+    ) -> CairnResult<TdsParsedResponse> {
+        let mut slot = self.session.lock().await;
+        self.run_batch_locked(&mut slot, sql, cancel, DEFAULT_QUERY_IO_TIMEOUT)
+            .await
     }
 }
 
@@ -1174,13 +1368,31 @@ impl RelationalDriver for MssqlDriver {
             return Err(CairnError::Cancelled);
         }
         let cleaned = crate::strip_leading_explain_prefix(sql);
-        let _ = self
-            .run_batch_cancellable("SET SHOWPLAN_XML ON", &ctx.cancel)
+        let mut slot = self.session.lock().await;
+        self.run_batch_locked(
+            &mut slot,
+            "SET SHOWPLAN_XML ON",
+            &ctx.cancel,
+            Duration::from_secs(15),
+        )
+        .await?;
+        let plan_res = self
+            .run_batch_locked(&mut slot, cleaned, &ctx.cancel, DEFAULT_QUERY_IO_TIMEOUT)
             .await;
-        let plan_res = self.run_batch_cancellable(cleaned, &ctx.cancel).await;
-        let _ = self
-            .run_batch_cancellable("SET SHOWPLAN_XML OFF", &CancellationToken::new())
-            .await;
+        if slot.is_some()
+            && self
+                .run_batch_locked(
+                    &mut slot,
+                    "SET SHOWPLAN_XML OFF",
+                    &CancellationToken::new(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .is_err()
+        {
+            *slot = None;
+        }
+        drop(slot);
         let resp = plan_res?;
         let mut chunks = Vec::with_capacity(resp.rows.len());
         for i in 0..resp.rows.len() {

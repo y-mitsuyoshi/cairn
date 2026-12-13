@@ -16,6 +16,7 @@ import sys
 from typing import Any
 
 SCHEMA_VERSION = 1
+SUPPORTED_CHANNELS = ("stable", "beta")
 
 PLATFORM_SPECS: list[dict[str, Any]] = [
     {
@@ -95,6 +96,46 @@ def normalize_release_date(raw: str | None) -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def normalize_channel(raw: str | None) -> str:
+    if raw is None or not raw.strip():
+        return "stable"
+    clean = raw.strip().lower()
+    if clean not in SUPPORTED_CHANNELS:
+        raise ValueError(
+            f"invalid release channel `{raw}` (expected one of: {', '.join(SUPPORTED_CHANNELS)})"
+        )
+    return clean
+
+
+def normalize_base_url(raw: str | None) -> str | None:
+    if raw is None or not raw.strip():
+        return None
+    clean = raw.strip().rstrip("/")
+    if not clean.startswith("https://"):
+        raise ValueError(f"invalid --base-url `{raw}` (must start with https://)")
+    if any(ch.isspace() or ord(ch) < 32 for ch in clean) or "?" in clean or "#" in clean:
+        raise ValueError(f"invalid --base-url `{raw}` (whitespace, query, or fragment not allowed)")
+    authority = clean[len("https://") :].split("/", 1)[0]
+    if not authority or "@" in authority:
+        raise ValueError(f"invalid --base-url `{raw}` (invalid host authority)")
+    return clean
+
+
+def resolve_release_notes(
+    notes: str | None,
+    notes_file: pathlib.Path | None,
+) -> str | None:
+    if notes is not None and notes_file is not None:
+        raise ValueError("--notes and --notes-file are mutually exclusive")
+    if notes_file is not None:
+        text = notes_file.read_text(encoding="utf-8").strip()
+        return text or None
+    if notes is not None:
+        text = notes.strip()
+        return text or None
+    return None
+
+
 def generate_manifests(
     assets_dir: pathlib.Path,
     out_dir: pathlib.Path,
@@ -104,6 +145,10 @@ def generate_manifests(
     windows_authenticode: bool = False,
     macos_notarized: bool = False,
     allow_partial: bool = False,
+    base_url: str | None = None,
+    notes: str | None = None,
+    notes_file: pathlib.Path | None = None,
+    channel: str = "stable",
 ) -> dict[str, Any]:
     clean_tag = tag.strip()
     if not clean_tag:
@@ -113,9 +158,24 @@ def generate_manifests(
     if not clean_repo or "/" not in clean_repo:
         raise ValueError(f"invalid repository slug `{repo}` (expected owner/repo)")
 
+    clean_channel = normalize_channel(channel)
+    clean_base_url = normalize_base_url(base_url)
+    resolved_notes = resolve_release_notes(notes, notes_file)
     iso_date = normalize_release_date(release_date)
-    latest_base = f"https://github.com/{clean_repo}/releases/latest/download"
-    versioned_base = f"https://github.com/{clean_repo}/releases/download/{clean_tag}"
+
+    channel_query = "?channel=beta" if (clean_base_url and clean_channel == "beta") else ""
+    if clean_base_url:
+        latest_base = clean_base_url
+        versioned_base = clean_base_url
+        if clean_base_url.endswith("/download"):
+            root_origin = clean_base_url[: -len("/download")]
+            checksums_url = f"{root_origin}/SHA256SUMS.txt{channel_query}"
+        else:
+            checksums_url = f"{clean_base_url}/SHA256SUMS.txt{channel_query}"
+    else:
+        latest_base = f"https://github.com/{clean_repo}/releases/latest/download"
+        versioned_base = f"https://github.com/{clean_repo}/releases/download/{clean_tag}"
+        checksums_url = f"{latest_base}/SHA256SUMS.txt"
 
     platforms: dict[str, dict[str, Any]] = {}
     checksum_entries: list[tuple[str, str]] = []
@@ -143,8 +203,8 @@ def generate_manifests(
             "installerType": spec["installerType"],
             "label": spec["label"],
             "filename": filename,
-            "url": f"{latest_base}/{filename}",
-            "versionedUrl": f"{versioned_base}/{filename}",
+            "url": f"{latest_base}/{filename}{channel_query}",
+            "versionedUrl": f"{versioned_base}/{filename}{channel_query}",
             "sizeBytes": size_bytes,
             "sha256": digest,
             "osRequirement": spec["osRequirement"],
@@ -164,7 +224,7 @@ def generate_manifests(
                         artifact_name = sig_path.name[:-4]
                         updater_platforms[updater_target] = {
                             "signature": sig_text,
-                            "url": f"{versioned_base}/{artifact_name}",
+                            "url": f"{versioned_base}/{artifact_name}{channel_query}",
                         }
                         break
 
@@ -186,10 +246,11 @@ def generate_manifests(
         "product": "cairn",
         "version": version,
         "tag": clean_tag,
+        "channel": clean_channel,
         "releaseDate": iso_date,
         "repository": clean_repo,
         "releaseNotesUrl": f"https://github.com/{clean_repo}/releases/tag/{clean_tag}",
-        "checksumsUrl": f"{latest_base}/SHA256SUMS.txt",
+        "checksumsUrl": checksums_url,
         "signed": {
             "windowsAuthenticode": windows_authenticode,
             "macosNotarized": macos_notarized,
@@ -197,6 +258,8 @@ def generate_manifests(
         },
         "platforms": platforms,
     }
+    if resolved_notes is not None:
+        downloads_manifest["releaseNotes"] = resolved_notes
 
     downloads_path = out_dir / "downloads.json"
     downloads_path.write_text(
@@ -206,9 +269,12 @@ def generate_manifests(
     )
 
     if updater_platforms:
+        default_notes = (
+            f"cairn {clean_tag} — see https://github.com/{clean_repo}/releases/tag/{clean_tag}"
+        )
         latest_manifest = {
             "version": version,
-            "notes": f"cairn {clean_tag} — see https://github.com/{clean_repo}/releases/tag/{clean_tag}",
+            "notes": resolved_notes if resolved_notes is not None else default_notes,
             "pub_date": iso_date,
             "platforms": updater_platforms,
         }
@@ -231,6 +297,28 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--tag", required=True, help="Release tag (e.g. v0.1.0)")
     parser.add_argument("--repo", default="y-mitsuyoshi/cairn", help="GitHub owner/repo")
     parser.add_argument("--release-date", default=None, help="ISO-8601 UTC timestamp override")
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Optional HTTPS download base URL (e.g. https://cairn.example.com/download)",
+    )
+    parser.add_argument(
+        "--notes",
+        default=None,
+        help="Optional inline release notes string for latest.json / downloads.json",
+    )
+    parser.add_argument(
+        "--notes-file",
+        type=pathlib.Path,
+        default=None,
+        help="Optional path to UTF-8 release notes file for latest.json / downloads.json",
+    )
+    parser.add_argument(
+        "--channel",
+        choices=SUPPORTED_CHANNELS,
+        default="stable",
+        help="Release channel recorded in manifests (stable or beta)",
+    )
     parser.add_argument("--windows-authenticode", action="store_true")
     parser.add_argument("--macos-notarized", action="store_true")
     parser.add_argument(
@@ -253,10 +341,15 @@ def main(argv: list[str] | None = None) -> int:
         windows_authenticode=args.windows_authenticode,
         macos_notarized=args.macos_notarized,
         allow_partial=args.allow_partial,
+        base_url=args.base_url,
+        notes=args.notes,
+        notes_file=args.notes_file,
+        channel=args.channel,
     )
     print(
         f"Generated SHA256SUMS.txt and downloads.json for {manifest['tag']} "
-        f"({len(manifest['platforms'])} platforms, updater={manifest['signed']['tauriUpdater']})"
+        f"(channel={manifest['channel']}, {len(manifest['platforms'])} platforms, "
+        f"updater={manifest['signed']['tauriUpdater']})"
     )
     return 0
 

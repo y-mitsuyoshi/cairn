@@ -26,7 +26,7 @@ pub use bigquery::{BigQueryConnectOptions, BigQueryDriver};
 pub use cassandra::{is_cql_read_only_safe, CassandraConnectOptions, CassandraDriver};
 pub use clickhouse::{ClickHouseConnectOptions, ClickHouseDriver};
 pub use libsql::{LibsqlConnectOptions, LibsqlDriver};
-pub use mssql::{MssqlConnectOptions, MssqlDriver};
+pub use mssql::{is_tsql_read_only_safe, MssqlConnectOptions, MssqlDriver};
 pub use mysql::{
     build_mysql_ssl_opts, classify_mysql_engine_from_version, extract_mysql_use_database,
     is_mysql_conn_broken, MysqlConnectOptions, MysqlDriver, TidbCapabilities, MYSQL_READ_ONLY_SQL,
@@ -113,14 +113,34 @@ pub fn strip_leading_explain_prefix(sql: &str) -> &str {
     }
 }
 
+/// Strip optional surrounding IPv6 brackets (`"[::1]"` -> `"::1"`) for TCP dialing,
+/// SSH `direct-tcpip`, and TLS SNI (`ServerName`).
+pub fn strip_ipv6_brackets(host: &str) -> &str {
+    let trimmed = host.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+/// Format `host` and `port` as `host:port`, bracketing IPv6 literals (`[::1]:5432`)
+/// for `known_hosts` keys and display strings.
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let clean = strip_ipv6_brackets(host);
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
 fn strip_keyword_ci<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
-    if input.len() < kw.len() {
+    let head = input.as_bytes().get(..kw.len())?;
+    if !head.eq_ignore_ascii_case(kw.as_bytes()) {
         return None;
     }
-    let (head, tail) = input.split_at(kw.len());
-    if !head.eq_ignore_ascii_case(kw) {
-        return None;
-    }
+    let tail = input.get(kw.len()..)?;
     match tail.chars().next() {
         None => Some(tail),
         Some(c) if c.is_ascii_whitespace() || c == '(' || c == '=' => Some(tail),

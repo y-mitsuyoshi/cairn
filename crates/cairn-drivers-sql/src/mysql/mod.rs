@@ -28,11 +28,11 @@ use async_trait::async_trait;
 use cairn_core::driver::TableInfoSummary;
 use cairn_core::{
     default_spill_dir, now_epoch_ms, parse_mysql_explain_json, parse_mysql_explain_tree,
-    ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnMeta, ColumnSummary,
-    DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult, ForeignKeyMeta, HealthStatus,
-    IndexMeta, Paradigm, RelationalDriver, RelationalExecutionOutcome, RelationalSchema,
-    SchemaNamespace, SecretString, ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry,
-    SqlDialect, TableMeta,
+    split_statements, ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnMeta,
+    ColumnSummary, DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult, ForeignKeyMeta,
+    HealthStatus, IndexMeta, Paradigm, RelationalDriver, RelationalExecutionOutcome,
+    RelationalSchema, SchemaNamespace, SecretString, ServerMetricItem, ServerMetricsSnapshot,
+    ServerProcessEntry, SqlDialect, StatementKind, TableMeta,
 };
 use futures_util::TryStreamExt;
 use mysql_async::consts::{ColumnFlags, ColumnType};
@@ -223,6 +223,16 @@ pub fn extract_mysql_use_database(sql: &str) -> Option<String> {
     }
 }
 
+fn ensure_mysql_read_only_safe(sql: &str) -> CairnResult<()> {
+    let stmts = split_statements(sql, SqlDialect::Mysql);
+    if stmts.iter().any(|s| s.kind != StatementKind::Read) {
+        return Err(CairnError::read_only_violation(
+            "MySQL/MariaDB/TiDB Read-Only mode blocks write, DDL, session-mutating, and transaction-control statements",
+        ));
+    }
+    Ok(())
+}
+
 /// Build validated `mysql_async::SslOpts` from `TlsConfig`.
 ///
 /// When connecting over an SSH loopback tunnel (`tunnel_target_host = Some(real_host)`),
@@ -236,7 +246,7 @@ pub fn build_mysql_ssl_opts(
     let mut ssl = SslOpts::default().with_danger_accept_invalid_certs(tls.accept_invalid_certs);
     if let Some(real_host) = tunnel_target_host {
         if !tls.accept_invalid_certs {
-            let trimmed = real_host.trim();
+            let trimmed = crate::strip_ipv6_brackets(real_host);
             if trimmed.is_empty() {
                 return Err(CairnError::tls(
                     "MySQL TLS over SSH tunnel requires a non-empty target hostname",
@@ -292,9 +302,11 @@ impl MysqlDriver {
         ensure_rustls_ring_provider();
 
         let via_ssh = tunnel.is_some();
+        let clean_host = crate::strip_ipv6_brackets(&opts.host);
+        let host_display = crate::format_host_port(&opts.host, opts.port);
         let (effective_host, effective_port) = match &tunnel {
             Some(t) => ("127.0.0.1".to_string(), t.local_addr().port()),
-            None => (opts.host.clone(), opts.port),
+            None => (clean_host.to_string(), opts.port),
         };
         let connect_timeout = opts
             .connect_timeout
@@ -313,7 +325,7 @@ impl MysqlDriver {
             .db_name(opts.database.clone());
 
         if opts.tls.enabled {
-            let tunnel_target = via_ssh.then_some(opts.host.as_str());
+            let tunnel_target = via_ssh.then_some(clean_host);
             let ssl = build_mysql_ssl_opts(&opts.tls, tunnel_target)?;
             builder = builder.ssl_opts(ssl);
         }
@@ -323,9 +335,7 @@ impl MysqlDriver {
             .await
             .map_err(|_| {
                 CairnError::timeout(format!(
-                    "MySQL connection to {}:{} timed out after {}s",
-                    opts.host,
-                    opts.port,
+                    "MySQL connection to {host_display} timed out after {}s",
                     connect_timeout.as_secs()
                 ))
             })?
@@ -558,6 +568,9 @@ impl MysqlDriver {
             return Err(CairnError::Cancelled);
         }
         let cleaned = crate::strip_leading_explain_prefix(sql);
+        if analyze && (self.is_read_only() || ctx.read_only) {
+            ensure_mysql_read_only_safe(cleaned)?;
+        }
         let explain_sql = if analyze {
             match self.engine {
                 EngineId::MariaDb => format!("ANALYZE FORMAT=JSON {cleaned}"),
@@ -627,11 +640,14 @@ impl MysqlDriver {
     }
 
     async fn kill_query_on_server(pool: Pool, server_conn_id: u64) {
-        if let Ok(mut ctrl) = pool.get_conn().await {
-            let _ = ctrl
-                .query_drop(format!("KILL QUERY {server_conn_id}"))
-                .await;
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async move {
+            if let Ok(mut ctrl) = pool.get_conn().await {
+                let _ = ctrl
+                    .query_drop(format!("KILL QUERY {server_conn_id}"))
+                    .await;
+            }
+        })
+        .await;
     }
 }
 
@@ -992,7 +1008,7 @@ impl RelationalDriver for MysqlDriver {
                 .await
                 .map_err(map_mysql_error)?;
 
-            let idx_rows: Vec<(String, String, String, i64, String)> = conn
+            let idx_rows: Vec<(String, String, String, i64, Option<String>)> = conn
                 .exec(
                     "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
                      FROM information_schema.STATISTICS \
@@ -1039,7 +1055,7 @@ impl RelationalDriver for MysqlDriver {
                 .await
                 .map_err(map_mysql_error)?;
 
-            let idx_rows: Vec<(String, String, String, i64, String)> = conn
+            let idx_rows: Vec<(String, String, String, i64, Option<String>)> = conn
                 .query(
                     "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
                      FROM information_schema.STATISTICS \
@@ -1088,7 +1104,8 @@ impl RelationalDriver for MysqlDriver {
                 .or_default()
                 .entry(idx_name)
                 .or_insert_with(|| (non_unique == 0, Vec::new()));
-            entry.1.push(col_name);
+            let col_label = col_name.unwrap_or_else(|| "(expr)".to_string());
+            entry.1.push(col_label);
         }
 
         let mut fk_by_table: FkGroupMap = HashMap::new();
@@ -1172,6 +1189,9 @@ impl RelationalDriver for MysqlDriver {
         if ctx.cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
+        if self.is_read_only() || ctx.read_only {
+            ensure_mysql_read_only_safe(sql)?;
+        }
 
         let mut conn_slot = self.session_conn.lock().await;
         let conn = self.ensure_session_conn(&mut conn_slot).await?;
@@ -1205,14 +1225,20 @@ impl RelationalDriver for MysqlDriver {
         let mut drop_session_conn = false;
 
         let exec_res: CairnResult<RelationalExecutionOutcome> = async {
-            let mut result_set = match conn.query_iter(sql).await {
-                Ok(rs) => rs,
-                Err(err) => {
-                    if is_mysql_conn_broken(&err) {
-                        drop_session_conn = true;
-                    }
-                    return Err(map_mysql_error(err));
+            let mut result_set = tokio::select! {
+                () = ctx.cancel.cancelled() => {
+                    drop_session_conn = true;
+                    return Err(CairnError::Cancelled);
                 }
+                res = conn.query_iter(sql) => match res {
+                    Ok(rs) => rs,
+                    Err(err) => {
+                        if is_mysql_conn_broken(&err) {
+                            drop_session_conn = true;
+                        }
+                        return Err(map_mysql_error(err));
+                    }
+                },
             };
             let cols = result_set.columns_ref().to_vec();
 
@@ -1286,20 +1312,22 @@ impl RelationalDriver for MysqlDriver {
             if let Some(stream) = maybe_stream {
                 futures_util::pin_mut!(stream);
                 loop {
-                    let next_row = match stream.try_next().await {
-                        Ok(r) => r,
-                        Err(err) => {
+                    let next_row = tokio::select! {
+                        () = ctx.cancel.cancelled() => {
                             drop_session_conn = true;
-                            return Err(map_mysql_error(err));
+                            return Err(CairnError::Cancelled);
                         }
+                        res = stream.try_next() => match res {
+                            Ok(r) => r,
+                            Err(err) => {
+                                drop_session_conn = true;
+                                return Err(map_mysql_error(err));
+                            }
+                        },
                     };
                     let Some(row) = next_row else {
                         break;
                     };
-                    if ctx.cancel.is_cancelled() {
-                        drop_session_conn = true;
-                        return Err(CairnError::Cancelled);
-                    }
                     let vals: Vec<Value> = (0..row.len())
                         .map(|i| row.as_ref(i).cloned().unwrap_or(Value::NULL))
                         .collect();

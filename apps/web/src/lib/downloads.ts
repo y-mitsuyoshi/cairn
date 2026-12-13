@@ -1,0 +1,237 @@
+import type { DetectedOs } from "./platform";
+
+export interface PlatformDownload {
+  readonly os: DetectedOs;
+  readonly arch: string;
+  readonly format: string;
+  readonly installerType: string;
+  readonly label: string;
+  readonly filename: string;
+  readonly url: string;
+  readonly versionedUrl: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly osRequirement: string;
+  readonly recommended: boolean;
+}
+
+export interface DownloadsManifest {
+  readonly schemaVersion: number;
+  readonly product: string;
+  readonly version: string;
+  readonly tag: string;
+  readonly channel?: string | undefined;
+  readonly releaseDate: string;
+  readonly repository: string;
+  readonly releaseNotesUrl: string;
+  readonly checksumsUrl: string;
+  readonly signed: {
+    readonly windowsAuthenticode: boolean;
+    readonly macosNotarized: boolean;
+    readonly tauriUpdater: boolean;
+  };
+  readonly platforms: Readonly<Record<string, PlatformDownload>>;
+}
+
+const DEFAULT_WINDOWS_PLATFORM: PlatformDownload = {
+  os: "windows",
+  arch: "x64",
+  format: "exe",
+  installerType: "nsis",
+  label: "Windows (x64 Installer)",
+  filename: "cairn-windows-x64-setup.exe",
+  url: "/download/cairn-windows-x64-setup.exe",
+  versionedUrl:
+    "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.1.0/cairn-windows-x64-setup.exe",
+  sizeBytes: 0,
+  sha256: "",
+  osRequirement: "Windows 10 / 11 (64-bit)",
+  recommended: true,
+};
+
+export const FALLBACK_MANIFEST: DownloadsManifest = {
+  schemaVersion: 1,
+  product: "cairn",
+  version: "0.1.0",
+  tag: "v0.1.0",
+  channel: "stable",
+  releaseDate: "2026-12-13T00:00:00Z",
+  repository: "y-mitsuyoshi/cairn",
+  releaseNotesUrl: "https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.1.0",
+  checksumsUrl: "/SHA256SUMS.txt",
+  signed: {
+    windowsAuthenticode: false,
+    macosNotarized: false,
+    tauriUpdater: false,
+  },
+  platforms: {
+    "windows-x64-nsis": DEFAULT_WINDOWS_PLATFORM,
+    "windows-x64-msi": {
+      os: "windows",
+      arch: "x64",
+      format: "msi",
+      installerType: "msi",
+      label: "Windows (x64 MSI — Enterprise)",
+      filename: "cairn-windows-x64.msi",
+      url: "/download/cairn-windows-x64.msi",
+      versionedUrl:
+        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.1.0/cairn-windows-x64.msi",
+      sizeBytes: 0,
+      sha256: "",
+      osRequirement: "Windows 10 / 11 (64-bit)",
+      recommended: false,
+    },
+    "macos-arm64-dmg": {
+      os: "macos",
+      arch: "arm64",
+      format: "dmg",
+      installerType: "dmg",
+      label: "macOS (Apple Silicon)",
+      filename: "cairn-macos-arm64.dmg",
+      url: "/download/cairn-macos-arm64.dmg",
+      versionedUrl:
+        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.1.0/cairn-macos-arm64.dmg",
+      sizeBytes: 0,
+      sha256: "",
+      osRequirement: "macOS 12.0+ (Apple Silicon)",
+      recommended: true,
+    },
+    "linux-x64-deb": {
+      os: "linux",
+      arch: "x64",
+      format: "deb",
+      installerType: "deb",
+      label: "Linux (Debian / Ubuntu .deb)",
+      filename: "cairn-linux-x64.deb",
+      url: "/download/cairn-linux-x64.deb",
+      versionedUrl:
+        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.1.0/cairn-linux-x64.deb",
+      sizeBytes: 0,
+      sha256: "",
+      osRequirement: "Ubuntu 22.04+ / Debian 12+ (x86_64)",
+      recommended: true,
+    },
+    "linux-x64-appimage": {
+      os: "linux",
+      arch: "x64",
+      format: "AppImage",
+      installerType: "appimage",
+      label: "Linux (Portable AppImage)",
+      filename: "cairn-linux-x64.AppImage",
+      url: "/download/cairn-linux-x64.AppImage",
+      versionedUrl:
+        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.1.0/cairn-linux-x64.AppImage",
+      sizeBytes: 0,
+      sha256: "",
+      osRequirement: "Linux x86_64 (FUSE2)",
+      recommended: false,
+    },
+  },
+};
+
+const SHA256_REGEX = /^[0-9a-f]{64}$/i;
+
+export function isValidSha256(hash: string | undefined): boolean {
+  return typeof hash === "string" && SHA256_REGEX.test(hash.trim());
+}
+
+export function formatBytes(bytes: number): string | null {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return null;
+  }
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) {
+    return `${mb.toFixed(1)} MB`;
+  }
+  const kb = bytes / 1024;
+  return `${Math.round(kb)} KB`;
+}
+
+function isValidManifest(raw: unknown): raw is DownloadsManifest {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  if (obj["schemaVersion"] !== 1) return false;
+  if (typeof obj["version"] !== "string" || !obj["version"].trim()) return false;
+  if (!obj["platforms"] || typeof obj["platforms"] !== "object") return false;
+  return Object.keys(obj["platforms"] as Record<string, unknown>).length > 0;
+}
+
+export async function fetchDownloadsManifest(
+  signal?: AbortSignal,
+): Promise<DownloadsManifest> {
+  const candidates = ["/api/downloads.json", "/downloads.json"];
+  for (const endpoint of candidates) {
+    try {
+      const init: RequestInit = {
+        headers: { Accept: "application/json" },
+      };
+      if (signal) {
+        init.signal = signal;
+      }
+      const response = await fetch(endpoint, init);
+      if (!response.ok) continue;
+      const data: unknown = await response.json();
+      if (isValidManifest(data)) {
+        return data;
+      }
+    } catch {
+      if (signal?.aborted) {
+        return FALLBACK_MANIFEST;
+      }
+    }
+  }
+  return FALLBACK_MANIFEST;
+}
+
+const PREFERRED_PLATFORM_KEYS: Readonly<Record<DetectedOs, readonly string[]>> = {
+  windows: ["windows-x64-nsis", "windows-x64-msi"],
+  macos: ["macos-arm64-dmg"],
+  linux: ["linux-x64-deb", "linux-x64-appimage"],
+};
+
+export function selectPrimaryPlatform(
+  manifest: DownloadsManifest,
+  os: DetectedOs,
+): PlatformDownload {
+  const preferredKeys = PREFERRED_PLATFORM_KEYS[os];
+  for (const key of preferredKeys) {
+    const found = manifest.platforms[key];
+    if (found) return found;
+  }
+
+  const fallbackMatch = Object.values(manifest.platforms).find((item) => item.os === os);
+  if (fallbackMatch) return fallbackMatch;
+
+  const anyPlatform = Object.values(manifest.platforms)[0];
+  if (anyPlatform) return anyPlatform;
+
+  return DEFAULT_WINDOWS_PLATFORM;
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback.
+    }
+  }
+  if (typeof document !== "undefined") {
+    try {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}

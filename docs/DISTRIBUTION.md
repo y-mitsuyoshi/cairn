@@ -138,3 +138,82 @@ cd C:\src\cairn
 Start-Process .\dist-windows\cairn-windows-x64-setup.exe
 ```
 Once launched, click **"Launch Interactive Demo Database (SQLite)"** on the welcome screen to immediately test ER Diagrams, Visual EXPLAIN, Parameterized Queries, `Σ` Column Stats, Continuous Virtual Scroll, Staged Diff Editing, and Streaming Exports with zero external database setup.
+
+---
+
+## 6. Deploying the Cloudflare Landing Page & Instant Download Worker (`apps/web`)
+
+`apps/web` is a standalone 4-language (`en`, `ja`, `zh-CN`, `es`) landing page and release-distribution Worker built with React, Vite, Tailwind CSS v4, and Cloudflare Workers Static Assets (`apps/web/wrangler.jsonc` + `apps/web/worker/index.ts`).
+
+### Deploy in 3 Commands
+
+```bash
+# 1. Build the static landing page bundle (apps/web/dist)
+pnpm --filter @cairn/web build
+
+# 2. (Optional, recommended for zero GitHub rate limits & private repos)
+#    Create an R2 bucket once, then uncomment `r2_buckets` in apps/web/wrangler.jsonc:
+npx wrangler r2 bucket create cairn-releases
+
+# 3. Deploy Static Assets + Distribution Worker to Cloudflare
+cd apps/web && npx wrangler deploy
+```
+
+> **Serving from a private GitHub repo without R2**: if you skip creating an R2 bucket while `y-mitsuyoshi/cairn` is private, store a read-only release token as a Wrangler secret (`cd apps/web && npx wrangler secret put GITHUB_TOKEN`). Never put tokens in `wrangler.jsonc` `vars`.
+
+### Worker Distribution Routes
+
+All routes enforce strict security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, plus strict CSP on HTML) and a strict release-filename allowlist that blocks path traversal and arbitrary upstream fetches:
+
+| Route | Purpose | Resolution Order |
+| :--- | :--- | :--- |
+| `GET /download/:filename` | Streams allowlisted installers (`.exe`, `.msi`, `.dmg`, `.deb`, `.AppImage`) and `.sig`/`.tar.gz` bundles with `Content-Disposition: attachment` | Cloudflare R2 (`latest/` or `beta/`) -> GitHub Releases stream |
+| `GET /api/downloads.json` & `/downloads.json` | LP & desktop unsigned manifest feed (`schemaVersion: 1`); rewrites download URLs to same-origin `${origin}/download/<filename>` with `Access-Control-Allow-Origin: *` | Cloudflare R2 -> GitHub Releases -> bundled `apps/web/public/downloads.json` |
+| `GET /latest.json` | Static Tauri v2 signed updater manifest | Cloudflare R2 -> GitHub Releases |
+| `GET /api/updater/:target/:arch/:current_version` | Dynamic Tauri v2 & VS Code-style updater feed (optional `?channel=stable\|beta`). Returns `204 No Content` when `current_version >= latest.version`, or `200 OK` JSON when newer | Cloudflare R2 -> GitHub Releases |
+| `GET /SHA256SUMS.txt` | Plain-text SHA-256 verification sums | Cloudflare R2 -> GitHub Releases -> bundled `apps/web/public/SHA256SUMS.txt` |
+
+---
+
+## 7. Effortless VS Code-Style Version Releases & In-App Auto-Updates
+
+`cairn` desktop checks for updates quietly in the background (when Air-Gapped mode and enterprise `disable_updater` policy are inactive) and surfaces a non-intrusive bottom-right toast and status bar indicator:
+
+- **Signed builds (`signed_in_app`)**: when built with `CAIRN_UPDATER_PUBKEY` and `TAURI_SIGNING_PRIVATE_KEY`, `cairn` verifies the Ed25519 signature cryptographically (`require_signed_version = true`, `allowDowngrades = false`), downloads with a live progress bar, and offers one-click **Restart to Update**.
+- **Unsigned OSS builds (`manifest_notify`)**: never bypasses cryptographic signature verification (`canAutoInstall: false`). Instead, it reads `/api/downloads.json` over strict `rustls` HTTPS and displays a notification with a direct download link, release notes, and one-click SHA-256 copy.
+- **Air-Gapped & Enterprise MDM**: zero outbound network calls are ever made when Air-Gapped mode or a read-only enterprise policy disables updates.
+
+### One-Time Updater Signing Keypair Setup
+
+Generate an Ed25519 minisign keypair **outside** the git repository and follow the printed GitHub Secrets steps:
+
+```bash
+./scripts/setup-updater-keys.sh
+# Or inspect commands without creating files:
+./scripts/setup-updater-keys.sh --print-only
+```
+
+### Publishing a New Release to Cloudflare R2 + Workers
+
+Once your release artifacts (`cairn-windows-x64-setup.exe`, `cairn-windows-x64.msi`, `cairn-macos-arm64.dmg`, `cairn-linux-x64.deb`, `cairn-linux-x64.AppImage`, plus optional `.sig` / `.tar.gz` updater bundles) are collected in `./release-stage`:
+
+```bash
+# 1. Generate SHA256SUMS.txt, downloads.json, and signed latest.json pointing at your Cloudflare Worker
+python3 scripts/generate-release-manifest.py \
+  --assets-dir ./release-stage \
+  --out-dir ./release-stage \
+  --tag v0.2.0 \
+  --base-url https://cairn.example.com/download \
+  --channel stable \
+  --notes "Release notes summary for v0.2.0"
+
+# 2. Verify checksums, upload allowlisted assets to R2 (latest/), and deploy apps/web
+./scripts/publish-cloudflare-release.sh \
+  --release-dir ./release-stage \
+  --bucket cairn-releases \
+  --channel stable \
+  --sync-public-fallback
+```
+
+As soon as step 2 finishes, visitors on the landing page get the new installers immediately from Cloudflare's edge, and existing desktop installations pointing at `https://cairn.example.com` detect the new version automatically on their next startup or **Check for Updates** command.
+

@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "product": "cairn",
+  "version": "0.2.0",
+  "tag": "v0.2.0",
+  "channel": "stable",
+  "releaseDate": "2026-12-13T04:54:42Z",
+  "repository": "y-mitsuyoshi/cairn",
+  "releaseNotesUrl": "https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.2.0",
+  "checksumsUrl": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/SHA256SUMS.txt",
+  "signed": {
+    "windowsAuthenticode": false,
+    "macosNotarized": false,
+    "tauriUpdater": false
+  },
+  "platforms": {
+    "windows-x64-nsis": {
+      "os": "windows",
+      "arch": "x64",
+      "format": "exe",
+      "installerType": "nsis",
+      "label": "Windows (x64 Installer \u2014 Recommended)",
+      "filename": "cairn-windows-x64-setup.exe",
+      "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-windows-x64-setup.exe",
+      "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-windows-x64-setup.exe",
+      "sizeBytes": 13124211,
+      "sha256": "39bb08e6cd9013a276b2ba0b19e830402aa246fc573e8602294cdc98a1fa6697",
+      "osRequirement": "Windows 10 / 11 (64-bit)",
+      "recommended": true
+    },
+    "linux-x64-deb": {
+      "os": "linux",
+      "arch": "x64",
+      "format": "deb",
+      "installerType": "deb",
+      "label": "Linux (Debian / Ubuntu .deb)",
+      "filename": "cairn-linux-x64.deb",
+      "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-linux-x64.deb",
+      "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-linux-x64.deb",
+      "sizeBytes": 19175654,
+      "sha256": "afb8dfd0024f44bf06788e8a66f527e5a7859c594b8beae44d664dc673e1e220",
+      "osRequirement": "Ubuntu 22.04+ / Debian 12+ (x86_64)",
+      "recommended": true
+    }
+  },
+  "releaseNotes": "cairn v0.2.0 \u2014 20 RDB/NoSQL engines, Graphical Interactive ER Diagram, VS Code-style in-app updater, 4-language Warm Cairn Studio UI, Cloudflare LP & Worker distribution, and Round-5 security/performance hardening."
+}

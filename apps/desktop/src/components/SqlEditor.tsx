@@ -50,6 +50,7 @@ export interface SqlEditorHandle {
 export interface SqlEditorProps {
   editorRef?: Ref<SqlEditorHandle> | undefined;
   tabId?: string | undefined;
+  activeTabIds?: string[] | undefined;
   value: string;
   engine?: EngineId | undefined;
   spannerDialect?: SpannerDialectKind | undefined;
@@ -60,6 +61,7 @@ export interface SqlEditorProps {
   onChange: (nextValue: string) => void;
   onExecute: (selectedSql?: string) => void;
   onRunCurrent?: ((byteOffset: number) => void) | undefined;
+  onCursorOffsetChange?: ((byteOffset: number) => void) | undefined;
   onSaveSnippet?: (() => void) | undefined;
 }
 
@@ -268,6 +270,7 @@ const lightEditorTheme = EditorView.theme(
 export function SqlEditor({
   editorRef,
   tabId = "default",
+  activeTabIds,
   value,
   engine,
   spannerDialect,
@@ -278,6 +281,7 @@ export function SqlEditor({
   onChange,
   onExecute,
   onRunCurrent,
+  onCursorOffsetChange,
   onSaveSnippet,
 }: SqlEditorProps) {
   const { t } = useI18n();
@@ -291,6 +295,7 @@ export function SqlEditor({
   const onChangeRef = useRef(onChange);
   const onExecuteRef = useRef(onExecute);
   const onRunCurrentRef = useRef(onRunCurrent);
+  const onCursorOffsetChangeRef = useRef(onCursorOffsetChange);
   const onSaveSnippetRef = useRef(onSaveSnippet);
 
   const [findOpen, setFindOpen] = useState(false);
@@ -302,6 +307,7 @@ export function SqlEditor({
   onChangeRef.current = onChange;
   onExecuteRef.current = onExecute;
   onRunCurrentRef.current = onRunCurrent;
+  onCursorOffsetChangeRef.current = onCursorOffsetChange;
   onSaveSnippetRef.current = onSaveSnippet;
 
   const schemaMap = useMemo(() => buildSqlSchemaMap(schema), [schema]);
@@ -388,6 +394,9 @@ export function SqlEditor({
           if (update.docChanged) {
             onChangeRef.current(update.state.doc.toString());
           }
+          if ((update.selectionSet || update.docChanged) && onCursorOffsetChangeRef.current) {
+            onCursorOffsetChangeRef.current(computeByteOffset(update.view));
+          }
         }),
       ],
     });
@@ -471,6 +480,19 @@ export function SqlEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tabId]);
 
+  // Prune CodeMirror EditorState snapshots for closed tabs to avoid retaining undo history forever.
+  useEffect(() => {
+    if (!activeTabIds) {
+      return;
+    }
+    const live = new Set(activeTabIds);
+    for (const id of tabStatesRef.current.keys()) {
+      if (id !== activeTabIdRef.current && !live.has(id)) {
+        tabStatesRef.current.delete(id);
+      }
+    }
+  }, [activeTabIds]);
+
   useEffect(() => {
     const view = viewRef.current;
     if (!view) {
@@ -518,7 +540,7 @@ export function SqlEditor({
   // Debounced live SQL diagnostics (DataGrip-style inline linter)
   useEffect(() => {
     const timer = setTimeout(() => {
-      const next = lintSqlText(value, schema);
+      const next = lintSqlText(value, schema, engine, spannerDialect);
       setDiagnostics(next);
       const view = viewRef.current;
       if (view) {
@@ -526,7 +548,7 @@ export function SqlEditor({
       }
     }, 180);
     return () => clearTimeout(timer);
-  }, [value, schema]);
+  }, [value, schema, engine, spannerDialect]);
 
   const errorCount = diagnostics.filter((d) => d.severity === "error").length;
   const warnCount = diagnostics.filter((d) => d.severity !== "error").length;
@@ -603,7 +625,7 @@ export function SqlEditor({
                 viewRef.current?.focus();
               }
             }}
-            placeholder="Find…"
+            placeholder={`${t("editor.find")}…`}
             className="w-40 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
           />
           <input
@@ -628,7 +650,7 @@ export function SqlEditor({
             onClick={findNextMatch}
             className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
           >
-            Next
+            {t("grid.next")}
           </button>
           <button
             type="button"

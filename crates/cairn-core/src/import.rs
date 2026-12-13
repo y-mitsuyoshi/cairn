@@ -845,7 +845,7 @@ fn classify_target_sql_type(type_hint: &str) -> TargetSqlType {
         return TargetSqlType::Other;
     }
     let compact: String = upper.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if compact.starts_with("TINYINT(1)") || compact.starts_with("BIT(1)") {
+    if compact == "BIT" || compact.starts_with("TINYINT(1)") || compact.starts_with("BIT(1)") {
         return TargetSqlType::Boolean;
     }
 
@@ -925,14 +925,14 @@ pub fn format_typed_sql_literal(
             };
             match parsed {
                 Some(true) => {
-                    if dialect == SqlDialect::Sqlite {
+                    if matches!(dialect, SqlDialect::Sqlite | SqlDialect::TSql) {
                         "1".to_string()
                     } else {
                         "TRUE".to_string()
                     }
                 }
                 Some(false) => {
-                    if dialect == SqlDialect::Sqlite {
+                    if matches!(dialect, SqlDialect::Sqlite | SqlDialect::TSql) {
                         "0".to_string()
                     } else {
                         "FALSE".to_string()

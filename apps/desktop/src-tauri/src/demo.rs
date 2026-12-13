@@ -685,41 +685,55 @@ async fn open_or_seed_file_demo(
     read_only: bool,
     spill_dir: PathBuf,
 ) -> CairnResult<(SqliteDriver, RelationalSchema)> {
-    if let Some(parent) = demo_path.parent() {
-        ensure_spill_dir(parent)?;
-    }
-
-    reject_sqlite_and_sidecar_symlinks(demo_path)?;
+    let prep_path = demo_path.to_path_buf();
+    let is_regular = tokio::task::spawn_blocking(move || -> CairnResult<bool> {
+        if let Some(parent) = prep_path.parent() {
+            ensure_spill_dir(parent)?;
+        }
+        reject_sqlite_and_sidecar_symlinks(&prep_path)?;
+        let regular = fs::symlink_metadata(&prep_path)
+            .map(|m| !is_symlink_or_reparse_point(&m) && m.file_type().is_file())
+            .unwrap_or(false);
+        Ok(regular)
+    })
+    .await
+    .map_err(|e| CairnError::internal(format!("demo directory prep task failed: {e}")))??;
 
     let inspect_ctx = ExecutionContext::new(DEMO_PROFILE_ID, EnvironmentTag::Development, true);
 
-    if !reset {
-        let is_regular = fs::symlink_metadata(demo_path)
-            .map(|m| !is_symlink_or_reparse_point(&m) && m.file_type().is_file())
-            .unwrap_or(false);
-        if is_regular {
-            if let Ok(existing) =
-                open_sqlite_file_blocking(demo_path, read_only, spill_dir.clone()).await
-            {
-                if let Ok(schema) = existing.introspect_schema(&inspect_ctx).await {
-                    if schema_has_demo_tables(&schema) {
-                        tighten_demo_file_permissions(demo_path)?;
-                        return Ok((existing, schema));
-                    }
+    if !reset && is_regular {
+        if let Ok(existing) =
+            open_sqlite_file_blocking(demo_path, read_only, spill_dir.clone()).await
+        {
+            if let Ok(schema) = existing.introspect_schema(&inspect_ctx).await {
+                if schema_has_demo_tables(&schema) {
+                    let perm_path = demo_path.to_path_buf();
+                    tokio::task::spawn_blocking(move || tighten_demo_file_permissions(&perm_path))
+                        .await
+                        .map_err(|e| {
+                            CairnError::internal(format!("demo chmod task failed: {e}"))
+                        })??;
+                    return Ok((existing, schema));
                 }
-                let _ = existing.disconnect().await;
             }
+            let _ = existing.disconnect().await;
         }
     }
 
-    let removed = remove_sqlite_file_and_sidecars(demo_path)?;
+    let rm_path = demo_path.to_path_buf();
+    let removed = tokio::task::spawn_blocking(move || remove_sqlite_file_and_sidecars(&rm_path))
+        .await
+        .map_err(|e| CairnError::internal(format!("demo reset remove task failed: {e}")))??;
     let rw_driver = open_sqlite_file_blocking(demo_path, false, spill_dir.clone()).await?;
     if !removed {
         // Transactional in-place DROP + re-seed fallback when an external lock kept the file handle.
         drop_demo_schema_objects(&rw_driver).await?;
     }
     seed_demo_schema_and_data(&rw_driver).await?;
-    tighten_demo_file_permissions(demo_path)?;
+    let perm_path = demo_path.to_path_buf();
+    tokio::task::spawn_blocking(move || tighten_demo_file_permissions(&perm_path))
+        .await
+        .map_err(|e| CairnError::internal(format!("demo chmod task failed: {e}")))??;
 
     if read_only {
         let _ = rw_driver.disconnect().await;

@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value};
 
+use cairn_core::http_client::percent_encode_path_segment;
 use cairn_core::{
     now_epoch_ms, CairnError, CairnResult, CollectionMeta, DocumentQuerySpec, EngineId, Redactor,
     ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry,
@@ -10,41 +11,77 @@ use cairn_core::{
 /// Default CouchDB Mango `_find` / `_all_docs` page size.
 pub const DEFAULT_COUCHDB_PAGE_SIZE: u64 = 250;
 
-/// Validate a CouchDB database name against path traversal and control characters.
+/// Validate a raw CouchDB database name against empty values, whitespace, path traversal, and
+/// control characters (validated BEFORE trimming so leading/trailing control bytes are rejected).
 pub fn validate_couchdb_db_name(db: &str) -> CairnResult<&str> {
-    let trimmed = db.trim();
-    if trimmed.is_empty() {
+    if db.is_empty() {
         return Err(CairnError::invalid_input(
             "CouchDB database name cannot be empty",
         ));
     }
-    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
-        return Err(CairnError::invalid_input(
-            "CouchDB database name cannot contain `..`",
-        ));
-    }
-    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if db.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(CairnError::invalid_input(
             "CouchDB database name contains whitespace or control characters",
         ));
     }
-    Ok(trimmed)
+    if db == "." || db == ".." || db.contains("..") {
+        return Err(CairnError::invalid_input(
+            "CouchDB database name cannot contain `..`",
+        ));
+    }
+    Ok(db)
 }
 
-/// Validate a CouchDB document `_id` against control bytes and empty values.
+/// Validate a raw CouchDB document `_id` against empty values, control bytes, path-traversal
+/// segments, and malformed `_design/` / `_local/` prefixes (validated BEFORE trimming).
 pub fn validate_couchdb_doc_id(doc_id: &str) -> CairnResult<&str> {
-    let trimmed = doc_id.trim();
-    if trimmed.is_empty() {
+    if doc_id.is_empty() {
         return Err(CairnError::invalid_input(
             "CouchDB document `_id` cannot be empty",
         ));
     }
-    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if doc_id.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(CairnError::invalid_input(
             "CouchDB document `_id` contains control characters",
         ));
     }
-    Ok(trimmed)
+    if doc_id.trim().is_empty() {
+        return Err(CairnError::invalid_input(
+            "CouchDB document `_id` cannot be blank whitespace",
+        ));
+    }
+    if doc_id == "." || doc_id == ".." {
+        return Err(CairnError::invalid_input(
+            "CouchDB document `_id` cannot be `.` or `..`",
+        ));
+    }
+    if let Some(suffix) = doc_id
+        .strip_prefix("_design/")
+        .or_else(|| doc_id.strip_prefix("_local/"))
+    {
+        if suffix.is_empty() || suffix.trim().is_empty() || suffix == "." || suffix == ".." {
+            return Err(CairnError::invalid_input(
+                "CouchDB `_design/` or `_local/` document `_id` must have a valid name suffix",
+            ));
+        }
+    }
+    Ok(doc_id)
+}
+
+/// Encode a validated CouchDB document `_id` for URL path segments.
+///
+/// Preserves the literal `/` after `_design/` and `_local/` (as required by CouchDB's HTTP API
+/// for design and local documents) while percent-encoding the suffix cleanly; all other document
+/// IDs are percent-encoded as a single path segment.
+pub fn encode_couchdb_doc_id_path(doc_id: &str) -> CairnResult<String> {
+    validate_couchdb_doc_id(doc_id)?;
+    if let Some(suffix) = doc_id.strip_prefix("_design/") {
+        Ok(format!("_design/{}", percent_encode_path_segment(suffix)))
+    } else if let Some(suffix) = doc_id.strip_prefix("_local/") {
+        Ok(format!("_local/{}", percent_encode_path_segment(suffix)))
+    } else {
+        Ok(percent_encode_path_segment(doc_id))
+    }
 }
 
 /// Parse `POST /_dbs_info` response into `CollectionMeta` entries.
@@ -114,6 +151,9 @@ pub fn build_couchdb_mango_body(
     body.insert("limit".to_string(), Value::Number(page_limit.max(1).into()));
     if let Some(bm) = bookmark.filter(|s| !s.is_empty()) {
         body.insert("bookmark".to_string(), Value::String(bm.to_string()));
+        // CouchDB applies `skip` relative to the bookmark position; strip it on subsequent pages
+        // so rows are never skipped across page boundaries.
+        body.remove("skip");
     }
 
     if let Some(proj_raw) = spec

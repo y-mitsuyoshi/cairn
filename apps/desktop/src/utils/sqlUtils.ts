@@ -65,6 +65,109 @@ export interface VisualBrowseSqlOptions {
   combinator?: VisualFilterCombinator | undefined;
   sorts: VisualSortChip[];
   limit?: number | undefined;
+  /** Optional column name -> SQL/Arrow dataType map for type-safe numeric/boolean filter literals. */
+  columnTypes?: Record<string, string> | undefined;
+}
+
+export function isNumericSqlType(dataType: string | undefined): boolean {
+  if (!dataType) return false;
+  const low = dataType.toLowerCase();
+  return (
+    low.includes("int") ||
+    low.includes("float") ||
+    low.includes("double") ||
+    low.includes("real") ||
+    low.includes("decimal") ||
+    low.includes("numeric") ||
+    low.includes("number") ||
+    low.includes("money") ||
+    low === "serial" ||
+    low === "bigserial"
+  );
+}
+
+export function isBooleanSqlType(dataType: string | undefined): boolean {
+  if (!dataType) return false;
+  const low = dataType.toLowerCase();
+  return low === "bool" || low === "boolean" || low === "bit";
+}
+
+const STRICT_NUMERIC_LITERAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+
+export function formatTypedFilterLiteral(
+  rawValue: string,
+  dataType: string | undefined,
+  engine: EngineId,
+  spannerDialect?: SpannerDialectKind,
+): string {
+  const trimmed = rawValue.trim();
+  if (isNumericSqlType(dataType) && STRICT_NUMERIC_LITERAL_RE.test(trimmed)) {
+    return trimmed;
+  }
+  if (isBooleanSqlType(dataType) && /^(true|false)$/i.test(trimmed)) {
+    const upper = trimmed.toUpperCase();
+    if (engine === "sql_server") {
+      return upper === "TRUE" ? "1" : "0";
+    }
+    return upper;
+  }
+  return formatSqlLiteral(rawValue, engine, spannerDialect);
+}
+
+export interface SelectLimitSqlOptions {
+  engine: EngineId;
+  tableName: string;
+  spannerDialect?: SpannerDialectKind | undefined;
+  selectExpr?: string | undefined;
+  whereClause?: string | undefined;
+  orderByClause?: string | undefined;
+  limit?: number | undefined;
+}
+
+/**
+ * Dialect-safe bounded SELECT generator.
+ * Uses `SELECT TOP N` for SQL Server (T-SQL) and `LIMIT N` for all other SQL engines.
+ */
+export function buildSelectLimitSql(opts: SelectLimitSqlOptions): string {
+  const {
+    engine,
+    tableName,
+    spannerDialect,
+    selectExpr = "*",
+    whereClause,
+    orderByClause,
+    limit = 100,
+  } = opts;
+  const safeLimit = Math.max(1, Math.min(Math.floor(limit), 100_000));
+  const tableIdent = quoteQualifiedTableName(tableName, engine, spannerDialect);
+  const wherePart = whereClause?.trim() ? ` WHERE ${whereClause.trim()}` : "";
+  const orderPart = orderByClause?.trim() ? ` ORDER BY ${orderByClause.trim()}` : "";
+  if (engine === "sql_server") {
+    return `SELECT TOP ${safeLimit} ${selectExpr} FROM ${tableIdent}${wherePart}${orderPart};`;
+  }
+  return `SELECT ${selectExpr} FROM ${tableIdent}${wherePart}${orderPart} LIMIT ${safeLimit};`;
+}
+
+/**
+ * Convert a UTF-8 byte offset (e.g. from Rust or TextEncoder) into a JS UTF-16 code-unit index.
+ * Essential for CJK/emoji SQL scripts so local fallback `extractStatementAtOffset` never overshoots.
+ */
+export function utf8ByteOffsetToUtf16Index(text: string, byteOffset: number): number {
+  if (byteOffset <= 0) return 0;
+  let bytes = 0;
+  let i = 0;
+  const len = text.length;
+  while (i < len && bytes < byteOffset) {
+    const cp = text.codePointAt(i) ?? 0;
+    const utf8Len = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    const utf16Len = cp > 0xffff ? 2 : 1;
+    if (bytes + utf8Len > byteOffset) {
+      break;
+    }
+    bytes += utf8Len;
+    i += utf16Len;
+  }
+  return i;
 }
 
 export function engineToSqlDialect(
@@ -258,14 +361,25 @@ export function buildVisualBrowseSql(opts: VisualBrowseSqlOptions): string {
     combinator = "AND",
     sorts,
     limit = 200,
+    columnTypes,
   } = opts;
-  const tableIdent = quoteQualifiedTableName(tableName, engine, spannerDialect);
-  const parts: string[] = [`SELECT * FROM ${tableIdent}`];
+
+  const lookupColType = (colName: string): string | undefined => {
+    if (!columnTypes) return undefined;
+    const direct = columnTypes[colName];
+    if (direct !== undefined) return direct;
+    const lower = colName.toLowerCase();
+    for (const [k, v] of Object.entries(columnTypes)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+    return undefined;
+  };
 
   const clauses: string[] = [];
   for (const f of filters) {
     if (!f.column.trim()) continue;
     const col = quoteSqlIdentifier(f.column, engine, spannerDialect);
+    const colType = lookupColType(f.column);
     if (f.operator === "IS NULL" || f.operator === "IS NOT NULL") {
       clauses.push(`${col} ${f.operator}`);
       continue;
@@ -275,7 +389,7 @@ export function buildVisualBrowseSql(opts: VisualBrowseSqlOptions): string {
         .split(",")
         .map((item) => item.trim())
         .filter((item) => item.length > 0)
-        .map((item) => formatSqlLiteral(item, engine, spannerDialect));
+        .map((item) => formatTypedFilterLiteral(item, colType, engine, spannerDialect));
       // Never emit invalid empty `IN ()` predicate
       if (items.length === 0) {
         continue;
@@ -287,26 +401,37 @@ export function buildVisualBrowseSql(opts: VisualBrowseSqlOptions): string {
       clauses.push(`LOWER(${col}) LIKE LOWER(${formatSqlLiteral(f.value, engine, spannerDialect)})`);
       continue;
     }
-    clauses.push(`${col} ${f.operator} ${formatSqlLiteral(f.value, engine, spannerDialect)}`);
+    const isPatternOp =
+      f.operator === "LIKE" || f.operator === "NOT LIKE" || f.operator === "ILIKE";
+    const literal = isPatternOp
+      ? formatSqlLiteral(f.value, engine, spannerDialect)
+      : formatTypedFilterLiteral(f.value, colType, engine, spannerDialect);
+    clauses.push(`${col} ${f.operator} ${literal}`);
   }
 
-  if (clauses.length > 0) {
-    const joined = clauses.join(` ${combinator} `);
-    parts.push(
-      combinator === "OR" && clauses.length > 1 ? `WHERE (${joined})` : `WHERE ${joined}`,
-    );
-  }
+  const whereClause =
+    clauses.length > 0
+      ? combinator === "OR" && clauses.length > 1
+        ? `(${clauses.join(` ${combinator} `)})`
+        : clauses.join(` ${combinator} `)
+      : undefined;
 
   const validSorts = sorts.filter((s) => s.column.trim().length > 0);
-  if (validSorts.length > 0) {
-    const orderClauses = validSorts.map(
-      (s) => `${quoteSqlIdentifier(s.column, engine, spannerDialect)} ${s.direction}`,
-    );
-    parts.push(`ORDER BY ${orderClauses.join(", ")}`);
-  }
+  const orderByClause =
+    validSorts.length > 0
+      ? validSorts
+          .map((s) => `${quoteSqlIdentifier(s.column, engine, spannerDialect)} ${s.direction}`)
+          .join(", ")
+      : undefined;
 
-  parts.push(`LIMIT ${Math.max(1, Math.min(limit, 100_000))};`);
-  return parts.join(" ");
+  return buildSelectLimitSql({
+    engine,
+    tableName,
+    ...(spannerDialect !== undefined ? { spannerDialect } : {}),
+    ...(whereClause !== undefined ? { whereClause } : {}),
+    ...(orderByClause !== undefined ? { orderByClause } : {}),
+    limit,
+  });
 }
 
 /**
@@ -535,6 +660,7 @@ export function buildDdlSqlLocal(
   if (op.kind === "create_table") {
     const tblIdent = qualify(op.namespace, op.table);
     const pkCols = op.columns.filter((c) => c.isPrimaryKey).map((c) => c.name);
+    const isSpannerGoogleSql = engine === "cloud_spanner" && spannerDialect !== "postgres";
     const colLines = op.columns.map((c) => {
       const colIdent = quoteSqlIdentifier(c.name, engine, spannerDialect);
       const parts = [colIdent, c.dataType.trim() || "TEXT"];
@@ -544,6 +670,9 @@ export function buildDdlSqlLocal(
     });
     if (pkCols.length > 0) {
       const pkList = pkCols.map((c) => quoteSqlIdentifier(c, engine, spannerDialect)).join(", ");
+      if (isSpannerGoogleSql) {
+        return `CREATE TABLE ${tblIdent} (\n${colLines.join(",\n")}\n) PRIMARY KEY (${pkList});`;
+      }
       colLines.push(`  PRIMARY KEY (${pkList})`);
     }
     return `CREATE TABLE ${tblIdent} (\n${colLines.join(",\n")}\n);`;
@@ -556,6 +685,9 @@ export function buildDdlSqlLocal(
     if (!op.column.nullable) parts.push("NOT NULL");
     if (op.column.defaultExpr && op.column.defaultExpr.trim()) {
       parts.push(`DEFAULT ${op.column.defaultExpr.trim()}`);
+    }
+    if (engine === "sql_server") {
+      return `ALTER TABLE ${tblIdent} ADD ${parts.join(" ")};`;
     }
     return `ALTER TABLE ${tblIdent} ADD COLUMN ${parts.join(" ")};`;
   }
@@ -676,9 +808,27 @@ export function diffTableSchemasLocal(
           spannerDialect,
         );
         const colIdent = quoteSqlIdentifier(srcCol.name, engine, spannerDialect);
-        migrationSql.push(
-          `-- Review column change (${changes.join(", ")})\nALTER TABLE ${tblIdent} ALTER COLUMN ${colIdent} TYPE ${srcCol.data_type};`,
-        );
+        const nullClause = srcCol.nullable ? " NULL" : " NOT NULL";
+        const defaultClause = srcCol.default_expr?.trim()
+          ? ` DEFAULT ${srcCol.default_expr.trim()}`
+          : "";
+        if (engine === "mysql" || engine === "maria_db" || engine === "ti_db") {
+          migrationSql.push(
+            `-- Review column change (${changes.join(", ")})\nALTER TABLE ${tblIdent} MODIFY COLUMN ${colIdent} ${srcCol.data_type}${nullClause}${defaultClause};`,
+          );
+        } else if (engine === "sql_server") {
+          migrationSql.push(
+            `-- Review column change (${changes.join(", ")})\nALTER TABLE ${tblIdent} ALTER COLUMN ${colIdent} ${srcCol.data_type}${nullClause};`,
+          );
+        } else if (engine === "sqlite" || engine === "libsql") {
+          migrationSql.push(
+            `-- SQLite does not support ALTER COLUMN TYPE in place (${changes.join(", ")}) for ${tblIdent}.${colIdent}; rebuild table to apply.`,
+          );
+        } else {
+          migrationSql.push(
+            `-- Review column change (${changes.join(", ")})\nALTER TABLE ${tblIdent} ALTER COLUMN ${colIdent} TYPE ${srcCol.data_type};`,
+          );
+        }
       }
     }
   }

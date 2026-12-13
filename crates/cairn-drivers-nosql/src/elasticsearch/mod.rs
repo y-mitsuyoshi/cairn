@@ -35,17 +35,18 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::http_util::{error_body_preview, upgrade_to_https_if_requested};
+
 pub use protocol::{
     build_es_aggregate_body, build_es_bulk_ndjson, build_es_metrics_snapshot, build_es_search_body,
     extract_es_doc_id_from_filter, extract_es_search_hits, find_es_task_id_by_opaque_id,
-    parse_cat_indices, parse_es_document_body, parse_es_root_info, parse_es_tasks,
-    validate_es_doc_id, validate_es_index, EsClusterInfo, DEFAULT_ES_SEARCH_SIZE,
-    MAX_ES_SEARCH_SIZE,
+    find_es_task_ids_by_opaque_id, parse_cat_indices, parse_es_document_body, parse_es_root_info,
+    parse_es_tasks, validate_es_doc_id, validate_es_index, validate_es_task_id, EsClusterInfo,
+    DEFAULT_ES_SEARCH_SIZE, MAX_ES_RESULT_WINDOW, MAX_ES_SEARCH_SIZE,
 };
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Document];
 const BULK_CHUNK_SIZE: usize = 1_000;
-const MAX_ERROR_BODY_PREVIEW: usize = 512;
 
 /// Authentication scheme for Elasticsearch / OpenSearch.
 #[derive(Clone, Default)]
@@ -199,9 +200,7 @@ impl ElasticsearchDriver {
         ensure_rustls_ring_provider();
 
         let (mut http_cfg, base_path) = HttpClientConfig::from_url(&opts.endpoint_url)?;
-        if opts.tls.enabled && matches!(http_cfg.scheme, HttpScheme::Http) {
-            http_cfg.scheme = HttpScheme::Https;
-        }
+        upgrade_to_https_if_requested(&mut http_cfg, &opts.endpoint_url, opts.tls.enabled);
         let mut tls_cfg = opts.tls.clone();
         tls_cfg.enabled = matches!(http_cfg.scheme, HttpScheme::Https);
         http_cfg.tls = tls_cfg;
@@ -339,16 +338,17 @@ impl ElasticsearchDriver {
         let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body) else {
             return;
         };
-        let Some(task_id) = find_es_task_id_by_opaque_id(&parsed, opaque_id) else {
-            return;
-        };
-        let encoded_id = percent_encode_path_segment(&task_id);
-        let mut cancel_req = HttpRequest::post(format!("{base_path}/_tasks/{encoded_id}/_cancel"))
-            .header("Accept", "application/json");
-        if let Some(auth_val) = auth.authorization_header() {
-            cancel_req = cancel_req.header("Authorization", auth_val);
+        // Cancel EVERY task tagged with our `X-Opaque-Id` (parent search + shard subtasks).
+        for task_id in find_es_task_ids_by_opaque_id(&parsed, opaque_id) {
+            let encoded_id = percent_encode_path_segment(&task_id);
+            let mut cancel_req =
+                HttpRequest::post(format!("{base_path}/_tasks/{encoded_id}/_cancel"))
+                    .header("Accept", "application/json");
+            if let Some(auth_val) = auth.authorization_header() {
+                cancel_req = cancel_req.header("Authorization", auth_val);
+            }
+            let _ = client.send(&cancel_req, &cancel).await;
         }
-        let _ = client.send(&cancel_req, &cancel).await;
     }
 
     fn spawn_opaque_cancel_watcher(
@@ -386,14 +386,7 @@ fn map_es_http_error(status: u16, body: &str) -> CairnError {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         })
-        .unwrap_or_else(|| {
-            let trimmed = body.trim();
-            if trimmed.len() > MAX_ERROR_BODY_PREVIEW {
-                format!("{}...", &trimmed[..MAX_ERROR_BODY_PREVIEW])
-            } else {
-                trimmed.to_string()
-            }
-        });
+        .unwrap_or_else(|| error_body_preview(body));
 
     let msg = format!("Elasticsearch HTTP {status}: {extracted}");
     match status {
@@ -475,6 +468,14 @@ impl DocumentDriver for ElasticsearchDriver {
     ) -> CairnResult<DocumentExecutionOutcome> {
         let index = validate_es_index(&spec.collection)?;
         let encoded_index = percent_encode_path_segment(index);
+        if spec.limit == Some(0) {
+            // An explicit zero limit returns zero documents (never "everything").
+            let handle = NdjsonPageWriter::create(&self.spill_dir)?.finish()?;
+            return Ok(DocumentExecutionOutcome {
+                handle,
+                elapsed_ms: 0,
+            });
+        }
         let search_body = build_es_search_body(&spec)?;
         let opaque_id = format!("cairn_req:{}", ctx.request_id);
 
@@ -760,13 +761,8 @@ impl DocumentDriver for ElasticsearchDriver {
                 "Elasticsearch task cancellation is blocked in read-only mode",
             ));
         }
-        let trimmed = process_id.trim();
-        if trimmed.is_empty() {
-            return Err(CairnError::invalid_input(
-                "Elasticsearch task id cannot be empty",
-            ));
-        }
-        let encoded = percent_encode_path_segment(trimmed);
+        let task_id = validate_es_task_id(process_id)?;
+        let encoded = percent_encode_path_segment(task_id);
         let resp = self
             .send_raw(
                 HttpRequest::post(format!("/_tasks/{encoded}/_cancel")),

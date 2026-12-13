@@ -6,10 +6,12 @@ use cairn_core::{
     RelationalSchema, SchemaNamespace, SecretString, TableMeta,
 };
 use cairn_store::{
-    chunk_account_key, delete_secret_chunked, normalize_locale, resolve_secret_chunked,
-    split_secret_utf8_chunks, store_secret_chunked, validate_profile_has_no_secrets, AppSettings,
-    HostKeyCheckResult, KeyringCredentialProvider, KeyringSlotStore, SavedQuery, Store,
-    StoreAuditSink, MAX_PROFILES_IMPORT_BYTES, WINDOWS_KEYRING_CHUNK_BYTES,
+    chunk_account_key, delete_secret_chunked, normalize_locale, normalize_update_channel,
+    resolve_secret_chunked, split_secret_utf8_chunks, store_secret_chunked,
+    validate_profile_has_no_secrets, validate_update_feed_url, AppSettings, HostKeyCheckResult,
+    KeyringCredentialProvider, KeyringSlotStore, SavedQuery, Store, StoreAuditSink,
+    MAX_HISTORY_SQL_BYTES, MAX_KEYRING_SECRET_BYTES, MAX_PROFILES_IMPORT_BYTES,
+    MAX_PROFILE_EXTRA_OPTIONS_BYTES, MAX_SAVED_QUERY_TEXT_BYTES, WINDOWS_KEYRING_CHUNK_BYTES,
 };
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -100,6 +102,7 @@ fn store_persists_profiles_redacts_history_and_manages_air_gapped_settings() {
         default_page_size: 500,
         theme: "dark".to_string(),
         locale: "ja".to_string(),
+        ..AppSettings::default()
     };
     store.settings().set(&updated).unwrap();
     assert_eq!(store.settings().get().unwrap(), updated);
@@ -833,6 +836,230 @@ fn round4_h5_profile_repo_rejects_secrets_and_supports_safe_export_import() {
     let oversized = " ".repeat(MAX_PROFILES_IMPORT_BYTES + 1);
     assert_eq!(
         repo.import_profiles_json(&oversized).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn round5_store_open_rejects_symlinked_wal_sidecar() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("meta.sqlite");
+    let target = dir.path().join("victim.txt");
+    let wal_link = dir.path().join("meta.sqlite-wal");
+    std::fs::write(&target, b"important").unwrap();
+    std::os::unix::fs::symlink(&target, &wal_link).unwrap();
+
+    let err = Store::open(&db_path).err().unwrap();
+    assert_eq!(err.code(), "STORAGE");
+    assert_eq!(std::fs::read(&target).unwrap(), b"important");
+}
+
+#[test]
+fn round5_store_strips_rogue_ca_on_import_enforces_limits_and_keyring_cap() {
+    let store = Store::open_in_memory().unwrap();
+    let repo = store.profiles();
+
+    // Rogue caCertPem / tlsCaCertPem stripped on import with warning
+    let ca_bundle = serde_json::json!({
+        "version": 1,
+        "app": "cairn",
+        "profiles": [{
+            "profile_id": Uuid::new_v4(),
+            "name": "Shared PG",
+            "engine": "postgres",
+            "environment": "development",
+            "read_only": true,
+            "host": "db.shared.local",
+            "port": 5432,
+            "database": "app",
+            "username": "reader",
+            "file_path": null,
+            "tls_enabled": true,
+            "ssh_enabled": false,
+            "extra_options_json": "{\"color\":\"#2563eb\",\"caCertPem\":\"-----BEGIN CERTIFICATE-----\\nROGUE\\n-----END CERTIFICATE-----\",\"tlsCaCertPem\":\"rogue2\"}"
+        }]
+    })
+    .to_string();
+    let import_res = repo.import_profiles_json(&ca_bundle).unwrap();
+    assert_eq!(import_res.imported_count, 1);
+    assert!(
+        import_res.warnings.iter().any(|w| w.contains("caCertPem")),
+        "{:?}",
+        import_res.warnings
+    );
+    let saved = repo.list().unwrap();
+    let extra = saved[0].extra_options_json.as_deref().unwrap_or("");
+    assert!(!extra.contains("caCertPem"), "{extra}");
+    assert!(!extra.contains("tlsCaCertPem"), "{extra}");
+    assert!(extra.contains("#2563eb"), "{extra}");
+
+    // Oversized extra_options_json and secretAccessKey rejected on upsert
+    let mut bad_profile = saved[0].clone();
+    bad_profile.extra_options_json = Some(format!(
+        r#"{{"notes":"{}"}}"#,
+        "x".repeat(MAX_PROFILE_EXTRA_OPTIONS_BYTES + 16)
+    ));
+    assert_eq!(
+        repo.upsert(&bad_profile).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+
+    bad_profile.extra_options_json = Some(r#"{"secretAccessKey":"aws_secret_leak"}"#.to_string());
+    assert_eq!(
+        repo.upsert(&bad_profile).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+
+    // SavedQueryRepo enforces size cap, secret check, and SQL LIMIT on tag filtering
+    let sq_repo = store.saved_queries();
+    let base_q = SavedQuery {
+        id: Uuid::new_v4(),
+        title: "Q".to_string(),
+        description: None,
+        folder: None,
+        engine: Some(EngineId::Postgres),
+        profile_id: None,
+        paradigm: Paradigm::Relational,
+        query_text: "SELECT 1".to_string(),
+        tags: vec!["ops".to_string()],
+        params_schema_json: None,
+        pinned: false,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+    let mut big_q = base_q.clone();
+    big_q.query_text = "A".repeat(MAX_SAVED_QUERY_TEXT_BYTES + 1);
+    assert_eq!(sq_repo.upsert(&big_q).unwrap_err().code(), "INVALID_INPUT");
+
+    let mut uri_q = base_q.clone();
+    uri_q.query_text = "SELECT 'postgres://admin:pw@host/db'".to_string();
+    assert_eq!(sq_repo.upsert(&uri_q).unwrap_err().code(), "INVALID_INPUT");
+
+    for idx in 0..5 {
+        let mut q = base_q.clone();
+        q.id = Uuid::new_v4();
+        q.title = format!("Ops {idx}");
+        sq_repo.upsert(&q).unwrap();
+    }
+    let limited = sq_repo
+        .list_filtered(None, Some("OPS"), None, None, 2)
+        .unwrap();
+    assert_eq!(limited.len(), 2);
+
+    // HistoryRepo caps oversized SQL safely
+    let huge_sql = format!("SELECT '{}'", "x".repeat(MAX_HISTORY_SQL_BYTES + 500));
+    let hist = store
+        .history()
+        .record(
+            Uuid::new_v4(),
+            EngineId::Postgres,
+            EnvironmentTag::Development,
+            &huge_sql,
+            "succeeded",
+            1,
+            None,
+        )
+        .unwrap();
+    assert!(hist.redacted_sql.ends_with("...[truncated]"));
+    assert!(hist.redacted_sql.len() <= MAX_HISTORY_SQL_BYTES + 32);
+
+    // Keyring store_secret_chunked enforces 64 KiB cap even when max_chunk_bytes == None (Unix/macOS)
+    let mut slots = InMemorySlotStore::default();
+    let huge_secret = SecretString::new("s".repeat(MAX_KEYRING_SECRET_BYTES + 1));
+    assert_eq!(
+        store_secret_chunked(&mut slots, "acct", &huge_secret, None)
+            .unwrap_err()
+            .code(),
+        "INVALID_INPUT"
+    );
+}
+
+#[test]
+fn round5_app_settings_updater_fields_backwards_compat_and_validation() {
+    // 1. Backwards-compatible deserialization of legacy app_settings_v1 JSON without updater fields
+    let legacy: AppSettings = serde_json::from_str(
+        r#"{"air_gapped":false,"default_page_size":200,"theme":"dark","locale":"ja"}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.locale, "ja");
+    assert!(legacy.auto_check_updates);
+    assert_eq!(legacy.update_channel, "stable");
+    assert_eq!(legacy.update_feed_url, None);
+    assert_eq!(legacy.skipped_update_version, None);
+
+    // 2. Channel normalization & validation
+    assert_eq!(normalize_update_channel("stable").unwrap(), "stable");
+    assert_eq!(normalize_update_channel(" BETA ").unwrap(), "beta");
+    assert_eq!(
+        normalize_update_channel("nightly").unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+
+    // 3. Feed URL validation (strict https://, strips trailing slash, blocks http/userinfo/query/frag/ws)
+    assert_eq!(
+        validate_update_feed_url("https://cairn.example.workers.dev/").unwrap(),
+        "https://cairn.example.workers.dev"
+    );
+    assert_eq!(
+        validate_update_feed_url("https://releases.cairn.dev:8443/v1///").unwrap(),
+        "https://releases.cairn.dev:8443/v1"
+    );
+    for bad_url in [
+        "http://cairn.example.workers.dev",
+        "https://user:pass@cairn.example.workers.dev",
+        "https://cairn.example.workers.dev?token=1",
+        "https://cairn.example.workers.dev#frag",
+        "https://cairn.example.workers.dev/a b",
+        "https://cairn.example.workers.dev/\r\n",
+        "https://cairn.example.workers.dev/../secret",
+        &format!("https://cairn.example.workers.dev/{}", "a".repeat(500)),
+    ] {
+        assert_eq!(
+            validate_update_feed_url(bad_url).unwrap_err().code(),
+            "INVALID_INPUT",
+            "expected rejection for `{bad_url}`"
+        );
+    }
+
+    // 4. SettingsRepo roundtrip & normalization
+    let store = Store::open_in_memory().unwrap();
+    let configured = AppSettings {
+        auto_check_updates: false,
+        update_channel: "BETA".to_string(),
+        update_feed_url: Some("https://cairn.example.workers.dev/".to_string()),
+        skipped_update_version: Some(" 0.2.0-beta.1 ".to_string()),
+        ..AppSettings::default()
+    };
+    store.settings().set(&configured).unwrap();
+    let loaded = store.settings().get().unwrap();
+    assert!(!loaded.auto_check_updates);
+    assert_eq!(loaded.update_channel, "beta");
+    assert_eq!(
+        loaded.update_feed_url.as_deref(),
+        Some("https://cairn.example.workers.dev")
+    );
+    assert_eq!(
+        loaded.skipped_update_version.as_deref(),
+        Some("0.2.0-beta.1")
+    );
+
+    // Invalid feed URL or overlong skipped version rejected on set()
+    let bad_feed = AppSettings {
+        update_feed_url: Some("http://insecure.local".to_string()),
+        ..AppSettings::default()
+    };
+    assert_eq!(
+        store.settings().set(&bad_feed).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+
+    let bad_skip = AppSettings {
+        skipped_update_version: Some("1.0.0\n".to_string()),
+        ..AppSettings::default()
+    };
+    assert_eq!(
+        store.settings().set(&bad_skip).unwrap_err().code(),
         "INVALID_INPUT"
     );
 }

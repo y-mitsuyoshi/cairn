@@ -2,9 +2,6 @@ import { useCallback } from "react";
 import { create } from "zustand";
 
 import { en, type TranslationKey } from "./locales/en";
-import { es } from "./locales/es";
-import { ja } from "./locales/ja";
-import { zhCN } from "./locales/zhCN";
 
 export type LocaleId = "en" | "ja" | "zh-CN" | "es";
 
@@ -24,19 +21,73 @@ export const SUPPORTED_LOCALES: readonly LocaleMeta[] = [
 
 export const LOCALE_STORAGE_KEY = "cairn:locale";
 
-const DICTIONARIES: Record<LocaleId, Record<TranslationKey, string>> = {
+/**
+ * English stays eager in the initial bundle; secondary locales load lazily as separate
+ * Rollup chunks and cache in memory so cold-start `index.js` stays lean with zero FOUC.
+ */
+const LOADED_DICTIONARIES: Partial<Record<LocaleId, Record<TranslationKey, string>>> = {
   en,
-  ja,
-  "zh-CN": zhCN,
-  es,
 };
+
+const IN_FLIGHT_LOADS: Partial<Record<LocaleId, Promise<Record<TranslationKey, string>>>> = {};
+
+export async function loadLocaleDictionary(
+  locale: LocaleId,
+): Promise<Record<TranslationKey, string>> {
+  const cached = LOADED_DICTIONARIES[locale];
+  if (cached) {
+    return cached;
+  }
+  const existingPromise = IN_FLIGHT_LOADS[locale];
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  let promise: Promise<Record<TranslationKey, string>>;
+  if (locale === "ja") {
+    promise = import("./locales/ja").then((m) => m.ja);
+  } else if (locale === "zh-CN") {
+    promise = import("./locales/zhCN").then((m) => m.zhCN);
+  } else if (locale === "es") {
+    promise = import("./locales/es").then((m) => m.es);
+  } else {
+    promise = Promise.resolve(en);
+  }
+
+  IN_FLIGHT_LOADS[locale] = promise;
+  try {
+    const dict = await promise;
+    LOADED_DICTIONARIES[locale] = dict;
+    return dict;
+  } finally {
+    delete IN_FLIGHT_LOADS[locale];
+  }
+}
+
+export async function preloadLocale(locale: LocaleId): Promise<void> {
+  await loadLocaleDictionary(locale);
+  useI18nStore.setState((prev) => ({
+    locale,
+    dictVersion: prev.dictVersion + 1,
+  }));
+}
+
+export async function preloadAllLocales(): Promise<void> {
+  await Promise.all(SUPPORTED_LOCALES.map((l) => loadLocaleDictionary(l.id)));
+  useI18nStore.setState((prev) => ({ dictVersion: prev.dictVersion + 1 }));
+}
 
 export function normalizeLocaleId(raw: string | null | undefined): LocaleId | null {
   if (!raw) return null;
   const lowered = raw.trim().toLowerCase().replace(/_/g, "-");
   if (lowered === "en" || lowered.startsWith("en-")) return "en";
   if (lowered === "ja" || lowered.startsWith("ja-")) return "ja";
-  if (lowered === "zh" || lowered === "zh-cn" || lowered.startsWith("zh-hans") || lowered.startsWith("zh-sg")) {
+  if (
+    lowered === "zh" ||
+    lowered === "zh-cn" ||
+    lowered.startsWith("zh-hans") ||
+    lowered.startsWith("zh-sg")
+  ) {
     return "zh-CN";
   }
   if (lowered === "es" || lowered.startsWith("es-")) return "es";
@@ -52,7 +103,8 @@ function isTestEnvironment(): boolean {
 
 export function detectInitialLocale(): LocaleId {
   try {
-    const stored = typeof window !== "undefined" ? window.localStorage.getItem(LOCALE_STORAGE_KEY) : null;
+    const stored =
+      typeof window !== "undefined" ? window.localStorage.getItem(LOCALE_STORAGE_KEY) : null;
     const normalized = normalizeLocaleId(stored);
     if (normalized) return normalized;
   } catch {
@@ -86,7 +138,7 @@ export function translate(
   key: TranslationKey,
   vars?: Record<string, string | number>,
 ): string {
-  const dict = DICTIONARIES[locale] ?? en;
+  const dict = LOADED_DICTIONARIES[locale] ?? en;
   let template = dict[key] ?? en[key] ?? key;
   if (vars) {
     for (const [k, v] of Object.entries(vars)) {
@@ -98,15 +150,29 @@ export function translate(
 
 export interface I18nState {
   locale: LocaleId;
-  setLocale(locale: LocaleId): void;
+  dictVersion: number;
+  setLocale(locale: LocaleId): Promise<void>;
   t(key: TranslationKey, vars?: Record<string, string | number>): string;
 }
 
+let localeSwitchSeq = 0;
+
 export const useI18nStore = create<I18nState>((set, get) => ({
   locale: detectInitialLocale(),
-  setLocale(locale) {
+  dictVersion: 0,
+  async setLocale(locale) {
+    const seq = ++localeSwitchSeq;
     applyLocaleToDocument(locale);
-    set({ locale });
+    if (LOADED_DICTIONARIES[locale]) {
+      set((prev) => ({ locale, dictVersion: prev.dictVersion + 1 }));
+      return;
+    }
+    // Load dictionary chunk asynchronously, then commit only if still the latest requested switch.
+    await loadLocaleDictionary(locale);
+    if (seq !== localeSwitchSeq) {
+      return;
+    }
+    set((prev) => ({ locale, dictVersion: prev.dictVersion + 1 }));
   },
   t(key, vars) {
     return translate(get().locale, key, vars);
@@ -115,20 +181,24 @@ export const useI18nStore = create<I18nState>((set, get) => ({
 
 export function useI18n(): {
   locale: LocaleId;
-  setLocale: (locale: LocaleId) => void;
+  setLocale: (locale: LocaleId) => Promise<void>;
   t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
 } {
   const locale = useI18nStore((s) => s.locale);
+  const dictVersion = useI18nStore((s) => s.dictVersion);
   const setLocale = useI18nStore((s) => s.setLocale);
   const t = useCallback(
-    (key: TranslationKey, vars?: Record<string, string | number>) => translate(locale, key, vars),
-    [locale],
+    (key: TranslationKey, vars?: Record<string, string | number>) => {
+      void dictVersion;
+      return translate(locale, key, vars);
+    },
+    [locale, dictVersion],
   );
   return { locale, setLocale, t };
 }
 
 export function getLocaleDictionary(locale: LocaleId): Record<TranslationKey, string> {
-  return DICTIONARIES[locale];
+  return LOADED_DICTIONARIES[locale] ?? en;
 }
 
 export type { TranslationKey };

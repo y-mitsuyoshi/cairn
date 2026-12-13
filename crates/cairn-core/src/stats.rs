@@ -6,6 +6,7 @@
 //! pruning (never OOMing on 1M unique UUIDs), string length stats, and boolean tallies.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use arrow_array::{
     BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
@@ -119,8 +120,8 @@ impl BoundedFrequencyTracker {
         }
     }
 
-    fn record(&mut self, value: String) {
-        if let Some(entry) = self.counts.get_mut(&value) {
+    fn record(&mut self, value: &str) {
+        if let Some(entry) = self.counts.get_mut(value) {
             *entry = entry.saturating_add(1);
             return;
         }
@@ -131,7 +132,7 @@ impl BoundedFrequencyTracker {
         }
 
         self.observed_distinct_estimate = self.observed_distinct_estimate.saturating_add(1);
-        self.counts.insert(value, 1);
+        self.counts.insert(value.to_string(), 1);
     }
 
     fn prune_for_capacity(&mut self) {
@@ -298,6 +299,7 @@ impl ArrowPageHandle {
         let mut str_count: u64 = 0;
         let mut true_count: u64 = 0;
         let mut false_count: u64 = 0;
+        let mut fmt_scratch = String::with_capacity(32);
 
         if self.has_batches() {
             let reader = self.open_projected_reader(column_index)?;
@@ -331,7 +333,7 @@ impl ArrowPageHandle {
                                 }
                                 let s = if b { "true" } else { "false" };
                                 min_max.push_text(s);
-                                freq.record(s.to_string());
+                                freq.record(s);
                             }
                         }
                         DataType::Int8 => {
@@ -339,7 +341,9 @@ impl ArrowPageHandle {
                                 let v = i64::from(a.value(row_idx));
                                 min_max.push_i64(v);
                                 welford.push(v as f64);
-                                freq.record(v.to_string());
+                                fmt_scratch.clear();
+                                let _ = write!(&mut fmt_scratch, "{v}");
+                                freq.record(&fmt_scratch);
                             }
                         }
                         DataType::Int16 => {
@@ -347,7 +351,9 @@ impl ArrowPageHandle {
                                 let v = i64::from(a.value(row_idx));
                                 min_max.push_i64(v);
                                 welford.push(v as f64);
-                                freq.record(v.to_string());
+                                fmt_scratch.clear();
+                                let _ = write!(&mut fmt_scratch, "{v}");
+                                freq.record(&fmt_scratch);
                             }
                         }
                         DataType::Int32 => {
@@ -355,7 +361,9 @@ impl ArrowPageHandle {
                                 let v = i64::from(a.value(row_idx));
                                 min_max.push_i64(v);
                                 welford.push(v as f64);
-                                freq.record(v.to_string());
+                                fmt_scratch.clear();
+                                let _ = write!(&mut fmt_scratch, "{v}");
+                                freq.record(&fmt_scratch);
                             }
                         }
                         DataType::Int64 => {
@@ -363,7 +371,9 @@ impl ArrowPageHandle {
                                 let v = a.value(row_idx);
                                 min_max.push_i64(v);
                                 welford.push(v as f64);
-                                freq.record(v.to_string());
+                                fmt_scratch.clear();
+                                let _ = write!(&mut fmt_scratch, "{v}");
+                                freq.record(&fmt_scratch);
                             }
                         }
                         DataType::UInt8 => {
@@ -371,7 +381,9 @@ impl ArrowPageHandle {
                                 let v = u64::from(a.value(row_idx));
                                 min_max.push_u64(v);
                                 welford.push(v as f64);
-                                freq.record(v.to_string());
+                                fmt_scratch.clear();
+                                let _ = write!(&mut fmt_scratch, "{v}");
+                                freq.record(&fmt_scratch);
                             }
                         }
                         DataType::UInt16 => {
@@ -379,7 +391,9 @@ impl ArrowPageHandle {
                                 let v = u64::from(a.value(row_idx));
                                 min_max.push_u64(v);
                                 welford.push(v as f64);
-                                freq.record(v.to_string());
+                                fmt_scratch.clear();
+                                let _ = write!(&mut fmt_scratch, "{v}");
+                                freq.record(&fmt_scratch);
                             }
                         }
                         DataType::UInt32 => {
@@ -387,7 +401,9 @@ impl ArrowPageHandle {
                                 let v = u64::from(a.value(row_idx));
                                 min_max.push_u64(v);
                                 welford.push(v as f64);
-                                freq.record(v.to_string());
+                                fmt_scratch.clear();
+                                let _ = write!(&mut fmt_scratch, "{v}");
+                                freq.record(&fmt_scratch);
                             }
                         }
                         DataType::UInt64 => {
@@ -395,15 +411,20 @@ impl ArrowPageHandle {
                                 let v = a.value(row_idx);
                                 min_max.push_u64(v);
                                 welford.push(v as f64);
-                                freq.record(v.to_string());
+                                fmt_scratch.clear();
+                                let _ = write!(&mut fmt_scratch, "{v}");
+                                freq.record(&fmt_scratch);
                             }
                         }
                         DataType::Float32 => {
                             if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
-                                let v = f64::from(a.value(row_idx));
+                                let raw_f32 = a.value(row_idx);
+                                let v = f64::from(raw_f32);
                                 min_max.push_f64(v);
                                 welford.push(v);
-                                freq.record(a.value(row_idx).to_string());
+                                fmt_scratch.clear();
+                                let _ = write!(&mut fmt_scratch, "{raw_f32}");
+                                freq.record(&fmt_scratch);
                             }
                         }
                         DataType::Float64 => {
@@ -411,7 +432,9 @@ impl ArrowPageHandle {
                                 let v = a.value(row_idx);
                                 min_max.push_f64(v);
                                 welford.push(v);
-                                freq.record(v.to_string());
+                                fmt_scratch.clear();
+                                let _ = write!(&mut fmt_scratch, "{v}");
+                                freq.record(&fmt_scratch);
                             }
                         }
                         DataType::Utf8 => {
@@ -425,7 +448,7 @@ impl ArrowPageHandle {
                                 str_total_len += char_len as u128;
                                 str_count += 1;
                                 min_max.push_text(s);
-                                freq.record(s.to_string());
+                                freq.record(s);
                             }
                         }
                         DataType::LargeUtf8 => {
@@ -439,13 +462,13 @@ impl ArrowPageHandle {
                                 str_total_len += char_len as u128;
                                 str_count += 1;
                                 min_max.push_text(s);
-                                freq.record(s.to_string());
+                                freq.record(s);
                             }
                         }
                         _ => {
                             if let Some(text) = arrow_cell_to_text(col, row_idx) {
                                 min_max.push_text(&text);
-                                freq.record(text);
+                                freq.record(&text);
                             }
                         }
                     }

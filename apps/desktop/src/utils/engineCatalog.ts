@@ -220,7 +220,7 @@ export const ENGINE_CATALOG: readonly EngineMeta[] = [
     defaultPort: 27017,
     transactionalSql: false,
     supportsTls: true,
-    supportsSsh: true,
+    supportsSsh: false,
     description: "Document database & aggregation pipelines",
   },
   {

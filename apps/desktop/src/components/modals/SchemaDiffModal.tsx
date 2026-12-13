@@ -22,6 +22,7 @@ interface TableOption {
   label: string;
   namespace: string;
   table: TableMeta;
+  engine: EngineId;
 }
 
 export function SchemaDiffModal({
@@ -45,12 +46,13 @@ export function SchemaDiffModal({
             label: `${tab.title} · ${ns.name}.${tbl.name}`,
             namespace: ns.name,
             table: tbl,
+            engine: tab.connection?.engine ?? engine,
           });
         }
       }
     }
     return out;
-  }, [tabs]);
+  }, [tabs, engine]);
 
   const [sourceKey, setSourceKey] = useState<string>("");
   const [targetKey, setTargetKey] = useState<string>("");
@@ -66,11 +68,11 @@ export function SchemaDiffModal({
     return diffTableSchemasLocal(
       effectiveSource.table,
       effectiveTarget.table,
-      engine,
+      effectiveTarget.engine,
       effectiveTarget.namespace,
       spannerDialect,
     );
-  }, [effectiveSource, effectiveTarget, engine, spannerDialect]);
+  }, [effectiveSource, effectiveTarget, spannerDialect]);
 
   const visibleCols = useMemo(() => {
     if (!diff) return [];

@@ -7,17 +7,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cairn_core::http_client::sha256_hex;
+use cairn_core::http_client::{sha256_hex, HttpClientConfig, HttpScheme};
 use cairn_core::tls::TlsConfig;
 use cairn_core::{
     CairnError, DataSourceDriver, DocumentQuerySpec, EngineId, EnvironmentTag, ExecutionContext,
     KvTopology, KvValueType, SecretString,
 };
 use cairn_drivers_nosql::{
-    decode_dynamodb_item, encode_dynamodb_item, encode_memcached_exptime, glob_matches,
-    validate_memcached_key, CouchDbAuth, CouchDbConnectOptions, CouchDbDriver,
-    DynamoDbConnectOptions, DynamoDbDriver, ElasticsearchAuth, ElasticsearchConnectOptions,
-    ElasticsearchDriver, MemcachedConnectOptions, MemcachedDriver,
+    build_couchdb_mango_body, build_dynamodb_find_request, build_es_search_body,
+    decode_attribute_value, decode_dynamodb_item, encode_attribute_value,
+    encode_couchdb_doc_id_path, encode_dynamodb_item, encode_memcached_exptime, error_body_preview,
+    find_es_task_ids_by_opaque_id, glob_matches, is_typed_attribute_value,
+    is_valid_dynamodb_number_str, truncate_utf8_preview, upgrade_to_https_if_requested,
+    url_has_explicit_port, validate_couchdb_db_name, validate_couchdb_doc_id, validate_es_doc_id,
+    validate_es_index, validate_es_task_id, validate_memcached_key, CouchDbAuth,
+    CouchDbConnectOptions, CouchDbDriver, DynamoDbConnectOptions, DynamoDbDriver, DynamoKeyAttr,
+    ElasticsearchAuth, ElasticsearchConnectOptions, ElasticsearchDriver, MemcachedConnectOptions,
+    MemcachedDriver, MAX_ERROR_BODY_PREVIEW_BYTES,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -1508,4 +1514,710 @@ async fn memcached_driver_e2e_metadump_cachedump_fallback_crud_smuggling_and_ro(
     assert_eq!(legacy_page.keys[0].key, "legacy:a");
     assert_eq!(legacy_page.keys[1].key, "legacy:b");
     assert!(legacy_page.keys[1].ttl_seconds.is_some());
+}
+
+#[test]
+fn round5_http_utf8_error_preview_and_https_port_upgrade() {
+    // 1. Multi-byte UTF-8 error body > 512 bytes must NEVER panic on char boundary
+    let jp_body = "日本語エラー詳細🦀".repeat(60);
+    assert!(jp_body.len() > MAX_ERROR_BODY_PREVIEW_BYTES);
+    let truncated = truncate_utf8_preview(&jp_body, MAX_ERROR_BODY_PREVIEW_BYTES);
+    assert!(truncated.len() <= MAX_ERROR_BODY_PREVIEW_BYTES);
+    assert!(jp_body.is_char_boundary(truncated.len()));
+
+    let preview = error_body_preview(&jp_body);
+    assert!(preview.ends_with("..."));
+    assert!(preview.len() <= MAX_ERROR_BODY_PREVIEW_BYTES + 3);
+
+    // 2. Explicit port detection & default 80 -> 443 HTTPS upgrade
+    assert!(!url_has_explicit_port("http://db.example.com/api"));
+    assert!(url_has_explicit_port("http://db.example.com:8080/api"));
+    assert!(!url_has_explicit_port("http://[::1]/api"));
+    assert!(url_has_explicit_port("http://[::1]:9200/api"));
+
+    let (mut implicit_cfg, _) = HttpClientConfig::from_url("http://db.example.com").unwrap();
+    upgrade_to_https_if_requested(&mut implicit_cfg, "http://db.example.com", true);
+    assert_eq!(implicit_cfg.scheme, HttpScheme::Https);
+    assert_eq!(implicit_cfg.port, 443);
+
+    let (mut explicit_cfg, _) = HttpClientConfig::from_url("http://db.example.com:8080").unwrap();
+    upgrade_to_https_if_requested(&mut explicit_cfg, "http://db.example.com:8080", true);
+    assert_eq!(explicit_cfg.scheme, HttpScheme::Https);
+    assert_eq!(explicit_cfg.port, 8080);
+}
+
+#[tokio::test]
+async fn round5_couchdb_design_local_paths_validation_all_docs_paging_and_bookmark_skip() {
+    // 1. _design/ and _local/ preserve literal slash while encoding suffix; raw control bytes fail
+    assert_eq!(
+        encode_couchdb_doc_id_path("_design/views").unwrap(),
+        "_design/views"
+    );
+    assert_eq!(
+        encode_couchdb_doc_id_path("_design/my views/v1").unwrap(),
+        "_design/my%20views%2Fv1"
+    );
+    assert_eq!(
+        encode_couchdb_doc_id_path("_local/checkpoint#1").unwrap(),
+        "_local/checkpoint%231"
+    );
+    assert_eq!(
+        encode_couchdb_doc_id_path("inv/2026#1").unwrap(),
+        "inv%2F2026%231"
+    );
+
+    for bad_id in [
+        "",
+        "\nfoo\n",
+        "foo\r\nbar",
+        "   ",
+        ".",
+        "..",
+        "_design/",
+        "_local/..",
+    ] {
+        let res = validate_couchdb_doc_id(bad_id);
+        assert!(
+            matches!(res, Err(CairnError::InvalidInput(_))),
+            "expected CouchDB doc id `{bad_id:?}` to be rejected"
+        );
+    }
+    for bad_db in ["", " mydb", "mydb ", "db\n", "..", "a..b"] {
+        let res = validate_couchdb_db_name(bad_db);
+        assert!(
+            matches!(res, Err(CairnError::InvalidInput(_))),
+            "expected CouchDB db name `{bad_db:?}` to be rejected"
+        );
+    }
+
+    // 2. Mango bookmark strips `skip` on subsequent pages
+    let spec = DocumentQuerySpec {
+        database: "orders".to_string(),
+        collection: "orders".to_string(),
+        filter_json: r#"{"selector":{"status":"open"},"skip":10}"#.to_string(),
+        projection_json: None,
+        sort_json: None,
+        limit: Some(50),
+        max_time_ms: None,
+    };
+    let page1 = build_couchdb_mango_body(&spec, 50, None).unwrap();
+    assert_eq!(page1.get("skip").and_then(Value::as_u64), Some(10));
+    let page2 = build_couchdb_mango_body(&spec, 50, Some("bm-2")).unwrap();
+    assert!(page2.get("skip").is_none());
+    assert_eq!(page2.get("bookmark").and_then(Value::as_str), Some("bm-2"));
+
+    // 3. Live mock E2E: _design/ PUT path, limit == Some(0), multi-page _all_docs, and UTF-8 500
+    let dir = tempdir().unwrap();
+    let all_docs_calls = Arc::new(AtomicUsize::new(0));
+    let all_docs_calls_srv = Arc::clone(&all_docs_calls);
+    let handler: MockHttpHandler = Arc::new(move |req: RecordedHttpRequest| {
+        let all_docs_calls = Arc::clone(&all_docs_calls_srv);
+        Box::pin(async move {
+            match (req.method.as_str(), req.path_and_query.as_str()) {
+                ("GET", "/") => {
+                    MockHttpResponse::json(200, json!({ "couchdb": "Welcome", "version": "3.4.1" }))
+                }
+                ("PUT", "/orders/_design/views") => MockHttpResponse::json(
+                    201,
+                    json!({ "ok": true, "id": "_design/views", "rev": "1-ddoc" }),
+                ),
+                ("GET", p) if p.starts_with("/orders/_all_docs") => {
+                    let call_idx = all_docs_calls.fetch_add(1, Ordering::SeqCst);
+                    if call_idx == 0 {
+                        assert!(p.contains("limit=251"), "unexpected page 1 path: {p}");
+                        let rows: Vec<Value> = (0..251)
+                            .map(|i| {
+                                let id = format!("doc-{i:04}");
+                                json!({ "id": id, "key": id, "doc": { "_id": id, "n": i } })
+                            })
+                            .collect();
+                        MockHttpResponse::json(200, json!({ "total_rows": 260, "rows": rows }))
+                    } else {
+                        assert!(
+                            p.contains("startkey_docid=doc-0250"),
+                            "expected startkey_docid=doc-0250 on page 2, got: {p}"
+                        );
+                        let rows: Vec<Value> = (250..260)
+                            .map(|i| {
+                                let id = format!("doc-{i:04}");
+                                json!({ "id": id, "key": id, "doc": { "_id": id, "n": i } })
+                            })
+                            .collect();
+                        MockHttpResponse::json(200, json!({ "total_rows": 260, "rows": rows }))
+                    }
+                }
+                ("GET", "/utf8err/_all_docs?include_docs=true&limit=10") => MockHttpResponse {
+                    status: 500,
+                    reason: "Internal Server Error",
+                    headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+                    body: "サーバーエラー詳細🦀".repeat(50).into_bytes(),
+                },
+                _ => MockHttpResponse::json(404, json!({ "error": "not_found" })),
+            }
+        })
+    });
+
+    let (port, _) = spawn_mock_http_server(handler).await;
+    let driver = CouchDbDriver::connect(CouchDbConnectOptions {
+        endpoint_url: format!("http://127.0.0.1:{port}"),
+        default_database: Some("orders".to_string()),
+        auth: CouchDbAuth::None,
+        tunnel_local_addr: None,
+        tls: TlsConfig::default(),
+        read_only: false,
+        connect_timeout_ms: Some(2_000),
+        io_timeout_ms: Some(5_000),
+        spill_dir: Some(dir.path().to_path_buf()),
+    })
+    .await
+    .unwrap();
+
+    let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+    let doc = driver.document().unwrap();
+
+    // Design document PUT preserves literal `/` after `_design/`
+    let ddoc_id = doc
+        .insert_document(
+            &ctx,
+            "orders",
+            "orders",
+            r#"{"_id":"_design/views","views":{}}"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ddoc_id, "_design/views");
+
+    // limit: Some(0) returns 0 docs without sending any `_all_docs` request
+    let zero_out = doc
+        .execute_find(
+            &ctx,
+            DocumentQuerySpec {
+                database: "orders".to_string(),
+                collection: "orders".to_string(),
+                filter_json: "{}".to_string(),
+                projection_json: None,
+                sort_json: None,
+                limit: Some(0),
+                max_time_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(zero_out.handle.total_items, 0);
+    assert_eq!(all_docs_calls.load(Ordering::SeqCst), 0);
+
+    // limit: None paginates `_all_docs` cleanly across 2 pages (250 + 10 = 260 docs)
+    let paged = doc
+        .execute_find(
+            &ctx,
+            DocumentQuerySpec {
+                database: "orders".to_string(),
+                collection: "orders".to_string(),
+                filter_json: "{}".to_string(),
+                projection_json: None,
+                sort_json: None,
+                limit: None,
+                max_time_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(paged.handle.total_items, 260);
+    assert_eq!(all_docs_calls.load(Ordering::SeqCst), 2);
+
+    // Non-JSON >512B UTF-8 error body returns CairnError::Protocol without panicking
+    let err = doc
+        .execute_find(
+            &ctx,
+            DocumentQuerySpec {
+                database: "utf8err".to_string(),
+                collection: "utf8err".to_string(),
+                filter_json: "{}".to_string(),
+                projection_json: None,
+                sort_json: None,
+                limit: Some(10),
+                max_time_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CairnError::Protocol(_)));
+}
+
+#[tokio::test]
+async fn round5_dynamodb_recursive_typed_codec_precision_sets_filter_limit_and_key_immutability() {
+    // 1. Recursive typed AttributeValue validation rejects plain nested M/L & empty sets
+    let plain_map = json!({ "M": { "name": "alice" } });
+    let plain_list = json!({ "L": [1, 2, 3] });
+    let typed_map = json!({ "M": { "name": { "S": "alice" } } });
+    let typed_list = json!({ "L": [{ "N": "1" }, { "S": "two" }] });
+    assert!(!is_typed_attribute_value(&plain_map));
+    assert!(!is_typed_attribute_value(&plain_list));
+    assert!(is_typed_attribute_value(&typed_map));
+    assert!(is_typed_attribute_value(&typed_list));
+    assert!(!is_typed_attribute_value(&json!({ "SS": [] })));
+    assert!(!is_typed_attribute_value(&json!({ "NS": [] })));
+    assert!(!is_typed_attribute_value(&json!({ "BS": [] })));
+    assert!(!is_typed_attribute_value(&json!({ "N": "north" })));
+    assert!(is_valid_dynamodb_number_str("12345678901234567890.12345"));
+    assert!(!is_valid_dynamodb_number_str("NaN"));
+
+    // Plain JSON object whose single field looks like `{"M": {"name": "alice"}}` is properly encoded
+    let plain_nested = json!({ "payload": { "M": { "name": "alice" } } });
+    let encoded_nested = encode_dynamodb_item(plain_nested.as_object().unwrap()).unwrap();
+    assert_eq!(
+        encoded_nested["payload"]["M"]["M"]["M"]["name"]["S"],
+        "alice"
+    );
+
+    // 2. >15-char number precision round-trips cleanly via {"$number": "..."} without corrupting to S
+    let big_n = json!({ "N": "12345678901234567890.12345" });
+    let decoded_big = decode_attribute_value(&big_n);
+    assert_eq!(
+        decoded_big,
+        json!({ "$number": "12345678901234567890.12345" })
+    );
+    let reencoded_big = encode_attribute_value(&decoded_big).unwrap();
+    assert_eq!(reencoded_big, big_n);
+
+    // 3. Empty $stringSet / $numberSet / $binarySet rejected before wire
+    for empty_set in [
+        json!({ "$stringSet": [] }),
+        json!({ "$numberSet": [] }),
+        json!({ "$binarySet": [] }),
+    ] {
+        assert!(matches!(
+            encode_attribute_value(&empty_set),
+            Err(CairnError::InvalidInput(_))
+        ));
+    }
+
+    // 4. FilterExpression omits DynamoDB pre-filter `Limit`, and array projection avoids #p0 clash
+    let schema = vec![
+        DynamoKeyAttr {
+            attribute_name: "pk".to_string(),
+            key_type: "HASH".to_string(),
+        },
+        DynamoKeyAttr {
+            attribute_name: "sk".to_string(),
+            key_type: "RANGE".to_string(),
+        },
+    ];
+    let filtered_json = json!({
+        "FilterExpression": "#p0 = :v",
+        "ExpressionAttributeNames": { "#p0": "status" },
+        "ExpressionAttributeValues": { ":v": "active" }
+    })
+    .to_string();
+    let filtered_req = build_dynamodb_find_request(
+        "users",
+        &DocumentQuerySpec {
+            database: "us-east-1".to_string(),
+            collection: "users".to_string(),
+            filter_json: filtered_json,
+            projection_json: Some(r#"["pk","name"]"#.to_string()),
+            sort_json: None,
+            limit: Some(10),
+            max_time_ms: None,
+        },
+        &schema,
+        None,
+        Some(10),
+    )
+    .unwrap();
+    assert!(filtered_req.body.get("Limit").is_none());
+    assert_eq!(
+        filtered_req.body["ExpressionAttributeNames"]["#p0"],
+        "status"
+    );
+    assert!(filtered_req.body.get("ProjectionExpression").is_some());
+
+    // 5. Live mock E2E: limit == Some(0), repeated LastEvaluatedKey termination, key immutability
+    let dir = tempdir().unwrap();
+    let scan_calls = Arc::new(AtomicUsize::new(0));
+    let scan_calls_srv = Arc::clone(&scan_calls);
+    let handler: MockHttpHandler = Arc::new(move |req: RecordedHttpRequest| {
+        let scan_calls = Arc::clone(&scan_calls_srv);
+        Box::pin(async move {
+            let target = req.headers.get("x-amz-target").cloned().unwrap_or_default();
+            match target.as_str() {
+                "DynamoDB_20120810.ListTables" => {
+                    MockHttpResponse::json(200, json!({ "TableNames": ["users"] }))
+                }
+                "DynamoDB_20120810.DescribeTable" => MockHttpResponse::json(
+                    200,
+                    json!({
+                        "Table": {
+                            "TableName": "users",
+                            "KeySchema": [
+                                { "AttributeName": "pk", "KeyType": "HASH" },
+                                { "AttributeName": "sk", "KeyType": "RANGE" }
+                            ]
+                        }
+                    }),
+                ),
+                "DynamoDB_20120810.Scan" => {
+                    scan_calls.fetch_add(1, Ordering::SeqCst);
+                    // Intentionally repeat the exact same LastEvaluatedKey to test loop guard
+                    MockHttpResponse::json(
+                        200,
+                        json!({
+                            "Items": [{ "pk": { "S": "u#1" }, "sk": { "S": "a" } }],
+                            "LastEvaluatedKey": { "pk": { "S": "u#1" }, "sk": { "S": "a" } }
+                        }),
+                    )
+                }
+                "DynamoDB_20120810.PutItem" => MockHttpResponse::json(200, json!({})),
+                _ => MockHttpResponse::json(400, json!({ "__type": "UnknownOperationException" })),
+            }
+        })
+    });
+
+    let (port, _) = spawn_mock_http_server(handler).await;
+    let driver = DynamoDbDriver::connect(DynamoDbConnectOptions {
+        region: "us-east-1".to_string(),
+        access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+        secret_access_key: SecretString::new("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        session_token: Some(SecretString::new("")),
+        endpoint_url: Some(format!("http://127.0.0.1:{port}")),
+        tunnel_local_addr: None,
+        tls: TlsConfig::default(),
+        read_only: false,
+        connect_timeout_ms: Some(2_000),
+        io_timeout_ms: Some(5_000),
+        spill_dir: Some(dir.path().to_path_buf()),
+    })
+    .await
+    .unwrap();
+
+    let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+    let doc = driver.document().unwrap();
+
+    // limit: Some(0) returns 0 docs without calling Scan
+    let zero = doc
+        .execute_find(
+            &ctx,
+            DocumentQuerySpec {
+                database: "us-east-1".to_string(),
+                collection: "users".to_string(),
+                filter_json: "{}".to_string(),
+                projection_json: None,
+                sort_json: None,
+                limit: Some(0),
+                max_time_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(zero.handle.total_items, 0);
+    assert_eq!(scan_calls.load(Ordering::SeqCst), 0);
+
+    // Repeating LastEvaluatedKey breaks on page 2 instead of looping 500 times
+    let bounded = doc
+        .execute_find(
+            &ctx,
+            DocumentQuerySpec {
+                database: "us-east-1".to_string(),
+                collection: "users".to_string(),
+                filter_json: "{}".to_string(),
+                projection_json: None,
+                sort_json: None,
+                limit: None,
+                max_time_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(scan_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(bounded.handle.total_items, 2);
+
+    // replace_document rejects mutating primary key attributes
+    let key_mutate = doc
+        .replace_document(
+            &ctx,
+            "us-east-1",
+            "users",
+            r#"{"pk":"u#1","sk":"a"}"#,
+            r#"{"pk":"u#2","sk":"a","role":"admin"}"#,
+        )
+        .await;
+    assert!(matches!(key_mutate, Err(CairnError::InvalidInput(_))));
+}
+
+#[tokio::test]
+async fn round5_elasticsearch_validation_dsl_clamping_zero_limit_and_multi_task_cancel() {
+    // 1. Strict index, doc id, and task id validation
+    assert!(validate_es_index("orders-2026.01").is_ok());
+    let bad_indices = [
+        "", ".", "..", "a..b", "_all", "-idx", "+idx", "logs*", "a,b", " orders ", "idx\n", "a/b",
+    ];
+    for bad_idx in bad_indices {
+        let res = validate_es_index(bad_idx);
+        assert!(
+            matches!(res, Err(CairnError::InvalidInput(_))),
+            "expected ES index `{bad_idx:?}` to be rejected"
+        );
+    }
+
+    assert!(validate_es_doc_id("doc/with space#1").is_ok());
+    for bad_id in [
+        "",
+        ".",
+        "..",
+        "../secret",
+        "a/../b",
+        "a\\..\\b",
+        "a/..",
+        " id ",
+        "\nid\n",
+    ] {
+        let res = validate_es_doc_id(bad_id);
+        assert!(
+            matches!(res, Err(CairnError::InvalidInput(_))),
+            "expected ES doc id `{bad_id:?}` to be rejected"
+        );
+    }
+
+    assert!(validate_es_task_id("node_1:777").is_ok());
+    for bad_task in ["", "../_all", "n1:abc", "n1:1/extra", ":123", "n1:"] {
+        let res = validate_es_task_id(bad_task);
+        assert!(
+            matches!(res, Err(CairnError::InvalidInput(_))),
+            "expected ES task id `{bad_task:?}` to be rejected"
+        );
+    }
+
+    // 2. Plain field filter `{"size":"large"}` is NOT misclassified as Query DSL
+    let plain_spec = DocumentQuerySpec {
+        database: "c".to_string(),
+        collection: "items".to_string(),
+        filter_json: r#"{"size":"large"}"#.to_string(),
+        projection_json: None,
+        sort_json: None,
+        limit: None,
+        max_time_ms: None,
+    };
+    let plain_body = build_es_search_body(&plain_spec).unwrap();
+    assert_eq!(plain_body["size"], 100);
+    assert_eq!(
+        plain_body["query"]["bool"]["filter"][0]["term"]["size"],
+        "large"
+    );
+
+    // 3. Raw DSL `from` + `size` clamped against 10,000 result window
+    let clamped = build_es_search_body(&DocumentQuerySpec {
+        database: "c".to_string(),
+        collection: "items".to_string(),
+        filter_json: r#"{"query":{"match_all":{}},"from":9950,"size":500}"#.to_string(),
+        projection_json: None,
+        sort_json: None,
+        limit: None,
+        max_time_ms: None,
+    })
+    .unwrap();
+    assert_eq!(clamped["from"], 9950);
+    assert_eq!(clamped["size"], 50);
+
+    let bad_from = build_es_search_body(&DocumentQuerySpec {
+        database: "c".to_string(),
+        collection: "items".to_string(),
+        filter_json: r#"{"query":{"match_all":{}},"from":10000,"size":10}"#.to_string(),
+        projection_json: None,
+        sort_json: None,
+        limit: None,
+        max_time_ms: None,
+    });
+    assert!(matches!(bad_from, Err(CairnError::InvalidInput(_))));
+
+    // 4. Case-insensitive X-Opaque-Id matches ALL parent + shard subtasks
+    let tasks_resp = json!({
+        "nodes": {
+            "n1": {
+                "tasks": {
+                    "n1:10": { "headers": { "x-opaque-id": "req-abc" } },
+                    "n1:11": { "headers": { "X-Opaque-Id": "req-abc" } },
+                    "n1:12": { "headers": { "X-Opaque-Id": "other" } }
+                }
+            }
+        }
+    });
+    let matched = find_es_task_ids_by_opaque_id(&tasks_resp, "req-abc");
+    assert_eq!(matched.len(), 2);
+    assert!(matched.contains(&"n1:10".to_string()));
+    assert!(matched.contains(&"n1:11".to_string()));
+
+    // 5. Live mock E2E: limit == Some(0), kill_process task validation, UTF-8 500 error body
+    let dir = tempdir().unwrap();
+    let search_calls = Arc::new(AtomicUsize::new(0));
+    let search_calls_srv = Arc::clone(&search_calls);
+    let handler: MockHttpHandler = Arc::new(move |req: RecordedHttpRequest| {
+        let search_calls = Arc::clone(&search_calls_srv);
+        Box::pin(async move {
+            match (req.method.as_str(), req.path_and_query.as_str()) {
+                ("GET", "/") => MockHttpResponse::json(
+                    200,
+                    json!({ "name": "n1", "cluster_name": "c", "version": { "number": "8.15.0" } }),
+                ),
+                ("POST", "/orders/_search") => {
+                    search_calls.fetch_add(1, Ordering::SeqCst);
+                    MockHttpResponse::json(200, json!({ "hits": { "hits": [] } }))
+                }
+                ("POST", "/utf8err/_search") => MockHttpResponse {
+                    status: 500,
+                    reason: "Internal Server Error",
+                    headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+                    body: "検索エラー詳細🦀".repeat(60).into_bytes(),
+                },
+                _ => MockHttpResponse::json(404, json!({ "error": "not_found" })),
+            }
+        })
+    });
+
+    let (port, _) = spawn_mock_http_server(handler).await;
+    let driver = ElasticsearchDriver::connect(ElasticsearchConnectOptions {
+        endpoint_url: format!("http://127.0.0.1:{port}"),
+        auth: ElasticsearchAuth::None,
+        tunnel_local_addr: None,
+        tls: TlsConfig::default(),
+        read_only: false,
+        connect_timeout_ms: Some(2_000),
+        io_timeout_ms: Some(5_000),
+        spill_dir: Some(dir.path().to_path_buf()),
+    })
+    .await
+    .unwrap();
+
+    let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+    let doc = driver.document().unwrap();
+
+    let zero = doc
+        .execute_find(
+            &ctx,
+            DocumentQuerySpec {
+                database: "c".to_string(),
+                collection: "orders".to_string(),
+                filter_json: "{}".to_string(),
+                projection_json: None,
+                sort_json: None,
+                limit: Some(0),
+                max_time_ms: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(zero.handle.total_items, 0);
+    assert_eq!(search_calls.load(Ordering::SeqCst), 0);
+
+    assert!(matches!(
+        doc.kill_process(&ctx, "../_all").await,
+        Err(CairnError::InvalidInput(_))
+    ));
+
+    let err = doc
+        .execute_find(
+            &ctx,
+            DocumentQuerySpec {
+                database: "c".to_string(),
+                collection: "utf8err".to_string(),
+                filter_json: "{}".to_string(),
+                projection_json: None,
+                sort_json: None,
+                limit: Some(10),
+                max_time_ms: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CairnError::Protocol(_)));
+}
+
+#[tokio::test]
+async fn round5_memcached_error_pool_drop_single_line_stats_and_metadump_error_propagation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_count_srv = Arc::clone(&conn_count);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            conn_count_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let cmd = line.trim_end_matches(['\r', '\n']);
+                    if cmd == "version" {
+                        let _ = write_half.write_all(b"VERSION 1.6.28\r\n").await;
+                    } else if cmd == "stats reset" {
+                        let _ = write_half.write_all(b"RESET\r\n").await;
+                    } else if cmd == "stats detail on" {
+                        let _ = write_half.write_all(b"OK\r\n").await;
+                    } else if cmd == "gets broken_key" {
+                        // Send malformed VALUE header + trailing junk to simulate stream corruption
+                        let _ = write_half
+                            .write_all(b"VALUE broken_key bad\r\nSTALE\r\n")
+                            .await;
+                    } else if cmd == "gets healthy_key" {
+                        let _ = write_half
+                            .write_all(b"VALUE healthy_key 0 2 1\r\nok\r\nEND\r\n")
+                            .await;
+                    } else if cmd == "lru_crawler metadump all" {
+                        // Drop socket mid-command so transport error propagates instead of hanging
+                        break;
+                    } else {
+                        let _ = write_half.write_all(b"ERROR\r\n").await;
+                    }
+                    let _ = write_half.flush().await;
+                }
+            });
+        }
+    });
+
+    let driver = MemcachedDriver::connect(MemcachedConnectOptions {
+        host: "127.0.0.1".to_string(),
+        port,
+        tunnel_local_addr: None,
+        tls: TlsConfig::default(),
+        read_only: false,
+        connect_timeout_ms: Some(2_000),
+        io_timeout_ms: Some(2_000),
+    })
+    .await
+    .unwrap();
+
+    let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+    let kv = driver.key_value().unwrap();
+    assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+
+    // 1. Single-line `STATS RESET` and `STATS DETAIL ON` return immediately without hanging
+    let started = std::time::Instant::now();
+    let reset_out = kv
+        .execute_command(&ctx, &["STATS".to_string(), "RESET".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(reset_out.reply_text, "RESET");
+    let detail_args = vec!["STATS".to_string(), "DETAIL".to_string(), "ON".to_string()];
+    let detail_out = kv.execute_command(&ctx, &detail_args).await.unwrap();
+    assert_eq!(detail_out.reply_text, "OK");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "single-line STATS replies must not hang waiting for END"
+    );
+
+    // 2. Protocol error drops poisoned socket under lock; next call reconnects cleanly
+    assert!(matches!(
+        kv.get_value(&ctx, "broken_key").await,
+        Err(CairnError::Protocol(_))
+    ));
+    let healthy = kv.get_value(&ctx, "healthy_key").await.unwrap();
+    assert_eq!(healthy.payload_json, "\"ok\"");
+    assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+
+    // 3. Transport disconnect during `metadump` propagates Network error immediately
+    let scan_err = kv.scan_keys(&ctx, 0, None, 10).await.unwrap_err();
+    assert!(matches!(scan_err, CairnError::Network(_)));
 }

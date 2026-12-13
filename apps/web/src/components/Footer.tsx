@@ -1,0 +1,51 @@
+import type { MessageKey } from "../i18n";
+import { CairnLogoMark } from "./Icons";
+
+export interface FooterProps {
+  readonly repoUrl: string;
+  readonly releaseNotesUrl: string;
+  readonly checksumsUrl: string;
+  readonly t: (key: MessageKey) => string;
+}
+
+export function Footer({ repoUrl, releaseNotesUrl, checksumsUrl, t }: FooterProps) {
+  return (
+    <footer className="border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] py-8">
+      <div className="mx-auto flex max-w-5xl flex-col items-start justify-between gap-4 px-4 text-xs text-[var(--text-secondary)] sm:flex-row sm:items-center sm:px-6">
+        <div className="flex items-center gap-2 text-[var(--text-primary)]">
+          <CairnLogoMark size={16} />
+          <span className="font-semibold">cairn</span>
+          <span aria-hidden="true" className="text-[var(--border-strong)]">
+            ·
+          </span>
+          <span className="text-[var(--text-secondary)]">{t("footer.license")}</span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <a
+            href={repoUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="transition-colors hover:text-[var(--text-primary)]"
+          >
+            {t("footer.github")}
+          </a>
+          <a
+            href={releaseNotesUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="transition-colors hover:text-[var(--text-primary)]"
+          >
+            {t("footer.releaseNotes")}
+          </a>
+          <a
+            href={checksumsUrl}
+            className="font-mono transition-colors hover:text-[var(--text-primary)]"
+          >
+            {t("footer.checksums")}
+          </a>
+        </div>
+      </div>
+    </footer>
+  );
+}

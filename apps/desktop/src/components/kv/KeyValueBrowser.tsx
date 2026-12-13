@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { useI18n } from "../../i18n";
 import type {
+  EngineId,
   EnvironmentTag,
   KvKeySummary,
   KvTreeNode,
@@ -10,11 +12,13 @@ import type {
 import type { PendingKvConfirmation } from "../../store/sessionStore";
 import { useToastStore } from "../../store/toastStore";
 import { matchKvCommandHints, parseCliCommandArgs } from "../../utils/cliUtils";
+import { getEngineMeta } from "../../utils/engineCatalog";
 
 export type { KvTreeNode };
 export type KvInspectedValue = KvValueEntry;
 
 export interface KeyValueBrowserProps {
+  engine?: EngineId | undefined;
   tree: KvTreeNode[];
   keyMetadata?: Record<string, KvKeySummary> | undefined;
   nextCursor: number;
@@ -163,10 +167,10 @@ function TreeBranch({
           }
         }}
         style={{ paddingLeft: `${depth * 12 + 8}px` }}
-        className={`flex w-full items-center justify-between gap-1 py-1 pr-2 text-left font-mono text-xs ${
+        className={`flex w-full items-center justify-between gap-1 py-1 pr-2 text-left font-mono text-xs transition ${
           isSelected
-            ? "bg-emerald-600/20 font-semibold text-emerald-900 dark:bg-emerald-600/25 dark:text-emerald-200"
-            : "text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800/80"
+            ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent)]"
+            : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
         }`}
       >
         <span className="truncate">
@@ -175,17 +179,17 @@ function TreeBranch({
         </span>
         <span className="flex shrink-0 items-center gap-1">
           {meta?.value_type ? (
-            <span className="rounded bg-sky-500/15 px-1 text-[9px] uppercase text-sky-700 dark:text-sky-300">
+            <span className="rounded bg-[var(--status-info-soft)] px-1 text-[9px] uppercase text-[var(--status-info)]">
               {meta.value_type}
             </span>
           ) : null}
           {meta?.ttl_seconds !== null && meta?.ttl_seconds !== undefined ? (
-            <span className="text-[9px] text-amber-700 dark:text-amber-300">
+            <span className="tabular-nums text-[9px] text-[var(--env-staging)]">
               {meta.ttl_seconds}s
             </span>
           ) : null}
           {hasChildren ? (
-            <span className="rounded bg-slate-200 px-1 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+            <span className="rounded bg-[var(--bg-elevated)] px-1 tabular-nums text-[10px] text-[var(--text-secondary)]">
               {node.key_count}
             </span>
           ) : null}
@@ -210,6 +214,7 @@ function TreeBranch({
 }
 
 export function KeyValueBrowser({
+  engine = "redis",
   tree,
   keyMetadata = {},
   nextCursor,
@@ -240,6 +245,10 @@ export function KeyValueBrowser({
   onDeleteKeys,
   onClearError,
 }: KeyValueBrowserProps) {
+  const { t } = useI18n();
+  const engineLabel = getEngineMeta(engine).label;
+  const isMemcached = engine === "memcached";
+
   const [cliInput, setCliInput] = useState("");
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
@@ -266,6 +275,23 @@ export function KeyValueBrowser({
   const newKeyDialogRef = useRef<HTMLDivElement | null>(null);
   const isProd = environment === "production";
   const cliHints = useMemo(() => matchKvCommandHints(cliInput), [cliInput]);
+
+  // Memcached only supports string keys
+  useEffect(() => {
+    if (isMemcached) {
+      setNewKeyType("string");
+    }
+  }, [isMemcached]);
+
+  // P1 Production CONFIRMATION_REQUIRED fix: close sub-modals immediately when
+  // pendingConfirmation triggers so the inline confirmation banner isn't trapped behind it.
+  useEffect(() => {
+    if (pendingConfirmation) {
+      setNewKeyOpen(false);
+      setEditing(false);
+      setConfirmDeleteKey(false);
+    }
+  }, [pendingConfirmation]);
 
   useEffect(() => {
     setEditing(false);
@@ -352,7 +378,8 @@ export function KeyValueBrowser({
         parsedTtl !== null && Number.isFinite(parsedTtl) && parsedTtl > 0 ? parsedTtl : null;
     }
 
-    // P0 fix: always pass confirmedDangerous = false initially so PreExecutionPolicy runs.
+    // P0/P1 fix: pass confirmedDangerous = false initially so PreExecutionPolicy runs,
+    // and close editor even when ok === false so pendingConfirmation banner is immediately visible.
     const ok = await onSetValue(
       selectedValue.key,
       selectedValue.value_type,
@@ -360,26 +387,29 @@ export function KeyValueBrowser({
       ttlValue,
       false,
     );
+    setEditing(false);
     if (ok !== false) {
-      setEditing(false);
+      setZsetError(null);
     }
   };
 
   const submitNewKey = async () => {
     if (!onSetValue || !newKeyName.trim()) return;
+    const effectiveType: KvValueType = isMemcached ? "string" : newKeyType;
     const parsedTtl = newKeyTtl.trim() ? Number.parseInt(newKeyTtl.trim(), 10) : null;
     const ttlValue =
       parsedTtl !== null && Number.isFinite(parsedTtl) && parsedTtl > 0 ? parsedTtl : null;
     let valueJson = newKeyValue;
-    if (newKeyType === "string") {
+    if (effectiveType === "string") {
       valueJson = newKeyValue;
     } else if (!newKeyValue.trim()) {
-      valueJson = newKeyType === "hash" ? "{}" : "[]";
+      valueJson = effectiveType === "hash" ? "{}" : "[]";
     }
-    // P0 fix: always pass confirmedDangerous = false initially so PreExecutionPolicy runs.
-    const ok = await onSetValue(newKeyName.trim(), newKeyType, valueJson, ttlValue, false);
+    // P0/P1 fix: always pass confirmedDangerous = false initially so PreExecutionPolicy runs,
+    // and close modal immediately even when ok === false so inline confirmation banner is visible.
+    const ok = await onSetValue(newKeyName.trim(), effectiveType, valueJson, ttlValue, false);
+    setNewKeyOpen(false);
     if (ok !== false) {
-      setNewKeyOpen(false);
       setNewKeyName("");
       setNewKeyValue("");
       setNewKeyTtl("");
@@ -398,14 +428,14 @@ export function KeyValueBrowser({
   }, [selectedValue, hashRows.length, listItems.length, zsetRows.length]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Top SCAN Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-100/80 px-3 py-1.5 text-xs dark:border-slate-800 dark:bg-slate-900/60">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="font-semibold text-emerald-700 dark:text-emerald-300">
-            Redis / Valkey SCAN Browser
+          <span className="font-semibold text-[var(--accent)]">
+            {engineLabel} {t("kv.keys")}
           </span>
-          <label className="flex items-center gap-1 text-slate-600 dark:text-slate-400">
+          <label className="flex items-center gap-1 text-[var(--text-secondary)]">
             <span>Pattern:</span>
             <input
               type="text"
@@ -418,10 +448,10 @@ export function KeyValueBrowser({
                 }
               }}
               placeholder="*"
-              className="w-32 rounded border border-slate-300 bg-white px-1.5 py-0.5 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              className="w-32 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             />
           </label>
-          <label className="flex items-center gap-1 text-slate-600 dark:text-slate-400">
+          <label className="flex items-center gap-1 text-[var(--text-secondary)]">
             <span>Delimiter:</span>
             <input
               type="text"
@@ -433,23 +463,23 @@ export function KeyValueBrowser({
                   onScanNext(0, null);
                 }
               }}
-              className="w-10 rounded border border-slate-300 bg-white px-1.5 py-0.5 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              className="w-10 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[var(--text-primary)]"
             />
           </label>
           {onScanAppendChange ? (
-            <label className="flex cursor-pointer items-center gap-1 text-slate-600 dark:text-slate-400">
+            <label className="flex cursor-pointer items-center gap-1 text-[var(--text-secondary)]">
               <input
                 type="checkbox"
                 aria-label="Append SCAN batches"
                 checked={scanAppend}
                 onChange={(e) => onScanAppendChange(e.target.checked)}
-                className="h-3 w-3 accent-emerald-500"
+                className="h-3 w-3 accent-[var(--accent-solid)]"
               />
               <span>Append</span>
             </label>
           ) : null}
           {scanComplete && tree.length > 0 ? (
-            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+            <span className="rounded bg-[var(--env-dev-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--env-dev)]">
               Scan Complete
             </span>
           ) : null}
@@ -460,16 +490,16 @@ export function KeyValueBrowser({
               type="button"
               disabled={!connected}
               onClick={() => setNewKeyOpen(true)}
-              className="rounded border border-emerald-600/50 bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-40 dark:bg-emerald-950/60 dark:text-emerald-200"
+              className="rounded-lg border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2 py-0.5 font-medium text-[var(--accent)] hover:opacity-90 disabled:opacity-40"
             >
-              + New Key
+              {t("kv.newKey")}
             </button>
           ) : null}
           <button
             type="button"
             disabled={!connected || isLoading}
             onClick={() => onScanNext(0, null)}
-            className="rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 font-mono text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
           >
             Reset
           </button>
@@ -477,22 +507,22 @@ export function KeyValueBrowser({
             type="button"
             disabled={!connected || isLoading}
             onClick={() => onScanNext(nextCursor, nextCursorToken)}
-            className="rounded border border-emerald-600/60 bg-emerald-50 px-2.5 py-0.5 font-mono text-emerald-800 hover:bg-emerald-100 disabled:opacity-40 dark:bg-emerald-950/60 dark:text-emerald-200 dark:hover:bg-emerald-900/60"
+            className="rounded-lg bg-[var(--accent-solid)] px-2.5 py-0.5 font-mono font-medium text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
           >
-            {isLoading ? "Scanning..." : `SCAN cursor=${scanCursorLabel}`}
+            {isLoading ? "Scanning..." : `${t("kv.scan")} cursor=${scanCursorLabel}`}
           </button>
         </div>
       </div>
 
       {errorMessage ? (
-        <div className="flex items-center justify-between gap-2 border-b border-red-500/40 bg-red-50 px-4 py-2 font-mono text-xs text-red-800 dark:bg-red-950/40 dark:text-red-200">
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] px-4 py-2 font-mono text-xs text-[var(--env-prod)]">
           <span className="break-all">{errorMessage}</span>
           {onClearError ? (
             <button
               type="button"
               aria-label="Dismiss error"
               onClick={onClearError}
-              className="shrink-0 rounded px-1.5 py-0.5 hover:bg-red-500/20"
+              className="shrink-0 rounded px-1.5 py-0.5 hover:bg-[var(--env-prod)]/20"
             >
               ✕
             </button>
@@ -501,24 +531,24 @@ export function KeyValueBrowser({
       ) : null}
 
       {pendingConfirmation ? (
-        <div className="flex items-center justify-between gap-3 border-b border-amber-500/50 bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
-          <span>
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--env-staging)]/50 bg-[var(--env-staging-soft)] px-4 py-2 text-xs text-[var(--text-primary)]">
+          <span className="text-[var(--env-staging)]">
             {pendingConfirmation.reason} ({pendingConfirmation.command.join(" ")})
           </span>
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
               onClick={() => onDismissConfirmation?.()}
-              className="rounded border border-slate-400 px-2.5 py-1 text-slate-700 hover:bg-slate-200 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
             >
-              Cancel
+              {t("conn.cancel")}
             </button>
             <button
               type="button"
               onClick={() => onConfirmCommand?.()}
-              className="rounded bg-amber-600 px-2.5 py-1 font-semibold text-white hover:bg-amber-500"
+              className="rounded-lg bg-[var(--env-staging)] px-2.5 py-1 font-semibold text-white hover:opacity-90"
             >
-              Confirm &amp; Execute
+              {t("common.confirmExecute")}
             </button>
           </div>
         </div>
@@ -526,13 +556,13 @@ export function KeyValueBrowser({
 
       <div className="flex min-h-0 flex-1">
         {/* Prefix Tree Sidebar */}
-        <div className="w-72 shrink-0 overflow-auto border-r border-slate-200 py-1 dark:border-slate-800">
+        <div className="w-72 shrink-0 overflow-auto border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1">
           {!connected ? (
-            <p className="p-3 text-xs text-slate-500">
-              Connect to Redis or Valkey to browse keys via cursor SCAN.
+            <p className="p-3 text-xs text-[var(--text-muted)]">
+              Connect to {engineLabel} to browse keys via cursor SCAN.
             </p>
           ) : tree.length === 0 ? (
-            <p className="p-3 text-xs text-slate-500">
+            <p className="p-3 text-xs text-[var(--text-muted)]">
               Click SCAN to browse keys safely without blocking production.
             </p>
           ) : (
@@ -553,25 +583,25 @@ export function KeyValueBrowser({
 
         {/* Value Inspector / Editor + Interactive CLI */}
         <div className="flex min-w-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 overflow-auto p-3 font-mono text-xs">
+          <div className="min-h-0 flex-1 overflow-auto bg-[var(--bg-canvas)] p-3 font-mono text-xs">
             {selectedValue ? (
               <div className="space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[var(--text-secondary)]">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                    <span className="font-semibold text-[var(--accent)]">
                       {selectedValue.key}
                     </span>
-                    <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] uppercase dark:bg-slate-800">
+                    <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--text-secondary)]">
                       {selectedValue.value_type}
                     </span>
-                    <span className="text-slate-500 dark:text-slate-400">
-                      TTL:{" "}
+                    <span className="tabular-nums text-[var(--text-muted)]">
+                      {t("kv.ttl")}:{" "}
                       {selectedValue.ttl_seconds === null
                         ? "persistent"
                         : `${selectedValue.ttl_seconds}s`}
                     </span>
                     {selectedValue.truncated ? (
-                      <span className="rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                      <span className="rounded border border-[var(--env-staging)]/50 bg-[var(--env-staging-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--env-staging)]">
                         Truncated ({displayedItemCount} of{" "}
                         {selectedValue.total_count?.toLocaleString() ?? "?"} items)
                       </span>
@@ -582,7 +612,7 @@ export function KeyValueBrowser({
                     <button
                       type="button"
                       onClick={() => copyText(selectedValue.key, "key name")}
-                      className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       Copy Key
                     </button>
@@ -591,7 +621,7 @@ export function KeyValueBrowser({
                       onClick={() =>
                         copyText(formatPayloadDisplay(selectedValue.payload_json), "key value")
                       }
-                      className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       Copy Value
                     </button>
@@ -599,9 +629,9 @@ export function KeyValueBrowser({
                       <button
                         type="button"
                         onClick={() => setEditing((prev) => !prev)}
-                        className="rounded border border-amber-500/50 px-2 py-0.5 text-[10px] font-medium text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                        className="rounded-md border border-[var(--env-staging)]/50 bg-[var(--env-staging-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--env-staging)] hover:opacity-90"
                       >
-                        {editing ? "Cancel Edit" : "Edit Value"}
+                        {editing ? "Cancel Edit" : t("kv.editValue")}
                       </button>
                     ) : null}
                     {!readOnly && onDeleteKeys ? (
@@ -611,28 +641,35 @@ export function KeyValueBrowser({
                             type="button"
                             onClick={() => {
                               setConfirmDeleteKey(false);
-                              // P0 fix: pass confirmedDangerous = false initially so PreExecutionPolicy runs.
-                              void onDeleteKeys([selectedValue.key], false);
+                              // P0/P1 fix: pass confirmedDangerous = false initially so PreExecutionPolicy runs.
+                              void Promise.resolve(onDeleteKeys([selectedValue.key], false)).then(
+                                (ok) => {
+                                  if (ok === false) {
+                                    setEditing(false);
+                                    setNewKeyOpen(false);
+                                  }
+                                },
+                              );
                             }}
-                            className="rounded bg-red-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-red-500"
+                            className="rounded-md bg-[var(--env-prod)] px-2 py-0.5 text-[10px] font-semibold text-white hover:opacity-90"
                           >
                             {isProd ? "Confirm Prod Delete" : "Confirm Delete"}
                           </button>
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteKey(false)}
-                            className="rounded px-1.5 py-0.5 text-[10px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                            className="rounded px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                           >
-                            Cancel
+                            {t("conn.cancel")}
                           </button>
                         </div>
                       ) : (
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteKey(true)}
-                          className="rounded border border-red-500/40 px-2 py-0.5 text-[10px] text-red-600 hover:bg-red-500/15 dark:text-red-300"
+                          className="rounded-md border border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] px-2 py-0.5 text-[10px] text-[var(--env-prod)] hover:opacity-90"
                         >
-                          Delete Key
+                          {t("kv.deleteKey")}
                         </button>
                       )
                     ) : null}
@@ -641,8 +678,8 @@ export function KeyValueBrowser({
 
                 {/* Inline TTL Editor */}
                 {!readOnly && onUpdateTtl ? (
-                  <div className="flex flex-wrap items-center gap-1.5 rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] dark:border-slate-800 dark:bg-slate-900/50">
-                    <span className="text-slate-500">TTL (secs):</span>
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px]">
+                    <span className="text-[var(--text-muted)]">{t("kv.ttl")} (secs):</span>
                     <input
                       type="number"
                       aria-label="Key TTL seconds"
@@ -653,7 +690,7 @@ export function KeyValueBrowser({
                         setTtlDirty(true);
                       }}
                       placeholder="persistent"
-                      className="w-28 rounded border border-slate-300 bg-white px-2 py-0.5 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      className="w-28 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                     />
                     <button
                       type="button"
@@ -661,17 +698,33 @@ export function KeyValueBrowser({
                       onClick={() => {
                         const secs = Number.parseInt(ttlDraft.trim(), 10);
                         if (Number.isFinite(secs) && secs > 0) {
-                          void onUpdateTtl(selectedValue.key, secs, false);
+                          void Promise.resolve(onUpdateTtl(selectedValue.key, secs, false)).then(
+                            (ok) => {
+                              if (ok === false) {
+                                setEditing(false);
+                                setNewKeyOpen(false);
+                              }
+                            },
+                          );
                         }
                       }}
-                      className="rounded border border-emerald-600/50 px-2 py-0.5 text-emerald-700 hover:bg-emerald-500/15 disabled:opacity-40 dark:text-emerald-300"
+                      className="rounded-md border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2 py-0.5 text-[var(--accent)] hover:opacity-90 disabled:opacity-40"
                     >
                       Set TTL
                     </button>
                     <button
                       type="button"
-                      onClick={() => void onUpdateTtl(selectedValue.key, null, false)}
-                      className="rounded border border-slate-300 px-2 py-0.5 text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      onClick={() => {
+                        void Promise.resolve(onUpdateTtl(selectedValue.key, null, false)).then(
+                          (ok) => {
+                            if (ok === false) {
+                              setEditing(false);
+                              setNewKeyOpen(false);
+                            }
+                          },
+                        );
+                      }}
+                      className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       Persist
                     </button>
@@ -680,10 +733,10 @@ export function KeyValueBrowser({
 
                 {/* Structured Editor vs Read-Only Display */}
                 {editing ? (
-                  <div className="space-y-2 rounded border border-amber-500/40 bg-amber-50/40 p-3 dark:bg-slate-900/70">
+                  <div className="space-y-2 rounded-xl border border-[var(--env-staging)]/40 bg-[var(--bg-surface)] p-3">
                     {selectedValue.truncated ? (
-                      <div className="rounded border border-amber-500/50 bg-amber-100/70 p-2 text-[11px] text-amber-900 dark:bg-amber-950/50 dark:text-amber-200">
-                        <p className="font-semibold">
+                      <div className="rounded-lg border border-[var(--env-staging)]/50 bg-[var(--env-staging-soft)] p-2 text-[11px] text-[var(--text-primary)]">
+                        <p className="font-semibold text-[var(--env-staging)]">
                           Warning: This collection is truncated ({displayedItemCount} of{" "}
                           {selectedValue.total_count?.toLocaleString() ?? "many"} items loaded).
                           Saving here overwrites the entire key with only the loaded items.
@@ -693,7 +746,7 @@ export function KeyValueBrowser({
                             type="checkbox"
                             checked={ackTruncatedOverwrite}
                             onChange={(e) => setAckTruncatedOverwrite(e.target.checked)}
-                            className="h-3.5 w-3.5 accent-amber-600"
+                            className="h-3.5 w-3.5 accent-[var(--env-staging)]"
                           />
                           <span>I understand and want to overwrite this truncated key</span>
                         </label>
@@ -715,7 +768,7 @@ export function KeyValueBrowser({
                                   ),
                                 )
                               }
-                              className="w-40 rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                              className="w-40 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 text-[var(--text-primary)]"
                             />
                             <input
                               type="text"
@@ -728,14 +781,14 @@ export function KeyValueBrowser({
                                   ),
                                 )
                               }
-                              className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                              className="flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 text-[var(--text-primary)]"
                             />
                             <button
                               type="button"
                               onClick={() =>
                                 setHashRows((prev) => prev.filter((_, i) => i !== idx))
                               }
-                              className="rounded px-2 text-red-500 hover:bg-red-500/15"
+                              className="rounded px-2 text-[var(--env-prod)] hover:bg-[var(--env-prod-soft)]"
                             >
                               ✕
                             </button>
@@ -746,7 +799,7 @@ export function KeyValueBrowser({
                           onClick={() =>
                             setHashRows((prev) => [...prev, { field: "", value: "" }])
                           }
-                          className="rounded border border-slate-300 px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                          className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         >
                           + Add Field
                         </button>
@@ -764,14 +817,14 @@ export function KeyValueBrowser({
                                   prev.map((v, i) => (i === idx ? e.target.value : v)),
                                 )
                               }
-                              className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                              className="flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 text-[var(--text-primary)]"
                             />
                             <button
                               type="button"
                               onClick={() =>
                                 setListItems((prev) => prev.filter((_, i) => i !== idx))
                               }
-                              className="rounded px-2 text-red-500 hover:bg-red-500/15"
+                              className="rounded px-2 text-[var(--env-prod)] hover:bg-[var(--env-prod-soft)]"
                             >
                               ✕
                             </button>
@@ -780,7 +833,7 @@ export function KeyValueBrowser({
                         <button
                           type="button"
                           onClick={() => setListItems((prev) => [...prev, ""])}
-                          className="rounded border border-slate-300 px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                          className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         >
                           + Add {selectedValue.value_type === "list" ? "Element" : "Member"}
                         </button>
@@ -801,7 +854,7 @@ export function KeyValueBrowser({
                                   ),
                                 )
                               }
-                              className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                              className="flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 text-[var(--text-primary)]"
                             />
                             <input
                               type="text"
@@ -816,14 +869,14 @@ export function KeyValueBrowser({
                                   ),
                                 );
                               }}
-                              className="w-28 rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                              className="w-28 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 text-[var(--text-primary)]"
                             />
                             <button
                               type="button"
                               onClick={() =>
                                 setZsetRows((prev) => prev.filter((_, i) => i !== idx))
                               }
-                              className="rounded px-2 text-red-500 hover:bg-red-500/15"
+                              className="rounded px-2 text-[var(--env-prod)] hover:bg-[var(--env-prod-soft)]"
                             >
                               ✕
                             </button>
@@ -834,7 +887,7 @@ export function KeyValueBrowser({
                           onClick={() =>
                             setZsetRows((prev) => [...prev, { member: "", score: "0" }])
                           }
-                          className="rounded border border-slate-300 px-2 py-0.5 text-[11px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                          className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         >
                           + Add Scored Member
                         </button>
@@ -845,12 +898,12 @@ export function KeyValueBrowser({
                         rows={8}
                         value={stringDraft}
                         onChange={(e) => setStringDraft(e.target.value)}
-                        className="w-full rounded border border-slate-300 bg-white p-2 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2 text-[var(--text-primary)]"
                       />
                     )}
 
                     {zsetError ? (
-                      <p className="font-mono text-[11px] text-red-600 dark:text-red-400">
+                      <p className="font-mono text-[11px] text-[var(--env-prod)]">
                         {zsetError}
                       </p>
                     ) : null}
@@ -862,46 +915,48 @@ export function KeyValueBrowser({
                           setEditing(false);
                           setZsetError(null);
                         }}
-                        className="rounded border border-slate-300 px-2.5 py-1 text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
-                        Cancel
+                        {t("conn.cancel")}
                       </button>
                       <button
                         type="button"
                         disabled={Boolean(selectedValue.truncated && !ackTruncatedOverwrite)}
                         onClick={() => void saveEditedValue()}
-                        className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                        className="rounded-lg bg-[var(--accent-solid)] px-3 py-1 font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
                       >
                         Save Value
                       </button>
                     </div>
                   </div>
                 ) : (
-                  <pre className="overflow-auto whitespace-pre-wrap break-all rounded border border-slate-200 bg-slate-50 p-3 text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
+                  <pre className="overflow-auto whitespace-pre-wrap break-all rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-[var(--text-primary)]">
                     {formatPayloadDisplay(selectedValue.payload_json)}
                   </pre>
                 )}
               </div>
             ) : (
-              <p className="text-slate-500">Select a key from the SCAN prefix tree to inspect.</p>
+              <p className="font-sans text-[var(--text-muted)]">
+                Select a key from the SCAN prefix tree to inspect.
+              </p>
             )}
           </div>
 
           {/* Interactive CLI with Quoted Arg Parser + Hints */}
-          <div className="border-t border-slate-200 bg-slate-50 p-2 font-mono text-xs dark:border-slate-800 dark:bg-slate-950">
-            <div className="mb-1 flex items-center justify-between text-[10px] text-slate-500">
-              <span>CLI</span>
+          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 font-mono text-xs">
+            <div className="mb-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
+              <span>{t("kv.cli")}</span>
               {cliOutput.length > 0 && onClearCliOutput ? (
                 <button
                   type="button"
                   onClick={onClearCliOutput}
-                  className="rounded px-1.5 py-0.5 text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
+                  className="rounded px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
-                  Clear
+                  {t("kv.clear")}
                 </button>
               ) : null}
             </div>
-            <div className="mb-1.5 max-h-24 space-y-0.5 overflow-auto text-[11px] text-slate-600 dark:text-slate-400">
+            <div className="mb-1.5 max-h-24 space-y-0.5 overflow-auto text-[11px] text-[var(--text-secondary)]">
               {cliOutput.map((line, idx) => (
                 <div key={idx}>{line}</div>
               ))}
@@ -916,8 +971,8 @@ export function KeyValueBrowser({
                     title={hint.syntax}
                     className={`rounded border px-1.5 py-0.5 text-[10px] ${
                       hint.category === "dangerous"
-                        ? "border-red-500/40 bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-300"
-                        : "border-slate-300 bg-white text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                        ? "border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] text-[var(--env-prod)]"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     }`}
                   >
                     {hint.syntax}
@@ -926,7 +981,7 @@ export function KeyValueBrowser({
               </div>
             ) : null}
             <div className="flex items-center gap-2">
-              <span className="text-emerald-600 dark:text-emerald-400">&gt;</span>
+              <span className="font-semibold text-[var(--accent)]">&gt;</span>
               <input
                 type="text"
                 aria-label="Redis CLI command"
@@ -949,15 +1004,15 @@ export function KeyValueBrowser({
                   }
                 }}
                 placeholder='e.g. SET greeting "hello world" EX 60'
-                className="flex-1 bg-transparent text-slate-900 placeholder:text-slate-400 focus:outline-none disabled:opacity-40 dark:text-slate-100 dark:placeholder:text-slate-600"
+                className="flex-1 bg-transparent text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-40"
               />
               <button
                 type="button"
                 disabled={!connected || !cliInput.trim()}
                 onClick={submitCli}
-                className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] text-slate-800 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
               >
-                Run
+                {t("kv.run")}
               </button>
             </div>
           </div>
@@ -969,8 +1024,8 @@ export function KeyValueBrowser({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Create New Redis Key"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-6 backdrop-blur-xs dark:bg-slate-950/75"
+          aria-label={`Create New ${engineLabel} Key`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-6 backdrop-blur-[2px]"
           onClick={() => setNewKeyOpen(false)}
           onKeyDown={(e) => {
             if (e.key === "Escape") {
@@ -996,58 +1051,65 @@ export function KeyValueBrowser({
         >
           <div
             ref={newKeyDialogRef}
-            className="flex w-full max-w-lg flex-col overflow-hidden rounded-lg border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+            style={{ boxShadow: "var(--shadow-modal)" }}
+            className="flex w-full max-w-lg flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-4 py-3">
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
                 Create New Key
               </h3>
               <button
                 type="button"
                 onClick={() => setNewKeyOpen(false)}
-                className="rounded border border-slate-300 px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                Close
+                {t("common.close")}
               </button>
             </div>
             <div className="space-y-3 p-4 text-xs">
               <div className="grid gap-2 sm:grid-cols-3">
                 <label className="space-y-1 sm:col-span-2">
-                  <span className="text-slate-600 dark:text-slate-400">Key Name</span>
+                  <span className="text-[var(--text-secondary)]">Key Name</span>
                   <input
                     type="text"
                     aria-label="New key name"
                     value={newKeyName}
                     onChange={(e) => setNewKeyName(e.target.value)}
                     placeholder="app:feature:flag"
-                    className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                   />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-slate-600 dark:text-slate-400">Type</span>
+                  <span className="text-[var(--text-secondary)]">Type</span>
                   <select
                     aria-label="New key type"
-                    value={newKeyType}
-                    onChange={(e) => setNewKeyType(e.target.value as KvValueType)}
-                    className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    value={isMemcached ? "string" : newKeyType}
+                    onChange={(e) =>
+                      setNewKeyType(isMemcached ? "string" : (e.target.value as KvValueType))
+                    }
+                    className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 text-[var(--text-primary)]"
                   >
                     <option value="string">String</option>
-                    <option value="hash">Hash (JSON object)</option>
-                    <option value="list">List (JSON array)</option>
-                    <option value="set">Set (JSON array)</option>
-                    <option value="z_set">ZSet (JSON array)</option>
+                    {!isMemcached ? (
+                      <>
+                        <option value="hash">Hash (JSON object)</option>
+                        <option value="list">List (JSON array)</option>
+                        <option value="set">Set (JSON array)</option>
+                        <option value="z_set">ZSet (JSON array)</option>
+                      </>
+                    ) : null}
                   </select>
                 </label>
               </div>
               <label className="block space-y-1">
-                <span className="text-slate-600 dark:text-slate-400">
+                <span className="text-[var(--text-secondary)]">
                   Value{" "}
-                  {newKeyType === "hash"
+                  {!isMemcached && newKeyType === "hash"
                     ? '(e.g. {"field":"val"})'
-                    : newKeyType === "z_set"
+                    : !isMemcached && newKeyType === "z_set"
                       ? '(e.g. [{"member":"a","score":1}])'
-                      : newKeyType === "list" || newKeyType === "set"
+                      : !isMemcached && (newKeyType === "list" || newKeyType === "set")
                         ? '(e.g. ["a","b"])'
                         : "(raw text or JSON)"}
                 </span>
@@ -1056,11 +1118,11 @@ export function KeyValueBrowser({
                   rows={5}
                   value={newKeyValue}
                   onChange={(e) => setNewKeyValue(e.target.value)}
-                  className="w-full rounded border border-slate-300 bg-white p-2 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2 font-mono text-[var(--text-primary)]"
                 />
               </label>
               <label className="block space-y-1">
-                <span className="text-slate-600 dark:text-slate-400">
+                <span className="text-[var(--text-secondary)]">
                   TTL Seconds (optional, blank = persistent)
                 </span>
                 <input
@@ -1070,23 +1132,23 @@ export function KeyValueBrowser({
                   value={newKeyTtl}
                   onChange={(e) => setNewKeyTtl(e.target.value)}
                   placeholder="e.g. 300"
-                  className="w-36 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="w-36 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1 font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                 />
               </label>
             </div>
-            <div className="flex justify-end gap-2 border-t border-slate-200 px-4 py-3 text-xs dark:border-slate-800">
+            <div className="flex justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 px-4 py-3 text-xs">
               <button
                 type="button"
                 onClick={() => setNewKeyOpen(false)}
-                className="rounded border border-slate-300 px-3 py-1 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                Cancel
+                {t("conn.cancel")}
               </button>
               <button
                 type="button"
                 disabled={!newKeyName.trim()}
                 onClick={() => void submitNewKey()}
-                className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                className="rounded-lg bg-[var(--accent-solid)] px-3 py-1 font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
               >
                 Create Key
               </button>

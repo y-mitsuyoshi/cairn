@@ -282,12 +282,34 @@ impl fmt::Debug for HttpRequest {
     }
 }
 
-/// Buffered HTTP/1.1 response returned by `HttpClient::send`.
-#[derive(Debug, Clone)]
+/// Buffered HTTP/1.1 response returned by `HttpClient::send` with redacted `Debug` output.
+#[derive(Clone)]
 pub struct HttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_headers: Vec<(&str, String)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                let safe_v = if Redactor::is_secret_key(k) {
+                    REDACTED_MARKER.to_string()
+                } else {
+                    Redactor::redact(v)
+                };
+                (k.as_str(), safe_v)
+            })
+            .collect();
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("headers", &safe_headers)
+            .field("body_bytes", &self.body.len())
+            .finish()
+    }
 }
 
 impl HttpResponse {
@@ -378,6 +400,11 @@ impl HttpClient {
         validate_host(&config.host)?;
         if config.port == 0 {
             return Err(CairnError::invalid_input("HTTP port must be non-zero"));
+        }
+        if matches!(config.scheme, HttpScheme::Http) && config.tls.enabled {
+            return Err(CairnError::invalid_input(
+                "HTTP client config cannot enable TLS when scheme is plain Http",
+            ));
         }
 
         let tls_config = if matches!(config.scheme, HttpScheme::Https) {
@@ -575,6 +602,7 @@ impl HttpClient {
 
         let mut has_host = false;
         let mut has_user_agent = false;
+        let mut has_accept_encoding = false;
 
         for (name, value) in &req.headers {
             validate_header_name(name)?;
@@ -583,6 +611,8 @@ impl HttpClient {
                 has_host = true;
             } else if name.eq_ignore_ascii_case("user-agent") {
                 has_user_agent = true;
+            } else if name.eq_ignore_ascii_case("accept-encoding") {
+                has_accept_encoding = true;
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 return Err(CairnError::invalid_input(
                     "caller-supplied Transfer-Encoding header is not permitted",
@@ -603,6 +633,9 @@ impl HttpClient {
         }
         if !has_user_agent {
             head.push_str("User-Agent: cairn/0.1\r\n");
+        }
+        if !has_accept_encoding {
+            head.push_str("Accept-Encoding: identity\r\n");
         }
         head.push_str("Connection: close\r\n");
 
@@ -1073,6 +1106,11 @@ fn validate_host(host: &str) -> CairnResult<()> {
     }) {
         return Err(CairnError::invalid_input(
             "HTTP host contains illegal delimiter or control characters",
+        ));
+    }
+    if stripped.contains(':') && stripped.parse::<std::net::Ipv6Addr>().is_err() {
+        return Err(CairnError::invalid_input(
+            "HTTP host may contain `:` only for valid IPv6 addresses",
         ));
     }
     Ok(())
@@ -1557,10 +1595,10 @@ impl<R: AsyncBufRead + Unpin> AsyncRead for ChunkedBodyReader<R> {
                             }
                         };
                         let hex_part = raw_str.split(';').next().unwrap_or("").trim();
-                        if hex_part.is_empty() {
+                        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
-                                "empty HTTP chunk size header",
+                                "invalid HTTP chunk size header",
                             )));
                         }
                         let chunk_len = match usize::from_str_radix(hex_part, 16) {

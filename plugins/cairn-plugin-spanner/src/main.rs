@@ -278,10 +278,17 @@ impl RestEndpoint {
             let (ipv6, tail) = stripped
                 .split_once(']')
                 .ok_or_else(|| "malformed IPv6 host in Spanner endpoint".to_string())?;
-            let port = tail
-                .strip_prefix(':')
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(default_port);
+            let port = if tail.is_empty() {
+                default_port
+            } else if let Some(p_str) = tail.strip_prefix(':') {
+                p_str
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid port `{p_str}` in Spanner endpoint"))?
+            } else {
+                return Err(format!(
+                    "invalid IPv6 host/port syntax `{authority}` in Spanner endpoint"
+                ));
+            };
             (ipv6.to_string(), port)
         } else if let Some((h, p_str)) = authority.rsplit_once(':') {
             let port = p_str
@@ -319,10 +326,15 @@ impl RestEndpoint {
     }
 
     fn host_header(&self) -> String {
-        if (self.https && self.port == 443) || (!self.https && self.port == 80) {
-            self.host.clone()
+        let host_part = if self.host.contains(':') {
+            format!("[{}]", self.host)
         } else {
-            format!("{}:{}", self.host, self.port)
+            self.host.clone()
+        };
+        if (self.https && self.port == 443) || (!self.https && self.port == 80) {
+            host_part
+        } else {
+            format!("{host_part}:{}", self.port)
         }
     }
 }
@@ -370,6 +382,9 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         let size_line = std::str::from_utf8(&raw[pos..pos + crlf_rel])
             .map_err(|e| format!("invalid chunked size header: {e}"))?;
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() || hex_part.starts_with('+') {
+            return Err(format!("invalid hex chunk size `{hex_part}`"));
+        }
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|e| format!("invalid hex chunk size `{hex_part}`: {e}"))?;
         pos += crlf_rel + 2;
@@ -387,7 +402,10 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         let end = pos
             .checked_add(chunk_len)
             .ok_or_else(|| "chunked response length overflow".to_string())?;
-        if end + 2 > raw.len() {
+        let after_crlf = end
+            .checked_add(2)
+            .ok_or_else(|| "chunked response length overflow".to_string())?;
+        if after_crlf > raw.len() {
             return Err("truncated HTTP chunked response body".to_string());
         }
         if out.len().saturating_add(chunk_len) > MAX_HTTP_RESPONSE_BYTES {
@@ -397,10 +415,10 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
             ));
         }
         out.extend_from_slice(&raw[pos..end]);
-        if &raw[end..end + 2] != b"\r\n" {
+        if &raw[end..after_crlf] != b"\r\n" {
             return Err("malformed HTTP chunked body (missing chunk CRLF delimiter)".to_string());
         }
-        pos = end + 2;
+        pos = after_crlf;
     }
     if !seen_terminator {
         return Err("truncated HTTP chunked response (missing 0-length terminator)".to_string());
@@ -557,23 +575,27 @@ fn http_json_request_blocking(
         });
     }
 
-    let addr_str = format!("{}:{}", endpoint.host, endpoint.port);
-    let sock_addr = addr_str
+    let addr_display = if endpoint.host.contains(':') {
+        format!("[{}]:{}", endpoint.host, endpoint.port)
+    } else {
+        format!("{}:{}", endpoint.host, endpoint.port)
+    };
+    let sock_addr = (endpoint.host.as_str(), endpoint.port)
         .to_socket_addrs()
         .map_err(|e| HttpJsonError {
             rpc_code: -32000,
-            message: format!("failed resolving Spanner host `{addr_str}`: {e}"),
+            message: format!("failed resolving Spanner host `{addr_display}`: {e}"),
         })?
         .next()
         .ok_or_else(|| HttpJsonError {
             rpc_code: -32000,
-            message: format!("Spanner host `{addr_str}` resolved to no addresses"),
+            message: format!("Spanner host `{addr_display}` resolved to no addresses"),
         })?;
 
     let stream =
         TcpStream::connect_timeout(&sock_addr, timeouts.connect).map_err(|e| HttpJsonError {
             rpc_code: -32000,
-            message: format!("failed connecting to Spanner endpoint `{addr_str}`: {e}"),
+            message: format!("failed connecting to Spanner endpoint `{addr_display}`: {e}"),
         })?;
     let _ = stream.set_read_timeout(Some(timeouts.io));
     let _ = stream.set_write_timeout(Some(timeouts.io));
@@ -1201,11 +1223,15 @@ impl SpannerSession {
         for r in idx_rows {
             let tname = json_cell_str(r.first()).unwrap_or_default();
             let iname = json_cell_str(r.get(1)).unwrap_or_default();
-            let unique = r
-                .get(2)
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-                || iname == "PRIMARY_KEY";
+            let unique = match r.get(2) {
+                Some(serde_json::Value::Bool(b)) => *b,
+                Some(serde_json::Value::String(s)) => {
+                    s.eq_ignore_ascii_case("YES")
+                        || s.eq_ignore_ascii_case("TRUE")
+                        || s.eq_ignore_ascii_case("T")
+                }
+                _ => false,
+            } || iname == "PRIMARY_KEY";
             let cname = json_cell_str(r.get(3)).unwrap_or_default();
             if iname == "PRIMARY_KEY" {
                 pk_cols
@@ -1329,38 +1355,70 @@ impl SpannerSession {
             });
         };
 
+        let is_pg = self.config.dialect == SpannerDialect::Postgres;
+        let quote_ident = |ident: &str| -> String {
+            if is_pg {
+                format!("\"{}\"", ident.replace('"', "\"\""))
+            } else {
+                format!("`{}`", ident.replace('`', "``"))
+            }
+        };
+
         let mut col_lines = Vec::with_capacity(tbl.columns.len());
         let mut pks = Vec::new();
         for col in &tbl.columns {
             if col.is_primary_key {
-                pks.push(format!("`{}`", col.name.replace('`', "``")));
+                pks.push(quote_ident(&col.name));
             }
-            let mut line = format!("  `{}` {}", col.name.replace('`', "``"), col.data_type);
+            let mut line = format!("  {} {}", quote_ident(&col.name), col.data_type);
             if !col.nullable {
                 line.push_str(" NOT NULL");
             }
             if let Some(def) = &col.default_expr {
-                let _ = write!(&mut line, " DEFAULT ({def})");
+                if is_pg {
+                    let _ = write!(&mut line, " DEFAULT {def}");
+                } else {
+                    let _ = write!(&mut line, " DEFAULT ({def})");
+                }
             }
             col_lines.push(line);
         }
 
-        let mut ddl = format!(
-            "CREATE TABLE `{}` (\n{}\n) PRIMARY KEY ({})",
-            tbl.name.replace('`', "``"),
-            col_lines.join(",\n"),
-            pks.join(", ")
-        );
+        let mut ddl = if is_pg {
+            if !pks.is_empty() {
+                col_lines.push(format!("  PRIMARY KEY ({})", pks.join(", ")));
+            }
+            format!(
+                "CREATE TABLE {} (\n{}\n)",
+                quote_ident(&tbl.name),
+                col_lines.join(",\n"),
+            )
+        } else {
+            format!(
+                "CREATE TABLE {} (\n{}\n) PRIMARY KEY ({})",
+                quote_ident(&tbl.name),
+                col_lines.join(",\n"),
+                pks.join(", ")
+            )
+        };
         if let Some(parent) = tbl.parent_table.as_deref().or_else(|| {
             tbl.kind
                 .strip_prefix("interleaved_table(parent=")
                 .and_then(|r| r.strip_suffix(')'))
         }) {
-            let _ = write!(
-                &mut ddl,
-                ",\n  INTERLEAVE IN PARENT `{}` ON DELETE CASCADE",
-                parent.replace('`', "``")
-            );
+            if is_pg {
+                let _ = write!(
+                    &mut ddl,
+                    " INTERLEAVE IN PARENT {} ON DELETE CASCADE",
+                    quote_ident(parent)
+                );
+            } else {
+                let _ = write!(
+                    &mut ddl,
+                    ",\n  INTERLEAVE IN PARENT {} ON DELETE CASCADE",
+                    quote_ident(parent)
+                );
+            }
         }
         ddl.push(';');
         Ok(ddl)
@@ -1831,10 +1889,16 @@ impl SpannerSession {
 
 fn strip_spanner_explain_prefix(sql: &str) -> &str {
     let trimmed = sql.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("EXPLAIN") {
+    if !trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"EXPLAIN"))
+    {
         return trimmed;
     }
-    let after_explain = &trimmed[7..];
+    let Some(after_explain) = trimmed.get(7..) else {
+        return trimmed;
+    };
     if !after_explain.starts_with(|c: char| c.is_ascii_whitespace() || c == '(') {
         return trimmed;
     }
@@ -1849,12 +1913,17 @@ fn strip_spanner_explain_prefix(sql: &str) -> &str {
         }
         let mut matched = false;
         for kw in ["ANALYZE", "ANALYSE", "VERBOSE"] {
-            if rest.len() >= kw.len() && rest[..kw.len()].eq_ignore_ascii_case(kw) {
-                let tail = &rest[kw.len()..];
-                if tail.is_empty() || tail.starts_with(|c: char| c.is_ascii_whitespace()) {
-                    rest = tail.trim_start();
-                    matched = true;
-                    break;
+            if rest
+                .as_bytes()
+                .get(..kw.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(kw.as_bytes()))
+            {
+                if let Some(tail) = rest.get(kw.len()..) {
+                    if tail.is_empty() || tail.starts_with(|c: char| c.is_ascii_whitespace()) {
+                        rest = tail.trim_start();
+                        matched = true;
+                        break;
+                    }
                 }
             }
         }
@@ -2704,5 +2773,40 @@ mod tests {
             MAX_HTTP_RESPONSE_BYTES + 1
         );
         assert!(parse_http_response(huge_header.as_bytes()).is_err());
+
+        // 6. Round-5: UTF-8 explain prefix stripping (zero panics), IPv6 Host bracketing & chunked +N guard
+        assert_eq!(
+            strip_spanner_explain_prefix("-- 日本語\nSELECT 1"),
+            "-- 日本語\nSELECT 1"
+        );
+        assert_eq!(strip_spanner_explain_prefix("EXPLAIN 日本語"), "日本語");
+
+        let ipv6_ep = RestEndpoint::parse("http://[::1]:9020", None).unwrap();
+        assert_eq!(ipv6_ep.host, "::1");
+        assert_eq!(ipv6_ep.port, 9020);
+        assert_eq!(ipv6_ep.host_header(), "[::1]:9020");
+        assert!(RestEndpoint::parse("http://[::1]:notaport", None).is_err());
+
+        assert!(decode_chunked_body(b"+4\r\ntest\r\n0\r\n\r\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn spanner_postgres_dialect_table_ddl_uses_double_quotes_and_inline_pk() {
+        let params: SpannerConnectParams = serde_json::from_value(serde_json::json!({
+            "projectId": "demo-proj",
+            "instanceId": "demo-inst",
+            "databaseId": "demo-pg-db",
+            "dialect": "postgres",
+            "emulatorHost": "mock://pg"
+        }))
+        .unwrap();
+        let sess = SpannerSession::connect(params).await.unwrap();
+        let ddl = sess
+            .table_ddl(None, "Singers", &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(ddl.contains("CREATE TABLE \"Singers\""));
+        assert!(ddl.contains("PRIMARY KEY (\"SingerId\")\n)"));
+        assert!(!ddl.contains('`'));
     }
 }

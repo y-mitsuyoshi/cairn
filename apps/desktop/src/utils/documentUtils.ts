@@ -160,12 +160,23 @@ export function validateJsonText(
   }
 }
 
-/** Extract an Extended JSON `_id` filter for targeting a single MongoDB document safely. */
-export function extractDocumentIdFilter(doc: Record<string, unknown>): string | null {
-  if (!("_id" in doc) || doc["_id"] === undefined) {
-    return null;
+/**
+ * Extract a safe single-document filter for inline Edit / Delete.
+ * MongoDB, CouchDB, and Elasticsearch documents expose `_id`; DynamoDB items use
+ * arbitrary partition/sort key attributes so the driver extracts the table's key schema
+ * from the full document JSON.
+ */
+export function extractDocumentIdFilter(
+  doc: Record<string, unknown>,
+  engine?: string,
+): string | null {
+  if ("_id" in doc && doc["_id"] !== undefined) {
+    return JSON.stringify({ _id: doc["_id"] });
   }
-  return JSON.stringify({ _id: doc["_id"] });
+  if (engine === "dynamo_db" && Object.keys(doc).length > 0) {
+    return JSON.stringify(doc);
+  }
+  return null;
 }
 
 /** Compute a simple readable line-based JSON diff for MongoDB inline document edit review. */

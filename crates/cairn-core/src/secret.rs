@@ -94,6 +94,13 @@ const SECRET_KEYS_NORMALIZED: &[&str] = &[
     "x_clickhouse_key",
     "x_click_house_key",
     "x_amz_security_token",
+    "secret_access_key",
+    "service_account_json",
+    "credentials",
+    "cookie",
+    "set_cookie",
+    "proxy_authorization",
+    "x_amz_signature",
 ];
 
 const SECRET_KEY_SUFFIXES: &[&str] = &[
@@ -106,6 +113,8 @@ const SECRET_KEY_SUFFIXES: &[&str] = &[
     "_passphrase",
     "_private_key",
     "_credential",
+    "_credentials",
+    "_access_key",
     "_key_pem",
 ];
 

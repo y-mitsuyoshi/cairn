@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { useI18n } from "../../i18n";
 import type { EngineId, SaveQuerySnippetInput, SavedQuery } from "../../ipc/tauriClient";
 import type { ActiveParadigm } from "../../store/sessionStore";
 import { getEngineMeta } from "../../utils/engineCatalog";
@@ -95,6 +96,7 @@ export function SavedQueriesDrawer({
   onLoadIntoCurrentTab,
   onOpenInNewTab,
 }: SavedQueriesDrawerProps) {
+  const { t } = useI18n();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const onRefreshRef = useRef(onRefresh);
@@ -194,7 +196,7 @@ export function SavedQueriesDrawer({
     if (!draftName.trim() || !draftSql.trim()) return;
     const tags = draftTags
       .split(",")
-      .map((t) => t.trim())
+      .map((tag) => tag.trim())
       .filter(Boolean);
     const saved = await onSaveSnippet({
       title: draftName.trim(),
@@ -218,7 +220,7 @@ export function SavedQueriesDrawer({
       role="dialog"
       aria-modal="true"
       aria-label="Saved Queries Library"
-      className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-xs dark:bg-slate-950/70"
+      className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[2px]"
       onClick={onClose}
       onKeyDown={(e) => {
         if (e.key === "Escape") {
@@ -244,12 +246,13 @@ export function SavedQueriesDrawer({
     >
       <div
         ref={dialogRef}
-        className="flex h-full w-full max-w-xl flex-col border-l border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        style={{ boxShadow: "var(--shadow-modal)" }}
+        className="flex h-full w-full max-w-xl flex-col border-l border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Saved Queries &amp; Snippets
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-4 py-3">
+          <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+            {t("modal.savedQueries")} &amp; Snippets
           </h2>
           <div className="flex items-center gap-2">
             <button
@@ -258,23 +261,23 @@ export function SavedQueriesDrawer({
                 setDraftSql(currentSql);
                 setShowSaveForm((prev) => !prev);
               }}
-              className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-500"
+              className="rounded-lg bg-[var(--accent-solid)] px-2.5 py-1 text-xs font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)]"
             >
               {showSaveForm ? "Cancel Save" : "+ Save Current"}
             </button>
             <button
               type="button"
               onClick={onClose}
-              className="rounded border border-slate-300 px-2 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              Close
+              {t("common.close")}
             </button>
           </div>
         </div>
 
         {/* Inline Save Current Query Form */}
         {showSaveForm ? (
-          <div className="space-y-2 border-b border-emerald-500/30 bg-emerald-50/50 p-3 text-xs dark:bg-emerald-950/20">
+          <div className="space-y-2 border-b border-[var(--accent)]/30 bg-[var(--accent-soft)] p-3 text-xs">
             <div className="grid gap-2 sm:grid-cols-2">
               <input
                 type="text"
@@ -282,7 +285,7 @@ export function SavedQueriesDrawer({
                 value={draftName}
                 onChange={(e) => setDraftName(e.target.value)}
                 placeholder="Query name (e.g. Monthly Revenue)"
-                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
               />
               <input
                 type="text"
@@ -290,7 +293,7 @@ export function SavedQueriesDrawer({
                 value={draftFolder}
                 onChange={(e) => setDraftFolder(e.target.value)}
                 placeholder="Folder (e.g. Analytics)"
-                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
               />
             </div>
             <div className="grid gap-2 sm:grid-cols-2">
@@ -300,7 +303,7 @@ export function SavedQueriesDrawer({
                 value={draftTags}
                 onChange={(e) => setDraftTags(e.target.value)}
                 placeholder="Tags (comma-separated)"
-                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
               />
               <input
                 type="text"
@@ -308,7 +311,7 @@ export function SavedQueriesDrawer({
                 value={draftDesc}
                 onChange={(e) => setDraftDesc(e.target.value)}
                 placeholder="Short description (optional)"
-                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
               />
             </div>
             <textarea
@@ -316,23 +319,23 @@ export function SavedQueriesDrawer({
               rows={4}
               value={draftSql}
               onChange={(e) => setDraftSql(e.target.value)}
-              className="w-full rounded border border-slate-300 bg-white p-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2 font-mono text-xs text-[var(--text-primary)]"
             />
             <div className="flex justify-end">
               <button
                 type="button"
                 disabled={!draftName.trim() || !draftSql.trim()}
                 onClick={() => void handleSave()}
-                className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                className="rounded-lg bg-[var(--accent-solid)] px-3 py-1 font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
               >
-                Save Snippet
+                {t("common.save")} Snippet
               </button>
             </div>
           </div>
         ) : null}
 
         {/* Search & Folder / Tag Filters */}
-        <div className="space-y-2 border-b border-slate-200 p-3 text-xs dark:border-slate-800">
+        <div className="space-y-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3 text-xs">
           <div className="flex gap-2">
             <input
               type="text"
@@ -340,19 +343,19 @@ export function SavedQueriesDrawer({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search snippets by name, SQL, or tag..."
-              className="flex-1 rounded border border-slate-300 bg-white px-2.5 py-1.5 text-slate-900 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              className="flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             />
             {allTags.length > 0 ? (
               <select
                 aria-label="Filter by tag"
                 value={selectedTag}
                 onChange={(e) => setSelectedTag(e.target.value)}
-                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[var(--text-secondary)]"
               >
                 <option value="">All Tags</option>
-                {allTags.map((t) => (
-                  <option key={t} value={t}>
-                    #{t}
+                {allTags.map((tag) => (
+                  <option key={tag} value={tag}>
+                    #{tag}
                   </option>
                 ))}
               </select>
@@ -364,10 +367,10 @@ export function SavedQueriesDrawer({
                 key={folder}
                 type="button"
                 onClick={() => setSelectedFolder(folder)}
-                className={`rounded px-2 py-0.5 text-[11px] ${
+                className={`rounded-md px-2 py-0.5 text-[11px] transition ${
                   selectedFolder === folder
-                    ? "bg-emerald-600 text-white"
-                    : "border border-slate-300 bg-slate-50 text-slate-600 hover:bg-slate-200 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+                    ? "bg-[var(--accent-solid)] text-[var(--accent-fg)]"
+                    : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 }`}
               >
                 {folder === "all" ? "All Folders" : folder}
@@ -379,7 +382,7 @@ export function SavedQueriesDrawer({
         {/* Snippet List */}
         <div className="min-h-0 flex-1 overflow-auto p-3 text-xs">
           {filteredSaved.length === 0 && filteredBuiltins.length === 0 ? (
-            <p className="py-8 text-center text-slate-500">
+            <p className="py-8 text-center text-[var(--text-muted)]">
               No saved queries match your filter. Click &quot;+ Save Current&quot; to bookmark a query.
             </p>
           ) : (
@@ -387,29 +390,29 @@ export function SavedQueriesDrawer({
               {filteredSaved.map((q) => (
                 <div
                   key={q.id}
-                  className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/70"
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      <span className="font-semibold text-[var(--text-primary)]">
                         {q.title}
                       </span>
                       {q.folder ? (
-                        <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                        <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
                           {q.folder}
                         </span>
                       ) : null}
                       {q.engine ? (
-                        <span className="rounded bg-sky-500/15 px-1.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                        <span className="rounded bg-[var(--status-info-soft)] px-1.5 text-[10px] font-medium text-[var(--status-info)]">
                           {getEngineMeta(q.engine).shortLabel}
                         </span>
                       ) : null}
-                      {q.tags.map((t) => (
+                      {q.tags.map((tag) => (
                         <span
-                          key={t}
-                          className="rounded bg-emerald-500/15 px-1 text-[10px] text-emerald-700 dark:text-emerald-300"
+                          key={tag}
+                          className="rounded bg-[var(--accent-soft)] px-1 text-[10px] text-[var(--accent)]"
                         >
-                          #{t}
+                          #{tag}
                         </span>
                       ))}
                     </div>
@@ -424,7 +427,7 @@ export function SavedQueriesDrawer({
                           onLoadIntoCurrentTab(q.queryText, targetParadigm);
                           onClose();
                         }}
-                        className="rounded border border-emerald-600/50 px-1.5 py-0.5 text-[10px] text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                        className="rounded-md border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:opacity-90"
                       >
                         Open
                       </button>
@@ -438,9 +441,9 @@ export function SavedQueriesDrawer({
                           onOpenInNewTab(q.queryText, q.title, targetParadigm);
                           onClose();
                         }}
-                        className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                        className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
-                        New Tab
+                        {t("app.newTab")}
                       </button>
                       {confirmDeleteId === q.id ? (
                         <button
@@ -449,16 +452,16 @@ export function SavedQueriesDrawer({
                             setConfirmDeleteId(null);
                             void onDeleteSnippet(q.id);
                           }}
-                          className="rounded bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white"
+                          className="rounded-md bg-[var(--env-prod)] px-1.5 py-0.5 text-[10px] font-semibold text-white"
                         >
-                          Confirm
+                          {t("conn.confirmDelete")}
                         </button>
                       ) : (
                         <button
                           type="button"
                           aria-label={`Delete snippet ${q.title}`}
                           onClick={() => setConfirmDeleteId(q.id)}
-                          className="rounded px-1.5 py-0.5 text-[10px] text-red-600 hover:bg-red-500/15 dark:text-red-400"
+                          className="rounded px-1.5 py-0.5 text-[10px] text-[var(--env-prod)] hover:bg-[var(--env-prod-soft)]"
                         >
                           Del
                         </button>
@@ -466,9 +469,9 @@ export function SavedQueriesDrawer({
                     </div>
                   </div>
                   {q.description ? (
-                    <p className="mt-1 text-[11px] text-slate-500">{q.description}</p>
+                    <p className="mt-1 text-[11px] text-[var(--text-muted)]">{q.description}</p>
                   ) : null}
-                  <pre className="mt-1.5 max-h-24 overflow-auto whitespace-pre-wrap rounded border border-slate-200 bg-white p-1.5 font-mono text-[11px] text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">
+                  <pre className="mt-1.5 max-h-24 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 font-mono text-[11px] text-[var(--text-primary)]">
                     {q.queryText}
                   </pre>
                 </div>
@@ -477,17 +480,17 @@ export function SavedQueriesDrawer({
               {filteredBuiltins.map((b) => (
                 <div
                   key={b.id}
-                  className="rounded border border-slate-200 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/50"
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/80 p-2.5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      <span className="font-semibold text-[var(--text-primary)]">
                         {b.name}
                       </span>
-                      <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-700 dark:text-violet-300">
+                      <span className="rounded bg-[var(--tag-plum)]/15 px-1.5 py-0.5 text-[10px] text-[var(--tag-plum)]">
                         Built-in
                       </span>
-                      <span className="rounded bg-sky-500/15 px-1.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                      <span className="rounded bg-[var(--status-info-soft)] px-1.5 text-[10px] font-medium text-[var(--status-info)]">
                         {getEngineMeta(b.engine).shortLabel}
                       </span>
                     </div>
@@ -498,7 +501,7 @@ export function SavedQueriesDrawer({
                           onLoadIntoCurrentTab(b.query_text, "relational");
                           onClose();
                         }}
-                        className="rounded border border-emerald-600/50 px-1.5 py-0.5 text-[10px] text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                        className="rounded-md border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:opacity-90"
                       >
                         Open
                       </button>
@@ -508,14 +511,14 @@ export function SavedQueriesDrawer({
                           onOpenInNewTab(b.query_text, b.name, "relational");
                           onClose();
                         }}
-                        className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                        className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
-                        New Tab
+                        {t("app.newTab")}
                       </button>
                     </div>
                   </div>
-                  <p className="mt-1 text-[11px] text-slate-500">{b.description}</p>
-                  <pre className="mt-1.5 max-h-24 overflow-auto whitespace-pre-wrap rounded border border-slate-200 bg-white p-1.5 font-mono text-[11px] text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">
+                  <p className="mt-1 text-[11px] text-[var(--text-muted)]">{b.description}</p>
+                  <pre className="mt-1.5 max-h-24 overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 font-mono text-[11px] text-[var(--text-primary)]">
                     {b.query_text}
                   </pre>
                 </div>

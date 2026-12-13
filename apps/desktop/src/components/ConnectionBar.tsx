@@ -1,14 +1,15 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { StoreApi, UseBoundStore } from "zustand";
 
 import { SUPPORTED_LOCALES, useI18n } from "../i18n";
+import type { EngineId } from "../ipc/tauriClient";
 import {
   type ActiveParadigm,
   type SessionState,
   isReadOnlyForcedByPolicy,
   useSessionStore,
 } from "../store/sessionStore";
-import { getColorTagCssVar, getEngineMeta } from "../utils/engineCatalog";
+import { type ConnectionColorTag, getColorTagCssVar, getEngineMeta } from "../utils/engineCatalog";
 import { sanitizeUriList, sanitizeUriPassword } from "../utils/uriUtils";
 import { ConnectionModal } from "./modals/ConnectionModal";
 import {
@@ -78,11 +79,35 @@ export function ConnectionBar({
 
   const modalOpen = connectionsOpen ?? internalModalOpen;
   const setModalOpen = (next: boolean) => {
+    if (next) {
+      store.getState().clearError();
+    }
     setInternalModalOpen(next);
     onConnectionsOpenChange?.(next);
   };
 
-  const tabs = store((s) => s.tabs);
+  // Subscribe only to connected-tab header metadata so typing SQL in the editor never re-renders ConnectionBar.
+  const openConnectionsKey = store((s) =>
+    s.tabs
+      .filter((t) => Boolean(t.connection))
+      .map(
+        (t) =>
+          `${t.id}\u0000${t.title}\u0000${t.connection!.engine}\u0000${t.connectedMeta?.colorTag ?? ""}`,
+      )
+      .join("\u0001"),
+  );
+  const openConnections = useMemo(() => {
+    if (!openConnectionsKey) return [];
+    return openConnectionsKey.split("\u0001").map((entry) => {
+      const [id = "", title = "", eng = "sqlite", colorTag = ""] = entry.split("\u0000");
+      return {
+        id,
+        title,
+        engine: eng as EngineId,
+        colorTag: (colorTag || undefined) as ConnectionColorTag | undefined,
+      };
+    });
+  }, [openConnectionsKey]);
   const activeTabId = store((s) => s.activeTabId);
   const switchTab = store((s) => s.switchTab);
   const engine = store((s) => s.engine);
@@ -154,7 +179,6 @@ export function ConnectionBar({
     }
   })();
 
-  const openConnections = tabs.filter((tab) => Boolean(tab.connection));
   const envAccentBorder =
     activeEnv === "production"
       ? "border-t-2 border-t-[var(--env-prod)] bg-[var(--env-prod-soft)]/45"
@@ -239,13 +263,13 @@ export function ConnectionBar({
                         <span
                           className="h-2 w-2 shrink-0 rounded-full"
                           style={{
-                            backgroundColor: getColorTagCssVar(tab.connectedMeta?.colorTag),
+                            backgroundColor: getColorTagCssVar(tab.colorTag),
                           }}
                         />
                         <span className="truncate">{tab.title}</span>
                       </span>
                       <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
-                        {getEngineMeta(tab.connection!.engine).shortLabel}
+                        {getEngineMeta(tab.engine).shortLabel}
                       </span>
                     </button>
                   ))}
@@ -377,15 +401,17 @@ export function ConnectionBar({
         </div>
 
         {/* Right: Saved, History, Tools ▾, Language, Theme */}
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex min-w-0 shrink-0 items-center gap-1">
           {onOpenSavedQueries && (
             <button
               type="button"
               onClick={onOpenSavedQueries}
+              title={t("header.saved")}
+              aria-label={t("header.saved")}
               className="inline-flex items-center gap-1 rounded-lg border border-transparent px-2 py-1 text-xs text-[var(--text-secondary)] hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <IconBookmark size={13} />
-              <span className="hidden md:inline">{t("header.saved")}</span>
+              <span className="hidden xl:inline">{t("header.saved")}</span>
             </button>
           )}
 
@@ -393,10 +419,12 @@ export function ConnectionBar({
             <button
               type="button"
               onClick={onOpenHistory}
+              title={t("header.history")}
+              aria-label={t("header.history")}
               className="inline-flex items-center gap-1 rounded-lg border border-transparent px-2 py-1 text-xs text-[var(--text-secondary)] hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <IconHistory size={13} />
-              <span className="hidden md:inline">{t("header.history")}</span>
+              <span className="hidden xl:inline">{t("header.history")}</span>
             </button>
           )}
 
@@ -648,7 +676,9 @@ export function ConnectionBar({
         </div>
       </header>
 
-      <ConnectionModal open={modalOpen} onClose={() => setModalOpen(false)} store={store} />
+      {modalOpen ? (
+        <ConnectionModal open={modalOpen} onClose={() => setModalOpen(false)} store={store} />
+      ) : null}
     </>
   );
 }

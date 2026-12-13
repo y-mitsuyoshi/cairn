@@ -690,3 +690,44 @@ fn round4_statement_at_cursor_locates_exact_statement_across_boundaries() {
         1
     );
 }
+
+#[test]
+fn round5_p0_mysql_n_prefixed_escape_and_sqlite_attach_vacuum_into() {
+    // MySQL `N'\''` must honor backslash escape so trailing `INTO OUTFILE` or `; DROP TABLE` cannot hide
+    let n_outfile = split_statements(
+        r"SELECT N'\'' INTO OUTFILE '/tmp/pwn' -- '",
+        SqlDialect::Mysql,
+    );
+    assert_eq!(n_outfile.len(), 1);
+    assert_eq!(n_outfile[0].kind, StatementKind::Write);
+
+    let n_drop = split_statements(r"SELECT N'\''; DROP TABLE users; -- '", SqlDialect::Mysql);
+    assert_eq!(n_drop.len(), 2);
+    assert_eq!(n_drop[0].kind, StatementKind::Read);
+    assert_eq!(n_drop[1].kind, StatementKind::Ddl);
+    assert!(n_drop[1].is_destructive_ddl);
+
+    // SQLite ATTACH / DETACH / VACUUM INTO must be Write + destructive
+    let attach = split_statements(
+        "ATTACH DATABASE '/tmp/cairn.sqlite' AS s",
+        SqlDialect::Sqlite,
+    );
+    assert_eq!(attach.len(), 1);
+    assert_eq!(attach[0].kind, StatementKind::Write);
+    assert!(attach[0].is_destructive_ddl);
+
+    let detach = split_statements("DETACH DATABASE s", SqlDialect::Sqlite);
+    assert_eq!(detach.len(), 1);
+    assert_eq!(detach[0].kind, StatementKind::Write);
+    assert!(detach[0].is_destructive_ddl);
+
+    let vacuum_into = split_statements("VACUUM INTO '/tmp/overwrite.db'", SqlDialect::Sqlite);
+    assert_eq!(vacuum_into.len(), 1);
+    assert_eq!(vacuum_into[0].kind, StatementKind::Write);
+    assert!(vacuum_into[0].is_destructive_ddl);
+
+    let plain_vacuum = split_statements("VACUUM", SqlDialect::Sqlite);
+    assert_eq!(plain_vacuum.len(), 1);
+    assert_eq!(plain_vacuum[0].kind, StatementKind::Ddl);
+    assert!(!plain_vacuum[0].is_destructive_ddl);
+}

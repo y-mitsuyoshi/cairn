@@ -15,7 +15,22 @@ use crate::error::{CairnError, CairnResult};
 use crate::secret::SecretString;
 
 static RUSTLS_PROVIDER_INIT: Once = Once::new();
+static CACHED_DEFAULT_ROOTS: OnceLock<RootCertStore> = OnceLock::new();
 static DEFAULT_TLS_CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+
+fn cached_default_root_store() -> RootCertStore {
+    CACHED_DEFAULT_ROOTS
+        .get_or_init(|| {
+            let mut root_store = RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let native_result = rustls_native_certs::load_native_certs();
+            for cert in native_result.certs {
+                let _ = root_store.add(cert);
+            }
+            root_store
+        })
+        .clone()
+}
 
 /// Install the pure-Rust `ring` `CryptoProvider` as process default once so crates
 /// unifying `ring` + `aws_lc_rs` features on `rustls 0.23` never panic at runtime.
@@ -111,21 +126,27 @@ pub fn default_rustls_config() -> CairnResult<Arc<ClientConfig>> {
 }
 
 /// Build a Pure Rust `rustls::ClientConfig` backed strictly by `ring` (no OpenSSL, no `brotli`).
+///
+/// - When `cfg.accept_invalid_certs` is `true`, skips loading OS native certs completely.
+/// - When `cfg.ca_cert_pem` is provided, pins verification strictly to the supplied custom CA
+///   bundle instead of diluting trust with all public root CAs.
+/// - Otherwise reuses the process-cached `webpki-roots` + OS native `RootCertStore`.
 pub fn build_rustls_config(cfg: &TlsConfig) -> CairnResult<ClientConfig> {
     ensure_rustls_ring_provider();
     // Deliberately use pure-Rust `ring` crypto provider (avoiding C OpenSSL and aws-lc-sys).
     #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
 
-    let mut root_store = RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CairnError::tls(format!("rustls protocol version init failed: {e}")))?;
 
-    let native_result = rustls_native_certs::load_native_certs();
-    for cert in native_result.certs {
-        let _ = root_store.add(cert);
-    }
-
-    if let Some(ca_pem) = cfg.ca_cert_pem.as_deref() {
+    let wants_client_cert = if cfg.accept_invalid_certs {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureAcceptAllVerifier::new(provider)))
+    } else if let Some(ca_pem) = cfg.ca_cert_pem.as_deref() {
+        let mut root_store = RootCertStore::empty();
         let mut parsed_any = false;
         for cert_res in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
             let cert = cert_res
@@ -140,18 +161,9 @@ pub fn build_rustls_config(cfg: &TlsConfig) -> CairnResult<ClientConfig> {
                 "custom CA PEM contained no valid CERTIFICATE blocks",
             ));
         }
-    }
-
-    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| CairnError::tls(format!("rustls protocol version init failed: {e}")))?;
-
-    let wants_client_cert = if cfg.accept_invalid_certs {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(InsecureAcceptAllVerifier::new(provider)))
-    } else {
         builder.with_root_certificates(root_store)
+    } else {
+        builder.with_root_certificates(cached_default_root_store())
     };
 
     match (

@@ -11,10 +11,10 @@
 //!   with structured JSON output for `ZSet` and `Stream` (no double-escaping).
 //! - Interactive CLI commands pass through `DefaultSafetyPolicy` / `PreExecutionPolicy`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -22,7 +22,8 @@ use cairn_core::{
     now_epoch_ms, CairnError, CairnResult, DataSourceDriver, DefaultSafetyPolicy, EngineId,
     ExecutionContext, ExecutionIntent, HealthStatus, KeyValueDriver, KvCommandOutcome,
     KvKeySummary, KvScanPage, KvTopology, KvValueEntry, KvValueType, Paradigm, PolicyDecision,
-    PreExecutionPolicy, Redactor, ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry,
+    PreExecutionPolicy, Redactor, SecretString, ServerMetricItem, ServerMetricsSnapshot,
+    ServerProcessEntry,
 };
 use futures_util::stream::{self, StreamExt};
 use redis::aio::MultiplexedConnection;
@@ -30,8 +31,8 @@ use redis::cluster::ClusterClient;
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
 use redis::sentinel::{SentinelClient, SentinelNodeConnectionInfo};
-use redis::{Cmd, Value};
-use serde::{Deserialize, Serialize};
+use redis::{Cmd, TlsMode, Value};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::ensure_rustls_ring_provider;
 
@@ -42,6 +43,12 @@ pub const MAX_SCAN_COUNT: u32 = 1_000;
 
 /// Default connection establishment timeout applied when caller omits `connect_timeout_ms`.
 pub const DEFAULT_REDIS_CONNECT_TIMEOUT_MS: u64 = 15_000;
+
+/// Upper bound on a single Redis/Valkey driver operation (command, scan page, inspection).
+pub const DEFAULT_REDIS_COMMAND_TIMEOUT_MS: u64 = 60_000;
+
+/// Maximum number of opaque Cluster SCAN cursor tokens retained (oldest evicted first).
+const MAX_CLUSTER_CURSOR_TOKENS: usize = 1_024;
 
 /// Maximum number of items fetched per collection inspection call (`LRANGE`/`ZRANGE`/`HSCAN`/`SSCAN`).
 pub const MAX_COLLECTION_ITEMS: isize = 200;
@@ -58,17 +65,22 @@ const CLUSTER_TOKEN_BIT: u64 = 1u64 << 63;
 
 /// Redis / Valkey deployment topology configuration.
 ///
-/// Implements a custom redacted `Debug` so inline URL credentials and Sentinel passwords never leak.
+/// Implements a custom redacted `Debug` so inline URL credentials and Sentinel passwords never
+/// leak, and redacts inline URL credentials on serialization (the Sentinel password is never
+/// serialized).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum RedisTopologyConfig {
     Standalone {
+        #[serde(serialize_with = "serialize_redacted_url")]
         url: String,
     },
     Cluster {
+        #[serde(serialize_with = "serialize_redacted_urls")]
         nodes: Vec<String>,
     },
     Sentinel {
+        #[serde(serialize_with = "serialize_redacted_urls")]
         sentinels: Vec<String>,
         service_name: String,
         #[serde(default)]
@@ -76,6 +88,50 @@ pub enum RedisTopologyConfig {
         #[serde(skip_serializing)]
         password: Option<String>,
     },
+}
+
+fn serialize_redacted_url<S: Serializer>(url: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&Redactor::redact(url))
+}
+
+fn serialize_redacted_urls<S: Serializer>(
+    urls: &[String],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let redacted: Vec<String> = urls.iter().map(|u| Redactor::redact(u)).collect();
+    redacted.serialize(serializer)
+}
+
+/// Returns `true` when ANY of the supplied Redis URLs uses the TLS `rediss://` scheme.
+pub fn sentinel_urls_require_tls(urls: &[String]) -> bool {
+    urls.iter().any(|u| {
+        u.trim()
+            .get(..9)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("rediss://"))
+    })
+}
+
+/// Build the per-node (master/replica) connection info used by Sentinel clients.
+///
+/// Enforces `TlsMode::Secure` whenever ANY sentinel URL uses `rediss://`, so credentials are
+/// never downgraded to cleartext TCP when connecting to the discovered master/replica.
+pub fn build_sentinel_node_connection_info(
+    sentinels: &[String],
+    username: Option<&str>,
+    password: Option<&SecretString>,
+) -> SentinelNodeConnectionInfo {
+    let mut conn_info = redis::RedisConnectionInfo::default();
+    if let Some(user) = username.map(str::trim).filter(|u| !u.is_empty()) {
+        conn_info = conn_info.set_username(user);
+    }
+    if let Some(pass) = password.filter(|p| !p.is_empty()) {
+        conn_info = conn_info.set_password(pass.expose());
+    }
+    let mut node_info = SentinelNodeConnectionInfo::default().set_redis_connection_info(conn_info);
+    if sentinel_urls_require_tls(sentinels) {
+        node_info = node_info.set_tls_mode(TlsMode::Secure);
+    }
+    node_info
 }
 
 impl fmt::Debug for RedisTopologyConfig {
@@ -517,12 +573,14 @@ pub fn parse_redis_client_list(raw: &str) -> Vec<ParsedRedisClient> {
 pub struct RedisDriver {
     engine: EngineId,
     topology: KvTopology,
-    conn: RedisConnHandle,
+    conn: RwLock<Option<RedisConnHandle>>,
     cluster_nodes: Vec<(String, u16)>,
-    cluster_cursor_tokens: Mutex<HashMap<u64, (usize, u64)>>,
+    cluster_cursor_tokens: Mutex<BTreeMap<u64, (usize, u64)>>,
     next_cursor_token: AtomicU64,
     selected_db: AtomicU8,
     read_only: bool,
+    disconnected: AtomicBool,
+    command_timeout: Duration,
     policy: DefaultSafetyPolicy,
 }
 
@@ -547,8 +605,11 @@ impl RedisDriver {
         let connect_fut = async {
             match topology_cfg {
                 RedisTopologyConfig::Standalone { url } => {
-                    let initial_db = parse_initial_db_from_url(&url);
-                    let client = redis::Client::open(url).map_err(map_redis_error)?;
+                    // Take ownership of the (possibly credential-bearing) URL inside a zeroizing
+                    // buffer so the original heap allocation is wiped once connected.
+                    let url = SecretString::new(url);
+                    let initial_db = parse_initial_db_from_url(url.expose());
+                    let client = redis::Client::open(url.expose()).map_err(map_redis_error)?;
                     let conn = client
                         .get_multiplexed_async_connection()
                         .await
@@ -598,15 +659,13 @@ impl RedisDriver {
                     username,
                     password,
                 } => {
-                    let mut conn_info = redis::RedisConnectionInfo::default();
-                    if let Some(user) = username {
-                        conn_info = conn_info.set_username(user);
-                    }
-                    if let Some(pass) = password {
-                        conn_info = conn_info.set_password(pass);
-                    }
-                    let node_info =
-                        SentinelNodeConnectionInfo::default().set_redis_connection_info(conn_info);
+                    // Move the Sentinel password into a zeroizing buffer immediately.
+                    let password = password.map(SecretString::new);
+                    let node_info = build_sentinel_node_connection_info(
+                        &sentinels,
+                        username.as_deref(),
+                        password.as_ref(),
+                    );
 
                     let conn = if read_only {
                         // Prefer Replica in Read-Only mode, falling back to Master + client-side
@@ -683,12 +742,14 @@ impl RedisDriver {
         Ok(Self {
             engine,
             topology,
-            conn: handle,
+            conn: RwLock::new(Some(handle)),
             cluster_nodes,
-            cluster_cursor_tokens: Mutex::new(HashMap::new()),
+            cluster_cursor_tokens: Mutex::new(BTreeMap::new()),
             next_cursor_token: AtomicU64::new(1),
             selected_db: AtomicU8::new(initial_db),
             read_only,
+            disconnected: AtomicBool::new(false),
+            command_timeout: Duration::from_millis(DEFAULT_REDIS_COMMAND_TIMEOUT_MS),
             policy: DefaultSafetyPolicy::new(),
         })
     }
@@ -697,16 +758,63 @@ impl RedisDriver {
         self.read_only
     }
 
-    fn resolve_cluster_cursor_u64(&self, cursor: u64) -> (usize, u64) {
+    /// Returns `true` once `disconnect()` has been called.
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::SeqCst)
+    }
+
+    /// Clone the live connection handle, failing cleanly after `disconnect()`.
+    fn handle(&self) -> CairnResult<RedisConnHandle> {
+        if self.is_disconnected() {
+            return Err(CairnError::network("Redis/Valkey driver is disconnected"));
+        }
+        self.conn
+            .read()
+            .map_err(|_| CairnError::internal("redis connection lock poisoned"))?
+            .clone()
+            .ok_or_else(|| CairnError::network("Redis/Valkey driver is disconnected"))
+    }
+
+    /// Run a driver operation bounded by the command timeout and `ctx.cancel`.
+    async fn guarded<T, F>(&self, ctx: &ExecutionContext, fut: F) -> CairnResult<T>
+    where
+        F: std::future::Future<Output = CairnResult<T>>,
+    {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        if self.is_disconnected() {
+            return Err(CairnError::network("Redis/Valkey driver is disconnected"));
+        }
+        let timeout = self.command_timeout;
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => Err(CairnError::Cancelled),
+            res = tokio::time::timeout(timeout, fut) => match res {
+                Ok(inner) => inner,
+                Err(_) => Err(CairnError::timeout(format!(
+                    "Redis/Valkey operation timed out after {} ms",
+                    timeout.as_millis()
+                ))),
+            },
+        }
+    }
+
+    fn resolve_cluster_cursor_u64(&self, cursor: u64) -> CairnResult<(usize, u64)> {
         if (cursor & CLUSTER_TOKEN_BIT) != 0 {
             return self
                 .cluster_cursor_tokens
                 .lock()
                 .ok()
                 .and_then(|guard| guard.get(&cursor).copied())
-                .unwrap_or((0, 0));
+                .ok_or_else(|| {
+                    CairnError::invalid_input(
+                        "Redis Cluster SCAN cursor token expired or unknown; restart the scan \
+                         from cursor 0 (or use the lossless string cursor token)",
+                    )
+                });
         }
-        unpack_cluster_cursor_u64(cursor)
+        Ok(unpack_cluster_cursor_u64(cursor))
     }
 
     fn encode_next_cluster_cursor_u64(&self, node_idx: usize, node_cursor: u64) -> u64 {
@@ -718,8 +826,12 @@ impl RedisDriver {
         }
         let token = CLUSTER_TOKEN_BIT | self.next_cursor_token.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = self.cluster_cursor_tokens.lock() {
-            if guard.len() > 1024 {
-                guard.clear();
+            // Tokens increase monotonically, so evict the OLDEST entries first (never clear all,
+            // which would reset in-flight scans to cursor 0 and loop forever).
+            while guard.len() >= MAX_CLUSTER_CURSOR_TOKENS {
+                if guard.pop_first().is_none() {
+                    break;
+                }
             }
             guard.insert(token, (node_idx, node_cursor));
         }
@@ -740,9 +852,12 @@ impl RedisDriver {
             return summaries;
         }
 
-        match self.conn.clone() {
+        let Ok(handle) = self.handle() else {
+            return summaries;
+        };
+        match handle {
             RedisConnHandle::Standalone(mut conn) => {
-                // Bounded pipelined TYPE/TTL enrichment on Standalone/Sentinel connections (1 round-trip).
+                // Bounded pipelined TYPE/TTL enrichment on Standalone/Sentinel (1 round-trip).
                 let enrich_len = summaries.len().min(MAX_ENRICH_KEYS);
                 let mut pipe = redis::pipe();
                 for item in summaries.iter().take(enrich_len) {
@@ -822,7 +937,7 @@ impl RedisDriver {
         pattern: Option<&str>,
         count: u32,
     ) -> CairnResult<(Option<(usize, u64)>, Vec<String>)> {
-        let RedisConnHandle::Cluster(mut cluster_conn) = self.conn.clone() else {
+        let RedisConnHandle::Cluster(mut cluster_conn) = self.handle()? else {
             return Err(CairnError::internal(
                 "expected cluster handle for cluster scan",
             ));
@@ -879,32 +994,34 @@ impl RedisDriver {
         pattern: Option<&str>,
         count: u32,
     ) -> CairnResult<(String, Vec<KvKeySummary>)> {
-        if ctx.cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
-        }
-        let (node_idx, raw_cursor) = decode_cluster_cursor(cursor)?;
+        self.guarded(ctx, async {
+            let (node_idx, raw_cursor) = decode_cluster_cursor(cursor)?;
 
-        match self.conn {
-            RedisConnHandle::Cluster(_) => {
-                let (next_pos, raw_keys) = self
-                    .scan_cluster_node(node_idx, raw_cursor, pattern, count)
-                    .await?;
-                let next_str = match next_pos {
-                    Some((ni, nc)) => encode_cluster_cursor(ni, nc),
-                    None => "0".to_string(),
-                };
-                let keys = self.enrich_scanned_keys(raw_keys).await;
-                Ok((next_str, keys))
+            match self.handle()? {
+                RedisConnHandle::Cluster(_) => {
+                    let (next_pos, raw_keys) = self
+                        .scan_cluster_node(node_idx, raw_cursor, pattern, count)
+                        .await?;
+                    let next_str = match next_pos {
+                        Some((ni, nc)) => encode_cluster_cursor(ni, nc),
+                        None => "0".to_string(),
+                    };
+                    let keys = self.enrich_scanned_keys(raw_keys).await;
+                    Ok((next_str, keys))
+                }
+                RedisConnHandle::Standalone(mut conn) => {
+                    let cmd = build_safe_scan_command(raw_cursor, pattern, count);
+                    let reply = cmd
+                        .query_async::<Value>(&mut conn)
+                        .await
+                        .map_err(map_redis_error)?;
+                    let (next_cursor, raw_keys) = parse_scan_reply(reply)?;
+                    let keys = self.enrich_scanned_keys(raw_keys).await;
+                    Ok((next_cursor.to_string(), keys))
+                }
             }
-            RedisConnHandle::Standalone(_) => {
-                let cmd = build_safe_scan_command(raw_cursor, pattern, count);
-                let mut conn = self.conn.clone();
-                let reply = conn.query_value(&cmd).await?;
-                let (next_cursor, raw_keys) = parse_scan_reply(reply)?;
-                let keys = self.enrich_scanned_keys(raw_keys).await;
-                Ok((next_cursor.to_string(), keys))
-            }
-        }
+        })
+        .await
     }
 
     /// Switch the active logical Redis/Valkey database (`SELECT <db_index>`).
@@ -917,7 +1034,7 @@ impl RedisDriver {
         if ctx.cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
-        match self.conn.clone() {
+        match self.handle()? {
             RedisConnHandle::Cluster(_) => Err(CairnError::unsupported(
                 "Redis/Valkey Cluster only supports logical database 0; SELECT is unsupported",
             )),
@@ -939,7 +1056,7 @@ impl RedisDriver {
 
     /// Execute a server-level diagnostic command (`INFO`, `CLIENT LIST`) routed to node 0 on Cluster.
     async fn query_server_node(&self, cmd: Cmd) -> CairnResult<Value> {
-        match self.conn.clone() {
+        match self.handle()? {
             RedisConnHandle::Standalone(mut conn) => {
                 cmd.query_async(&mut conn).await.map_err(map_redis_error)
             }
@@ -1070,7 +1187,7 @@ impl RedisDriver {
                 if let Some(ttl) = ttl_seconds {
                     cmd.arg("EX").arg(ttl);
                 }
-                let mut conn = self.conn.clone();
+                let mut conn = self.handle()?;
                 let _ = conn.query_value(&cmd).await?;
                 Ok(())
             }
@@ -1080,7 +1197,7 @@ impl RedisDriver {
                 for (field, val) in fields {
                     write_cmd.arg(field).arg(val);
                 }
-                match self.conn.clone() {
+                match self.handle()? {
                     RedisConnHandle::Standalone(mut conn) => {
                         if let Some(ttl) = ttl_seconds {
                             let mut pipe = redis::pipe();
@@ -1153,7 +1270,7 @@ impl RedisDriver {
                     }
                 };
 
-                match self.conn.clone() {
+                match self.handle()? {
                     RedisConnHandle::Standalone(mut conn) => {
                         let mut pipe = redis::pipe();
                         pipe.atomic();
@@ -1207,7 +1324,7 @@ impl RedisDriver {
                 "Redis/Valkey update_ttl is blocked in read-only mode",
             ));
         }
-        let mut conn = self.conn.clone();
+        let mut conn = self.handle()?;
         let reply = match ttl_seconds {
             Some(secs) if secs <= 0 => {
                 return Err(CairnError::invalid_input(
@@ -1241,27 +1358,33 @@ impl RedisDriver {
             return Ok(0);
         }
 
-        let mut conn = self.conn.clone();
-        match self.conn {
-            RedisConnHandle::Cluster(_) => {
+        match self.handle()? {
+            RedisConnHandle::Cluster(mut conn) => {
                 let mut total = 0u64;
                 for key in keys {
                     if ctx.cancel.is_cancelled() {
                         return Err(CairnError::Cancelled);
                     }
-                    let reply = conn.query_value(redis::cmd("DEL").arg(key)).await?;
+                    let reply = redis::cmd("DEL")
+                        .arg(key)
+                        .query_async::<Value>(&mut conn)
+                        .await
+                        .map_err(map_redis_error)?;
                     if let Value::Int(n) = reply {
                         total = total.saturating_add(u64::try_from(n).unwrap_or(0));
                     }
                 }
                 Ok(total)
             }
-            RedisConnHandle::Standalone(_) => {
+            RedisConnHandle::Standalone(mut conn) => {
                 let mut cmd = redis::cmd("DEL");
                 for key in keys {
                     cmd.arg(key);
                 }
-                let reply = conn.query_value(&cmd).await?;
+                let reply = cmd
+                    .query_async::<Value>(&mut conn)
+                    .await
+                    .map_err(map_redis_error)?;
                 match reply {
                     Value::Int(n) => Ok(u64::try_from(n).unwrap_or(0)),
                     _ => Ok(0),
@@ -1569,27 +1692,15 @@ impl DataSourceDriver for RedisDriver {
     }
 
     async fn ping(&self, ctx: &ExecutionContext) -> CairnResult<HealthStatus> {
-        if ctx.cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
-        }
-        let started = Instant::now();
-        let mut conn = self.conn.clone();
-        let pong = conn.query_value(&redis::cmd("PING")).await?;
-        let reply_str = value_to_string(&pong);
-
-        Ok(HealthStatus {
-            ok: reply_str.eq_ignore_ascii_case("PONG") || reply_str.eq_ignore_ascii_case("OK"),
-            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            server_version: Some(format!("{:?} ({:?})", self.engine, self.topology)),
-            detail: Some(if self.read_only {
-                "read-only".to_string()
-            } else {
-                "read-write".to_string()
-            }),
-        })
+        self.guarded(ctx, self.ping_inner()).await
     }
 
     async fn disconnect(&self) -> CairnResult<()> {
+        self.disconnected.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.conn.write() {
+            // Drop the multiplexed / cluster connection handle so sockets close promptly.
+            guard.take();
+        }
         if let Ok(mut guard) = self.cluster_cursor_tokens.lock() {
             guard.clear();
         }
@@ -1607,6 +1718,7 @@ impl KeyValueDriver for RedisDriver {
         if ctx.cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
+        let _ = self.handle()?;
         Ok(self.topology)
     }
 
@@ -1617,44 +1729,8 @@ impl KeyValueDriver for RedisDriver {
         pattern: Option<&str>,
         count: u32,
     ) -> CairnResult<KvScanPage> {
-        if ctx.cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
-        }
-
-        match self.conn {
-            RedisConnHandle::Cluster(_) => {
-                let (node_idx, raw_cursor) = self.resolve_cluster_cursor_u64(cursor);
-                let (next_pos, raw_keys) = self
-                    .scan_cluster_node(node_idx, raw_cursor, pattern, count)
-                    .await?;
-                let (next_cursor, next_cursor_token) = match next_pos {
-                    Some((ni, nc)) => (
-                        self.encode_next_cluster_cursor_u64(ni, nc),
-                        Some(encode_cluster_cursor(ni, nc)),
-                    ),
-                    None => (0, None),
-                };
-                let keys = self.enrich_scanned_keys(raw_keys).await;
-                Ok(KvScanPage {
-                    next_cursor,
-                    next_cursor_token,
-                    keys,
-                })
-            }
-            RedisConnHandle::Standalone(_) => {
-                let cmd = build_safe_scan_command(cursor, pattern, count);
-                let mut conn = self.conn.clone();
-                let reply = conn.query_value(&cmd).await?;
-                let (next_cursor, raw_keys) = parse_scan_reply(reply)?;
-                let next_cursor_token = (next_cursor != 0).then(|| next_cursor.to_string());
-                let keys = self.enrich_scanned_keys(raw_keys).await;
-                Ok(KvScanPage {
-                    next_cursor,
-                    next_cursor_token,
-                    keys,
-                })
-            }
-        }
+        self.guarded(ctx, self.scan_keys_inner(cursor, pattern, count))
+            .await
     }
 
     async fn scan_keys_with_token(
@@ -1665,16 +1741,145 @@ impl KeyValueDriver for RedisDriver {
         count: u32,
         _delimiter: &str,
     ) -> CairnResult<KvScanPage> {
-        if ctx.cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
+        self.guarded(
+            ctx,
+            self.scan_keys_with_token_inner(cursor_token, pattern, count),
+        )
+        .await
+    }
+
+    async fn get_value(&self, ctx: &ExecutionContext, key: &str) -> CairnResult<KvValueEntry> {
+        self.guarded(ctx, self.get_value_inner(key)).await
+    }
+
+    async fn execute_command(
+        &self,
+        ctx: &ExecutionContext,
+        command: &[String],
+    ) -> CairnResult<KvCommandOutcome> {
+        self.guarded(ctx, self.execute_command_inner(ctx, command))
+            .await
+    }
+
+    async fn set_value(
+        &self,
+        ctx: &ExecutionContext,
+        key: &str,
+        value_type: KvValueType,
+        value_json: &str,
+        ttl_seconds: Option<i64>,
+    ) -> CairnResult<()> {
+        self.guarded(
+            ctx,
+            self.set_value_impl(ctx, key, value_type, value_json, ttl_seconds),
+        )
+        .await
+    }
+
+    async fn update_ttl(
+        &self,
+        ctx: &ExecutionContext,
+        key: &str,
+        ttl_seconds: Option<i64>,
+    ) -> CairnResult<bool> {
+        self.guarded(ctx, self.update_ttl_impl(ctx, key, ttl_seconds))
+            .await
+    }
+
+    async fn delete_keys(&self, ctx: &ExecutionContext, keys: &[String]) -> CairnResult<u64> {
+        self.guarded(ctx, self.delete_keys_impl(ctx, keys)).await
+    }
+
+    async fn select_database(&self, ctx: &ExecutionContext, db_index: u8) -> CairnResult<()> {
+        self.guarded(ctx, self.select_database_impl(ctx, db_index))
+            .await
+    }
+
+    async fn list_clients(&self, ctx: &ExecutionContext) -> CairnResult<Vec<ServerProcessEntry>> {
+        self.guarded(ctx, self.list_clients_impl(ctx)).await
+    }
+
+    async fn server_metrics(&self, ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
+        self.guarded(ctx, self.server_metrics_impl(ctx)).await
+    }
+}
+
+impl RedisDriver {
+    async fn ping_inner(&self) -> CairnResult<HealthStatus> {
+        let started = Instant::now();
+        let mut conn = self.handle()?;
+        let pong = conn.query_value(&redis::cmd("PING")).await?;
+        let reply_str = value_to_string(&pong);
+
+        Ok(HealthStatus {
+            ok: reply_str.eq_ignore_ascii_case("PONG") || reply_str.eq_ignore_ascii_case("OK"),
+            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            server_version: Some(format!("{:?} ({:?})", self.engine, self.topology)),
+            detail: Some(if self.read_only {
+                "read-only".to_string()
+            } else {
+                "read-write".to_string()
+            }),
+        })
+    }
+
+    async fn scan_keys_inner(
+        &self,
+        cursor: u64,
+        pattern: Option<&str>,
+        count: u32,
+    ) -> CairnResult<KvScanPage> {
+        match self.handle()? {
+            RedisConnHandle::Cluster(_) => {
+                let (node_idx, raw_cursor) = self.resolve_cluster_cursor_u64(cursor)?;
+                let (next_pos, raw_keys) = self
+                    .scan_cluster_node(node_idx, raw_cursor, pattern, count)
+                    .await?;
+                let (next_cursor, next_cursor_token) = match next_pos {
+                    Some((ni, nc)) => (
+                        self.encode_next_cluster_cursor_u64(ni, nc),
+                        Some(encode_cluster_cursor(ni, nc)),
+                    ),
+                    None => (0, None),
+                };
+                let keys = self.enrich_scanned_keys(raw_keys).await;
+                Ok(KvScanPage {
+                    next_cursor,
+                    next_cursor_token,
+                    keys,
+                })
+            }
+            RedisConnHandle::Standalone(mut conn) => {
+                let cmd = build_safe_scan_command(cursor, pattern, count);
+                let reply = cmd
+                    .query_async::<Value>(&mut conn)
+                    .await
+                    .map_err(map_redis_error)?;
+                let (next_cursor, raw_keys) = parse_scan_reply(reply)?;
+                let next_cursor_token = (next_cursor != 0).then(|| next_cursor.to_string());
+                let keys = self.enrich_scanned_keys(raw_keys).await;
+                Ok(KvScanPage {
+                    next_cursor,
+                    next_cursor_token,
+                    keys,
+                })
+            }
         }
+    }
+
+    async fn scan_keys_with_token_inner(
+        &self,
+        cursor_token: Option<&str>,
+        pattern: Option<&str>,
+        count: u32,
+    ) -> CairnResult<KvScanPage> {
         let token_str = cursor_token
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("0");
         let (node_idx, raw_cursor) = decode_cluster_cursor(token_str)?;
 
-        match self.conn {
+        match self.handle()? {
             RedisConnHandle::Cluster(_) => {
                 let (next_pos, raw_keys) = self
                     .scan_cluster_node(node_idx, raw_cursor, pattern, count)
@@ -1693,10 +1898,12 @@ impl KeyValueDriver for RedisDriver {
                     keys,
                 })
             }
-            RedisConnHandle::Standalone(_) => {
+            RedisConnHandle::Standalone(mut conn) => {
                 let cmd = build_safe_scan_command(raw_cursor, pattern, count);
-                let mut conn = self.conn.clone();
-                let reply = conn.query_value(&cmd).await?;
+                let reply = cmd
+                    .query_async::<Value>(&mut conn)
+                    .await
+                    .map_err(map_redis_error)?;
                 let (next_cursor, raw_keys) = parse_scan_reply(reply)?;
                 let next_cursor_token = (next_cursor != 0).then(|| next_cursor.to_string());
                 let keys = self.enrich_scanned_keys(raw_keys).await;
@@ -1709,11 +1916,8 @@ impl KeyValueDriver for RedisDriver {
         }
     }
 
-    async fn get_value(&self, ctx: &ExecutionContext, key: &str) -> CairnResult<KvValueEntry> {
-        if ctx.cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
-        }
-        let mut conn = self.conn.clone();
+    async fn get_value_inner(&self, key: &str) -> CairnResult<KvValueEntry> {
+        let mut conn = self.handle()?;
 
         let type_val = conn.query_value(redis::cmd("TYPE").arg(key)).await?;
         let value_type = parse_kv_type(&value_to_string(&type_val));
@@ -1844,15 +2048,11 @@ impl KeyValueDriver for RedisDriver {
         })
     }
 
-    async fn execute_command(
+    async fn execute_command_inner(
         &self,
         ctx: &ExecutionContext,
         command: &[String],
     ) -> CairnResult<KvCommandOutcome> {
-        if ctx.cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
-        }
-
         let mut effective_ctx = ctx.clone();
         effective_ctx.read_only = effective_ctx.read_only || self.read_only;
 
@@ -1888,7 +2088,7 @@ impl KeyValueDriver for RedisDriver {
         }
 
         let started = Instant::now();
-        let mut conn = self.conn.clone();
+        let mut conn = self.handle()?;
         let reply = conn.query_value(&cmd).await?;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -1896,43 +2096,6 @@ impl KeyValueDriver for RedisDriver {
             reply_text: value_to_string(&reply),
             elapsed_ms,
         })
-    }
-
-    async fn set_value(
-        &self,
-        ctx: &ExecutionContext,
-        key: &str,
-        value_type: KvValueType,
-        value_json: &str,
-        ttl_seconds: Option<i64>,
-    ) -> CairnResult<()> {
-        self.set_value_impl(ctx, key, value_type, value_json, ttl_seconds)
-            .await
-    }
-
-    async fn update_ttl(
-        &self,
-        ctx: &ExecutionContext,
-        key: &str,
-        ttl_seconds: Option<i64>,
-    ) -> CairnResult<bool> {
-        self.update_ttl_impl(ctx, key, ttl_seconds).await
-    }
-
-    async fn delete_keys(&self, ctx: &ExecutionContext, keys: &[String]) -> CairnResult<u64> {
-        self.delete_keys_impl(ctx, keys).await
-    }
-
-    async fn select_database(&self, ctx: &ExecutionContext, db_index: u8) -> CairnResult<()> {
-        self.select_database_impl(ctx, db_index).await
-    }
-
-    async fn list_clients(&self, ctx: &ExecutionContext) -> CairnResult<Vec<ServerProcessEntry>> {
-        self.list_clients_impl(ctx).await
-    }
-
-    async fn server_metrics(&self, ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
-        self.server_metrics_impl(ctx).await
     }
 }
 

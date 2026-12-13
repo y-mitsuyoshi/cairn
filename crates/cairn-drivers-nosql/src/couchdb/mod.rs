@@ -38,18 +38,19 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::http_util::{error_body_preview, upgrade_to_https_if_requested};
+
 pub use protocol::{
-    build_couchdb_mango_body, build_couchdb_metrics_snapshot, extract_couchdb_id_and_rev,
-    is_empty_couchdb_filter, parse_couchdb_active_tasks, parse_couchdb_dbs_info,
-    parse_couchdb_etag_rev, validate_couchdb_db_name, validate_couchdb_doc_id,
-    DEFAULT_COUCHDB_PAGE_SIZE,
+    build_couchdb_mango_body, build_couchdb_metrics_snapshot, encode_couchdb_doc_id_path,
+    extract_couchdb_id_and_rev, is_empty_couchdb_filter, parse_couchdb_active_tasks,
+    parse_couchdb_dbs_info, parse_couchdb_etag_rev, validate_couchdb_db_name,
+    validate_couchdb_doc_id, DEFAULT_COUCHDB_PAGE_SIZE,
 };
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Document];
 const BULK_DOCS_CHUNK_SIZE: usize = 1_000;
 const MAX_DBS_INFO_KEYS: usize = 500;
 const MAX_MANGO_PAGES: usize = 500;
-const MAX_ERROR_BODY_PREVIEW: usize = 512;
 
 /// Authentication scheme for Apache CouchDB.
 #[derive(Clone, Default)]
@@ -179,9 +180,7 @@ impl CouchDbDriver {
         ensure_rustls_ring_provider();
 
         let (mut http_cfg, base_path) = HttpClientConfig::from_url(&opts.endpoint_url)?;
-        if opts.tls.enabled && matches!(http_cfg.scheme, HttpScheme::Http) {
-            http_cfg.scheme = HttpScheme::Https;
-        }
+        upgrade_to_https_if_requested(&mut http_cfg, &opts.endpoint_url, opts.tls.enabled);
         let mut tls_cfg = opts.tls.clone();
         tls_cfg.enabled = matches!(http_cfg.scheme, HttpScheme::Https);
         http_cfg.tls = tls_cfg;
@@ -292,10 +291,10 @@ impl CouchDbDriver {
     }
 
     fn resolve_target_db(&self, database: &str, collection: &str) -> CairnResult<String> {
-        let candidate = if !collection.trim().is_empty() {
-            collection.trim().to_string()
-        } else if !database.trim().is_empty() {
-            database.trim().to_string()
+        let candidate = if !collection.is_empty() {
+            collection.to_string()
+        } else if !database.is_empty() {
+            database.to_string()
         } else {
             self.active_database
                 .read()
@@ -349,14 +348,8 @@ fn map_couchdb_http_error(status: u16, body: &str) -> CairnError {
     let reason = parsed
         .as_ref()
         .and_then(|v| v.get("reason").and_then(Value::as_str))
-        .unwrap_or_else(|| {
-            let trimmed = body.trim();
-            if trimmed.len() > MAX_ERROR_BODY_PREVIEW {
-                &trimmed[..MAX_ERROR_BODY_PREVIEW]
-            } else {
-                trimmed
-            }
-        });
+        .map(str::to_string)
+        .unwrap_or_else(|| error_body_preview(body));
 
     let msg = if err.is_empty() {
         format!("CouchDB HTTP {status}: {reason}")
@@ -501,6 +494,14 @@ impl DocumentDriver for CouchDbDriver {
         let started = Instant::now();
         let mut writer = NdjsonPageWriter::create(&self.spill_dir)?;
 
+        if spec.limit == Some(0) {
+            let handle = writer.finish()?;
+            return Ok(DocumentExecutionOutcome {
+                handle,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+
         let use_all_docs = is_empty_couchdb_filter(&spec.filter_json)
             && spec
                 .projection_json
@@ -514,20 +515,87 @@ impl DocumentDriver for CouchDbDriver {
                 .is_none_or(|s| s.is_empty() || s == "{}" || s == "[]");
 
         if use_all_docs {
-            let path = match spec.limit.filter(|&n| n > 0) {
-                Some(lim) => format!("/{encoded_db}/_all_docs?include_docs=true&limit={lim}"),
-                None => format!("/{encoded_db}/_all_docs?include_docs=true"),
-            };
-            let resp = self.send_json(HttpRequest::get(&path), &op_cancel).await?;
-            if let Some(rows) = resp.get("rows").and_then(Value::as_array) {
-                for row in rows {
+            let mut written: u64 = 0;
+            let mut start_id: Option<String> = None;
+
+            for _ in 0..MAX_MANGO_PAGES {
+                if op_cancel.is_cancelled() {
+                    return Err(CairnError::Cancelled);
+                }
+                let (page_limit, need_lookahead) = match spec.limit {
+                    Some(lim) => {
+                        let rem = lim.saturating_sub(written);
+                        if rem == 0 {
+                            break;
+                        }
+                        let page = rem.min(DEFAULT_COUCHDB_PAGE_SIZE);
+                        (page, rem > page)
+                    }
+                    None => (DEFAULT_COUCHDB_PAGE_SIZE, true),
+                };
+                let fetch_limit = if need_lookahead {
+                    page_limit.saturating_add(1)
+                } else {
+                    page_limit
+                };
+
+                let mut path =
+                    format!("/{encoded_db}/_all_docs?include_docs=true&limit={fetch_limit}");
+                if let Some(ref sid) = start_id {
+                    let startkey_json = serde_json::to_string(sid)?;
+                    path.push_str(&format!(
+                        "&startkey={}&startkey_docid={}",
+                        percent_encode_query_component(&startkey_json),
+                        percent_encode_query_component(sid),
+                    ));
+                }
+
+                let resp = self.send_json(HttpRequest::get(&path), &op_cancel).await?;
+                let rows = resp
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+
+                let page_limit_usize = usize::try_from(page_limit).unwrap_or(usize::MAX);
+                let has_more = need_lookahead && rows.len() > page_limit_usize;
+                let emit_len = if has_more {
+                    page_limit_usize
+                } else {
+                    rows.len()
+                };
+
+                for row in &rows[..emit_len] {
                     if op_cancel.is_cancelled() {
                         return Err(CairnError::Cancelled);
                     }
+                    if spec.limit.is_some_and(|lim| written >= lim) {
+                        break;
+                    }
                     if let Some(doc) = row.get("doc").filter(|d| d.is_object()) {
                         writer.push_json_line(&serde_json::to_string(doc)?)?;
+                        written += 1;
                     }
                 }
+
+                if !has_more || spec.limit.is_some_and(|lim| written >= lim) {
+                    break;
+                }
+
+                let next_id = rows
+                    .get(page_limit_usize)
+                    .and_then(|r| {
+                        r.get("id")
+                            .and_then(Value::as_str)
+                            .or_else(|| r.get("key").and_then(Value::as_str))
+                    })
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
+                if next_id.is_none() || next_id == start_id {
+                    break;
+                }
+                start_id = next_id;
             }
         } else {
             let mut written: u64 = 0;
@@ -618,16 +686,21 @@ impl DocumentDriver for CouchDbDriver {
             ));
         };
 
-        let explicit_id = obj
-            .get("_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let explicit_id = match obj.get("_id") {
+            Some(Value::String(s)) => {
+                validate_couchdb_doc_id(s)?;
+                Some(s.clone())
+            }
+            Some(Value::Null) | None => None,
+            Some(_) => {
+                return Err(CairnError::invalid_input(
+                    "CouchDB document `_id` must be a string",
+                ));
+            }
+        };
 
         let req = if let Some(ref id) = explicit_id {
-            validate_couchdb_doc_id(id)?;
-            let encoded_id = percent_encode_path_segment(id);
+            let encoded_id = encode_couchdb_doc_id_path(id)?;
             HttpRequest::put(format!("/{encoded_db}/{encoded_id}"))
                 .json_body(serde_json::to_string(&parsed)?)
         } else {
@@ -669,7 +742,7 @@ impl DocumentDriver for CouchDbDriver {
         };
 
         let encoded_db = percent_encode_path_segment(&db);
-        let encoded_id = percent_encode_path_segment(&doc_id);
+        let encoded_id = encode_couchdb_doc_id_path(&doc_id)?;
 
         let rev_from_body = body_obj
             .get("_rev")
@@ -679,17 +752,18 @@ impl DocumentDriver for CouchDbDriver {
             .map(str::to_string);
 
         let effective_rev = match filter_rev.or(rev_from_body) {
-            Some(r) => Some(r),
-            None => {
-                self.head_document_rev(&encoded_db, &encoded_id, &ctx.cancel)
-                    .await?
-            }
+            Some(r) => r,
+            None => match self
+                .head_document_rev(&encoded_db, &encoded_id, &ctx.cancel)
+                .await?
+            {
+                Some(r) => r,
+                None => return Ok(0),
+            },
         };
 
         body_obj.insert("_id".to_string(), Value::String(doc_id));
-        if let Some(rev) = effective_rev {
-            body_obj.insert("_rev".to_string(), Value::String(rev));
-        }
+        body_obj.insert("_rev".to_string(), Value::String(effective_rev));
 
         let req = HttpRequest::put(format!("/{encoded_db}/{encoded_id}"))
             .json_body(serde_json::to_string(&Value::Object(body_obj))?);
@@ -712,7 +786,7 @@ impl DocumentDriver for CouchDbDriver {
         let db = self.resolve_target_db(database, collection)?;
         let (doc_id, opt_rev) = extract_couchdb_id_and_rev(filter_json)?;
         let encoded_db = percent_encode_path_segment(&db);
-        let encoded_id = percent_encode_path_segment(&doc_id);
+        let encoded_id = encode_couchdb_doc_id_path(&doc_id)?;
 
         let rev = match opt_rev {
             Some(r) => r,

@@ -269,7 +269,7 @@ pub fn diff_table_schemas(
                     target_primary_key: Some(t_col.is_primary_key),
                 });
                 let col_sql = format_meta_column_def(t_col, dialect)?;
-                let stmt = if dialect == SqlDialect::TSql {
+                let stmt = if matches!(dialect, SqlDialect::TSql | SqlDialect::Cql) {
                     format!("ALTER TABLE {table_name} ADD {col_sql};")
                 } else {
                     format!("ALTER TABLE {table_name} ADD COLUMN {col_sql};")
@@ -343,7 +343,11 @@ pub fn diff_table_schemas(
                 target_primary_key: None,
             });
             let q_col = quote_ident_segment(&s_col.name, dialect)?;
-            statements.push(format!("ALTER TABLE {table_name} DROP COLUMN {q_col};"));
+            if dialect == SqlDialect::Cql {
+                statements.push(format!("ALTER TABLE {table_name} DROP {q_col};"));
+            } else {
+                statements.push(format!("ALTER TABLE {table_name} DROP COLUMN {q_col};"));
+            }
             warnings.push(format!(
                 "Dropping column `{}` permanently deletes stored data in that column.",
                 s_col.name
@@ -352,6 +356,7 @@ pub fn diff_table_schemas(
     }
 
     // 2. Compare indexes
+    let source_namespace = extract_namespace_prefix(&source.name);
     let source_idxs: BTreeMap<String, &IndexMeta> = source
         .indexes
         .iter()
@@ -376,7 +381,13 @@ pub fn diff_table_schemas(
                     source_unique: None,
                     target_unique: Some(t_idx.unique),
                 });
-                statements.push(build_create_index_from_meta(&table_name, t_idx, dialect)?);
+                emit_create_index_diff(
+                    &table_name,
+                    t_idx,
+                    dialect,
+                    &mut statements,
+                    &mut warnings,
+                )?;
             }
             Some(s_idx) => {
                 let same_cols = s_idx.columns.len() == t_idx.columns.len()
@@ -394,12 +405,21 @@ pub fn diff_table_schemas(
                         source_unique: Some(s_idx.unique),
                         target_unique: Some(t_idx.unique),
                     });
-                    statements.push(build_drop_index_for_table(
+                    emit_drop_index_diff(
+                        source_namespace,
                         &table_name,
                         &s_idx.name,
                         dialect,
-                    )?);
-                    statements.push(build_create_index_from_meta(&table_name, t_idx, dialect)?);
+                        &mut statements,
+                        &mut warnings,
+                    )?;
+                    emit_create_index_diff(
+                        &table_name,
+                        t_idx,
+                        dialect,
+                        &mut statements,
+                        &mut warnings,
+                    )?;
                 }
             }
         }
@@ -416,11 +436,14 @@ pub fn diff_table_schemas(
                 source_unique: Some(s_idx.unique),
                 target_unique: None,
             });
-            statements.push(build_drop_index_for_table(
+            emit_drop_index_diff(
+                source_namespace,
                 &table_name,
                 &s_idx.name,
                 dialect,
-            )?);
+                &mut statements,
+                &mut warnings,
+            )?;
         }
     }
 
@@ -482,6 +505,11 @@ pub fn diff_table_schemas(
     let migration_sql = if is_identical {
         format!(
             "-- No schema differences detected between `{}` and `{}`.",
+            source.name, target.name
+        )
+    } else if statements.is_empty() {
+        format!(
+            "-- Schema differences detected between `{}` and `{}`; review warnings for manual migration.",
             source.name, target.name
         )
     } else {
@@ -624,7 +652,7 @@ fn build_create_table_sql(spec: &CreateTableSpec, dialect: SqlDialect) -> CairnR
 fn build_add_column_sql(spec: &AddColumnSpec, dialect: SqlDialect) -> CairnResult<String> {
     let qual_table = format_qualified_table(spec.namespace.as_deref(), &spec.table_name, dialect)?;
     let col_def = format_column_spec(&spec.column, dialect, false)?;
-    if dialect == SqlDialect::TSql {
+    if matches!(dialect, SqlDialect::TSql | SqlDialect::Cql) {
         Ok(format!("ALTER TABLE {qual_table} ADD {col_def};"))
     } else {
         Ok(format!("ALTER TABLE {qual_table} ADD COLUMN {col_def};"))
@@ -634,6 +662,9 @@ fn build_add_column_sql(spec: &AddColumnSpec, dialect: SqlDialect) -> CairnResul
 fn build_drop_column_sql(spec: &DropColumnSpec, dialect: SqlDialect) -> CairnResult<String> {
     let qual_table = format_qualified_table(spec.namespace.as_deref(), &spec.table_name, dialect)?;
     let q_col = quote_ident_segment(&spec.column_name, dialect)?;
+    if dialect == SqlDialect::Cql {
+        return Ok(format!("ALTER TABLE {qual_table} DROP {q_col};"));
+    }
     let if_exists = if spec.if_exists
         && matches!(
             dialect,
@@ -649,6 +680,11 @@ fn build_drop_column_sql(spec: &DropColumnSpec, dialect: SqlDialect) -> CairnRes
 }
 
 fn build_create_index_sql(spec: &CreateIndexSpec, dialect: SqlDialect) -> CairnResult<String> {
+    if matches!(dialect, SqlDialect::ClickHouse | SqlDialect::BigQuery) {
+        return Err(CairnError::unsupported(format!(
+            "standard CREATE INDEX is not supported for {dialect:?}"
+        )));
+    }
     if spec.columns.is_empty() {
         return Err(CairnError::invalid_input(
             "CREATE INDEX requires at least one column",
@@ -662,11 +698,12 @@ fn build_create_index_sql(spec: &CreateIndexSpec, dialect: SqlDialect) -> CairnR
         .map(|c| quote_ident_segment(c, dialect))
         .collect::<CairnResult<Vec<_>>>()?;
     let unique = if spec.unique { "UNIQUE " } else { "" };
-    let if_not_exists = if spec.if_not_exists && dialect != SqlDialect::TSql {
-        "IF NOT EXISTS "
-    } else {
-        ""
-    };
+    let if_not_exists =
+        if spec.if_not_exists && !matches!(dialect, SqlDialect::TSql | SqlDialect::Mysql) {
+            "IF NOT EXISTS "
+        } else {
+            ""
+        };
     Ok(format!(
         "CREATE {unique}INDEX {if_not_exists}{q_idx} ON {qual_table} ({});",
         q_cols.join(", ")
@@ -674,6 +711,11 @@ fn build_create_index_sql(spec: &CreateIndexSpec, dialect: SqlDialect) -> CairnR
 }
 
 fn build_drop_index_sql(spec: &DropIndexSpec, dialect: SqlDialect) -> CairnResult<String> {
+    if matches!(dialect, SqlDialect::ClickHouse | SqlDialect::BigQuery) {
+        return Err(CairnError::unsupported(format!(
+            "standard DROP INDEX is not supported for {dialect:?}"
+        )));
+    }
     let q_idx = quote_ident_segment(&spec.index_name, dialect)?;
     let if_exists = if spec.if_exists && dialect != SqlDialect::Mysql {
         "IF EXISTS "
@@ -759,7 +801,12 @@ fn format_column_spec(
         parts.push("INTEGER".to_string());
         parts.push("PRIMARY KEY AUTOINCREMENT".to_string());
     } else {
-        parts.push(sql_type.to_string());
+        let formatted_type = if dialect == SqlDialect::ClickHouse {
+            format_clickhouse_column_type(sql_type, col.nullable && !col.primary_key)
+        } else {
+            sql_type.to_string()
+        };
+        parts.push(formatted_type);
         if col.auto_increment {
             match dialect {
                 SqlDialect::Postgres => {
@@ -773,7 +820,9 @@ fn format_column_spec(
                 _ => {}
             }
         }
-        if !col.nullable || inline_pk {
+        if (!col.nullable || inline_pk)
+            && !matches!(dialect, SqlDialect::Cql | SqlDialect::ClickHouse)
+        {
             parts.push("NOT NULL".to_string());
         }
         if inline_pk {
@@ -783,7 +832,13 @@ fn format_column_spec(
 
     if col.unique
         && !inline_pk
-        && !matches!(dialect, SqlDialect::SpannerGoogleSql | SqlDialect::Cql)
+        && !matches!(
+            dialect,
+            SqlDialect::SpannerGoogleSql
+                | SqlDialect::Cql
+                | SqlDialect::ClickHouse
+                | SqlDialect::BigQuery
+        )
     {
         parts.push("UNIQUE".to_string());
     }
@@ -792,7 +847,7 @@ fn format_column_spec(
         let trimmed = default_val.trim();
         if !trimmed.is_empty() {
             let safe_default = format_safe_default(trimmed, dialect, false);
-            parts.push(format!("DEFAULT {safe_default}"));
+            parts.push(format_default_clause(&safe_default, dialect));
         }
     }
 
@@ -808,18 +863,55 @@ fn format_column_spec(
     Ok(parts.join(" "))
 }
 
+fn format_clickhouse_column_type(sql_type: &str, nullable: bool) -> String {
+    if !nullable {
+        return sql_type.to_string();
+    }
+    let trimmed = sql_type.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("NULLABLE(")
+        || upper.starts_with("ARRAY(")
+        || upper.starts_with("MAP(")
+        || upper.starts_with("TUPLE(")
+        || upper.starts_with("LOWCARDINALITY(NULLABLE(")
+    {
+        trimmed.to_string()
+    } else if upper.starts_with("LOWCARDINALITY(") && trimmed.ends_with(')') {
+        let prefix_len = "LowCardinality(".len();
+        match trimmed.get(prefix_len..trimmed.len().saturating_sub(1)) {
+            Some(inner) => format!("LowCardinality(Nullable({inner}))"),
+            None => trimmed.to_string(),
+        }
+    } else {
+        format!("Nullable({trimmed})")
+    }
+}
+
+fn format_default_clause(safe_expr: &str, dialect: SqlDialect) -> String {
+    if dialect == SqlDialect::SpannerGoogleSql {
+        format!("DEFAULT ({safe_expr})")
+    } else {
+        format!("DEFAULT {safe_expr}")
+    }
+}
+
 fn format_meta_column_def(col: &ColumnMeta, dialect: SqlDialect) -> CairnResult<String> {
     let q_name = quote_ident_segment(&col.name, dialect)?;
     let sql_type = validate_sql_type(&col.data_type)?;
-    let mut parts = vec![q_name, sql_type.to_string()];
-    if !col.nullable {
+    let formatted_type = if dialect == SqlDialect::ClickHouse {
+        format_clickhouse_column_type(sql_type, col.nullable && !col.is_primary_key)
+    } else {
+        sql_type.to_string()
+    };
+    let mut parts = vec![q_name, formatted_type];
+    if !col.nullable && !matches!(dialect, SqlDialect::Cql | SqlDialect::ClickHouse) {
         parts.push("NOT NULL".to_string());
     }
     if let Some(default_expr) = col.default_expr.as_deref() {
         let trimmed = default_expr.trim();
         if !trimmed.is_empty() {
             let safe_default = format_safe_default(trimmed, dialect, true);
-            parts.push(format!("DEFAULT {safe_default}"));
+            parts.push(format_default_clause(&safe_default, dialect));
         }
     }
     Ok(parts.join(" "))
@@ -910,9 +1002,32 @@ fn emit_column_modification_sql(
             ));
         }
         SqlDialect::ClickHouse => {
-            statements.push(format!(
-                "ALTER TABLE {table_name} MODIFY COLUMN {q_col} {sql_type};"
-            ));
+            let ch_nullable = target_col.nullable && !target_col.is_primary_key;
+            let ch_type = format_clickhouse_column_type(sql_type, ch_nullable);
+            if default_changed {
+                match target_col.default_expr.as_deref().map(str::trim) {
+                    Some(expr) if !expr.is_empty() => {
+                        let safe = format_safe_default(expr, dialect, true);
+                        statements.push(format!(
+                            "ALTER TABLE {table_name} MODIFY COLUMN {q_col} {ch_type} DEFAULT {safe};"
+                        ));
+                    }
+                    _ => {
+                        if type_changed || null_changed {
+                            statements.push(format!(
+                                "ALTER TABLE {table_name} MODIFY COLUMN {q_col} {ch_type};"
+                            ));
+                        }
+                        statements.push(format!(
+                            "ALTER TABLE {table_name} MODIFY COLUMN {q_col} REMOVE DEFAULT;"
+                        ));
+                    }
+                }
+            } else {
+                statements.push(format!(
+                    "ALTER TABLE {table_name} MODIFY COLUMN {q_col} {ch_type};"
+                ));
+            }
         }
         SqlDialect::TSql => {
             let null_clause = if target_col.nullable {
@@ -951,6 +1066,21 @@ fn emit_column_modification_sql(
                     ));
                 }
             }
+            if default_changed {
+                match target_col.default_expr.as_deref().map(str::trim) {
+                    Some(expr) if !expr.is_empty() => {
+                        let safe = format_safe_default(expr, dialect, true);
+                        statements.push(format!(
+                            "ALTER TABLE {table_name} ALTER COLUMN {q_col} SET DEFAULT {safe};"
+                        ));
+                    }
+                    _ => {
+                        statements.push(format!(
+                            "ALTER TABLE {table_name} ALTER COLUMN {q_col} DROP DEFAULT;"
+                        ));
+                    }
+                }
+            }
         }
         SqlDialect::Cql => {
             statements.push(format!(
@@ -963,6 +1093,63 @@ fn emit_column_modification_sql(
         }
     }
 
+    Ok(())
+}
+
+fn extract_namespace_prefix(table_name: &str) -> Option<&str> {
+    let trimmed = table_name.trim();
+    let (ns, _) = trimmed.rsplit_once('.')?;
+    let ns_trimmed = ns.trim();
+    if ns_trimmed.is_empty() {
+        None
+    } else {
+        Some(ns_trimmed)
+    }
+}
+
+fn emit_create_index_diff(
+    table_name: &str,
+    idx: &IndexMeta,
+    dialect: SqlDialect,
+    statements: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> CairnResult<()> {
+    if matches!(dialect, SqlDialect::ClickHouse | SqlDialect::BigQuery) {
+        let q_idx = quote_ident_segment(&idx.name, dialect)?;
+        statements.push(format!(
+            "-- {dialect:?} does not support standard CREATE INDEX for {q_idx}"
+        ));
+        warnings.push(format!(
+            "{dialect:?} does not support standard CREATE INDEX for `{}`; apply engine-specific index syntax manually.",
+            idx.name
+        ));
+        return Ok(());
+    }
+    statements.push(build_create_index_from_meta(table_name, idx, dialect)?);
+    Ok(())
+}
+
+fn emit_drop_index_diff(
+    namespace: Option<&str>,
+    table_name: &str,
+    index_name: &str,
+    dialect: SqlDialect,
+    statements: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> CairnResult<()> {
+    if matches!(dialect, SqlDialect::ClickHouse | SqlDialect::BigQuery) {
+        let q_idx = quote_ident_segment(index_name, dialect)?;
+        statements.push(format!(
+            "-- {dialect:?} does not support standard DROP INDEX for {q_idx}"
+        ));
+        warnings.push(format!(
+            "{dialect:?} does not support standard DROP INDEX for `{index_name}`; apply engine-specific syntax manually."
+        ));
+        return Ok(());
+    }
+    statements.push(build_drop_index_for_table(
+        namespace, table_name, index_name, dialect,
+    )?);
     Ok(())
 }
 
@@ -991,6 +1178,7 @@ fn build_create_index_from_meta(
 }
 
 fn build_drop_index_for_table(
+    namespace: Option<&str>,
     table_name: &str,
     index_name: &str,
     dialect: SqlDialect,
@@ -998,7 +1186,10 @@ fn build_drop_index_for_table(
     let q_idx = quote_ident_segment(index_name, dialect)?;
     match dialect {
         SqlDialect::Mysql | SqlDialect::TSql => Ok(format!("DROP INDEX {q_idx} ON {table_name};")),
-        _ => Ok(format!("DROP INDEX IF EXISTS {q_idx};")),
+        _ => {
+            let qual_idx = format_qualified_table(namespace, index_name, dialect)?;
+            Ok(format!("DROP INDEX IF EXISTS {qual_idx};"))
+        }
     }
 }
 
@@ -1016,6 +1207,16 @@ fn emit_add_fk_sql(
         ));
         warnings.push(format!(
             "SQLite cannot add foreign key `{}` with ALTER TABLE; rebuild the table in a transaction.",
+            fk.name
+        ));
+        return Ok(());
+    }
+    if dialect == SqlDialect::ClickHouse {
+        statements.push(format!(
+            "-- ClickHouse does not support FOREIGN KEY constraints (skipped ADD {q_name})"
+        ));
+        warnings.push(format!(
+            "ClickHouse does not support FOREIGN KEY constraints; skipped adding `{}`.",
             fk.name
         ));
         return Ok(());
@@ -1060,6 +1261,15 @@ fn emit_drop_fk_sql(
             ));
             warnings.push(format!(
                 "SQLite cannot drop foreign key `{}` with ALTER TABLE; rebuild the table in a transaction.",
+                fk.name
+            ));
+        }
+        SqlDialect::ClickHouse => {
+            statements.push(format!(
+                "-- ClickHouse does not support FOREIGN KEY constraints (skipped DROP {q_name})"
+            ));
+            warnings.push(format!(
+                "ClickHouse does not support FOREIGN KEY constraints; skipped dropping `{}`.",
                 fk.name
             ));
         }
@@ -1179,8 +1389,43 @@ fn validate_qualified_ident_string(raw: &str, dialect: SqlDialect) -> CairnResul
     }
 }
 
-/// Strictly validate a SQL column type expression against an allowlist charset and balanced
-/// delimiters to block SQL injection via `data_type` fields.
+const ALLOWED_SQL_TYPE_MODIFIER_WORDS: &[&str] = &[
+    "PRECISION",
+    "VARYING",
+    "UNSIGNED",
+    "SIGNED",
+    "ZEROFILL",
+    "WITH",
+    "WITHOUT",
+    "TIME",
+    "ZONE",
+    "LOCAL",
+    "CHARACTER",
+    "SET",
+    "LARGE",
+    "OBJECT",
+    "DOUBLE",
+    "INT",
+    "INTEGER",
+    "BYTE",
+    "BYTES",
+    "YEAR",
+    "MONTH",
+    "DAY",
+    "HOUR",
+    "MINUTE",
+    "SECOND",
+    "TO",
+    "ASCII",
+    "UNICODE",
+    "UTF8",
+    "UTF8MB4",
+    "LATIN1",
+];
+
+/// Strictly validate a SQL column type expression against an allowlist charset, balanced
+/// delimiters, zero top-level commas, and a strict type modifier grammar to block multi-action
+/// `ALTER TABLE` and generated-column SQL injection via `data_type` fields.
 fn validate_sql_type(raw: &str) -> CairnResult<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_SQL_TYPE_LEN {
@@ -1203,6 +1448,9 @@ fn validate_sql_type(raw: &str) -> CairnResult<&str> {
     let mut paren_depth = 0isize;
     let mut angle_depth = 0isize;
     let mut bracket_depth = 0isize;
+    let mut top_level_words: Vec<String> = Vec::new();
+    let mut current_word = String::new();
+
     for b in trimmed.bytes() {
         let allowed = b.is_ascii_alphanumeric()
             || matches!(
@@ -1214,13 +1462,53 @@ fn validate_sql_type(raw: &str) -> CairnResult<&str> {
                 "SQL data type `{trimmed}` contains disallowed characters"
             )));
         }
+        if b == b',' && paren_depth == 0 && angle_depth == 0 {
+            return Err(CairnError::invalid_input(format!(
+                "SQL data type `{trimmed}` must not contain top-level commas"
+            )));
+        }
         match b {
-            b'(' => paren_depth += 1,
+            b'(' => {
+                if paren_depth == 0
+                    && angle_depth == 0
+                    && bracket_depth == 0
+                    && !current_word.is_empty()
+                {
+                    top_level_words.push(std::mem::take(&mut current_word));
+                }
+                paren_depth += 1;
+            }
             b')' => paren_depth -= 1,
-            b'<' => angle_depth += 1,
+            b'<' => {
+                if paren_depth == 0
+                    && angle_depth == 0
+                    && bracket_depth == 0
+                    && !current_word.is_empty()
+                {
+                    top_level_words.push(std::mem::take(&mut current_word));
+                }
+                angle_depth += 1;
+            }
             b'>' => angle_depth -= 1,
-            b'[' => bracket_depth += 1,
+            b'[' => {
+                if paren_depth == 0
+                    && angle_depth == 0
+                    && bracket_depth == 0
+                    && !current_word.is_empty()
+                {
+                    top_level_words.push(std::mem::take(&mut current_word));
+                }
+                bracket_depth += 1;
+            }
             b']' => bracket_depth -= 1,
+            b' ' if paren_depth == 0 && angle_depth == 0 && bracket_depth == 0 => {
+                if !current_word.is_empty() {
+                    top_level_words.push(std::mem::take(&mut current_word));
+                }
+            }
+            _ if paren_depth == 0 && angle_depth == 0 && bracket_depth == 0 => {
+                current_word.push(b as char);
+            }
             _ => {}
         }
         if paren_depth < 0 || angle_depth < 0 || bracket_depth < 0 {
@@ -1229,11 +1517,27 @@ fn validate_sql_type(raw: &str) -> CairnResult<&str> {
             ));
         }
     }
+    if !current_word.is_empty() {
+        top_level_words.push(current_word);
+    }
 
     if paren_depth != 0 || angle_depth != 0 || bracket_depth != 0 {
         return Err(CairnError::invalid_input(
             "SQL data type has unclosed brackets or parentheses",
         ));
+    }
+    if top_level_words.is_empty() || top_level_words.len() > 6 {
+        return Err(CairnError::invalid_input(format!(
+            "SQL data type `{trimmed}` has invalid modifier structure"
+        )));
+    }
+    for modifier in &top_level_words[1..] {
+        let upper = modifier.to_ascii_uppercase();
+        if !ALLOWED_SQL_TYPE_MODIFIER_WORDS.contains(&upper.as_str()) {
+            return Err(CairnError::invalid_input(format!(
+                "SQL data type `{trimmed}` contains disallowed modifier `{modifier}`"
+            )));
+        }
     }
 
     Ok(trimmed)
@@ -1242,6 +1546,58 @@ fn validate_sql_type(raw: &str) -> CairnResult<&str> {
 /// Safely format a column `DEFAULT` value without allowing arbitrary raw SQL injection.
 fn format_safe_default(raw: &str, dialect: SqlDialect, allow_unquote_meta: bool) -> String {
     let trimmed = raw.trim();
+    if let Some(safe) = match_safe_default_atom(trimmed) {
+        return safe;
+    }
+
+    if allow_unquote_meta {
+        // Preserve safe introspected T-SQL parenthesized defaults like `(0)`, `((0))`, `('active')`, `(getdate())`.
+        if let Some(inner) = strip_balanced_outer_parens(trimmed) {
+            if let Some(safe_inner) = match_safe_default_atom(inner) {
+                return safe_inner;
+            }
+            if let Some(unquoted) = unquote_simple_single_quoted_literal(inner) {
+                return format_sql_literal(Some(&unquoted), dialect);
+            }
+        }
+
+        // Preserve safe introspected PostgreSQL `nextval('seq_name'::regclass)` / `nextval('seq_name')`.
+        if let Some(safe_nextval) = parse_safe_pg_nextval(trimmed) {
+            return safe_nextval;
+        }
+
+        // Preserve safe introspected PostgreSQL typed literal defaults like `'active'::character varying`.
+        if let Some((val_part, type_part)) = trimmed.split_once("::") {
+            let val_trimmed = val_part.trim();
+            let type_trimmed = type_part.trim();
+            if validate_sql_type(type_trimmed).is_ok() {
+                if let Some(unquoted) = unquote_simple_single_quoted_literal(val_trimmed) {
+                    let lit = format_sql_literal(Some(&unquoted), dialect);
+                    return if dialect == SqlDialect::Postgres {
+                        format!("{lit}::{type_trimmed}")
+                    } else {
+                        lit
+                    };
+                }
+                if let Some(safe_atom) = match_safe_default_atom(val_trimmed) {
+                    return if dialect == SqlDialect::Postgres {
+                        format!("{safe_atom}::{type_trimmed}")
+                    } else {
+                        safe_atom
+                    };
+                }
+            }
+        }
+
+        if let Some(unquoted) = unquote_simple_single_quoted_literal(trimmed) {
+            return format_sql_literal(Some(&unquoted), dialect);
+        }
+    }
+
+    format_sql_literal(Some(trimmed), dialect)
+}
+
+fn match_safe_default_atom(trimmed: &str) -> Option<String> {
     let upper = trimmed.to_ascii_uppercase();
     if matches!(
         upper.as_str(),
@@ -1255,21 +1611,82 @@ fn format_safe_default(raw: &str, dialect: SqlDialect, allow_unquote_meta: bool)
             | "CURRENT_TIMESTAMP()"
             | "GEN_RANDOM_UUID()"
             | "UUID()"
+            | "GETDATE()"
+            | "GETUTCDATE()"
+            | "SYSDATETIME()"
+            | "NEWID()"
+            | "NEWSEQUENTIALID()"
     ) {
-        return upper;
+        return Some(upper);
     }
-
     if is_safe_numeric_literal(trimmed) {
-        return trimmed.to_string();
+        return Some(trimmed.to_string());
     }
+    None
+}
 
-    if allow_unquote_meta {
-        if let Some(unquoted) = unquote_simple_single_quoted_literal(trimmed) {
-            return format_sql_literal(Some(&unquoted), dialect);
+fn strip_balanced_outer_parens(raw: &str) -> Option<&str> {
+    let mut current = raw.trim();
+    let mut stripped_any = false;
+    while let Some(inner) = current.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        let mut depth = 0isize;
+        let mut balanced = true;
+        for b in inner.bytes() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if balanced && depth == 0 {
+            current = inner.trim();
+            stripped_any = true;
+        } else {
+            break;
         }
     }
+    if stripped_any {
+        Some(current)
+    } else {
+        None
+    }
+}
 
-    format_sql_literal(Some(trimmed), dialect)
+fn parse_safe_pg_nextval(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() <= "nextval()".len()
+        || !trimmed
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"nextval("))
+        || !trimmed.ends_with(')')
+    {
+        return None;
+    }
+    let inner = trimmed[8..trimmed.len() - 1].trim();
+    let (seq_lit, suffix) = match inner.split_once("::") {
+        Some((lhs, rhs)) if rhs.trim().eq_ignore_ascii_case("regclass") => {
+            (lhs.trim(), "::regclass")
+        }
+        Some(_) => return None,
+        None => (inner, ""),
+    };
+    let seq_name = unquote_simple_single_quoted_literal(seq_lit)?;
+    if seq_name.is_empty()
+        || seq_name.len() > MAX_IDENT_LEN
+        || !seq_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'"'))
+    {
+        return None;
+    }
+    Some(format!("nextval('{seq_name}'{suffix})"))
 }
 
 fn is_safe_numeric_literal(raw: &str) -> bool {

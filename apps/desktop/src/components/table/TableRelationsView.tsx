@@ -12,6 +12,17 @@ export interface TableRelationsViewProps {
   onOpenErDiagram: () => void;
 }
 
+function splitSchemaQualified(
+  refName: string,
+  fallbackNs: string | null,
+): [string | null, string] {
+  const dotIdx = refName.indexOf(".");
+  if (dotIdx > 0 && dotIdx < refName.length - 1) {
+    return [refName.slice(0, dotIdx), refName.slice(dotIdx + 1)];
+  }
+  return [fallbackNs, refName];
+}
+
 export function TableRelationsView({
   namespace,
   table,
@@ -36,7 +47,8 @@ export function TableRelationsView({
     }
 
     const targetBare = table.name.toLowerCase();
-    const targetQual = namespace ? `${namespace.toLowerCase()}.${targetBare}` : targetBare;
+    const targetNsLow = namespace ? namespace.toLowerCase() : null;
+    const targetQual = targetNsLow ? `${targetNsLow}.${targetBare}` : targetBare;
     const incoming: Array<{
       fromNs: string;
       fromTable: string;
@@ -47,10 +59,17 @@ export function TableRelationsView({
     const children: Array<{ ns: string; tableName: string }> = [];
 
     for (const ns of schema.namespaces) {
+      const nsLow = ns.name.toLowerCase();
       for (const candidate of ns.tables) {
         for (const fk of candidate.foreign_keys ?? []) {
           const refLow = fk.referenced_table.toLowerCase();
-          if (refLow === targetBare || refLow === targetQual || refLow.endsWith(`.${targetBare}`)) {
+          const hasSchemaPrefix = refLow.includes(".");
+          const matchesTarget = hasSchemaPrefix
+            ? targetNsLow !== null
+              ? refLow === targetQual
+              : refLow.endsWith(`.${targetBare}`)
+            : refLow === targetBare && (targetNsLow === null || nsLow === targetNsLow);
+          if (matchesTarget) {
             incoming.push({
               fromNs: ns.name,
               fromTable: candidate.name,
@@ -60,11 +79,16 @@ export function TableRelationsView({
             });
           }
         }
-        if (
-          candidate.parent_table &&
-          candidate.parent_table.toLowerCase() === targetBare
-        ) {
-          children.push({ ns: ns.name, tableName: candidate.name });
+        if (candidate.parent_table) {
+          const parentLow = candidate.parent_table.toLowerCase();
+          const parentMatches = parentLow.includes(".")
+            ? targetNsLow !== null
+              ? parentLow === targetQual
+              : parentLow.endsWith(`.${targetBare}`)
+            : parentLow === targetBare && (targetNsLow === null || nsLow === targetNsLow);
+          if (parentMatches) {
+            children.push({ ns: ns.name, tableName: candidate.name });
+          }
         }
       }
     }
@@ -124,7 +148,10 @@ export function TableRelationsView({
                   <span className="text-[var(--text-muted)]">→</span>
                   <button
                     type="button"
-                    onClick={() => onJumpToTable(namespace, fk.referenced_table)}
+                    onClick={() => {
+                      const [refNs, refTbl] = splitSchemaQualified(fk.referenced_table, namespace);
+                      onJumpToTable(refNs, refTbl);
+                    }}
                     className="font-semibold text-[var(--accent)] hover:underline"
                   >
                     {fk.referenced_table}({fk.referenced_columns.join(", ")})
@@ -184,7 +211,10 @@ export function TableRelationsView({
               Parent Table:{" "}
               <button
                 type="button"
-                onClick={() => onJumpToTable(namespace, table.parent_table!)}
+                onClick={() => {
+                  const [parentNs, parentTbl] = splitSchemaQualified(table.parent_table!, namespace);
+                  onJumpToTable(parentNs, parentTbl);
+                }}
                 className="font-semibold text-[var(--accent)] hover:underline"
               >
                 {table.parent_table}

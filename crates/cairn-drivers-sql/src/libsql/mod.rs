@@ -13,14 +13,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arrow_array::builder::{BinaryBuilder, Float64Builder, Int64Builder, StringBuilder};
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::engine::general_purpose::{
+    STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_STANDARD_NO_PAD,
+};
 use base64::Engine as _;
 use cairn_core::{
     default_spill_dir, now_epoch_ms, parse_sqlite_explain_rows, split_statements, ArrowPageWriter,
@@ -134,6 +136,7 @@ impl HranaCell {
                     .unwrap_or("");
                 let bytes = BASE64_STANDARD
                     .decode(b64)
+                    .or_else(|_| BASE64_STANDARD_NO_PAD.decode(b64))
                     .map_err(|e| CairnError::protocol(format!("invalid Hrana blob base64: {e}")))?;
                 Ok(Self::Blob(bytes))
             }
@@ -235,10 +238,8 @@ fn infer_hrana_column_kinds(
             match *slot {
                 None => *slot = Some(cell_kind),
                 Some(prev) if prev == cell_kind => {}
-                Some(HranaArrowKind::Int64) if cell_kind == HranaArrowKind::Float64 => {
-                    *slot = Some(HranaArrowKind::Float64);
-                }
-                Some(HranaArrowKind::Float64) if cell_kind == HranaArrowKind::Int64 => {}
+                // Promote any mixed affinity (including Int64 + Float64) to Utf8 so 64-bit
+                // integers > 2^53 are never silently corrupted via lossy f64 cast.
                 _ => *slot = Some(HranaArrowKind::Utf8),
             }
         }
@@ -325,12 +326,21 @@ fn build_hrana_batch(
     Ok(RecordBatch::try_new(Arc::clone(schema), arrays)?)
 }
 
+struct HranaStreamState {
+    baton: Option<String>,
+    redirect: Option<(HttpClient, String)>,
+}
+
 /// Pure-Rust LibSQL / Turso Hrana v2 HTTP driver.
 pub struct LibsqlDriver {
     client: HttpClient,
     base_path: String,
+    tls: TlsConfig,
+    connect_timeout: Duration,
+    io_timeout: Duration,
     auth_token: Option<SecretString>,
-    baton: AsyncMutex<Option<String>>,
+    stream_state: AsyncMutex<HranaStreamState>,
+    active_cancels: Arc<Mutex<HashMap<Uuid, CancellationToken>>>,
     spill_dir: PathBuf,
     read_only: Arc<AtomicBool>,
 }
@@ -351,25 +361,35 @@ impl LibsqlDriver {
             ));
         }
 
+        let connect_timeout = opts
+            .connect_timeout
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+        let io_timeout = opts
+            .io_timeout
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DEFAULT_HTTP_IO_TIMEOUT);
+
         cfg.tls = TlsConfig {
             enabled: matches!(cfg.scheme, HttpScheme::Https),
             ..opts.tls.clone()
         };
-        cfg.connect_timeout = opts
-            .connect_timeout
-            .filter(|d| !d.is_zero())
-            .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
-        cfg.io_timeout = opts
-            .io_timeout
-            .filter(|d| !d.is_zero())
-            .unwrap_or(DEFAULT_HTTP_IO_TIMEOUT);
+        cfg.connect_timeout = connect_timeout;
+        cfg.io_timeout = io_timeout;
 
         let client = HttpClient::new(cfg)?;
         let driver = Self {
             client,
             base_path,
+            tls: opts.tls,
+            connect_timeout,
+            io_timeout,
             auth_token: opts.auth_token,
-            baton: AsyncMutex::new(None),
+            stream_state: AsyncMutex::new(HranaStreamState {
+                baton: None,
+                redirect: None,
+            }),
+            active_cancels: Arc::new(Mutex::new(HashMap::new())),
             spill_dir: opts.spill_dir.unwrap_or_else(default_spill_dir),
             read_only: Arc::new(AtomicBool::new(opts.read_only)),
         };
@@ -384,6 +404,26 @@ impl LibsqlDriver {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::SeqCst)
+    }
+
+    fn build_redirect_client(&self, base_url: &str) -> CairnResult<(HttpClient, String)> {
+        let (mut cfg, redir_base_path) = HttpClientConfig::from_url(base_url)?;
+        let has_token = self
+            .auth_token
+            .as_ref()
+            .is_some_and(|t| !t.expose().trim().is_empty());
+        if has_token && matches!(cfg.scheme, HttpScheme::Http) && !cfg.is_loopback_host() {
+            return Err(CairnError::tls(
+                "LibSQL Hrana base_url redirect cannot downgrade auth_token to plaintext HTTP",
+            ));
+        }
+        cfg.tls = TlsConfig {
+            enabled: matches!(cfg.scheme, HttpScheme::Https),
+            ..self.tls.clone()
+        };
+        cfg.connect_timeout = self.connect_timeout;
+        cfg.io_timeout = self.io_timeout;
+        Ok((HttpClient::new(cfg)?, redir_base_path))
     }
 
     async fn execute_pipeline(
@@ -409,14 +449,19 @@ impl LibsqlDriver {
             requests.push(serde_json::json!({ "type": "close" }));
         }
 
-        let current_baton = self.baton.lock().await.clone();
+        let mut state = self.stream_state.lock().await;
         let mut payload = serde_json::Map::new();
-        if let Some(b) = current_baton {
-            payload.insert("baton".to_string(), serde_json::Value::String(b));
+        if let Some(ref b) = state.baton {
+            payload.insert("baton".to_string(), serde_json::Value::String(b.clone()));
         }
         payload.insert("requests".to_string(), serde_json::Value::Array(requests));
 
-        let path = format!("{}/v2/pipeline", self.base_path);
+        let (active_client, active_base_path) = match &state.redirect {
+            Some((c, bp)) => (c, bp.as_str()),
+            None => (&self.client, self.base_path.as_str()),
+        };
+
+        let path = format!("{active_base_path}/v2/pipeline");
         let mut req = HttpRequest::post(path)
             .header("Accept", "application/json")
             .json_body(serde_json::Value::Object(payload).to_string());
@@ -430,9 +475,18 @@ impl LibsqlDriver {
             req = req.header("Authorization", format!("Bearer {tok}"));
         }
 
-        let resp = self.client.send(&req, cancel).await?;
+        let resp = match active_client.send(&req, cancel).await {
+            Ok(r) => r,
+            Err(e) => {
+                state.baton = None;
+                state.redirect = None;
+                return Err(e);
+            }
+        };
         let text = resp.body_string_lossy();
         if !resp.is_success() {
+            state.baton = None;
+            state.redirect = None;
             return match resp.status {
                 401 | 403 => Err(CairnError::auth_failed(format!(
                     "LibSQL HTTP {}: {}",
@@ -447,25 +501,63 @@ impl LibsqlDriver {
             };
         }
 
-        let parsed: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| CairnError::protocol(format!("invalid Hrana v2 pipeline JSON: {e}")))?;
-
-        {
-            let mut baton_guard = self.baton.lock().await;
-            if close_stream {
-                *baton_guard = None;
-            } else {
-                *baton_guard = parsed
-                    .get("baton")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string);
+        let parsed: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                state.baton = None;
+                state.redirect = None;
+                return Err(CairnError::protocol(format!(
+                    "invalid Hrana v2 pipeline JSON: {e}"
+                )));
             }
+        };
+
+        if close_stream {
+            state.baton = None;
+            state.redirect = None;
+        } else {
+            let next_baton = parsed
+                .get("baton")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(base_url) = parsed
+                .get("base_url")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                if next_baton.is_some() {
+                    if let Ok(redir) = self.build_redirect_client(base_url) {
+                        state.redirect = Some(redir);
+                    }
+                } else {
+                    state.redirect = None;
+                }
+            } else if next_baton.is_none() {
+                state.redirect = None;
+            }
+            state.baton = next_baton;
         }
 
-        let results_arr = parsed
-            .get("results")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| CairnError::protocol("Hrana v2 pipeline response missing `results`"))?;
+        let results_arr = match parsed.get("results").and_then(serde_json::Value::as_array) {
+            Some(arr) => arr,
+            None => {
+                state.baton = None;
+                state.redirect = None;
+                return Err(CairnError::protocol(
+                    "Hrana v2 pipeline response missing `results`",
+                ));
+            }
+        };
+        if results_arr.len() < sqls.len() {
+            state.baton = None;
+            state.redirect = None;
+            return Err(CairnError::protocol(format!(
+                "Hrana v2 pipeline returned {} results for {} statements",
+                results_arr.len(),
+                sqls.len()
+            )));
+        }
 
         let mut out = Vec::with_capacity(sqls.len());
         for entry in results_arr.iter().take(sqls.len()) {
@@ -474,6 +566,8 @@ impl LibsqlDriver {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
             if entry_type == "error" {
+                state.baton = None;
+                state.redirect = None;
                 let msg = entry
                     .get("error")
                     .and_then(|e| e.get("message"))
@@ -580,9 +674,16 @@ impl DataSourceDriver for LibsqlDriver {
     }
 
     async fn disconnect(&self) -> CairnResult<()> {
-        let baton = self.baton.lock().await.take();
+        let (baton, redirect) = {
+            let mut st = self.stream_state.lock().await;
+            (st.baton.take(), st.redirect.take())
+        };
         if let Some(b) = baton {
-            let path = format!("{}/v2/pipeline", self.base_path);
+            let (client, base_path) = match redirect {
+                Some((c, bp)) => (c, bp),
+                None => (self.client.clone(), self.base_path.clone()),
+            };
+            let path = format!("{base_path}/v2/pipeline");
             let mut req = HttpRequest::post(path).json_body(
                 serde_json::json!({
                     "baton": b,
@@ -599,7 +700,7 @@ impl DataSourceDriver for LibsqlDriver {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             }
             let cancel = CancellationToken::new();
-            let _ = self.client.send(&req, &cancel).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), client.send(&req, &cancel)).await;
         }
         Ok(())
     }
@@ -801,32 +902,48 @@ impl RelationalDriver for LibsqlDriver {
         if ctx.cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
-        if self.is_read_only() || ctx.read_only {
-            let stmts = split_statements(sql, SqlDialect::Sqlite);
-            if stmts.iter().any(|s| s.kind != StatementKind::Read) {
-                return Err(CairnError::read_only_violation(
-                    "LibSQL Read-Only mode blocks write and DDL statements",
-                ));
-            }
+        let stmts = split_statements(sql, SqlDialect::Sqlite);
+        if (self.is_read_only() || ctx.read_only)
+            && stmts.iter().any(|s| s.kind != StatementKind::Read)
+        {
+            return Err(CairnError::read_only_violation(
+                "LibSQL Read-Only mode blocks write and DDL statements",
+            ));
+        }
+        if stmts.is_empty() {
+            return Ok(RelationalExecutionOutcome::Affected {
+                rows_affected: 0,
+                elapsed_ms: 0,
+            });
+        }
+
+        let stmt_refs: Vec<&str> = stmts.iter().map(|s| s.raw_slice.as_str()).collect();
+        let req_cancel = ctx.cancel.child_token();
+        if let Ok(mut map) = self.active_cancels.lock() {
+            map.insert(ctx.request_id, req_cancel.clone());
         }
 
         let started = Instant::now();
-        let results = self.execute_pipeline(&[sql], true, &ctx.cancel).await?;
+        let pipe_res = self.execute_pipeline(&stmt_refs, true, &req_cancel).await;
+
+        if let Ok(mut map) = self.active_cancels.lock() {
+            map.remove(&ctx.request_id);
+        }
+
+        let results = pipe_res?;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        let Some(res) = results.into_iter().next() else {
+        let total_affected: u64 = results
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.affected_row_count));
+        let last_with_cols = results.into_iter().rev().find(|r| !r.cols.is_empty());
+
+        let Some(res) = last_with_cols else {
             return Ok(RelationalExecutionOutcome::Affected {
-                rows_affected: 0,
+                rows_affected: total_affected,
                 elapsed_ms,
             });
         };
-
-        if res.cols.is_empty() {
-            return Ok(RelationalExecutionOutcome::Affected {
-                rows_affected: res.affected_row_count,
-                elapsed_ms,
-            });
-        }
 
         let kinds = infer_hrana_column_kinds(&res.cols, &res.rows);
         let fields: Vec<Field> = res
@@ -867,7 +984,12 @@ impl RelationalDriver for LibsqlDriver {
         })
     }
 
-    async fn cancel_query(&self, _request_id: Uuid) -> CairnResult<()> {
+    async fn cancel_query(&self, request_id: Uuid) -> CairnResult<()> {
+        if let Ok(map) = self.active_cancels.lock() {
+            if let Some(tok) = map.get(&request_id) {
+                tok.cancel();
+            }
+        }
         Ok(())
     }
 

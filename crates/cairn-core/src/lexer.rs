@@ -485,7 +485,8 @@ fn match_standard_prefixed_string(
     if pos + 1 < len && bytes[pos + 1] == b'\'' {
         match b0 {
             b'e' => return Some((1, postgres_escape_strings || dialect_backslash_escape)),
-            b'x' | b'b' | b'n' | b'r' => return Some((1, false)),
+            b'n' => return Some((1, dialect_backslash_escape)),
+            b'x' | b'b' | b'r' => return Some((1, false)),
             _ => {}
         }
     }
@@ -835,11 +836,17 @@ fn classify_statement(
         "SHOW" | "DESCRIBE" | "DESC" | "VALUES" | "TABLE" => StatementKind::Read,
         "EXPLAIN" => StatementKind::Read,
         "PRAGMA" => classify_pragma(sql, effective_slice),
-        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" | "UPSERT" | "CALL" | "DO" => {
-            StatementKind::Write
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "REPLACE" | "UPSERT" | "CALL" | "DO"
+        | "ATTACH" | "DETACH" => StatementKind::Write,
+        "VACUUM" => {
+            if has_top_level_keyword(sql, effective_slice, "INTO") {
+                StatementKind::Write
+            } else {
+                StatementKind::Ddl
+            }
         }
-        "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "GRANT" | "REVOKE" | "VACUUM"
-        | "REINDEX" | "ANALYZE" | "ATTACH" | "DETACH" => StatementKind::Ddl,
+        "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "GRANT" | "REVOKE" | "REINDEX"
+        | "ANALYZE" => StatementKind::Ddl,
         "BEGIN" => {
             // CQL `BEGIN BATCH ... APPLY BATCH` is a mutating batch write, not a SQL transaction.
             if dialect == SqlDialect::Cql {
@@ -876,7 +883,11 @@ fn classify_statement(
         _ => StatementKind::Unknown,
     };
 
-    let is_destructive_ddl = matches!(effective_kw.as_str(), "DROP" | "TRUNCATE");
+    let is_destructive_ddl = matches!(
+        effective_kw.as_str(),
+        "DROP" | "TRUNCATE" | "ATTACH" | "DETACH"
+    ) || (effective_kw == "VACUUM"
+        && has_top_level_keyword(sql, effective_slice, "INTO"));
     let has_where_clause = has_top_level_keyword(sql, effective_slice, "WHERE");
 
     (

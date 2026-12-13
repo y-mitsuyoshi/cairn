@@ -1,11 +1,12 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import {
   SUPPORTED_LOCALES,
   getLocaleDictionary,
   normalizeLocaleId,
+  preloadAllLocales,
   useI18n,
   useI18nStore,
 } from "../index";
@@ -19,8 +20,12 @@ function extractPlaceholders(text: string): string[] {
 }
 
 describe("Round-4 4-Language i18n Parity & Layout Safety", () => {
-  afterEach(() => {
-    useI18nStore.getState().setLocale("en");
+  beforeAll(async () => {
+    await preloadAllLocales();
+  });
+
+  afterEach(async () => {
+    await useI18nStore.getState().setLocale("en");
   });
 
   it("maintains 100% key parity, non-empty values, and matching {placeholders} across en, ja, zh-CN, es", () => {
@@ -53,6 +58,7 @@ describe("Round-4 4-Language i18n Parity & Layout Safety", () => {
       "mode.structure",
       "mode.relations",
       "mode.info",
+      "mode.erDiagram",
       "mode.query",
       "editor.run",
       "editor.format",
@@ -106,20 +112,20 @@ describe("Round-4 4-Language i18n Parity & Layout Safety", () => {
     expect(container.textContent).toContain("7 tables");
 
     await act(async () => {
-      useI18nStore.getState().setLocale("ja");
+      await useI18nStore.getState().setLocale("ja");
     });
     expect(document.documentElement.lang).toBe("ja");
     expect(container.textContent).toContain("接続");
     expect(container.textContent).toContain("7 テーブル");
 
     await act(async () => {
-      useI18nStore.getState().setLocale("zh-CN");
+      await useI18nStore.getState().setLocale("zh-CN");
     });
     expect(document.documentElement.lang).toBe("zh-CN");
     expect(container.textContent).toContain("连接");
 
     await act(async () => {
-      useI18nStore.getState().setLocale("es");
+      await useI18nStore.getState().setLocale("es");
     });
     expect(document.documentElement.lang).toBe("es");
     expect(container.textContent).toContain("Conexiones");

@@ -1,6 +1,12 @@
 import { useI18n } from "../../i18n";
-import type { EngineId, EnvironmentTag } from "../../ipc/tauriClient";
+import type {
+  EngineId,
+  EnvironmentTag,
+  UpdateCheckStatus,
+  UpdateProgressEvent,
+} from "../../ipc/tauriClient";
 import { getEngineMeta } from "../../utils/engineCatalog";
+import type { UpdateInstallState } from "../UpdateBanner";
 import { IconKeyboard, IconLock, IconShield, IconTerminal } from "./Icons";
 import { Kbd } from "./Kbd";
 
@@ -17,6 +23,12 @@ export interface StatusBarProps {
   elapsedMs?: number | null | undefined;
   consoleCount: number;
   consoleOpen: boolean;
+  updateStatus?: UpdateCheckStatus | null | undefined;
+  updateInstallState?: UpdateInstallState | undefined;
+  updateProgress?: UpdateProgressEvent | null | undefined;
+  skippedUpdateVersion?: string | null | undefined;
+  onOpenUpdateBanner?: (() => void) | undefined;
+  onRelaunchApp?: (() => void) | undefined;
   onPing?: (() => void) | undefined;
   onToggleConsole: () => void;
   onOpenShortcuts: () => void;
@@ -36,6 +48,12 @@ export function StatusBar({
   elapsedMs,
   consoleCount,
   consoleOpen,
+  updateStatus,
+  updateInstallState = "idle",
+  updateProgress,
+  skippedUpdateVersion,
+  onOpenUpdateBanner,
+  onRelaunchApp,
   onPing,
   onToggleConsole,
   onOpenShortcuts,
@@ -94,11 +112,48 @@ export function StatusBar({
         )}
       </div>
 
-      {/* Right: Query Telemetry, Activity Console & Shortcuts */}
+      {/* Right: Query Telemetry, Update Pill, Activity Console & Shortcuts */}
       <div className="flex shrink-0 items-center gap-2">
+        {!airGapped && updateInstallState === "ready" ? (
+          <button
+            type="button"
+            onClick={onRelaunchApp}
+            className="inline-flex items-center gap-1 rounded bg-[var(--accent-solid)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)]"
+          >
+            ↻ {t("update.readyRestart")}
+          </button>
+        ) : !airGapped &&
+          (updateInstallState === "downloading" || updateInstallState === "verifying") ? (
+          <button
+            type="button"
+            onClick={onOpenUpdateBanner}
+            className="inline-flex items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[var(--accent)] hover:opacity-90"
+          >
+            ↓{" "}
+            {updateInstallState === "verifying"
+              ? t("update.verifying")
+              : typeof updateProgress?.percent === "number"
+                ? t("update.downloading", { percent: Math.round(updateProgress.percent) })
+                : t("update.downloadingIndeterminate")}
+          </button>
+        ) : !airGapped &&
+          updateStatus?.allowed &&
+          updateStatus.updateAvailable &&
+          updateStatus.latestVersion &&
+          updateStatus.latestVersion !== skippedUpdateVersion ? (
+          <button
+            type="button"
+            onClick={onOpenUpdateBanner}
+            title={t("update.availableTitle", { version: updateStatus.latestVersion })}
+            className="inline-flex items-center gap-1 rounded border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent)] hover:opacity-90"
+          >
+            ↑ {t("update.statusBadge", { version: updateStatus.latestVersion })}
+          </button>
+        ) : null}
+
         {typeof rowCount === "number" && (
           <span className="hidden tabular-nums text-[var(--text-muted)] sm:inline">
-            {rowCount.toLocaleString()} rows
+            {t("status.rows", { count: rowCount.toLocaleString() })}
             {typeof elapsedMs === "number" ? ` · ${elapsedMs}ms` : ""}
           </span>
         )}

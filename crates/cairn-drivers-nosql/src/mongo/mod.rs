@@ -11,7 +11,7 @@
 //!   are ALWAYS cleaned up on early error returns or drops.
 //! - Blocks write operations and `$out` / `$merge` aggregation stages in Read-Only mode.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -142,12 +142,28 @@ pub fn build_operation_comment(request_id: Uuid) -> String {
     format!("cairn_req:{request_id}")
 }
 
-/// Build the `admin` database `currentOp` command matching a tracked `request_id`.
+/// Resolve an effective non-zero `maxTimeMS` bound so `Some(0)` never disables server timeouts.
+pub fn effective_mongo_max_time_ms(requested: Option<u64>, default_ms: u64) -> u64 {
+    let fallback = if default_ms > 0 {
+        default_ms
+    } else {
+        DEFAULT_MONGO_MAX_TIME_MS
+    };
+    requested.filter(|&ms| ms > 0).unwrap_or(fallback)
+}
+
+/// Build the `admin` database `currentOp` command matching a tracked `request_id` across both
+/// initial commands (`command.comment`) and cursor `getMore` batches
+/// (`cursor.originatingCommand.comment`).
 pub fn build_current_op_command(request_id: Uuid) -> Document {
+    let comment = build_operation_comment(request_id);
     doc! {
         "currentOp": 1,
         "active": true,
-        "command.comment": build_operation_comment(request_id),
+        "$or": [
+            { "command.comment": comment.clone() },
+            { "cursor.originatingCommand.comment": comment },
+        ],
     }
 }
 
@@ -198,6 +214,18 @@ pub fn parse_extended_json_document(input: &str) -> CairnResult<Document> {
             "MongoDB filter/projection/sort/document must be a JSON object",
         )),
     }
+}
+
+/// Parse a MongoDB filter JSON object for mutating operations (`replace_one` / `delete_one`),
+/// rejecting empty `{}` filters so callers never accidentally mutate an arbitrary document.
+pub fn parse_non_empty_mongo_filter(filter_json: &str) -> CairnResult<Document> {
+    let filter = parse_extended_json_document(filter_json)?;
+    if filter.is_empty() {
+        return Err(CairnError::invalid_input(
+            "MongoDB mutation filter cannot be empty `{}`; specify a filter such as `{\"_id\": ...}`",
+        ));
+    }
+    Ok(filter)
 }
 
 /// Parse an Extended JSON array string into a MongoDB Aggregation Pipeline (`Vec<Document>`).
@@ -274,6 +302,35 @@ impl Drop for KillOpGuard {
     }
 }
 
+struct MongoOpTokenGuard {
+    request_id: Uuid,
+    active_tokens: Arc<Mutex<HashMap<Uuid, CancellationToken>>>,
+}
+
+impl MongoOpTokenGuard {
+    fn new(
+        request_id: Uuid,
+        cancel: CancellationToken,
+        active_tokens: Arc<Mutex<HashMap<Uuid, CancellationToken>>>,
+    ) -> Self {
+        if let Ok(mut guard) = active_tokens.lock() {
+            guard.insert(request_id, cancel);
+        }
+        Self {
+            request_id,
+            active_tokens,
+        }
+    }
+}
+
+impl Drop for MongoOpTokenGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_tokens.lock() {
+            guard.remove(&self.request_id);
+        }
+    }
+}
+
 /// Pure-Rust async MongoDB driver (`mongodb >= 3.10.2`, `rustls-tls`).
 pub struct MongoDriver {
     client: RwLock<Option<Client>>,
@@ -282,6 +339,7 @@ pub struct MongoDriver {
     default_max_time_ms: u64,
     spill_dir: PathBuf,
     active_requests: Arc<Mutex<HashSet<Uuid>>>,
+    active_tokens: Arc<Mutex<HashMap<Uuid, CancellationToken>>>,
 }
 
 impl MongoDriver {
@@ -293,11 +351,13 @@ impl MongoDriver {
             client: RwLock::new(Some(client)),
             active_database: RwLock::new(opts.default_database),
             read_only: opts.read_only,
-            default_max_time_ms: opts
-                .default_max_time_ms
-                .unwrap_or(DEFAULT_MONGO_MAX_TIME_MS),
+            default_max_time_ms: effective_mongo_max_time_ms(
+                opts.default_max_time_ms,
+                DEFAULT_MONGO_MAX_TIME_MS,
+            ),
             spill_dir: opts.spill_dir.unwrap_or_else(default_spill_dir),
             active_requests: Arc::new(Mutex::new(HashSet::new())),
+            active_tokens: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -374,24 +434,37 @@ impl MongoDriver {
 
         let client = self.get_client()?;
         let started = Instant::now();
-        let effective_max_ms = max_time_ms.unwrap_or(self.default_max_time_ms);
+        let effective_max_ms = effective_mongo_max_time_ms(max_time_ms, self.default_max_time_ms);
         let comment = build_operation_comment(ctx.request_id);
 
-        let _guard = self.spawn_kill_op_watcher(&client, ctx);
+        let op_cancel = ctx.cancel.child_token();
+        let _token_guard = MongoOpTokenGuard::new(
+            ctx.request_id,
+            op_cancel.clone(),
+            Arc::clone(&self.active_tokens),
+        );
+        let _guard = self.spawn_kill_op_watcher(&client, ctx.request_id, op_cancel.clone());
         let coll = client.database(database).collection::<Document>(collection);
 
-        let mut cursor = coll
-            .aggregate(pipeline)
-            .max_time(Duration::from_millis(effective_max_ms))
-            .comment(Bson::String(comment))
-            .await
-            .map_err(map_mongo_error)?;
+        let mut cursor = tokio::select! {
+            biased;
+            () = op_cancel.cancelled() => return Err(CairnError::Cancelled),
+            res = coll
+                .aggregate(pipeline)
+                .max_time(Duration::from_millis(effective_max_ms))
+                .comment(Bson::String(comment)) => res.map_err(map_mongo_error)?,
+        };
 
         let mut writer = NdjsonPageWriter::create(&self.spill_dir)?;
-        while let Some(doc) = cursor.try_next().await.map_err(map_mongo_error)? {
-            if ctx.cancel.is_cancelled() {
-                return Err(CairnError::Cancelled);
-            }
+        loop {
+            let next_doc = tokio::select! {
+                biased;
+                () = op_cancel.cancelled() => return Err(CairnError::Cancelled),
+                res = cursor.try_next() => res.map_err(map_mongo_error)?,
+            };
+            let Some(doc) = next_doc else {
+                break;
+            };
             let line = document_to_extended_json(&doc)?;
             writer.push_json_line(&line)?;
         }
@@ -804,7 +877,7 @@ impl MongoDriver {
                 "MongoDB replace_document is blocked in read-only mode",
             ));
         }
-        let filter = parse_extended_json_document(filter_json)?;
+        let filter = parse_non_empty_mongo_filter(filter_json)?;
         let replacement = parse_extended_json_document(replacement_json)?;
         let client = self.get_client()?;
         let coll = client.database(database).collection::<Document>(collection);
@@ -831,34 +904,36 @@ impl MongoDriver {
                 "MongoDB delete_document is blocked in read-only mode",
             ));
         }
-        let filter = parse_extended_json_document(filter_json)?;
+        let filter = parse_non_empty_mongo_filter(filter_json)?;
         let client = self.get_client()?;
         let coll = client.database(database).collection::<Document>(collection);
         let res = coll.delete_one(filter).await.map_err(map_mongo_error)?;
         Ok(res.deleted_count)
     }
 
-    fn spawn_kill_op_watcher(&self, client: &Client, ctx: &ExecutionContext) -> KillOpGuard {
+    fn spawn_kill_op_watcher(
+        &self,
+        client: &Client,
+        req_id: Uuid,
+        cancel_ctx: CancellationToken,
+    ) -> KillOpGuard {
         let done = CancellationToken::new();
         let done_child = done.clone();
-        let cancel_ctx = ctx.cancel.clone();
         let client_clone = client.clone();
-        let req_id = ctx.request_id;
         let guard = KillOpGuard::new(req_id, done, Arc::clone(&self.active_requests));
 
         tokio::spawn(async move {
             tokio::select! {
+                biased;
                 () = cancel_ctx.cancelled() => {
-                    // Retry briefly in case cancellation arrived before the op registered in currentOp.
+                    // Retry briefly in case cancellation arrived before the op registered in
+                    // currentOp, even after the client cursor loop has already exited.
                     for _ in 0..KILL_OP_MAX_RETRIES {
                         match Self::issue_kill_op(&client_clone, req_id).await {
                             Ok(killed) if killed > 0 => break,
                             _ => {}
                         }
-                        tokio::select! {
-                            () = done_child.cancelled() => break,
-                            () = tokio::time::sleep(KILL_OP_RETRY_INTERVAL) => {}
-                        }
+                        tokio::time::sleep(KILL_OP_RETRY_INTERVAL).await;
                     }
                 }
                 () = done_child.cancelled() => {}
@@ -954,6 +1029,11 @@ impl DataSourceDriver for MongoDriver {
     }
 
     async fn disconnect(&self) -> CairnResult<()> {
+        if let Ok(mut guard) = self.active_tokens.lock() {
+            for (_, tok) in guard.drain() {
+                tok.cancel();
+            }
+        }
         let active_ids: Vec<Uuid> = self
             .active_requests
             .lock()
@@ -1011,7 +1091,16 @@ impl DocumentDriver for MongoDriver {
             .transpose()?;
 
         let client = self.get_client()?;
-        let effective_max_ms = spec.max_time_ms.unwrap_or(self.default_max_time_ms);
+        let started = Instant::now();
+        if spec.limit == Some(0) {
+            let writer = NdjsonPageWriter::create(&self.spill_dir)?;
+            let handle = writer.finish()?;
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Ok(DocumentExecutionOutcome { handle, elapsed_ms });
+        }
+
+        let effective_max_ms =
+            effective_mongo_max_time_ms(spec.max_time_ms, self.default_max_time_ms);
         let comment = build_operation_comment(ctx.request_id);
 
         let mut opts = FindOptions::builder()
@@ -1022,23 +1111,33 @@ impl DocumentDriver for MongoDriver {
         opts.sort = sort;
         opts.limit = spec.limit.and_then(|l| i64::try_from(l).ok());
 
-        let started = Instant::now();
-        let _guard = self.spawn_kill_op_watcher(&client, ctx);
+        let op_cancel = ctx.cancel.child_token();
+        let _token_guard = MongoOpTokenGuard::new(
+            ctx.request_id,
+            op_cancel.clone(),
+            Arc::clone(&self.active_tokens),
+        );
+        let _guard = self.spawn_kill_op_watcher(&client, ctx.request_id, op_cancel.clone());
 
         let coll = client
             .database(&spec.database)
             .collection::<Document>(&spec.collection);
-        let mut cursor = coll
-            .find(filter)
-            .with_options(opts)
-            .await
-            .map_err(map_mongo_error)?;
+        let mut cursor = tokio::select! {
+            biased;
+            () = op_cancel.cancelled() => return Err(CairnError::Cancelled),
+            res = coll.find(filter).with_options(opts) => res.map_err(map_mongo_error)?,
+        };
 
         let mut writer = NdjsonPageWriter::create(&self.spill_dir)?;
-        while let Some(doc) = cursor.try_next().await.map_err(map_mongo_error)? {
-            if ctx.cancel.is_cancelled() {
-                return Err(CairnError::Cancelled);
-            }
+        loop {
+            let next_doc = tokio::select! {
+                biased;
+                () = op_cancel.cancelled() => return Err(CairnError::Cancelled),
+                res = cursor.try_next() => res.map_err(map_mongo_error)?,
+            };
+            let Some(doc) = next_doc else {
+                break;
+            };
             let line = document_to_extended_json(&doc)?;
             writer.push_json_line(&line)?;
         }
@@ -1049,6 +1148,13 @@ impl DocumentDriver for MongoDriver {
     }
 
     async fn cancel_operation(&self, request_id: Uuid) -> CairnResult<()> {
+        // Cancel the client-side per-request token immediately so any active cursor loop exits
+        // without waiting for server-side `killOp` round-trips.
+        if let Ok(guard) = self.active_tokens.lock() {
+            if let Some(tok) = guard.get(&request_id) {
+                tok.cancel();
+            }
+        }
         let client = self.get_client()?;
         let _ = Self::issue_kill_op(&client, request_id).await?;
         Ok(())

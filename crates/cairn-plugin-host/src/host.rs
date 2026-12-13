@@ -188,7 +188,12 @@ impl SidecarDriver {
         dialect: SqlDialect,
         spill_dir: Option<PathBuf>,
     ) -> CairnResult<Self> {
-        verify_plugin_manifest(&manifest, air_gapped)?;
+        let manifest = tokio::task::spawn_blocking(move || {
+            verify_plugin_manifest(&manifest, air_gapped)?;
+            Ok::<PluginManifest, CairnError>(manifest)
+        })
+        .await
+        .map_err(|e| CairnError::internal(format!("manifest verification task panicked: {e}")))??;
 
         let mut cmd = Command::new(&manifest.binary_path);
         cmd.stdin(Stdio::piped())
@@ -357,13 +362,26 @@ impl SidecarDriver {
         namespace: Option<&str>,
         table: &str,
     ) -> CairnResult<String> {
+        self.fetch_table_ddl_with_cancel(namespace, table, None)
+            .await
+    }
+
+    async fn fetch_table_ddl_with_cancel(
+        &self,
+        namespace: Option<&str>,
+        table: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> CairnResult<String> {
         let val = self
-            .rpc_call(
+            .rpc_call_with_options(
                 "relational.table_ddl",
                 serde_json::json!({
                     "namespace": namespace,
                     "table": table,
                 }),
+                CONTROL_RPC_TIMEOUT,
+                cancel,
+                None,
             )
             .await?;
         val.get("ddl")
@@ -786,7 +804,8 @@ impl RelationalDriver for SidecarDriver {
         if ctx.cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
-        self.fetch_table_ddl(namespace, table).await
+        self.fetch_table_ddl_with_cancel(namespace, table, Some(&ctx.cancel))
+            .await
     }
 
     async fn set_read_only(&self, read_only: bool) -> CairnResult<()> {

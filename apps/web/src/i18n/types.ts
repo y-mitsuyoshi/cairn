@@ -1,0 +1,113 @@
+export type Locale = "en" | "ja" | "zh-CN" | "es";
+
+export interface Messages {
+  // Document / Accessibility
+  readonly "meta.title": string;
+  readonly "meta.description": string;
+  readonly "a11y.skipToContent": string;
+  readonly "a11y.primaryNav": string;
+  readonly "a11y.languageSelect": string;
+  readonly "a11y.toggleTheme": string;
+  readonly "a11y.switchToDark": string;
+  readonly "a11y.switchToLight": string;
+
+  // Navigation
+  readonly "nav.features": string;
+  readonly "nav.databases": string;
+  readonly "nav.security": string;
+  readonly "nav.downloads": string;
+  readonly "nav.github": string;
+
+  // Hero & Instant Download
+  readonly "hero.eyebrow": string;
+  readonly "hero.headline": string;
+  readonly "hero.subtitle": string;
+  readonly "hero.downloadFor": string;
+  readonly "hero.viewAllPlatforms": string;
+  readonly "hero.recommended": string;
+  readonly "hero.versionLabel": string;
+  readonly "hero.sizePending": string;
+  readonly "hero.copySha256": string;
+  readonly "hero.copied": string;
+  readonly "hero.checksumsLink": string;
+  readonly "hero.checksumsPending": string;
+  readonly "hero.allPlatformsTitle": string;
+  readonly "hero.platform.winExe": string;
+  readonly "hero.platform.winMsi": string;
+  readonly "hero.platform.macDmg": string;
+  readonly "hero.platform.linuxDeb": string;
+  readonly "hero.platform.linuxAppImage": string;
+  readonly "hero.platform.checksums": string;
+  readonly "hero.platform.winExeSub": string;
+  readonly "hero.platform.winMsiSub": string;
+  readonly "hero.platform.macDmgSub": string;
+  readonly "hero.platform.linuxDebSub": string;
+  readonly "hero.platform.linuxAppImageSub": string;
+  readonly "hero.platform.checksumsSub": string;
+
+  // Workspace Preview Card
+  readonly "preview.badgeProd": string;
+  readonly "preview.badgeReadOnly": string;
+  readonly "preview.schemaTitle": string;
+  readonly "preview.explainTitle": string;
+  readonly "preview.explainNode": string;
+  readonly "preview.explainMeta": string;
+  readonly "preview.statusRows": string;
+  readonly "preview.statusEngine": string;
+
+  // Features Section (6 factual cards)
+  readonly "features.eyebrow": string;
+  readonly "features.title": string;
+  readonly "features.subtitle": string;
+  readonly "features.multiTab.title": string;
+  readonly "features.multiTab.body": string;
+  readonly "features.stageEdit.title": string;
+  readonly "features.stageEdit.body": string;
+  readonly "features.queryExplain.title": string;
+  readonly "features.queryExplain.body": string;
+  readonly "features.nosql.title": string;
+  readonly "features.nosql.body": string;
+  readonly "features.updates.title": string;
+  readonly "features.updates.body": string;
+  readonly "features.native.title": string;
+  readonly "features.native.body": string;
+
+  // Supported Databases Section (20 engines, 4 columns)
+  readonly "databases.eyebrow": string;
+  readonly "databases.title": string;
+  readonly "databases.subtitle": string;
+  readonly "databases.group.relational": string;
+  readonly "databases.group.analytical": string;
+  readonly "databases.group.document": string;
+  readonly "databases.group.keyValue": string;
+  readonly "databases.note.spanner": string;
+  readonly "databases.note.redis": string;
+
+  // Security & Verification Section
+  readonly "security.eyebrow": string;
+  readonly "security.title": string;
+  readonly "security.subtitle": string;
+  readonly "security.item.rustls.title": string;
+  readonly "security.item.rustls.body": string;
+  readonly "security.item.keychain.title": string;
+  readonly "security.item.keychain.body": string;
+  readonly "security.item.guardrails.title": string;
+  readonly "security.item.guardrails.body": string;
+  readonly "security.item.offline.title": string;
+  readonly "security.item.offline.body": string;
+  readonly "security.verify.title": string;
+  readonly "security.verify.subtitle": string;
+  readonly "security.verify.tabWindows": string;
+  readonly "security.verify.tabMacos": string;
+  readonly "security.verify.tabLinux": string;
+  readonly "security.verify.copyCommand": string;
+  readonly "security.verify.unsignedNote": string;
+
+  // Footer
+  readonly "footer.license": string;
+  readonly "footer.github": string;
+  readonly "footer.releaseNotes": string;
+  readonly "footer.checksums": string;
+}
+
+export type MessageKey = keyof Messages;

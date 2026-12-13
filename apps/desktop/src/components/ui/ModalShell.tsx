@@ -19,6 +19,27 @@ export interface ModalShellProps {
   hideHeader?: boolean | undefined;
 }
 
+/**
+ * Global LIFO Escape layer stack so nested dialogs (e.g. CommandPalette or sub-modals over
+ * another modal) close strictly one layer at a time from top to bottom.
+ */
+const escapeLayerStack: symbol[] = [];
+
+export function pushEscapeLayer(token: symbol): void {
+  const idx = escapeLayerStack.indexOf(token);
+  if (idx !== -1) escapeLayerStack.splice(idx, 1);
+  escapeLayerStack.push(token);
+}
+
+export function popEscapeLayer(token: symbol): void {
+  const idx = escapeLayerStack.indexOf(token);
+  if (idx !== -1) escapeLayerStack.splice(idx, 1);
+}
+
+export function isTopEscapeLayer(token: symbol): boolean {
+  return escapeLayerStack.length === 0 || escapeLayerStack[escapeLayerStack.length - 1] === token;
+}
+
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   const selector =
     'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -29,8 +50,8 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 
 /**
  * Accessible Warm Cairn Studio Modal / Drawer shell.
- * Fixes the Escape-before-click bug by listening on `window`, auto-focusing the dialog container
- * on open, trapping `Tab` navigation, and restoring previous focus on close.
+ * Supports LIFO nested Escape closing, auto-focus on open, full Tab / Shift+Tab focus trap
+ * (including when the dialog container itself holds focus), and unmount-safe focus restoration.
  */
 export function ModalShell({
   open,
@@ -53,12 +74,14 @@ export function ModalShell({
   useEffect(() => {
     if (!open) return;
 
+    const layerToken = Symbol("modal-shell");
+    pushEscapeLayer(layerToken);
+
     const prevFocused =
       typeof document !== "undefined" && document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
 
-    // Auto-focus first input/button or the dialog container itself on open so Escape & Tab work immediately.
     const rafId =
       typeof requestAnimationFrame === "function"
         ? requestAnimationFrame(() => {
@@ -77,6 +100,8 @@ export function ModalShell({
         : null;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (!isTopEscapeLayer(layerToken)) return;
+
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -89,10 +114,11 @@ export function ModalShell({
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
         if (!first || !last) return;
-        if (e.shiftKey && document.activeElement === first) {
+        const active = document.activeElement;
+        if (e.shiftKey && (active === first || active === dialogRef.current)) {
           e.preventDefault();
           last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
+        } else if (!e.shiftKey && active === last) {
           e.preventDefault();
           first.focus();
         }
@@ -101,6 +127,7 @@ export function ModalShell({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => {
+      popEscapeLayer(layerToken);
       if (rafId !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(rafId);
       }
@@ -131,13 +158,6 @@ export function ModalShell({
         aria-label={ariaLabel ?? title ?? "Dialog"}
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.preventDefault();
-            e.stopPropagation();
-            onCloseRef.current();
-          }
-        }}
         className={
           isDrawer
             ? `flex h-full w-full ${maxWidthClass} flex-col border-l border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] outline-none`

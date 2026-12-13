@@ -67,6 +67,22 @@ const MAX_DISCOVERED_KEYS: usize = 50_000;
 /// Upper bound on slab classes enumerated during `stats cachedump` fallback.
 const MAX_CACHEDUMP_SLABS: usize = 64;
 
+/// Maximum `stats items` lines retained for slab discovery (the rest are drained, not stored).
+const MAX_STATS_ITEMS_LINES: usize = 4_096;
+
+/// Hard cap on lines drained from any multi-line `stats` style response before the socket is
+/// dropped as hostile/desynchronized.
+const MAX_STATS_DRAIN_LINES: usize = 65_536;
+
+/// Maximum number of keys accepted in a single interactive `GET`/`GETS` command.
+const MAX_MULTI_GET_KEYS: usize = 100;
+
+/// Maximum cumulative value bytes accepted in a single interactive `GET`/`GETS` response.
+const MAX_MULTI_GET_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum characters of each value rendered in interactive `GET`/`GETS` CLI output.
+const MAX_CLI_VALUE_PREVIEW_CHARS: usize = 4_096;
+
 /// Memcached relative expiration ceiling (30 days in seconds); larger TTLs must be Unix timestamps.
 const MEMCACHED_MAX_RELATIVE_TTL_SECS: i64 = 60 * 60 * 24 * 30;
 
@@ -152,14 +168,7 @@ pub fn is_memcached_read_only_command(command: &[String]) -> bool {
             None => true,
             Some(sub) => matches!(
                 sub.as_str(),
-                "ITEMS"
-                    | "SLABS"
-                    | "SIZES"
-                    | "SETTINGS"
-                    | "CACHEDUMP"
-                    | "CONNS"
-                    | "EXTSTORE"
-                    | "STATISTICS"
+                "ITEMS" | "SLABS" | "SIZES" | "SETTINGS" | "CACHEDUMP" | "CONNS"
             ),
         },
         "LRU_CRAWLER" => command
@@ -555,13 +564,22 @@ impl AsyncWrite for MemcachedStream {
 
 struct MemcachedConn {
     reader: BufReader<MemcachedStream>,
+    /// Set by an operation that stopped reading a multi-line response early (or otherwise left
+    /// unread bytes on the wire). `with_conn` drops a poisoned socket while still holding the
+    /// pool lock so no concurrent operation can ever observe a desynchronized stream.
+    poisoned: bool,
 }
 
 impl MemcachedConn {
     fn new(stream: MemcachedStream) -> Self {
         Self {
             reader: BufReader::new(stream),
+            poisoned: false,
         }
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
     }
 
     async fn write_all_flush(&mut self, data: &[u8]) -> CairnResult<()> {
@@ -748,8 +766,9 @@ impl MemcachedDriver {
             }
         };
 
-        if result.is_err() {
-            // Drop socket so a timed-out/cancelled/desynchronized stream is never reused.
+        if result.is_err() || guard.as_ref().is_some_and(|c| c.poisoned) {
+            // Drop socket (while STILL holding the pool lock) so a timed-out, cancelled,
+            // early-terminated, or desynchronized stream is never reused by another operation.
             *guard = None;
         }
         result
@@ -759,43 +778,39 @@ impl MemcachedDriver {
         let now_secs = current_unix_secs();
 
         // Strategy 1: `lru_crawler metadump all` (Memcached >= 1.5.12)
-        let metadump_res: CairnResult<(Option<Vec<KvKeySummary>>, bool)> = self
+        let metadump_keys: Option<Vec<KvKeySummary>> = self
             .with_conn(ctx, |conn| {
                 Box::pin(async move {
                     conn.write_all_flush(b"lru_crawler metadump all\r\n")
                         .await?;
                     let mut keys = Vec::new();
-                    let mut truncated_early = false;
                     loop {
                         let line = conn.read_line_bounded().await?;
                         if line == "END" {
-                            return Ok((Some(keys), truncated_early));
+                            return Ok(Some(keys));
                         }
                         if line == "ERROR"
                             || line.starts_with("CLIENT_ERROR")
                             || line.starts_with("SERVER_ERROR")
                             || line.starts_with("BUSY")
                         {
-                            return Ok((None, false));
+                            // Single-line rejection: stream stays in sync, fall back below.
+                            return Ok(None);
                         }
                         if let Some(summary) = parse_metadump_line(&line, now_secs) {
                             keys.push(summary);
                             if keys.len() >= MAX_DISCOVERED_KEYS {
-                                truncated_early = true;
-                                return Ok((Some(keys), truncated_early));
+                                // Remaining metadump lines are unread: drop the socket.
+                                conn.poison();
+                                return Ok(Some(keys));
                             }
                         }
                     }
                 })
             })
-            .await;
+            .await?;
 
-        if let Ok((Some(keys), truncated_early)) = metadump_res {
-            if truncated_early {
-                // Close stream cleanly so remaining unread metadump lines cannot corrupt next op.
-                let mut guard = self.conn.lock().await;
-                *guard = None;
-            }
+        if let Some(keys) = metadump_keys {
             return Ok(dedup_and_sort_keys(keys));
         }
 
@@ -805,6 +820,7 @@ impl MemcachedDriver {
                 Box::pin(async move {
                     conn.write_all_flush(b"stats items\r\n").await?;
                     let mut item_lines = Vec::new();
+                    let mut total_lines = 0usize;
                     loop {
                         let line = conn.read_line_bounded().await?;
                         if line == "END" {
@@ -816,18 +832,22 @@ impl MemcachedDriver {
                                 Redactor::redact(&line)
                             )));
                         }
-                        item_lines.push(line);
-                        if item_lines.len() >= 4_096 {
-                            break;
+                        total_lines += 1;
+                        if total_lines > MAX_STATS_DRAIN_LINES {
+                            conn.poison();
+                            return Err(CairnError::protocol(format!(
+                                "Memcached stats items exceeded {MAX_STATS_DRAIN_LINES} lines"
+                            )));
+                        }
+                        // Always drain to `END` so the stream stays in sync for `cachedump`.
+                        if item_lines.len() < MAX_STATS_ITEMS_LINES {
+                            item_lines.push(line);
                         }
                     }
 
                     let slabs = parse_stats_items_slab_ids(&item_lines);
                     let mut keys = Vec::new();
-                    for slab_id in slabs {
-                        if keys.len() >= MAX_DISCOVERED_KEYS {
-                            break;
-                        }
+                    'slabs: for slab_id in slabs {
                         let cmd = format!("stats cachedump {slab_id} 0\r\n");
                         conn.write_all_flush(cmd.as_bytes()).await?;
                         loop {
@@ -843,6 +863,11 @@ impl MemcachedDriver {
                             }
                             if let Some(summary) = parse_cachedump_line(&line, now_secs) {
                                 keys.push(summary);
+                                if keys.len() >= MAX_DISCOVERED_KEYS {
+                                    // Remaining cachedump lines are unread: drop the socket.
+                                    conn.poison();
+                                    break 'slabs;
+                                }
                             }
                         }
                     }
@@ -1035,7 +1060,11 @@ impl DataSourceDriver for MemcachedDriver {
         self.disconnected.store(true, Ordering::SeqCst);
         let mut guard = self.conn.lock().await;
         if let Some(mut conn) = guard.take() {
-            let _ = conn.write_all_flush(b"quit\r\n").await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                conn.write_all_flush(b"quit\r\n"),
+            )
+            .await;
         }
         Ok(())
     }
@@ -1353,6 +1382,11 @@ impl KeyValueDriver for MemcachedDriver {
                         "{verb} requires at least one key"
                     )));
                 }
+                if command.len() - 1 > MAX_MULTI_GET_KEYS {
+                    return Err(CairnError::invalid_input(format!(
+                        "{verb} accepts at most {MAX_MULTI_GET_KEYS} keys per command"
+                    )));
+                }
                 for k in &command[1..] {
                     validate_memcached_key(k)?;
                 }
@@ -1365,6 +1399,7 @@ impl KeyValueDriver for MemcachedDriver {
                     Box::pin(async move {
                         conn.write_all_flush(wire.as_bytes()).await?;
                         let mut lines = Vec::new();
+                        let mut total_bytes = 0usize;
                         loop {
                             let line = conn.read_line_bounded().await?;
                             if line == "END" {
@@ -1378,8 +1413,19 @@ impl KeyValueDriver for MemcachedDriver {
                             }
                             if line.starts_with("VALUE ") {
                                 let (ret_key, flags, byte_len, cas) = parse_value_header(&line)?;
+                                total_bytes = total_bytes.saturating_add(byte_len);
+                                if total_bytes > MAX_MULTI_GET_TOTAL_BYTES {
+                                    conn.poison();
+                                    return Err(CairnError::protocol(format!(
+                                        "Memcached multi-key response exceeded \
+                                         {MAX_MULTI_GET_TOTAL_BYTES} bytes"
+                                    )));
+                                }
                                 let raw = conn.read_value_block(byte_len).await?;
-                                let val_str = String::from_utf8_lossy(&raw);
+                                let val_str = truncate_chars(
+                                    &String::from_utf8_lossy(&raw),
+                                    MAX_CLI_VALUE_PREVIEW_CHARS,
+                                );
                                 if let Some(c) = cas {
                                     lines.push(format!(
                                         "{ret_key} (flags={flags}, cas={c}): {val_str}"
@@ -1405,39 +1451,20 @@ impl KeyValueDriver for MemcachedDriver {
                 let wire = if command.len() == 1 {
                     "stats\r\n".to_string()
                 } else {
-                    format!("stats {}\r\n", command[1..].join(" "))
+                    let sub_args: Vec<String> = command[1..]
+                        .iter()
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect();
+                    format!("stats {}\r\n", sub_args.join(" "))
                 };
-                let (lines, truncated_early) = self
+                let lines = self
                     .with_conn(ctx, |conn| {
                         Box::pin(async move {
                             conn.write_all_flush(wire.as_bytes()).await?;
-                            let mut lines = Vec::new();
-                            let mut truncated = false;
-                            loop {
-                                let line = conn.read_line_bounded().await?;
-                                if line == "END" {
-                                    break;
-                                }
-                                if line == "ERROR"
-                                    || line.starts_with("CLIENT_ERROR")
-                                    || line.starts_with("SERVER_ERROR")
-                                {
-                                    return Err(CairnError::protocol(Redactor::redact(&line)));
-                                }
-                                lines.push(line);
-                                if lines.len() >= 10_000 {
-                                    truncated = true;
-                                    break;
-                                }
-                            }
-                            Ok((lines, truncated))
+                            read_stats_style_response(conn, 10_000).await
                         })
                     })
                     .await?;
-                if truncated_early {
-                    let mut guard = self.conn.lock().await;
-                    *guard = None;
-                }
                 lines.join("\n")
             }
             "LRU_CRAWLER" => {
@@ -1450,12 +1477,11 @@ impl KeyValueDriver for MemcachedDriver {
                     validate_memcached_token(tok)?;
                 }
                 let wire = format!("lru_crawler metadump {}\r\n", command[2]);
-                let (lines, truncated_early) = self
+                let lines = self
                     .with_conn(ctx, |conn| {
                         Box::pin(async move {
                             conn.write_all_flush(wire.as_bytes()).await?;
                             let mut lines = Vec::new();
-                            let mut truncated = false;
                             loop {
                                 let line = conn.read_line_bounded().await?;
                                 if line == "END" {
@@ -1470,18 +1496,15 @@ impl KeyValueDriver for MemcachedDriver {
                                 }
                                 lines.push(line);
                                 if lines.len() >= MAX_DISCOVERED_KEYS {
-                                    truncated = true;
+                                    // Remaining metadump lines are unread: drop the socket.
+                                    conn.poison();
                                     break;
                                 }
                             }
-                            Ok((lines, truncated))
+                            Ok(lines)
                         })
                     })
                     .await?;
-                if truncated_early {
-                    let mut guard = self.conn.lock().await;
-                    *guard = None;
-                }
                 lines.join("\n")
             }
             "SET" | "ADD" | "REPLACE" | "APPEND" | "PREPEND" => {
@@ -1606,33 +1629,72 @@ impl KeyValueDriver for MemcachedDriver {
     }
 
     async fn server_metrics(&self, ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
-        let (lines, truncated_early) = self
+        let lines = self
             .with_conn(ctx, |conn| {
                 Box::pin(async move {
                     conn.write_all_flush(b"stats\r\n").await?;
-                    let mut out = Vec::new();
-                    loop {
-                        let line = conn.read_line_bounded().await?;
-                        if line == "END" {
-                            return Ok((out, false));
-                        }
-                        if line == "ERROR" || line.starts_with("SERVER_ERROR") {
-                            return Err(CairnError::protocol(Redactor::redact(&line)));
-                        }
-                        out.push(line);
-                        if out.len() >= 4_096 {
-                            return Ok((out, true));
-                        }
-                    }
+                    read_stats_style_response(conn, 4_096).await
                 })
             })
             .await?;
-        if truncated_early {
-            let mut guard = self.conn.lock().await;
-            *guard = None;
-        }
 
         let parsed = parse_memcached_stats(&lines);
         Ok(build_memcached_metrics_snapshot(&parsed))
+    }
+}
+
+/// Read a `stats`-family response.
+///
+/// - Multi-line replies (`STAT ...`, `ITEM ...`, `PREFIX ...`) are collected until `END`, keeping at
+///   most `max_lines`; if the cap is hit the socket is poisoned (unread lines remain on the wire).
+/// - Single-line replies (`RESET` from `stats reset`, `OK` from `stats detail on|off` /
+///   `stats sizes_enable`) are returned immediately instead of waiting for an `END` that never
+///   arrives (which previously hung until the I/O timeout).
+async fn read_stats_style_response(
+    conn: &mut MemcachedConn,
+    max_lines: usize,
+) -> CairnResult<Vec<String>> {
+    let first = conn.read_line_bounded().await?;
+    if first == "END" {
+        return Ok(Vec::new());
+    }
+    if is_memcached_error_line(&first) {
+        return Err(CairnError::protocol(Redactor::redact(&first)));
+    }
+    if !is_stats_multiline_prefix(&first) {
+        return Ok(vec![first]);
+    }
+
+    let mut lines = vec![first];
+    loop {
+        if lines.len() >= max_lines {
+            conn.poison();
+            return Ok(lines);
+        }
+        let line = conn.read_line_bounded().await?;
+        if line == "END" {
+            return Ok(lines);
+        }
+        if is_memcached_error_line(&line) {
+            conn.poison();
+            return Err(CairnError::protocol(Redactor::redact(&line)));
+        }
+        lines.push(line);
+    }
+}
+
+fn is_memcached_error_line(line: &str) -> bool {
+    line == "ERROR" || line.starts_with("CLIENT_ERROR") || line.starts_with("SERVER_ERROR")
+}
+
+fn is_stats_multiline_prefix(line: &str) -> bool {
+    line.starts_with("STAT ") || line.starts_with("ITEM ") || line.starts_with("PREFIX ")
+}
+
+/// Truncate a string to at most `max_chars` characters (char-boundary safe), appending `…`.
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    match input.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => format!("{}…", &input[..byte_idx]),
+        None => input.to_string(),
     }
 }

@@ -135,7 +135,19 @@ fn emit_bundled_spanner_sha256() {
             .join("binaries")
             .join(format!("cairn-plugin-spanner-{target}{ext}"));
         if let Ok(meta) = std::fs::symlink_metadata(&sidecar) {
-            if meta.file_type().is_file() {
+            let is_reparse = {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            if !meta.file_type().is_symlink() && !is_reparse && meta.file_type().is_file() {
                 println!("cargo:rerun-if-changed={}", sidecar.display());
                 if let Some(hex) = sha256_file_hex(&sidecar) {
                     digest = hex;

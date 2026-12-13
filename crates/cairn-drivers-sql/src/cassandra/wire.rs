@@ -24,6 +24,15 @@ pub const CQL_VERSION_REQUEST: u8 = 0x04;
 pub const CQL_VERSION_RESPONSE: u8 = 0x84;
 pub const MAX_CQL_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CQL_TYPE_DEPTH: usize = 16;
+const MAX_CQL_COLUMNS: usize = 65_535;
+const MAX_CQL_VARINT_BYTES: usize = 512;
+const MAX_CQL_DECIMAL_SCALE: u32 = 1_000;
+
+// CQL v4 frame header flags
+pub const CQL_FLAG_COMPRESSION: u8 = 0x01;
+pub const CQL_FLAG_TRACING: u8 = 0x02;
+pub const CQL_FLAG_CUSTOM_PAYLOAD: u8 = 0x04;
+pub const CQL_FLAG_WARNING: u8 = 0x08;
 
 // CQL v4 opcodes
 pub const OP_ERROR: u8 = 0x00;
@@ -225,7 +234,7 @@ pub async fn write_cql_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Read a single CQL v4 response frame with 64 MiB safety cap.
+/// Read a single CQL v4 response frame with 64 MiB safety cap and strip flag-prefixed body sections.
 pub async fn read_cql_frame<R: AsyncRead + Unpin>(reader: &mut R) -> CairnResult<CqlFrame> {
     let mut header = [0u8; 9];
     reader
@@ -237,6 +246,16 @@ pub async fn read_cql_frame<R: AsyncRead + Unpin>(reader: &mut R) -> CairnResult
     let stream_id = i16::from_be_bytes([header[2], header[3]]);
     let opcode = header[4];
     let len = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
+    if version != CQL_VERSION_RESPONSE {
+        return Err(CairnError::protocol(format!(
+            "unexpected CQL response frame version 0x{version:02x} (expected 0x{CQL_VERSION_RESPONSE:02x})"
+        )));
+    }
+    if (flags & CQL_FLAG_COMPRESSION) != 0 {
+        return Err(CairnError::protocol(
+            "compressed CQL response frames are not supported without compression negotiation",
+        ));
+    }
     if len > MAX_CQL_FRAME_BYTES {
         return Err(CairnError::protocol(format!(
             "CQL response frame size ({len} bytes) exceeds 64 MiB safety limit"
@@ -249,6 +268,36 @@ pub async fn read_cql_frame<R: AsyncRead + Unpin>(reader: &mut R) -> CairnResult
             .await
             .map_err(|e| CairnError::network(format!("CQL frame body read failed: {e}")))?;
     }
+
+    // Per Apache Cassandra Native Protocol v4 §2.2, body prefixes appear in strict order:
+    // TRACING (16-byte UUID), CUSTOM_PAYLOAD ([bytes map]), WARNING ([string list]).
+    let prefix_flags = CQL_FLAG_TRACING | CQL_FLAG_CUSTOM_PAYLOAD | CQL_FLAG_WARNING;
+    let prefix_len = if (flags & prefix_flags) != 0 {
+        let mut cur = CqlCursor::new(&body);
+        if (flags & CQL_FLAG_TRACING) != 0 {
+            let _ = cur.take(16)?;
+        }
+        if (flags & CQL_FLAG_CUSTOM_PAYLOAD) != 0 {
+            let pair_count = usize::from(cur.read_u16()?);
+            for _ in 0..pair_count {
+                let _key = cur.read_string()?;
+                let _val = cur.read_bytes_opt()?;
+            }
+        }
+        if (flags & CQL_FLAG_WARNING) != 0 {
+            let warn_count = usize::from(cur.read_u16()?);
+            for _ in 0..warn_count {
+                let _warning = cur.read_string()?;
+            }
+        }
+        cur.pos
+    } else {
+        0
+    };
+    if prefix_len > 0 {
+        body.drain(..prefix_len);
+    }
+
     Ok(CqlFrame {
         version,
         flags,
@@ -470,6 +519,11 @@ pub fn decode_result_body(body: &[u8]) -> CairnResult<CqlResult> {
                 return Err(CairnError::protocol("negative CQL column count"));
             }
             let col_count = col_count_i32 as usize;
+            if col_count > MAX_CQL_COLUMNS {
+                return Err(CairnError::protocol(format!(
+                    "CQL column count ({col_count}) exceeds {MAX_CQL_COLUMNS} safety limit"
+                )));
+            }
             let paging_state = if (flags & ROWS_FLAG_HAS_MORE_PAGES) != 0 {
                 cur.read_bytes_opt()?
             } else {
@@ -504,9 +558,20 @@ pub fn decode_result_body(body: &[u8]) -> CairnResult<CqlResult> {
                 return Err(CairnError::protocol("negative CQL rows count"));
             }
             let rows_count = rows_count_i32 as usize;
+            let remaining_bytes = body.len().saturating_sub(cur.pos);
+            if rows_count > 0 {
+                let min_bytes = rows_count
+                    .checked_mul(col_count)
+                    .and_then(|cells| cells.checked_mul(4));
+                if min_bytes.is_none_or(|need| need > remaining_bytes) {
+                    return Err(CairnError::protocol(format!(
+                        "truncated CQL ROWS frame: {rows_count}x{col_count} cells cannot fit in {remaining_bytes} remaining bytes"
+                    )));
+                }
+            }
             let mut rows = Vec::with_capacity(rows_count.min(8_192));
             for _ in 0..rows_count {
-                let mut row = Vec::with_capacity(col_count);
+                let mut row = Vec::with_capacity(col_count.min(1024));
                 for _ in 0..col_count {
                     row.push(cur.read_bytes_opt()?);
                 }
@@ -547,6 +612,12 @@ fn civil_from_unix_days(unix_days: i64) -> (i64, u32, u32) {
 pub fn decode_cql_varint(raw: &[u8]) -> CairnResult<String> {
     if raw.is_empty() {
         return Err(CairnError::protocol("empty CQL varint payload"));
+    }
+    if raw.len() > MAX_CQL_VARINT_BYTES {
+        return Err(CairnError::protocol(format!(
+            "CQL varint byte length ({}) exceeds {MAX_CQL_VARINT_BYTES}-byte safety limit",
+            raw.len()
+        )));
     }
     let negative = (raw[0] & 0x80) != 0;
     let mut mag = raw.to_vec();
@@ -596,6 +667,11 @@ fn decode_cql_decimal(raw: &[u8]) -> CairnResult<String> {
         return Err(CairnError::protocol("truncated CQL decimal payload"));
     }
     let scale = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    if scale.unsigned_abs() > MAX_CQL_DECIMAL_SCALE {
+        return Err(CairnError::protocol(format!(
+            "CQL decimal scale ({scale}) exceeds safety limit +/-{MAX_CQL_DECIMAL_SCALE}"
+        )));
+    }
     let unscaled = decode_cql_varint(&raw[4..])?;
     if scale == 0 {
         return Ok(unscaled);
@@ -605,7 +681,7 @@ fn decode_cql_decimal(raw: &[u8]) -> CairnResult<String> {
         None => (false, unscaled.as_str()),
     };
     if scale < 0 {
-        let zeros = scale.unsigned_abs().min(1024) as usize;
+        let zeros = scale.unsigned_abs() as usize;
         let sign = if neg { "-" } else { "" };
         return Ok(format!("{sign}{digits}{}", "0".repeat(zeros)));
     }
@@ -790,73 +866,11 @@ pub fn decode_cql_cell_to_string(ty: &CqlType, raw: &[u8]) -> CairnResult<String
         }
         CqlType::Duration => decode_cql_duration(raw),
         CqlType::Blob => Ok(encode_hex(raw)),
-        CqlType::List(elem_ty) | CqlType::Set(elem_ty) => {
-            let mut cur = CqlCursor::new(raw);
-            let count = cur.read_i32()?;
-            if count < 0 {
-                return Err(CairnError::protocol("negative CQL collection length"));
-            }
-            let mut items = Vec::with_capacity((count as usize).min(1024));
-            for _ in 0..count {
-                match cur.read_bytes_opt()? {
-                    Some(b) => items.push(cql_cell_to_json(elem_ty, &b)?),
-                    None => items.push(serde_json::Value::Null),
-                }
-            }
-            Ok(serde_json::Value::Array(items).to_string())
-        }
-        CqlType::Map(k_ty, v_ty) => {
-            let mut cur = CqlCursor::new(raw);
-            let count = cur.read_i32()?;
-            if count < 0 {
-                return Err(CairnError::protocol("negative CQL map length"));
-            }
-            let mut obj = serde_json::Map::new();
-            for _ in 0..count {
-                let k = match cur.read_bytes_opt()? {
-                    Some(b) => decode_cql_cell_to_string(k_ty, &b)?,
-                    None => "null".to_string(),
-                };
-                let v = match cur.read_bytes_opt()? {
-                    Some(b) => cql_cell_to_json(v_ty, &b)?,
-                    None => serde_json::Value::Null,
-                };
-                obj.insert(k, v);
-            }
-            Ok(serde_json::Value::Object(obj).to_string())
-        }
-        CqlType::Udt { fields, .. } => {
-            let mut cur = CqlCursor::new(raw);
-            let mut obj = serde_json::Map::new();
-            for (fname, fty) in fields {
-                if cur.pos >= raw.len() {
-                    obj.insert(fname.clone(), serde_json::Value::Null);
-                    continue;
-                }
-                let val = match cur.read_bytes_opt()? {
-                    Some(b) => cql_cell_to_json(fty, &b)?,
-                    None => serde_json::Value::Null,
-                };
-                obj.insert(fname.clone(), val);
-            }
-            Ok(serde_json::Value::Object(obj).to_string())
-        }
-        CqlType::Tuple(elems) => {
-            let mut cur = CqlCursor::new(raw);
-            let mut arr = Vec::with_capacity(elems.len());
-            for ety in elems {
-                if cur.pos >= raw.len() {
-                    arr.push(serde_json::Value::Null);
-                    continue;
-                }
-                let val = match cur.read_bytes_opt()? {
-                    Some(b) => cql_cell_to_json(ety, &b)?,
-                    None => serde_json::Value::Null,
-                };
-                arr.push(val);
-            }
-            Ok(serde_json::Value::Array(arr).to_string())
-        }
+        CqlType::List(_)
+        | CqlType::Set(_)
+        | CqlType::Map(_, _)
+        | CqlType::Udt { .. }
+        | CqlType::Tuple(_) => Ok(cql_cell_to_json(ty, raw)?.to_string()),
     }
 }
 
@@ -914,6 +928,73 @@ fn cql_cell_to_json(ty: &CqlType, raw: &[u8]) -> CairnResult<serde_json::Value> 
             Ok(serde_json::Number::from_f64(v)
                 .map(serde_json::Value::Number)
                 .unwrap_or_else(|| serde_json::Value::String(v.to_string())))
+        }
+        CqlType::List(elem_ty) | CqlType::Set(elem_ty) => {
+            let mut cur = CqlCursor::new(raw);
+            let count = cur.read_i32()?;
+            if count < 0 {
+                return Err(CairnError::protocol("negative CQL collection length"));
+            }
+            let mut items = Vec::with_capacity((count as usize).min(1024));
+            for _ in 0..count {
+                match cur.read_bytes_opt()? {
+                    Some(b) => items.push(cql_cell_to_json(elem_ty, &b)?),
+                    None => items.push(serde_json::Value::Null),
+                }
+            }
+            Ok(serde_json::Value::Array(items))
+        }
+        CqlType::Map(k_ty, v_ty) => {
+            let mut cur = CqlCursor::new(raw);
+            let count = cur.read_i32()?;
+            if count < 0 {
+                return Err(CairnError::protocol("negative CQL map length"));
+            }
+            let mut obj = serde_json::Map::new();
+            for _ in 0..count {
+                let k = match cur.read_bytes_opt()? {
+                    Some(b) => decode_cql_cell_to_string(k_ty, &b)?,
+                    None => "null".to_string(),
+                };
+                let v = match cur.read_bytes_opt()? {
+                    Some(b) => cql_cell_to_json(v_ty, &b)?,
+                    None => serde_json::Value::Null,
+                };
+                obj.insert(k, v);
+            }
+            Ok(serde_json::Value::Object(obj))
+        }
+        CqlType::Udt { fields, .. } => {
+            let mut cur = CqlCursor::new(raw);
+            let mut obj = serde_json::Map::new();
+            for (fname, fty) in fields {
+                if cur.pos >= raw.len() {
+                    obj.insert(fname.clone(), serde_json::Value::Null);
+                    continue;
+                }
+                let val = match cur.read_bytes_opt()? {
+                    Some(b) => cql_cell_to_json(fty, &b)?,
+                    None => serde_json::Value::Null,
+                };
+                obj.insert(fname.clone(), val);
+            }
+            Ok(serde_json::Value::Object(obj))
+        }
+        CqlType::Tuple(elems) => {
+            let mut cur = CqlCursor::new(raw);
+            let mut arr = Vec::with_capacity(elems.len());
+            for ety in elems {
+                if cur.pos >= raw.len() {
+                    arr.push(serde_json::Value::Null);
+                    continue;
+                }
+                let val = match cur.read_bytes_opt()? {
+                    Some(b) => cql_cell_to_json(ety, &b)?,
+                    None => serde_json::Value::Null,
+                };
+                arr.push(val);
+            }
+            Ok(serde_json::Value::Array(arr))
         }
         _ => Ok(serde_json::Value::String(decode_cql_cell_to_string(
             ty, raw,

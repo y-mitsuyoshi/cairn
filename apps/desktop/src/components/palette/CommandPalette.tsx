@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { IconSearch } from "../ui/Icons";
 import { Kbd } from "../ui/Kbd";
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from "../ui/ModalShell";
 
 export type PaletteScope = "all" | "tables" | "columns" | "queries" | "connections" | "actions";
 
@@ -64,6 +65,7 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const layerIdRef = useRef<symbol>(Symbol("command-palette"));
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -86,27 +88,34 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
 
   useEffect(() => {
     if (!open) {
-      if (previouslyFocusedRef.current && previouslyFocusedRef.current.isConnected) {
-        previouslyFocusedRef.current.focus();
-      }
-      previouslyFocusedRef.current = null;
       return;
     }
-    previouslyFocusedRef.current =
+    const prev =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    previouslyFocusedRef.current = prev;
     setQuery("");
     setScope("all");
     setSelectedIndex(0);
     requestAnimationFrame(() => inputRef.current?.focus());
 
+    const layerId = layerIdRef.current;
+    pushEscapeLayer(layerId);
     const onWinKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && isTopEscapeLayer(layerId)) {
         e.preventDefault();
+        e.stopPropagation();
         onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onWinKey);
-    return () => window.removeEventListener("keydown", onWinKey);
+    return () => {
+      window.removeEventListener("keydown", onWinKey);
+      popEscapeLayer(layerId);
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+      previouslyFocusedRef.current = null;
+    };
   }, [open]);
 
   useEffect(() => {
@@ -150,8 +159,11 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
       onClick={onClose}
       onKeyDown={(e) => {
         if (e.key === "Escape") {
-          e.preventDefault();
-          onClose();
+          if (isTopEscapeLayer(layerIdRef.current)) {
+            e.preventDefault();
+            e.stopPropagation();
+            onClose();
+          }
         } else if (e.key === "Tab" && dialogRef.current) {
           const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
             'input, button:not([disabled]), [tabindex]:not([tabindex="-1"])',
@@ -189,8 +201,11 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
             }}
             onKeyDown={(e) => {
               if (e.key === "Escape") {
-                e.preventDefault();
-                onClose();
+                if (isTopEscapeLayer(layerIdRef.current)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onClose();
+                }
               } else if (e.key === "ArrowDown") {
                 e.preventDefault();
                 setSelectedIndex((prev) =>

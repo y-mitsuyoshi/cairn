@@ -362,3 +362,58 @@ fn rfc4231_hmac_sha256_and_official_aws_sigv4_vectors() {
         "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-target"
     ));
 }
+
+#[tokio::test]
+async fn round5_http_client_chunk_plus_rejection_response_redaction_and_config_guards() {
+    // Reject leading `+` in chunked hex length (`+5`)
+    let plus_chunk =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n".to_vec();
+    let (port, server) = spawn_mock_http_server(plus_chunk).await;
+    let client =
+        HttpClient::new(HttpClientConfig::new(HttpScheme::Http, "127.0.0.1", port)).unwrap();
+    let err = client
+        .send(&HttpRequest::get("/"), &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "PROTOCOL");
+    let wire = server.await.unwrap();
+    assert!(
+        wire.contains("Accept-Encoding: identity\r\n"),
+        "expected Accept-Encoding: identity in wire request:\n{wire}"
+    );
+
+    // HttpResponse redacted Debug hides Set-Cookie and raw body
+    let cookie_resp = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Set-Cookie: AuthSession=super_secret_cookie\r\n",
+        "Content-Length: 14\r\n",
+        "\r\n",
+        "secret_payload"
+    )
+    .as_bytes()
+    .to_vec();
+    let (p2, _s2) = spawn_mock_http_server(cookie_resp).await;
+    let c2 = HttpClient::new(HttpClientConfig::new(HttpScheme::Http, "127.0.0.1", p2)).unwrap();
+    let resp = c2
+        .send(&HttpRequest::get("/_session"), &CancellationToken::new())
+        .await
+        .unwrap();
+    let dbg = format!("{resp:?}");
+    assert!(!dbg.contains("super_secret_cookie"), "{dbg}");
+    assert!(!dbg.contains("secret_payload"), "{dbg}");
+    assert!(dbg.contains("[REDACTED]"), "{dbg}");
+
+    // Non-IPv6 colon in host rejected; scheme=Http + tls.enabled=true rejected
+    assert_eq!(
+        HttpClient::new(HttpClientConfig::new(HttpScheme::Http, "evil.com:80", 80))
+            .unwrap_err()
+            .code(),
+        "INVALID_INPUT"
+    );
+    let mut bad_tls = HttpClientConfig::new(HttpScheme::Http, "127.0.0.1", 8080);
+    bad_tls.tls.enabled = true;
+    assert_eq!(
+        HttpClient::new(bad_tls).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+}

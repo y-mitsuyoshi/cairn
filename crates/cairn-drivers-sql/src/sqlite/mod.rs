@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use cairn_core::driver::TableInfoSummary;
 use cairn_core::{
-    default_spill_dir, now_epoch_ms, parse_sqlite_explain_rows, CairnError, CairnResult,
-    ColumnMeta, DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult, ForeignKeyMeta,
-    HealthStatus, IndexMeta, Paradigm, RelationalDriver, RelationalExecutionOutcome,
-    RelationalSchema, SchemaNamespace, ServerMetricItem, ServerMetricsSnapshot, SqlDialect,
-    TableMeta,
+    default_spill_dir, now_epoch_ms, parse_sqlite_explain_rows, split_statements, CairnError,
+    CairnResult, ColumnMeta, DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult,
+    ForeignKeyMeta, HealthStatus, IndexMeta, Paradigm, RelationalDriver,
+    RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, ServerMetricItem,
+    ServerMetricsSnapshot, SqlDialect, StatementKind, TableMeta,
 };
+use rusqlite::limits::Limit;
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -26,7 +27,7 @@ use crate::sqlite::arrow_bridge::{map_sqlite_error, stream_statement_to_arrow_ca
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
 const INTERRUPT_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
-type ActiveRequests = HashMap<Uuid, (Arc<InterruptHandle>, CancellationToken)>;
+type ActiveRequests = HashMap<Uuid, (Arc<AtomicBool>, CancellationToken)>;
 
 /// Pure-Rust / bundled SQLite driver supporting true Read-Only open flags,
 /// interrupt-based cancellation, schema introspection, and Arrow IPC spilling.
@@ -79,6 +80,8 @@ impl SqliteDriver {
         spill_dir: Option<PathBuf>,
     ) -> CairnResult<Self> {
         let _ = conn.busy_timeout(Duration::from_millis(5_000));
+        // Block `ATTACH DATABASE` at the SQLite C engine level to protect Cairn's internal store (L1).
+        let _ = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
         if read_only {
             conn.pragma_update(None, "query_only", true)
                 .map_err(map_sqlite_error)?;
@@ -508,39 +511,53 @@ impl RelationalDriver for SqliteDriver {
             return Err(CairnError::Cancelled);
         }
 
+        let stmts = split_statements(sql, SqlDialect::Sqlite);
+        if (self.is_read_only() || ctx.read_only)
+            && stmts.iter().any(|s| s.kind != StatementKind::Read)
+        {
+            return Err(CairnError::read_only_violation(
+                "SQLite Read-Only mode blocks write, DDL, session-mutating PRAGMA, and transaction statements",
+            ));
+        }
+        if stmts.is_empty() {
+            return Ok(RelationalExecutionOutcome::Affected {
+                rows_affected: 0,
+                elapsed_ms: 0,
+            });
+        }
+        let stmt_sqls: Vec<String> = stmts.into_iter().map(|s| s.raw_slice).collect();
+
         let request_id = ctx.request_id;
         let conn = Arc::clone(&self.conn);
         let interrupt = Arc::clone(&self.interrupt_handle);
         let active_requests = Arc::clone(&self.active_requests);
         let spill_dir = self.spill_dir.clone();
-        let sql_owned = sql.to_string();
         let request_cancel = ctx.cancel.child_token();
 
+        // Watch per-request CancellationToken and issue sqlite3_interrupt() ONLY while
+        // this query actually holds the SQLite connection mutex (`in_flight == true`).
+        let in_flight = Arc::new(AtomicBool::new(false));
         {
             let mut active = active_requests
                 .lock()
                 .map_err(|_| CairnError::internal("active requests mutex poisoned"))?;
-            active.insert(request_id, (Arc::clone(&interrupt), request_cancel.clone()));
+            active.insert(request_id, (Arc::clone(&in_flight), request_cancel.clone()));
         }
 
-        // Watch per-request CancellationToken and re-issue sqlite3_interrupt() ONLY while
-        // this query holds the SQLite connection mutex (`in_flight == true`).
         let watcher_interrupt = Arc::clone(&interrupt);
         let watcher_done = CancellationToken::new();
         let watcher_done_child = watcher_done.clone();
         let watcher_done_blocking = watcher_done.clone();
         let watcher_cancel = request_cancel.clone();
-        let in_flight = Arc::new(AtomicBool::new(true));
         let in_flight_watcher = Arc::clone(&in_flight);
         let in_flight_blocking = Arc::clone(&in_flight);
         let watcher_handle = tokio::spawn(async move {
             tokio::select! {
                 () = watcher_cancel.cancelled() => {
                     loop {
-                        if !in_flight_watcher.load(Ordering::Acquire) {
-                            break;
+                        if in_flight_watcher.load(Ordering::Acquire) {
+                            watcher_interrupt.interrupt();
                         }
-                        watcher_interrupt.interrupt();
                         tokio::select! {
                             () = watcher_done_child.cancelled() => break,
                             () = tokio::time::sleep(INTERRUPT_RETRY_INTERVAL) => {}
@@ -557,43 +574,55 @@ impl RelationalDriver for SqliteDriver {
             let guard = conn
                 .lock()
                 .map_err(|_| CairnError::internal("sqlite connection mutex poisoned"))?;
+            in_flight_blocking.store(true, Ordering::Release);
 
             let inner = (|| {
-                if blocking_cancel.is_cancelled() {
-                    return Err(CairnError::Cancelled);
+                let mut total_affected = 0u64;
+                let mut last_result_set: Option<RelationalExecutionOutcome> = None;
+
+                for stmt_sql in &stmt_sqls {
+                    if blocking_cancel.is_cancelled() {
+                        return Err(CairnError::Cancelled);
+                    }
+
+                    let mut stmt = guard.prepare(stmt_sql).map_err(map_sqlite_error)?;
+                    if blocking_cancel.is_cancelled() {
+                        return Err(CairnError::Cancelled);
+                    }
+
+                    if stmt.column_count() > 0 {
+                        let (handle, columns) = stream_statement_to_arrow_cancellable(
+                            &mut stmt,
+                            &spill_dir,
+                            &blocking_cancel,
+                        )?;
+                        let elapsed_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        last_result_set = Some(RelationalExecutionOutcome::ResultSet {
+                            handle,
+                            columns,
+                            elapsed_ms,
+                        });
+                    } else {
+                        let affected = stmt.execute([]).map_err(map_sqlite_error)?;
+                        total_affected = total_affected.saturating_add(affected as u64);
+                    }
                 }
 
-                let mut stmt = guard.prepare(&sql_owned).map_err(map_sqlite_error)?;
-                if blocking_cancel.is_cancelled() {
-                    return Err(CairnError::Cancelled);
-                }
-
-                if stmt.column_count() > 0 {
-                    let (handle, columns) = stream_statement_to_arrow_cancellable(
-                        &mut stmt,
-                        &spill_dir,
-                        &blocking_cancel,
-                    )?;
-                    let elapsed_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    Ok(RelationalExecutionOutcome::ResultSet {
-                        handle,
-                        columns,
-                        elapsed_ms,
-                    })
+                if let Some(rs) = last_result_set {
+                    Ok(rs)
                 } else {
-                    let affected = stmt.execute([]).map_err(map_sqlite_error)?;
                     let elapsed_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     Ok(RelationalExecutionOutcome::Affected {
-                        rows_affected: affected as u64,
+                        rows_affected: total_affected,
                         elapsed_ms,
                     })
                 }
             })();
 
-            // Cancel interrupt watcher BEFORE dropping `guard` so a stray `sqlite3_interrupt()`
-            // can never strike a queued sibling query on the same connection.
+            // Clear `in_flight` and cancel watcher BEFORE dropping `guard` so a stray
+            // `sqlite3_interrupt()` can never strike a queued sibling query on the same connection.
             in_flight_blocking.store(false, Ordering::Release);
             watcher_done_blocking.cancel();
             drop(guard);
@@ -620,9 +649,11 @@ impl RelationalDriver for SqliteDriver {
                 .map_err(|_| CairnError::internal("active requests mutex poisoned"))?;
             active.get(&request_id).cloned()
         };
-        if let Some((ih, token)) = entry {
+        if let Some((in_flight, token)) = entry {
             token.cancel();
-            ih.interrupt();
+            if in_flight.load(Ordering::Acquire) {
+                self.interrupt_handle.interrupt();
+            }
         }
         Ok(())
     }

@@ -1,4 +1,4 @@
-import { type FormEvent, useMemo, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../i18n";
 import type { ConnectionConfig, EngineId, SqlitePathHints } from "../ipc/tauriClient";
@@ -53,7 +53,14 @@ export function WelcomeWorkspace({
 }: WelcomeWorkspaceProps) {
   const { t } = useI18n();
   const [sqliteInput, setSqliteInput] = useState(sqlitePathHints?.scratchDbPath ?? ":memory:");
+  const userEditedPathRef = useRef(false);
   const [engineQuery, setEngineQuery] = useState("");
+
+  useEffect(() => {
+    if (!userEditedPathRef.current && sqlitePathHints?.scratchDbPath) {
+      setSqliteInput(sqlitePathHints.scratchDbPath);
+    }
+  }, [sqlitePathHints?.scratchDbPath]);
 
   const handleOpenSqlite = (e: FormEvent) => {
     e.preventDefault();
@@ -64,13 +71,16 @@ export function WelcomeWorkspace({
   const filteredEngines = useMemo(() => {
     const q = engineQuery.trim().toLowerCase();
     if (!q) return ENGINE_CATALOG;
-    return ENGINE_CATALOG.filter(
-      (eng) =>
+    return ENGINE_CATALOG.filter((eng) => {
+      const localizedDesc = t(`engineDesc.${eng.id}`).toLowerCase();
+      return (
         eng.label.toLowerCase().includes(q) ||
         eng.shortLabel.toLowerCase().includes(q) ||
-        eng.description.toLowerCase().includes(q),
-    );
-  }, [engineQuery]);
+        eng.description.toLowerCase().includes(q) ||
+        localizedDesc.includes(q)
+      );
+    });
+  }, [engineQuery, t]);
 
   const groupHeading = (g: EngineGroupId): string => {
     switch (g) {
@@ -176,7 +186,10 @@ export function WelcomeWorkspace({
                   type="text"
                   aria-label="Welcome SQLite path"
                   value={sqliteInput}
-                  onChange={(e) => setSqliteInput(e.target.value)}
+                  onChange={(e) => {
+                    userEditedPathRef.current = true;
+                    setSqliteInput(e.target.value);
+                  }}
                   placeholder=":memory: or C:\data\app.sqlite"
                   className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                 />
@@ -266,18 +279,15 @@ export function WelcomeWorkspace({
             <h2 className="text-xs font-semibold tracking-wide text-[var(--text-secondary)] uppercase">
               {t("welcome.enginesTitle")}
             </h2>
-            <div className="relative w-56">
-              <IconSearch
-                size={12}
-                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-[var(--text-muted)]"
-              />
+            <div className="flex w-56 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 focus-within:border-[var(--accent)]">
+              <IconSearch size={12} className="shrink-0 text-[var(--text-muted)]" />
               <input
                 type="text"
                 value={engineQuery}
                 onChange={(e) => setEngineQuery(e.target.value)}
                 placeholder={t("welcome.searchEngines")}
                 aria-label="Filter database engines"
-                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 pr-2 pl-7 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+                className="min-w-0 flex-1 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
             </div>
           </div>
@@ -303,7 +313,7 @@ export function WelcomeWorkspace({
                           {eng.label}
                         </span>
                         <span className="mt-0.5 line-clamp-1 text-[10px] text-[var(--text-muted)]">
-                          {eng.description}
+                          {t(`engineDesc.${eng.id}`)}
                         </span>
                       </button>
                     ))}

@@ -26,11 +26,12 @@ use async_trait::async_trait;
 use cairn_core::driver::TableInfoSummary;
 use cairn_core::explain::parse_text_explain_plan;
 use cairn_core::{
-    default_spill_dir, now_epoch_ms, parse_postgres_explain_json, ArrowPageHandle, ArrowPageWriter,
-    CairnError, CairnResult, ColumnMeta, ColumnSummary, DataSourceDriver, EngineId,
-    ExecutionContext, ExplainPlanResult, ForeignKeyMeta, HealthStatus, IndexMeta, Paradigm,
-    RelationalDriver, RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, SecretString,
-    ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry, SqlDialect, TableMeta,
+    default_spill_dir, now_epoch_ms, parse_postgres_explain_json, split_statements,
+    ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnMeta, ColumnSummary,
+    DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult, ForeignKeyMeta, HealthStatus,
+    IndexMeta, Paradigm, RelationalDriver, RelationalExecutionOutcome, RelationalSchema,
+    SchemaNamespace, SecretString, ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry,
+    SqlDialect, StatementKind, TableMeta,
 };
 use futures_util::TryStreamExt;
 use tokio::net::TcpStream;
@@ -175,19 +176,49 @@ struct PgConnState {
     conn_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+impl Drop for PgConnState {
+    fn drop(&mut self) {
+        if let Some(task) = self.conn_task.take() {
+            task.abort();
+        }
+    }
+}
+
+struct ConnTaskAbortGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for ConnTaskAbortGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+fn ensure_pg_read_only_safe(sql: &str) -> CairnResult<()> {
+    let stmts = split_statements(sql, SqlDialect::Postgres);
+    if stmts.iter().any(|s| s.kind != StatementKind::Read) {
+        return Err(CairnError::read_only_violation(
+            "PostgreSQL Read-Only mode blocks write, DDL, session-mutating, and transaction-control statements",
+        ));
+    }
+    Ok(())
+}
+
 async fn open_pg_client(
     opts: &PostgresConnectOptions,
     tunnel_local_addr: Option<SocketAddr>,
     read_only: bool,
 ) -> CairnResult<OpenedPgClient> {
-    let tls_hostname = opts.host.clone();
+    let dial_host = crate::strip_ipv6_brackets(&opts.host);
+    let tls_hostname = dial_host.to_string();
+    let host_display = crate::format_host_port(&opts.host, opts.port);
     let connect_timeout = opts
         .connect_timeout
         .filter(|d| !d.is_zero())
         .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
 
     let mut pg_cfg = tokio_postgres::Config::new();
-    pg_cfg.host(&opts.host);
+    pg_cfg.host(dial_host);
     pg_cfg.port(opts.port);
     pg_cfg.dbname(&opts.database);
     pg_cfg.user(&opts.username);
@@ -239,6 +270,7 @@ async fn open_pg_client(
             (client, task, None)
         };
 
+        let mut task_guard = ConnTaskAbortGuard(Some(conn_task));
         if read_only {
             client
                 .batch_execute(POSTGRES_READ_ONLY_SQL)
@@ -247,16 +279,18 @@ async fn open_pg_client(
         }
 
         let cancel_token = client.cancel_token();
-        Ok((Arc::new(client), cancel_token, conn_task, tls_for_cancel))
+        let live_task = task_guard
+            .0
+            .take()
+            .ok_or_else(|| CairnError::internal("PostgreSQL connection task missing"))?;
+        Ok((Arc::new(client), cancel_token, live_task, tls_for_cancel))
     };
 
     tokio::time::timeout(connect_timeout, connect_fut)
         .await
         .map_err(|_| {
             CairnError::timeout(format!(
-                "PostgreSQL connection to {}:{} timed out after {}s",
-                opts.host,
-                opts.port,
+                "PostgreSQL connection to {host_display} timed out after {}s",
                 connect_timeout.as_secs()
             ))
         })?
@@ -321,7 +355,7 @@ impl PostgresDriver {
         ensure_rustls_ring_provider();
 
         let tunnel_local_addr = tunnel.as_ref().map(SshTunnelHandle::local_addr);
-        let tls_hostname = opts.host.clone();
+        let tls_hostname = crate::strip_ipv6_brackets(&opts.host).to_string();
         let spill_dir = opts.spill_dir.clone().unwrap_or_else(default_spill_dir);
         let initial_ro = opts.read_only;
         let connect_timeout = opts
@@ -408,20 +442,23 @@ impl PostgresDriver {
         tls_hostname: String,
         tunnel_local_addr: Option<SocketAddr>,
     ) {
-        if let Some(addr) = tunnel_local_addr {
-            if let Ok(tcp) = TcpStream::connect(addr).await {
-                if let Some(cfg) = tls_cfg {
-                    let tls_connect = make_rustls_stream_connect(cfg, &tls_hostname);
-                    let _ = cancel_token.cancel_query_raw(tcp, tls_connect).await;
-                } else {
-                    let _ = cancel_token.cancel_query_raw(tcp, NoTls).await;
+        let cancel_fut = async move {
+            if let Some(addr) = tunnel_local_addr {
+                if let Ok(tcp) = TcpStream::connect(addr).await {
+                    if let Some(cfg) = tls_cfg {
+                        let tls_connect = make_rustls_stream_connect(cfg, &tls_hostname);
+                        let _ = cancel_token.cancel_query_raw(tcp, tls_connect).await;
+                    } else {
+                        let _ = cancel_token.cancel_query_raw(tcp, NoTls).await;
+                    }
                 }
+            } else if let Some(cfg) = tls_cfg {
+                let _ = cancel_token.cancel_query(MakeRustlsConnect::new(cfg)).await;
+            } else {
+                let _ = cancel_token.cancel_query(NoTls).await;
             }
-        } else if let Some(cfg) = tls_cfg {
-            let _ = cancel_token.cancel_query(MakeRustlsConnect::new(cfg)).await;
-        } else {
-            let _ = cancel_token.cancel_query(NoTls).await;
-        }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), cancel_fut).await;
     }
 
     /// Dynamically apply PostgreSQL session read-only / read-write transaction characteristics.
@@ -544,10 +581,13 @@ impl PostgresDriver {
         if self.flavor == PgFlavor::Redshift {
             let rows = client
                 .query(
-                    "SELECT pid::text, COALESCE(user_name, ''), '', '', 'query', 'running', \
-                            COALESCE((duration / 1000)::bigint, 0), COALESCE(text, '') \
-                     FROM stv_inflight \
-                     ORDER BY starttime ASC \
+                    "SELECT i.pid::text, COALESCE(u.usename, i.userid::text), '', '', 'query', \
+                            CASE WHEN i.suspended = 1 THEN 'suspended' ELSE 'running' END, \
+                            COALESCE(DATEDIFF(millisecond, i.starttime, GETDATE())::bigint, 0), \
+                            COALESCE(i.text, '') \
+                     FROM stv_inflight i \
+                     LEFT JOIN pg_user u ON u.usesysid = i.userid \
+                     ORDER BY i.starttime ASC \
                      LIMIT 200",
                     &[],
                 )
@@ -557,6 +597,7 @@ impl PostgresDriver {
             for row in rows {
                 let pid: String = row.try_get(0).unwrap_or_default();
                 let user_s: String = row.try_get(1).unwrap_or_default();
+                let state_s: String = row.try_get(5).unwrap_or_else(|_| "running".to_string());
                 let dur_i64: i64 = row.try_get(6).unwrap_or(0);
                 let query_s: String = row.try_get(7).unwrap_or_default();
                 out.push((
@@ -565,7 +606,7 @@ impl PostgresDriver {
                     None,
                     None,
                     Some("query".to_string()),
-                    Some("running".to_string()),
+                    Some(state_s),
                     u64::try_from(dur_i64).ok(),
                     (!query_s.is_empty()).then(|| cairn_core::Redactor::redact(&query_s)),
                 ));
@@ -728,6 +769,9 @@ impl PostgresDriver {
             return Err(CairnError::Cancelled);
         }
         let cleaned = crate::strip_leading_explain_prefix(sql);
+        if analyze && (self.is_read_only() || ctx.read_only) {
+            ensure_pg_read_only_safe(cleaned)?;
+        }
         let explain_sql = if analyze {
             format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {cleaned}")
         } else {
@@ -1216,6 +1260,7 @@ fn decode_pg_array(raw: &[u8]) -> Result<String, String> {
     }
 
     let mut dims = Vec::with_capacity(ndim_u);
+    let mut total_elems = 1usize;
     for i in 0..ndim_u {
         let base = 12 + i * 8;
         let dim_len = i32::from_be_bytes([raw[base], raw[base + 1], raw[base + 2], raw[base + 3]]);
@@ -1224,7 +1269,22 @@ fn decode_pg_array(raw: &[u8]) -> Result<String, String> {
                 "negative PG binary array dimension length: {dim_len}"
             ));
         }
-        dims.push(dim_len as usize);
+        let d = dim_len as usize;
+        total_elems = total_elems
+            .checked_mul(d)
+            .ok_or_else(|| "PG binary array element count overflow".to_string())?;
+        if total_elems > 1_000_000 {
+            return Err(format!(
+                "PG binary array element count ({total_elems}) exceeds 1,000,000 safety limit"
+            ));
+        }
+        dims.push(d);
+    }
+    let remaining_bytes = raw.len().saturating_sub(header_end);
+    if total_elems > remaining_bytes / 4 {
+        return Err(format!(
+            "truncated PG binary array: {total_elems} elements cannot fit in {remaining_bytes} bytes"
+        ));
     }
 
     let elem_ty = Type::from_oid(elem_oid).unwrap_or(Type::TEXT);
@@ -1815,6 +1875,7 @@ async fn stream_pg_rows_to_arrow(
     client: &Client,
     stmt: &tokio_postgres::Statement,
     spill_dir: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> CairnResult<(ArrowPageHandle, Vec<ColumnSummary>)> {
     let cols = stmt.columns();
     let pg_types: Vec<Type> = cols.iter().map(|c| c.type_().clone()).collect();
@@ -1838,14 +1899,21 @@ async fn stream_pg_rows_to_arrow(
     let mut writer = ArrowPageWriter::create(spill_dir, Arc::clone(&schema))?;
 
     let empty_params: [&(dyn tokio_postgres::types::ToSql + Sync); 0] = [];
-    let stream = client
-        .query_raw(stmt, empty_params)
-        .await
-        .map_err(map_pg_error)?;
+    let stream = tokio::select! {
+        () = cancel.cancelled() => return Err(CairnError::Cancelled),
+        r = client.query_raw(stmt, empty_params) => r.map_err(map_pg_error)?,
+    };
     futures_util::pin_mut!(stream);
 
     let mut chunk: Vec<Row> = Vec::with_capacity(STREAM_BATCH_ROWS.min(256));
-    while let Some(row) = stream.try_next().await.map_err(map_pg_error)? {
+    loop {
+        let next_row = tokio::select! {
+            () = cancel.cancelled() => return Err(CairnError::Cancelled),
+            r = stream.try_next() => r.map_err(map_pg_error)?,
+        };
+        let Some(row) = next_row else {
+            break;
+        };
         chunk.push(row);
         if chunk.len() >= STREAM_BATCH_ROWS {
             let batch = build_pg_batch(&schema, &kinds, &pg_types, &chunk)?;
@@ -2193,6 +2261,9 @@ impl RelationalDriver for PostgresDriver {
         if ctx.cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
+        if self.is_read_only() || ctx.read_only {
+            ensure_pg_read_only_safe(sql)?;
+        }
 
         let (client, cancel_token) = self.ensure_client().await?;
         let request_id = ctx.request_id;
@@ -2222,10 +2293,13 @@ impl RelationalDriver for PostgresDriver {
 
         let started = Instant::now();
         let result = async {
-            let stmt = client.prepare(sql).await.map_err(map_pg_error)?;
+            let stmt = tokio::select! {
+                () = ctx.cancel.cancelled() => return Err(CairnError::Cancelled),
+                r = client.prepare(sql) => r.map_err(map_pg_error)?,
+            };
             if !stmt.columns().is_empty() {
                 let (handle, columns) =
-                    stream_pg_rows_to_arrow(&client, &stmt, &self.spill_dir).await?;
+                    stream_pg_rows_to_arrow(&client, &stmt, &self.spill_dir, &ctx.cancel).await?;
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 Ok(RelationalExecutionOutcome::ResultSet {
                     handle,
@@ -2233,7 +2307,10 @@ impl RelationalDriver for PostgresDriver {
                     elapsed_ms,
                 })
             } else {
-                let affected = client.execute(&stmt, &[]).await.map_err(map_pg_error)?;
+                let affected = tokio::select! {
+                    () = ctx.cancel.cancelled() => return Err(CairnError::Cancelled),
+                    r = client.execute(&stmt, &[]) => r.map_err(map_pg_error)?,
+                };
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 Ok(RelationalExecutionOutcome::Affected {
                     rows_affected: affected,
@@ -2487,6 +2564,9 @@ impl RelationalDriver for PostgresDriver {
             return Err(CairnError::Cancelled);
         }
         let cleaned = crate::strip_leading_explain_prefix(sql);
+        if analyze && (self.is_read_only() || ctx.read_only) {
+            ensure_pg_read_only_safe(cleaned)?;
+        }
         match self.flavor {
             PgFlavor::Postgres => {
                 let raw_json = self.fetch_explain_json_raw(ctx, sql, analyze).await?;
@@ -2621,21 +2701,61 @@ impl RelationalDriver for PostgresDriver {
                     ddl,
                 })
             }
-            PgFlavor::CockroachDb => Ok(TableInfoSummary {
-                table_name: table.to_string(),
-                namespace: Some(schema_name.to_string()),
-                table_type: "table".to_string(),
-                exact_row_count,
-                data_size_bytes: None,
-                index_size_bytes: None,
-                total_size_bytes: None,
-                engine_name: Some("CockroachDB".to_string()),
-                collation: None,
-                comment: None,
-                parent_table: None,
-                ddl,
-            }),
+            PgFlavor::CockroachDb => {
+                let exists_row = client
+                    .query_opt(
+                        "SELECT table_type FROM information_schema.tables \
+                         WHERE table_schema = $1 AND table_name = $2 LIMIT 1",
+                        &[&schema_name, &table],
+                    )
+                    .await
+                    .map_err(map_pg_error)?;
+                let Some(row) = exists_row else {
+                    return Err(CairnError::not_found(format!(
+                        "CockroachDB relation `{schema_name}.{table}` not found"
+                    )));
+                };
+                let raw_type: String = row.try_get(0).unwrap_or_else(|_| "BASE TABLE".to_string());
+                let table_type = if raw_type.to_ascii_uppercase().contains("VIEW") {
+                    "view".to_string()
+                } else {
+                    "table".to_string()
+                };
+                Ok(TableInfoSummary {
+                    table_name: table.to_string(),
+                    namespace: Some(schema_name.to_string()),
+                    table_type,
+                    exact_row_count,
+                    data_size_bytes: None,
+                    index_size_bytes: None,
+                    total_size_bytes: None,
+                    engine_name: Some("CockroachDB".to_string()),
+                    collation: None,
+                    comment: None,
+                    parent_table: None,
+                    ddl,
+                })
+            }
             PgFlavor::Redshift => {
+                let exists_row = client
+                    .query_opt(
+                        "SELECT table_type FROM information_schema.tables \
+                         WHERE table_schema = $1 AND table_name = $2 LIMIT 1",
+                        &[&schema_name, &table],
+                    )
+                    .await
+                    .map_err(map_pg_error)?;
+                let Some(row) = exists_row else {
+                    return Err(CairnError::not_found(format!(
+                        "Amazon Redshift relation `{schema_name}.{table}` not found"
+                    )));
+                };
+                let raw_type: String = row.try_get(0).unwrap_or_else(|_| "BASE TABLE".to_string());
+                let table_type = if raw_type.to_ascii_uppercase().contains("VIEW") {
+                    "view".to_string()
+                } else {
+                    "table".to_string()
+                };
                 let size_bytes = client
                     .query_opt(
                         "SELECT size::bigint FROM svv_table_info WHERE schema = $1 AND \"table\" = $2 LIMIT 1",
@@ -2651,7 +2771,7 @@ impl RelationalDriver for PostgresDriver {
                 Ok(TableInfoSummary {
                     table_name: table.to_string(),
                     namespace: Some(schema_name.to_string()),
-                    table_type: "table".to_string(),
+                    table_type,
                     exact_row_count,
                     data_size_bytes: size_bytes,
                     index_size_bytes: None,
@@ -2710,14 +2830,19 @@ async fn introspect_cockroach_schema(client: &Client) -> CairnResult<RelationalS
     let fk_rows = client
         .query(
             "SELECT kcu.table_schema, kcu.table_name, kcu.constraint_name, \
-                    ccu.table_schema, ccu.table_name, kcu.column_name, ccu.column_name \
+                    r_kcu.table_schema, r_kcu.table_name, kcu.column_name, r_kcu.column_name \
              FROM information_schema.table_constraints tc \
              JOIN information_schema.key_column_usage kcu \
                ON tc.constraint_name = kcu.constraint_name \
               AND tc.table_schema = kcu.table_schema \
-             JOIN information_schema.constraint_column_usage ccu \
-               ON ccu.constraint_name = tc.constraint_name \
-              AND ccu.table_schema = tc.table_schema \
+              AND tc.table_name = kcu.table_name \
+             JOIN information_schema.referential_constraints rc \
+               ON rc.constraint_name = tc.constraint_name \
+              AND rc.constraint_schema = tc.table_schema \
+             JOIN information_schema.key_column_usage r_kcu \
+               ON r_kcu.constraint_name = rc.unique_constraint_name \
+              AND r_kcu.constraint_schema = rc.unique_constraint_schema \
+              AND r_kcu.ordinal_position = kcu.position_in_unique_constraint \
              WHERE tc.constraint_type = 'FOREIGN KEY' \
                AND tc.table_schema NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension') \
              ORDER BY kcu.table_schema, kcu.table_name, kcu.constraint_name, kcu.ordinal_position",
@@ -2794,14 +2919,19 @@ async fn introspect_redshift_schema(client: &Client) -> CairnResult<RelationalSc
     let fk_rows = client
         .query(
             "SELECT kcu.table_schema, kcu.table_name, kcu.constraint_name, \
-                    ccu.table_schema, ccu.table_name, kcu.column_name, ccu.column_name \
+                    r_kcu.table_schema, r_kcu.table_name, kcu.column_name, r_kcu.column_name \
              FROM information_schema.table_constraints tc \
              JOIN information_schema.key_column_usage kcu \
                ON tc.constraint_name = kcu.constraint_name \
               AND tc.table_schema = kcu.table_schema \
-             JOIN information_schema.constraint_column_usage ccu \
-               ON ccu.constraint_name = tc.constraint_name \
-              AND ccu.table_schema = tc.table_schema \
+              AND tc.table_name = kcu.table_name \
+             JOIN information_schema.referential_constraints rc \
+               ON rc.constraint_name = tc.constraint_name \
+              AND rc.constraint_schema = tc.table_schema \
+             JOIN information_schema.key_column_usage r_kcu \
+               ON r_kcu.constraint_name = rc.unique_constraint_name \
+              AND r_kcu.constraint_schema = rc.unique_constraint_schema \
+              AND r_kcu.ordinal_position = kcu.position_in_unique_constraint \
              WHERE tc.constraint_type = 'FOREIGN KEY' \
                AND tc.table_schema NOT IN ('pg_catalog', 'information_schema', 'pg_internal') \
              ORDER BY kcu.table_schema, kcu.table_name, kcu.constraint_name, kcu.ordinal_position",

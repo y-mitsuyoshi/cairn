@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { useI18n } from "../../i18n";
 import type { EngineId, ParamBindValue, QueryParamSpec } from "../../ipc/tauriClient";
 import { type SpannerDialectKind, previewBindSqlParams } from "../../utils/sqlUtils";
 
@@ -94,6 +95,7 @@ export function QueryParamsModal({
   onClose,
   onExecute,
 }: QueryParamsModalProps) {
+  const { t } = useI18n();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const initialValuesRef = useRef(initialValues);
@@ -164,7 +166,7 @@ export function QueryParamsModal({
       role="dialog"
       aria-modal="true"
       aria-label="Bind SQL Query Parameters"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-6 backdrop-blur-xs dark:bg-slate-950/75"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-6 backdrop-blur-[2px]"
       onClick={onClose}
       onKeyDown={(e) => {
         if (e.key === "Escape") {
@@ -190,19 +192,20 @@ export function QueryParamsModal({
     >
       <div
         ref={dialogRef}
-        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        style={{ boxShadow: "var(--shadow-modal)" }}
+        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Bind Query Parameters ({specs.length})
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-4 py-3">
+          <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+            {t("modal.queryParams")} ({specs.length})
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="rounded border border-slate-300 px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            Close
+            {t("common.close")}
           </button>
         </div>
 
@@ -222,13 +225,13 @@ export function QueryParamsModal({
               return (
                 <div
                   key={spec.name}
-                  className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/60"
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5"
                 >
                   <div className="mb-1.5 flex items-center justify-between">
-                    <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                    <span className="font-mono font-semibold text-[var(--accent)]">
                       {spec.style === "mustache" ? `{{${spec.name}}}` : `:${spec.name}`}
                     </span>
-                    <span className="text-[10px] text-slate-500">
+                    <span className="text-[10px] text-[var(--text-muted)]">
                       {spec.occurrences} {spec.occurrences === 1 ? "occurrence" : "occurrences"}
                     </span>
                   </div>
@@ -245,7 +248,7 @@ export function QueryParamsModal({
                           },
                         }))
                       }
-                      className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[var(--text-primary)]"
                     >
                       <option value="string">string</option>
                       <option value="int">int</option>
@@ -256,7 +259,7 @@ export function QueryParamsModal({
                     </select>
 
                     {draft.type === "bool" ? (
-                      <label className="flex cursor-pointer items-center gap-1.5 text-slate-700 dark:text-slate-200">
+                      <label className="flex cursor-pointer items-center gap-1.5 text-[var(--text-primary)]">
                         <input
                           type="checkbox"
                           aria-label={`Value for ${spec.name}`}
@@ -267,12 +270,12 @@ export function QueryParamsModal({
                               [spec.name]: { ...draft, boolVal: e.target.checked },
                             }))
                           }
-                          className="h-3.5 w-3.5 accent-emerald-500"
+                          className="h-3.5 w-3.5 accent-[var(--accent-solid)]"
                         />
                         <span className="font-mono">{draft.boolVal ? "TRUE" : "FALSE"}</span>
                       </label>
                     ) : draft.type === "null" ? (
-                      <span className="font-mono italic text-slate-500">NULL</span>
+                      <span className="font-mono italic text-[var(--text-muted)]">NULL</span>
                     ) : (
                       <input
                         type="text"
@@ -293,41 +296,39 @@ export function QueryParamsModal({
                                 ? "table or column name"
                                 : "parameter value"
                         }
-                        className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        className="flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                       />
                     )}
                   </div>
                   {err ? (
-                    <p className="mt-1 font-mono text-[11px] text-red-600 dark:text-red-400">
-                      {err}
-                    </p>
+                    <p className="mt-1 font-mono text-[11px] text-[var(--env-prod)]">{err}</p>
                   ) : null}
                 </div>
               );
             })}
 
             <div>
-              <div className="mb-1 text-[10px] font-semibold uppercase text-slate-500">
+              <div className="mb-1 text-[10px] font-semibold uppercase text-[var(--text-muted)]">
                 SQL Preview
               </div>
-              <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded border border-slate-200 bg-slate-100 p-2.5 font-mono text-[11px] text-slate-900 dark:border-slate-800 dark:bg-slate-950 dark:text-emerald-300">
+              <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 font-mono text-[11px] text-[var(--text-primary)]">
                 {previewSql}
               </pre>
             </div>
           </div>
 
-          <div className="flex justify-end gap-2 border-t border-slate-200 px-4 py-3 text-xs dark:border-slate-800">
+          <div className="flex justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 px-4 py-3 text-xs">
             <button
               type="button"
               onClick={onClose}
-              className="rounded border border-slate-300 px-3 py-1 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              Cancel
+              {t("conn.cancel")}
             </button>
             <button
               type="submit"
               disabled={hasErrors}
-              className="rounded bg-emerald-600 px-4 py-1 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+              className="rounded-lg bg-[var(--accent-solid)] px-4 py-1 font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
             >
               Execute with Parameters
             </button>

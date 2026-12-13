@@ -664,3 +664,89 @@ fn round4_m7_csv_formula_guard_defaults_true_and_neutralizes_whitespace_prefixed
     assert!(csv.contains("\"'\n=CMD|' /C calc'!A0\""), "{csv}");
     assert!(csv.contains("\nsafe\n"), "{csv}");
 }
+
+#[test]
+fn round5_streaming_json_preserves_column_order_tsql_bools_and_ndjson_cached_reads() {
+    let dir = tempdir().unwrap();
+    // Deliberately non-alphabetical column names to verify direct streaming preserves schema order
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("z_id", DataType::Int64, false),
+        Field::new("a_flag", DataType::Boolean, false),
+        Field::new("m_label", DataType::Utf8, true),
+    ]));
+    let mut writer = ArrowPageWriter::create(dir.path(), Arc::clone(&schema)).unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1i64, 9_007_199_254_740_993i64])),
+            Arc::new(BooleanArray::from(vec![true, false])),
+            Arc::new(StringArray::from(vec![Some("hi"), None])),
+        ],
+    )
+    .unwrap();
+    writer.write_batch(&batch).unwrap();
+    let handle = writer.finish().unwrap();
+    let cancel = CancellationToken::new();
+
+    let mut json_buf = Vec::new();
+    handle
+        .export_to_writer(
+            ExportFormat::Ndjson,
+            &ExportOptions::default(),
+            &mut json_buf,
+            &cancel,
+        )
+        .unwrap();
+    let ndjson = String::from_utf8(json_buf).unwrap();
+    let lines: Vec<&str> = ndjson.lines().collect();
+    assert_eq!(lines[0], r#"{"z_id":1,"a_flag":true,"m_label":"hi"}"#);
+    assert_eq!(
+        lines[1],
+        r#"{"z_id":"9007199254740993","a_flag":false,"m_label":null}"#
+    );
+
+    // T-SQL SQL export emits 1 / 0 for boolean columns
+    let mut tsql_buf = Vec::new();
+    handle
+        .export_to_writer(
+            ExportFormat::Sql,
+            &ExportOptions {
+                table_name: Some("dbo.items".to_string()),
+                dialect: Some(SqlDialect::TSql),
+                csv_formula_guard: true,
+            },
+            &mut tsql_buf,
+            &cancel,
+        )
+        .unwrap();
+    let tsql = String::from_utf8(tsql_buf).unwrap();
+    assert!(tsql.contains("VALUES (1, 1, 'hi');"), "{tsql}");
+    assert!(
+        tsql.contains("VALUES (9007199254740993, 0, NULL);"),
+        "{tsql}"
+    );
+
+    // NdjsonPageHandle cached readers serve multiple forward/backward seeks and clean up on drop
+    let mut nw = NdjsonPageWriter::create(dir.path()).unwrap();
+    for i in 0..20 {
+        nw.push_json_line(&format!(r#"{{"i":{i}}}"#)).unwrap();
+    }
+    let nh = nw.finish().unwrap();
+    let dp = nh.data_path.clone();
+    let ip = nh.index_path.clone();
+    assert_eq!(
+        nh.read_slice(10, 2).unwrap(),
+        vec![r#"{"i":10}"#, r#"{"i":11}"#]
+    );
+    assert_eq!(
+        nh.read_slice(0, 2).unwrap(),
+        vec![r#"{"i":0}"#, r#"{"i":1}"#]
+    );
+    assert_eq!(
+        String::from_utf8(nh.read_slice_bytes(5, 1).unwrap()).unwrap(),
+        "{\"i\":5}\n"
+    );
+    drop(nh);
+    assert!(!dp.exists());
+    assert!(!ip.exists());
+}

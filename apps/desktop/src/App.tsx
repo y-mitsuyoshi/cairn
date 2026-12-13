@@ -2,15 +2,11 @@ import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState
 
 import { ConnectionBar } from "./components/ConnectionBar";
 import { SchemaExplorer } from "./components/SchemaExplorer";
-import { SqlEditor, type SqlEditorHandle } from "./components/SqlEditor";
-import { VirtualResultGrid } from "./components/VirtualResultGrid";
+import type { SqlEditorHandle } from "./components/SqlEditor";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { WelcomeWorkspace } from "./components/WelcomeWorkspace";
-import { ActivityConsoleDrawer } from "./components/console/ActivityConsoleDrawer";
 import { PendingChangesBar } from "./components/grid/PendingChangesBar";
 import type { PaletteCommand } from "./components/palette/CommandPalette";
-import { TableInfoView } from "./components/table/TableInfoView";
-import { TableRelationsView } from "./components/table/TableRelationsView";
-import { TableStructureView } from "./components/table/TableStructureView";
 import { ErrorBanner } from "./components/ui/ErrorBanner";
 import {
   IconClose,
@@ -25,13 +21,15 @@ import {
 import { Kbd } from "./components/ui/Kbd";
 import { StatusBar } from "./components/ui/StatusBar";
 import { ToastContainer } from "./components/ui/ToastContainer";
-import { useI18n } from "./i18n";
-import type {
-  EngineId,
-  ParamBindValue,
-  QueryParamSpec,
-  QueryResultMeta,
-  TableMeta,
+import { SUPPORTED_LOCALES, useI18n } from "./i18n";
+import {
+  type EngineId,
+  type EnvironmentTag,
+  type ParamBindValue,
+  type QueryParamSpec,
+  type QueryResultMeta,
+  type TableMeta,
+  isTauriRuntime,
 } from "./ipc/tauriClient";
 import {
   type ActiveParadigm,
@@ -40,11 +38,43 @@ import {
 } from "./store/sessionStore";
 import { useStagingStore } from "./store/stagingStore";
 import { useToastStore } from "./store/toastStore";
-import { engineToParadigm, getColorTagCssVar, getEngineMeta } from "./utils/engineCatalog";
+import {
+  type ConnectionColorTag,
+  engineToParadigm,
+  getColorTagCssVar,
+  getEngineMeta,
+} from "./utils/engineCatalog";
 import type { ErrorRecoveryAction } from "./utils/errorDiagnosis";
 import { quoteQualifiedTableName, quoteSqlIdentifier } from "./utils/exportData";
-import { findTableMeta } from "./utils/sqlUtils";
+import { buildSelectLimitSql, findTableMeta } from "./utils/sqlUtils";
 
+const LazySqlEditor = lazy(() =>
+  import("./components/SqlEditor").then((m) => ({ default: m.SqlEditor })),
+);
+const LazyVirtualResultGrid = lazy(() =>
+  import("./components/VirtualResultGrid").then((m) => ({ default: m.VirtualResultGrid })),
+);
+const LazyTableStructureView = lazy(() =>
+  import("./components/table/TableStructureView").then((m) => ({
+    default: m.TableStructureView,
+  })),
+);
+const LazyTableRelationsView = lazy(() =>
+  import("./components/table/TableRelationsView").then((m) => ({
+    default: m.TableRelationsView,
+  })),
+);
+const LazyTableInfoView = lazy(() =>
+  import("./components/table/TableInfoView").then((m) => ({ default: m.TableInfoView })),
+);
+const LazyErDiagramView = lazy(() =>
+  import("./components/er/ErDiagramView").then((m) => ({ default: m.ErDiagramView })),
+);
+const LazyActivityConsoleDrawer = lazy(() =>
+  import("./components/console/ActivityConsoleDrawer").then((m) => ({
+    default: m.ActivityConsoleDrawer,
+  })),
+);
 const LazyDocumentViewer = lazy(() =>
   import("./components/document/DocumentViewer").then((m) => ({ default: m.DocumentViewer })),
 );
@@ -123,9 +153,30 @@ const WorkspaceTabBar = memo(function WorkspaceTabBar({
   onOpenPalette: () => void;
 }) {
   const { t } = useI18n();
-  const tabs = store((s) => s.tabs);
+  // Subscribe only to tab header metadata so SQL typing never re-renders the tab strip.
+  const tabsMetaKey = store((s) =>
+    s.tabs
+      .map(
+        (tab) =>
+          `${tab.id}\u0000${tab.title}\u0000${tab.connection?.engine ?? ""}\u0000${tab.connection?.environment ?? ""}\u0000${tab.connectedMeta?.colorTag ?? ""}`,
+      )
+      .join("\u0001"),
+  );
+  const tabSummaries = useMemo(() => {
+    if (!tabsMetaKey) return [];
+    return tabsMetaKey.split("\u0001").map((entry) => {
+      const [id = "", title = "", eng = "", env = "", colorTag = ""] = entry.split("\u0000");
+      return {
+        id,
+        title,
+        engine: (eng || null) as EngineId | null,
+        environment: (env || null) as EnvironmentTag | null,
+        colorTag: (colorTag || undefined) as ConnectionColorTag | undefined,
+      };
+    });
+  }, [tabsMetaKey]);
   const activeTabId = store((s) => s.activeTabId);
-  const connection = store((s) => s.connection);
+  const connectionEnv = store((s) => s.connection?.environment ?? null);
   const environment = store((s) => s.environment);
   const addTab = store((s) => s.addTab);
   const closeTab = store((s) => s.closeTab);
@@ -140,7 +191,7 @@ const WorkspaceTabBar = memo(function WorkspaceTabBar({
     (s) => Object.keys(s.updates).length + s.inserts.length + Object.keys(s.deletes).length,
   );
 
-  const isProd = (connection?.environment ?? environment) === "production";
+  const isProd = (connectionEnv ?? environment) === "production";
 
   const commitRename = () => {
     if (renamingTabId) {
@@ -160,12 +211,12 @@ const WorkspaceTabBar = memo(function WorkspaceTabBar({
       }`}
     >
       <div role="tablist" aria-label="Workspace tabs" className="flex items-center gap-1">
-        {tabs.map((tab) => {
+        {tabSummaries.map((tab) => {
           const isActive = tab.id === activeTabId;
-          const tabEnv = tab.connection?.environment;
-          const tabConnected = Boolean(tab.connection);
-          const dotColor = tab.connectedMeta?.colorTag
-            ? getColorTagCssVar(tab.connectedMeta.colorTag)
+          const tabEnv = tab.environment;
+          const tabConnected = Boolean(tab.engine);
+          const dotColor = tab.colorTag
+            ? getColorTagCssVar(tab.colorTag)
             : tabEnv === "production"
               ? "var(--env-prod)"
               : tabEnv === "staging"
@@ -178,8 +229,8 @@ const WorkspaceTabBar = memo(function WorkspaceTabBar({
               role="tab"
               aria-selected={isActive}
               title={
-                tab.connection
-                  ? `${tab.title} — ${getEngineMeta(tab.connection.engine).label} (${tab.connection.environment})`
+                tab.engine && tab.environment
+                  ? `${tab.title} — ${getEngineMeta(tab.engine).label} (${tab.environment})`
                   : `${tab.title} (double-click to rename)`
               }
               className={`group flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] transition ${
@@ -238,7 +289,7 @@ const WorkspaceTabBar = memo(function WorkspaceTabBar({
               >
                 <IconCopy size={10} />
               </button>
-              {tabs.length > 1 ? (
+              {tabSummaries.length > 1 ? (
                 <button
                   type="button"
                   aria-label={`Close tab ${tab.title}`}
@@ -293,6 +344,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
   heightPx,
   onOpenSavedQueries,
   onPromptParams,
+  onCursorOffsetChange,
 }: {
   store: typeof useSessionStore;
   heightPx: number;
@@ -302,10 +354,16 @@ const SqlEditorSection = memo(function SqlEditorSection({
     specs: QueryParamSpec[],
     mode: "execute" | "explain" | "explain_analyze",
   ) => void;
+  onCursorOffsetChange: (byteOffset: number) => void;
 }) {
   const { t } = useI18n();
   const editorRef = useRef<SqlEditorHandle | null>(null);
   const activeTabId = store((s) => s.activeTabId);
+  const activeTabIdsKey = store((s) => s.tabs.map((tab) => tab.id).join("\u0000"));
+  const activeTabIds = useMemo(
+    () => activeTabIdsKey.split("\u0000").filter(Boolean),
+    [activeTabIdsKey],
+  );
   const connection = store((s) => s.connection);
   const engine = store((s) => s.engine);
   const spannerDialect = store((s) => s.spannerDialect);
@@ -391,7 +449,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
           className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-solid)] px-3 py-1 text-xs font-semibold text-[var(--accent-fg)] transition hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
         >
           <IconPlay size={11} />
-          <span>{isExecuting ? "Running…" : t("editor.run")}</span>
+          <span>{isExecuting ? t("editor.running") : t("editor.run")}</span>
           <Kbd shortcut="Mod+Enter" className="hidden border-white/25 bg-white/15 text-white sm:inline-flex" />
         </button>
         <button
@@ -437,7 +495,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
           title="Find & Replace in SQL (Cmd/Ctrl+F)"
           className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
-          Find
+          {t("editor.find")}
         </button>
         {isExecuting ? (
           <button
@@ -450,21 +508,34 @@ const SqlEditorSection = memo(function SqlEditorSection({
         ) : null}
       </div>
 
-      <SqlEditor
-        editorRef={editorRef}
-        tabId={activeTabId}
-        value={sql}
-        engine={connection?.engine ?? engine}
-        spannerDialect={spannerDialect}
-        schema={schema}
-        theme={theme}
-        isProduction={isProd}
-        heightPx={heightPx}
-        onChange={setSql}
-        onExecute={handleRun}
-        onRunCurrent={handleRunCurrent}
-        onSaveSnippet={onOpenSavedQueries}
-      />
+      <Suspense
+        fallback={
+          <div
+            style={{ height: `${heightPx}px` }}
+            className="flex shrink-0 items-center justify-center border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--text-muted)]"
+          >
+            {t("common.loading")}
+          </div>
+        }
+      >
+        <LazySqlEditor
+          editorRef={editorRef}
+          tabId={activeTabId}
+          activeTabIds={activeTabIds}
+          value={sql}
+          engine={connection?.engine ?? engine}
+          spannerDialect={spannerDialect}
+          schema={schema}
+          theme={theme}
+          isProduction={isProd}
+          heightPx={heightPx}
+          onChange={setSql}
+          onExecute={handleRun}
+          onRunCurrent={handleRunCurrent}
+          onCursorOffsetChange={onCursorOffsetChange}
+          onSaveSnippet={onOpenSavedQueries}
+        />
+      </Suspense>
     </>
   );
 });
@@ -478,6 +549,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   onImportTable,
   onOpenSavedQueries,
   onPromptParams,
+  onCursorOffsetChange,
   onLaunchDemo,
   onErrorRecoveryAction,
 }: {
@@ -493,6 +565,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
     specs: QueryParamSpec[],
     mode: "execute" | "explain" | "explain_analyze",
   ) => void;
+  onCursorOffsetChange: (byteOffset: number) => void;
   onLaunchDemo: () => void;
   onErrorRecoveryAction: (action: ErrorRecoveryAction) => void;
 }) {
@@ -525,6 +598,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   const refreshSchema = store((s) => s.refreshSchema);
   const setSql = store((s) => s.setSql);
   const setWorkspaceMode = store((s) => s.setWorkspaceMode);
+  const setActiveTable = store((s) => s.setActiveTable);
   const openTable = store((s) => s.openTable);
   const loadTableInfo = store((s) => s.loadTableInfo);
   const pushFkHistory = store((s) => s.pushFkHistory);
@@ -568,6 +642,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
 
   const activeEngine = connection?.engine ?? engine;
   const effectiveRo = connection?.readOnly ?? readOnly;
+  const stagingTableName = useStagingStore((s) => s.tableName);
 
   // Resolve active TableMeta from schema for Structure / Relations / Table Info modes
   const resolvedActiveTable = useMemo<{ namespace: string | null; meta: TableMeta } | null>(() => {
@@ -579,9 +654,8 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
       const found = findTableMeta(schema, qual);
       if (found) return { namespace: found.namespace || null, meta: found.table };
     }
-    const stagingName = useStagingStore.getState().tableName;
-    if (stagingName) {
-      const found = findTableMeta(schema, stagingName);
+    if (stagingTableName) {
+      const found = findTableMeta(schema, stagingTableName);
       if (found) return { namespace: found.namespace || null, meta: found.table };
     }
     for (const ns of schema.namespaces) {
@@ -589,7 +663,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
       if (first) return { namespace: ns.name || null, meta: first };
     }
     return null;
-  }, [activeTable, schema]);
+  }, [activeTable, schema, stagingTableName]);
 
   const activeTableLabel = resolvedActiveTable
     ? resolvedActiveTable.namespace &&
@@ -666,7 +740,9 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   );
 
   const handleExecuteDdl = useCallback(
-    async (ddlSql: string): Promise<{ ok: boolean; error?: string }> => {
+    async (
+      ddlSql: string,
+    ): Promise<{ ok: boolean; needsConfirmation?: boolean; error?: string }> => {
       const res = await executeSqlText(ddlSql);
       if (res.ok) {
         await refreshSchema(true);
@@ -676,7 +752,11 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
         return { ok: true };
       }
       if (res.needsConfirmation) {
-        return { ok: false, error: "Confirmation required — review the confirmation banner above." };
+        return {
+          ok: false,
+          needsConfirmation: true,
+          error: "Confirmation required — review the confirmation banner above.",
+        };
       }
       return { ok: false, error: res.error ?? "Failed to execute DDL statement." };
     },
@@ -704,12 +784,21 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
       setActivePinId(null);
       const cur = store.getState();
       const prevTable = activeTableLabel || useStagingStore.getState().tableName || "Previous";
+      const targetMeta = findTableMeta(schema, targetTable);
+      const nextActiveTable = targetMeta
+        ? { namespace: targetMeta.namespace || null, name: targetMeta.table.name }
+        : { namespace: null, name: targetTable };
       if (inNewTab) {
         const matchedProfile = connectedMeta?.profileId
           ? profiles.find((p) => p.profile_id === connectedMeta.profileId)
           : undefined;
         if (matchedProfile) {
           void connectInNewTab(matchedProfile).then(() => {
+            const post = store.getState();
+            if (post.errorMessage || !post.connection) {
+              return;
+            }
+            setActiveTable(nextActiveTable);
             useStagingStore.getState().setTableName(targetTable);
             void executeSqlText(fkSql, { updateEditor: true });
           });
@@ -723,6 +812,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
         return;
       }
       pushFkHistory({ tableName: prevTable, label: prevTable, sql: cur.sql });
+      setActiveTable(nextActiveTable);
       useStagingStore.getState().setTableName(targetTable);
       void executeSqlText(fkSql, { updateEditor: true });
     },
@@ -734,6 +824,8 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
       executeSqlText,
       profiles,
       pushFkHistory,
+      schema,
+      setActiveTable,
       setSql,
       store,
     ],
@@ -822,6 +914,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                   ["structure", t("mode.structure")],
                   ["relations", t("mode.relations")],
                   ["info", t("mode.info")],
+                  ["er", t("mode.erDiagram")],
                   ["query", t("mode.query")],
                 ] as const
               ).map(([modeId, label]) => {
@@ -858,7 +951,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                   onClick={() => handleSelectMode("query")}
                   className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
-                  Edit SQL
+                  {t("editor.editSql")}
                 </button>
               ) : null}
             </div>
@@ -903,37 +996,79 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
         ) : null}
 
         {workspaceMode === "structure" && showModeBar ? (
-          <TableStructureView
-            namespace={resolvedActiveTable?.namespace ?? null}
-            table={resolvedActiveTable?.meta ?? null}
-            readOnly={effectiveRo}
-            onBuildDdl={buildDdlSql}
-            onExecuteDdl={handleExecuteDdl}
-          />
+          <Suspense
+            fallback={
+              <div className="flex flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
+                {t("common.loading")}
+              </div>
+            }
+          >
+            <LazyTableStructureView
+              namespace={resolvedActiveTable?.namespace ?? null}
+              table={resolvedActiveTable?.meta ?? null}
+              readOnly={effectiveRo}
+              onBuildDdl={buildDdlSql}
+              onExecuteDdl={handleExecuteDdl}
+            />
+          </Suspense>
         ) : workspaceMode === "relations" && showModeBar ? (
-          <TableRelationsView
-            namespace={resolvedActiveTable?.namespace ?? null}
-            table={resolvedActiveTable?.meta ?? null}
-            schema={schema}
-            onJumpToTable={(ns, tbl) => void openTable(ns, tbl, "content")}
-            onOpenErDiagram={onOpenErDiagram}
-          />
+          <Suspense
+            fallback={
+              <div className="flex flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
+                {t("common.loading")}
+              </div>
+            }
+          >
+            <LazyTableRelationsView
+              namespace={resolvedActiveTable?.namespace ?? null}
+              table={resolvedActiveTable?.meta ?? null}
+              schema={schema}
+              onJumpToTable={(ns, tbl) => void openTable(ns, tbl, "content")}
+              onOpenErDiagram={onOpenErDiagram}
+            />
+          </Suspense>
         ) : workspaceMode === "info" && showModeBar ? (
-          <TableInfoView
-            namespace={resolvedActiveTable?.namespace ?? null}
-            table={resolvedActiveTable?.meta ?? null}
-            tableInfo={tableInfo}
-            loading={isLoadingTableInfo}
-            readOnly={effectiveRo}
-            onRefresh={() => {
-              if (resolvedActiveTable) {
-                void loadTableInfo(resolvedActiveTable.namespace, resolvedActiveTable.meta.name);
-              }
-            }}
-            onExportSqlDump={handleExportActiveSqlDump}
-            onBuildDdl={buildDdlSql}
-            onExecuteDdl={handleExecuteDdl}
-          />
+          <Suspense
+            fallback={
+              <div className="flex flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
+                {t("common.loading")}
+              </div>
+            }
+          >
+            <LazyTableInfoView
+              namespace={resolvedActiveTable?.namespace ?? null}
+              table={resolvedActiveTable?.meta ?? null}
+              tableInfo={tableInfo}
+              loading={isLoadingTableInfo}
+              readOnly={effectiveRo}
+              onRefresh={() => {
+                if (resolvedActiveTable) {
+                  void loadTableInfo(resolvedActiveTable.namespace, resolvedActiveTable.meta.name);
+                }
+              }}
+              onExportSqlDump={handleExportActiveSqlDump}
+              onBuildDdl={buildDdlSql}
+              onExecuteDdl={handleExecuteDdl}
+            />
+          </Suspense>
+        ) : workspaceMode === "er" && showModeBar ? (
+          <Suspense
+            fallback={
+              <div className="flex flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
+                {t("common.loading")}
+              </div>
+            }
+          >
+            <LazyErDiagramView
+              schema={schema}
+              engine={activeEngine}
+              spannerDialect={spannerDialect}
+              showTitle={false}
+              onOpenTable={(ns, tbl) => void openTable(ns, tbl, "content")}
+              onPreviewTable={handlePreviewTable}
+              onInspectDdl={onInspectDdl}
+            />
+          </Suspense>
         ) : (
           <>
             {showSqlEditor ? (
@@ -943,6 +1078,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                   heightPx={editorHeightPx}
                   onOpenSavedQueries={onOpenSavedQueries}
                   onPromptParams={onPromptParams}
+                  onCursorOffsetChange={onCursorOffsetChange}
                 />
 
                 {/* Draggable vertical split handle */}
@@ -1001,7 +1137,8 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                       }`}
                     >
-                      Live Result ({resultMeta?.total_rows.toLocaleString() ?? pageData.rowCount})
+                      {t("editor.liveResult")} (
+                      {resultMeta?.total_rows.toLocaleString() ?? pageData.rowCount})
                     </button>
                   ) : null}
 
@@ -1069,39 +1206,66 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
               </div>
             ) : null}
 
-            <VirtualResultGrid
-              meta={activePinned ? pinnedMeta : resultMeta}
-              pageData={activePinned ? activePinned.pageData : pageData}
-              pageCache={activePinned ? undefined : pageCache}
-              pageOffset={activePinned ? 0 : pageOffset}
-              pageSize={activePinned ? Math.max(activePinned.pageData.rowCount, 1) : pageSize}
-              engine={activeEngine}
-              spannerDialect={spannerDialect}
-              schema={schema}
-              readOnly={activePinned ? true : effectiveRo}
-              isLoading={activePinned ? false : isLoadingPage}
-              fkNavHistory={activePinned ? undefined : fkNavHistory}
-              onPageChange={(offset) => {
-                if (!activePinned) void loadPage(offset);
-              }}
-              onFetchCachePage={activePinned ? undefined : (pIdx) => fetchPageIntoCache(pIdx)}
-              onComputeColumnStats={
-                activePinned ? undefined : (colIdx) => computeColumnStats(colIdx)
+            <Suspense
+              fallback={
+                <div className="flex flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
+                  {t("common.loading")}
+                </div>
               }
-              onRunVisualSql={activePinned ? undefined : handleRunVisualSql}
-              onNavigateFk={activePinned ? undefined : handleNavigateFk}
-              onFkBack={activePinned ? undefined : () => void popFkHistory()}
-              onExportRequest={(fmt, scope, guard) =>
-                void exportCurrentResult(fmt, scope, { csvFormulaGuard: guard })
-              }
-              onExportToFile={
-                activePinned
-                  ? undefined
-                  : (fmt, fileName, guard) =>
-                      void exportCurrentResultToFile(fmt, fileName, { csvFormulaGuard: guard })
-              }
-              onExportSqlDump={activePinned ? undefined : handleExportActiveSqlDump}
-            />
+            >
+              <LazyVirtualResultGrid
+                meta={activePinned ? pinnedMeta : resultMeta}
+                pageData={activePinned ? activePinned.pageData : pageData}
+                pageCache={activePinned ? undefined : pageCache}
+                pageOffset={activePinned ? 0 : pageOffset}
+                pageSize={activePinned ? Math.max(activePinned.pageData.rowCount, 1) : pageSize}
+                engine={activeEngine}
+                spannerDialect={spannerDialect}
+                schema={schema}
+                readOnly={activePinned ? true : effectiveRo}
+                isLoading={activePinned ? false : isLoadingPage}
+                fkNavHistory={activePinned ? undefined : fkNavHistory}
+                onPageChange={(offset) => {
+                  if (!activePinned) void loadPage(offset);
+                }}
+                onFetchCachePage={activePinned ? undefined : (pIdx) => fetchPageIntoCache(pIdx)}
+                onComputeColumnStats={
+                  activePinned ? undefined : (colIdx) => computeColumnStats(colIdx)
+                }
+                onRunVisualSql={activePinned ? undefined : handleRunVisualSql}
+                onNavigateFk={activePinned ? undefined : handleNavigateFk}
+                onFkBack={activePinned ? undefined : () => void popFkHistory()}
+                onExportRequest={(fmt, scope, guard) => {
+                  if (activePinned) {
+                    void import("./utils/exportData").then(
+                      ({ downloadTextFile, exportArrowPage }) => {
+                        const content = exportArrowPage(activePinned.pageData, fmt, {
+                          engine: activeEngine,
+                          ...(spannerDialect ? { spannerDialect } : {}),
+                          tableName: activePinned.label,
+                          csvFormulaGuard: guard,
+                        });
+                        const safeName =
+                          activePinned.label.replace(/[^a-zA-Z0-9._-]+/g, "_") || "cairn-pinned";
+                        downloadTextFile(content, `${safeName}.${fmt}`);
+                        useToastStore
+                          .getState()
+                          .pushToast(`Exported pinned snapshot as ${fmt.toUpperCase()}`, "success");
+                      },
+                    );
+                    return;
+                  }
+                  void exportCurrentResult(fmt, scope, { csvFormulaGuard: guard });
+                }}
+                onExportToFile={
+                  activePinned
+                    ? undefined
+                    : (fmt, fileName, guard) =>
+                        void exportCurrentResultToFile(fmt, fileName, { csvFormulaGuard: guard })
+                }
+                onExportSqlDump={activePinned ? undefined : handleExportActiveSqlDump}
+              />
+            </Suspense>
           </>
         )}
       </main>
@@ -1117,6 +1281,7 @@ const DocumentWorkspace = memo(function DocumentWorkspace({
   onOpenImport: () => void;
 }) {
   const connection = store((s) => s.connection);
+  const engine = store((s) => s.engine);
   const environment = store((s) => s.environment);
   const readOnly = store((s) => s.readOnly);
   const collections = store((s) => s.collections);
@@ -1169,6 +1334,7 @@ const DocumentWorkspace = memo(function DocumentWorkspace({
       }
     >
       <LazyDocumentViewer
+        engine={connection?.engine ?? engine}
         collections={collections}
         databases={docDatabases}
         mode={docMode}
@@ -1227,6 +1393,7 @@ const KeyValueWorkspace = memo(function KeyValueWorkspace({
   store: typeof useSessionStore;
 }) {
   const connection = store((s) => s.connection);
+  const engine = store((s) => s.engine);
   const environment = store((s) => s.environment);
   const readOnly = store((s) => s.readOnly);
   const kvTree = store((s) => s.kvTree);
@@ -1266,6 +1433,7 @@ const KeyValueWorkspace = memo(function KeyValueWorkspace({
       }
     >
       <LazyKeyValueBrowser
+        engine={connection?.engine ?? engine}
         tree={kvTree}
         keyMetadata={kvKeyMetadata}
         nextCursor={kvNextCursor}
@@ -1308,14 +1476,10 @@ export function App({ store = useSessionStore }: AppProps) {
   const environment = store((s) => s.environment);
   const schema = store((s) => s.schema);
   const databases = store((s) => s.databases);
-  const tabs = store((s) => s.tabs);
+  const tabIdsKey = store((s) => s.tabs.map((t) => t.id).join("\u0000"));
   const activeTabId = store((s) => s.activeTabId);
-  const docMode = store((s) => s.docMode);
   const docDatabase = store((s) => s.docDatabase);
   const docCollection = store((s) => s.docCollection);
-  const docFilterJson = store((s) => s.docFilterJson);
-  const docPipelineJson = store((s) => s.docPipelineJson);
-  const sql = store((s) => s.sql);
   const resultMeta = store((s) => s.resultMeta);
   const pageData = store((s) => s.pageData);
   const pinnedResults = store((s) => s.pinnedResults);
@@ -1327,8 +1491,13 @@ export function App({ store = useSessionStore }: AppProps) {
   const isConnecting = store((s) => s.isConnecting);
   const isExecuting = store((s) => s.isExecuting);
   const appSettings = store((s) => s.appSettings);
+  const appSettingsLoaded = store((s) => s.appSettingsLoaded);
   const securityPolicy = store((s) => s.securityPolicy);
   const updateCheckStatus = store((s) => s.updateCheckStatus);
+  const updateBannerDismissed = store((s) => s.updateBannerDismissed);
+  const updateInstallState = store((s) => s.updateInstallState);
+  const updateProgress = store((s) => s.updateProgress);
+  const updateInstallError = store((s) => s.updateInstallError);
   const queryHistory = store((s) => s.queryHistory);
   const savedQueries = store((s) => s.savedQueries);
   const savedQueryFolders = store((s) => s.savedQueryFolders);
@@ -1382,7 +1551,14 @@ export function App({ store = useSessionStore }: AppProps) {
   const selectProfile = store((s) => s.selectProfile);
   const toggleAirGapped = store((s) => s.toggleAirGapped);
   const setTheme = store((s) => s.setTheme);
+  const setLocale = store((s) => s.setLocale);
   const checkForUpdates = store((s) => s.checkForUpdates);
+  const installAvailableUpdate = store((s) => s.installAvailableUpdate);
+  const relaunchApp = store((s) => s.relaunchApp);
+  const dismissUpdateBanner = store((s) => s.dismissUpdateBanner);
+  const openUpdateBanner = store((s) => s.openUpdateBanner);
+  const skipUpdateVersion = store((s) => s.skipUpdateVersion);
+  const saveUpdatePreferences = store((s) => s.saveUpdatePreferences);
   const addTab = store((s) => s.addTab);
   const closeTab = store((s) => s.closeTab);
   const switchTab = store((s) => s.switchTab);
@@ -1433,12 +1609,31 @@ export function App({ store = useSessionStore }: AppProps) {
   const [recentParamsByTab, setRecentParamsByTab] = useState<
     Record<string, Record<string, ParamBindValue>>
   >({});
+  const cursorByteOffsetRef = useRef(0);
+  const startupUpdateCheckedRef = useRef(false);
+  const handleCursorOffsetChange = useCallback((byteOffset: number) => {
+    cursorByteOffsetRef.current = byteOffset;
+  }, []);
   const [ddlModal, setDdlModal] = useState<{
     open: boolean;
     title: string;
     ddl: string | null;
     isLoading: boolean;
   }>({ open: false, title: "", ddl: null, isLoading: false });
+
+  // Prune per-tab recent parameter cache when tabs are closed.
+  useEffect(() => {
+    const liveIds = new Set(tabIdsKey.split("\u0000").filter(Boolean));
+    setRecentParamsByTab((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => liveIds.has(k))) return prev;
+      const next: Record<string, Record<string, ParamBindValue>> = {};
+      for (const k of keys) {
+        if (liveIds.has(k) && prev[k]) next[k] = prev[k];
+      }
+      return next;
+    });
+  }, [tabIdsKey]);
 
   useEffect(() => {
     if (store === useSessionStore) {
@@ -1460,6 +1655,30 @@ export function App({ store = useSessionStore }: AppProps) {
     loadAppSettings,
     loadProfiles,
     loadSqlitePathHints,
+  ]);
+
+  // Silent startup background update check (Tauri desktop only, never when Air-Gapped or disabled)
+  useEffect(() => {
+    if (startupUpdateCheckedRef.current || !appSettingsLoaded || !isTauriRuntime()) {
+      return;
+    }
+    const effectiveAirGapped = Boolean(securityPolicy?.airGapped || appSettings.air_gapped);
+    const updaterAllowed = securityPolicy ? securityPolicy.updaterEnabled : true;
+    if (effectiveAirGapped || !updaterAllowed || appSettings.auto_check_updates === false) {
+      startupUpdateCheckedRef.current = true;
+      return;
+    }
+    const timer = setTimeout(() => {
+      startupUpdateCheckedRef.current = true;
+      void checkForUpdates({ silent: true });
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [
+    appSettingsLoaded,
+    appSettings.air_gapped,
+    appSettings.auto_check_updates,
+    securityPolicy,
+    checkForUpdates,
   ]);
 
   // Preload paradigm chunks proactively when user picks Document / KV engine for instant switch.
@@ -1528,6 +1747,9 @@ export function App({ store = useSessionStore }: AppProps) {
       if (key === "o" && !e.shiftKey) {
         e.preventDefault();
         setConnectionsOpen(true);
+      } else if (key === "f" && e.shiftKey) {
+        e.preventDefault();
+        void formatActiveSql();
       } else if (key === "`" && !e.shiftKey) {
         e.preventDefault();
         setConsoleOpen((prev) => !prev);
@@ -1554,7 +1776,7 @@ export function App({ store = useSessionStore }: AppProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [addTab, anyModalOpen, closeTab, store, switchTab]);
+  }, [addTab, anyModalOpen, closeTab, formatActiveSql, store, switchTab]);
 
   const handleInspectDdl = useCallback(
     (namespace: string, table: string) => {
@@ -1670,9 +1892,7 @@ export function App({ store = useSessionStore }: AppProps) {
       setEngine(eng);
       setDismissedWelcome(true);
       setActiveParadigm(engineToParadigm(eng));
-      if (eng !== "sqlite") {
-        setConnectionsOpen(true);
-      }
+      setConnectionsOpen(true);
     },
     [setActiveParadigm, setEngine],
   );
@@ -1727,14 +1947,20 @@ export function App({ store = useSessionStore }: AppProps) {
   }, [activeEngine, executeSqlText, spannerDialect]);
 
   const handleCreateTableDdl = useCallback(
-    async (ddlSql: string): Promise<{ ok: boolean; error?: string }> => {
+    async (
+      ddlSql: string,
+    ): Promise<{ ok: boolean; needsConfirmation?: boolean; error?: string }> => {
       const res = await executeSqlText(ddlSql);
       if (res.ok) {
         await refreshSchema(true);
         return { ok: true };
       }
       if (res.needsConfirmation) {
-        return { ok: false, error: "Confirmation required — review the confirmation banner." };
+        return {
+          ok: false,
+          needsConfirmation: true,
+          error: "Confirmation required — review the confirmation banner.",
+        };
       }
       return { ok: false, error: res.error ?? "Failed to create table." };
     },
@@ -1772,13 +1998,14 @@ export function App({ store = useSessionStore }: AppProps) {
           scope: "actions",
           label: "Run Statement at Cursor",
           shortcut: "Mod+R",
-          action: () => void runStatementAtCursor(0),
+          action: () => void runStatementAtCursor(cursorByteOffsetRef.current),
         },
         {
           id: "format-sql",
           category: "Query",
           scope: "actions",
           label: "Format Active SQL",
+          shortcut: "Mod+Shift+F",
           action: () => void formatActiveSql(),
         },
         {
@@ -1891,6 +2118,16 @@ export function App({ store = useSessionStore }: AppProps) {
         },
       },
       {
+        id: "check-for-updates",
+        category: "Updates",
+        scope: "actions",
+        label: "Check for Updates",
+        action: () => {
+          setSecurityModalOpen(true);
+          void checkForUpdates();
+        },
+      },
+      {
         id: "open-security-updates",
         category: "Security",
         scope: "actions",
@@ -1905,6 +2142,21 @@ export function App({ store = useSessionStore }: AppProps) {
           appSettings.theme === "light" ? "Switch to Dark Theme" : "Switch to Light Theme",
         action: () => void setTheme(appSettings.theme === "light" ? "dark" : "light"),
       },
+      ...SUPPORTED_LOCALES.map((loc) => ({
+        id: `set-locale-${loc.id}`,
+        category: "Language",
+        scope: "actions" as const,
+        label: `Language: ${loc.nativeLabel}`,
+        detail:
+          loc.id === "en"
+            ? "Switch UI language (en)"
+            : loc.id === "ja"
+              ? "Japanese · 言語切替 (ja)"
+              : loc.id === "zh-CN"
+                ? "Chinese · 语言切换 (zh-CN)"
+                : "Spanish · Cambiar idioma (es)",
+        action: () => void setLocale(loc.id),
+      })),
       {
         id: "open-known-hosts",
         category: "Security",
@@ -1993,8 +2245,18 @@ export function App({ store = useSessionStore }: AppProps) {
             id: "open-er-diagram",
             category: "Schema",
             scope: "actions",
-            label: "Open Interactive Schema ER Diagram",
+            label: "Open ER Diagram (Interactive Schema Graph)",
             action: () => setErDiagramOpen(true),
+          },
+          {
+            id: "switch-er-mode",
+            category: "Schema",
+            scope: "actions",
+            label: "Switch to Inline ER Diagram View",
+            action: () => {
+              setActiveParadigm("relational");
+              setWorkspaceMode("er");
+            },
           },
           {
             id: "open-relational-import",
@@ -2148,7 +2410,14 @@ export function App({ store = useSessionStore }: AppProps) {
               if (connection) {
                 void openTable(ns.name || null, table.name, "content");
               } else {
-                setSql(`SELECT * FROM ${quoted} LIMIT 100;`);
+                setSql(
+                  buildSelectLimitSql({
+                    engine: activeEngine,
+                    tableName: qualified,
+                    spannerDialect,
+                    limit: 100,
+                  }),
+                );
               }
             },
             secondaryAction: () => insertIdentifierIntoSql(quoted),
@@ -2165,7 +2434,15 @@ export function App({ store = useSessionStore }: AppProps) {
               action: () => {
                 setActiveParadigm("relational");
                 setWorkspaceMode("query");
-                setSql(`SELECT ${qCol} FROM ${quoted} LIMIT 100;`);
+                setSql(
+                  buildSelectLimitSql({
+                    engine: activeEngine,
+                    tableName: qualified,
+                    spannerDialect,
+                    selectExpr: qCol,
+                    limit: 100,
+                  }),
+                );
               },
               secondaryAction: () => insertIdentifierIntoSql(qCol),
             });
@@ -2180,6 +2457,7 @@ export function App({ store = useSessionStore }: AppProps) {
     appSettings.air_gapped,
     appSettings.theme,
     cancelActiveQuery,
+    checkForUpdates,
     connect,
     connectInNewTab,
     connection,
@@ -2213,6 +2491,7 @@ export function App({ store = useSessionStore }: AppProps) {
     selectProfile,
     setActiveParadigm,
     setReadOnly,
+    setLocale,
     setSql,
     setTheme,
     setWorkspaceMode,
@@ -2222,6 +2501,25 @@ export function App({ store = useSessionStore }: AppProps) {
     updatesCount,
   ]);
 
+  const openDiffModal = useCallback(() => setDiffOpen(true), []);
+  const openPaletteModal = useCallback(() => setPaletteOpen(true), []);
+  const openHistoryDrawer = useCallback(() => setHistoryOpen(true), []);
+  const openSavedQueriesDrawer = useCallback(() => setSavedQueriesOpen(true), []);
+  const openKnownHostsModal = useCallback(() => setKnownHostsOpen(true), []);
+  const openErDiagramModal = useCallback(() => setErDiagramOpen(true), []);
+  const openSchemaDiffModal = useCallback(() => setSchemaDiffOpen(true), []);
+  const openDataDiffModal = useCallback(() => setDataDiffOpen(true), []);
+  const openCreateTableModal = useCallback(() => setCreateTableOpen(true), []);
+  const openServerMonitorModal = useCallback(() => setServerMonitorOpen(true), []);
+  const toggleConsoleDrawer = useCallback(() => setConsoleOpen((v) => !v), []);
+  const openSecurityModal = useCallback(() => setSecurityModalOpen(true), []);
+  const openShortcutsModal = useCallback(() => setShortcutsOpen(true), []);
+  const openDocumentImportModal = useCallback(
+    () => setImportModal({ open: true, mode: "document", namespace: "", table: "" }),
+    [],
+  );
+  const launchDefaultDemo = useCallback(() => handleLaunchDemo(false), [handleLaunchDemo]);
+
   const showWelcome =
     paradigm === "relational" &&
     !connection &&
@@ -2229,20 +2527,29 @@ export function App({ store = useSessionStore }: AppProps) {
     !errorMessage &&
     !dismissedWelcome;
 
-  const activeSnippetDraft =
-    paradigm === "document"
-      ? docMode === "aggregate"
-        ? docPipelineJson
-        : docFilterJson
-      : sql;
+  // Proactively warm Relational editor/grid chunks once the user leaves Welcome or connects.
+  useEffect(() => {
+    if (paradigm === "relational" && (!showWelcome || Boolean(connection))) {
+      void import("./components/SqlEditor");
+      void import("./components/VirtualResultGrid");
+    }
+  }, [paradigm, showWelcome, connection]);
+
+  const getActiveSnippetDraft = (): string => {
+    const snap = store.getState();
+    if (snap.activeParadigm === "document") {
+      return snap.docMode === "aggregate" ? snap.docPipelineJson : snap.docFilterJson;
+    }
+    return snap.sql;
+  };
 
   return (
     <div className="flex h-screen flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Row 1: Calm Workspace Tab Strip */}
       <WorkspaceTabBar
         store={store}
-        onOpenDiff={() => setDiffOpen(true)}
-        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenDiff={openDiffModal}
+        onOpenPalette={openPaletteModal}
       />
 
       {/* Row 2: Calm 48px Connection & Tools Bar */}
@@ -2250,30 +2557,25 @@ export function App({ store = useSessionStore }: AppProps) {
         store={store}
         connectionsOpen={connectionsOpen}
         onConnectionsOpenChange={setConnectionsOpen}
-        onOpenPalette={() => setPaletteOpen(true)}
-        onOpenHistory={() => setHistoryOpen(true)}
-        onOpenSavedQueries={() => setSavedQueriesOpen(true)}
-        onOpenKnownHosts={() => setKnownHostsOpen(true)}
-        onOpenErDiagram={() => setErDiagramOpen(true)}
-        onOpenSchemaDiff={() => setSchemaDiffOpen(true)}
-        onOpenDataDiff={() => setDataDiffOpen(true)}
-        onOpenCreateTable={() => setCreateTableOpen(true)}
+        onOpenPalette={openPaletteModal}
+        onOpenHistory={openHistoryDrawer}
+        onOpenSavedQueries={openSavedQueriesDrawer}
+        onOpenKnownHosts={openKnownHostsModal}
+        onOpenErDiagram={openErDiagramModal}
+        onOpenSchemaDiff={openSchemaDiffModal}
+        onOpenDataDiff={openDataDiffModal}
+        onOpenCreateTable={openCreateTableModal}
         onOpenImport={handleOpenActiveImport}
         onExportSqlDump={handleExportSqlDumpFromTools}
-        onOpenServerMonitor={() => setServerMonitorOpen(true)}
-        onToggleConsole={() => setConsoleOpen((v) => !v)}
-        onOpenSecurity={() => setSecurityModalOpen(true)}
-        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onOpenServerMonitor={openServerMonitorModal}
+        onToggleConsole={toggleConsoleDrawer}
+        onOpenSecurity={openSecurityModal}
+        onOpenShortcuts={openShortcutsModal}
       />
 
       {/* Active Paradigm Workspace */}
       {paradigm === "document" ? (
-        <DocumentWorkspace
-          store={store}
-          onOpenImport={() =>
-            setImportModal({ open: true, mode: "document", namespace: "", table: "" })
-          }
-        />
+        <DocumentWorkspace store={store} onOpenImport={openDocumentImportModal} />
       ) : paradigm === "key_value" ? (
         <KeyValueWorkspace store={store} />
       ) : showWelcome ? (
@@ -2294,19 +2596,20 @@ export function App({ store = useSessionStore }: AppProps) {
             }
           }}
           onDismiss={() => setDismissedWelcome(true)}
-          onOpenPalette={() => setPaletteOpen(true)}
+          onOpenPalette={openPaletteModal}
         />
       ) : (
         <RelationalWorkspace
           store={store}
           onInspectDdl={handleInspectDdl}
-          onOpenErDiagram={() => setErDiagramOpen(true)}
-          onOpenCreateTable={() => setCreateTableOpen(true)}
-          onOpenDataDiff={() => setDataDiffOpen(true)}
+          onOpenErDiagram={openErDiagramModal}
+          onOpenCreateTable={openCreateTableModal}
+          onOpenDataDiff={openDataDiffModal}
           onImportTable={handleImportTable}
-          onOpenSavedQueries={() => setSavedQueriesOpen(true)}
+          onOpenSavedQueries={openSavedQueriesDrawer}
           onPromptParams={handlePromptParams}
-          onLaunchDemo={() => handleLaunchDemo(false)}
+          onCursorOffsetChange={handleCursorOffsetChange}
+          onLaunchDemo={launchDefaultDemo}
           onErrorRecoveryAction={handleErrorRecoveryAction}
         />
       )}
@@ -2316,23 +2619,27 @@ export function App({ store = useSessionStore }: AppProps) {
         <PendingChangesBar
           readOnly={effectiveRo}
           isProduction={effectiveEnv === "production"}
-          onPreviewSql={() => setDiffOpen(true)}
+          onPreviewSql={openDiffModal}
           onCommitDirect={handleDirectCommitStaging}
         />
       ) : null}
 
-      {/* Sequel Ace Collapsible Activity Console Drawer */}
-      <ActivityConsoleDrawer
-        open={consoleOpen}
-        entries={activityConsole}
-        onClose={() => setConsoleOpen(false)}
-        onClear={clearActivityConsole}
-        onLoadIntoEditor={(entrySql) => {
-          setActiveParadigm("relational");
-          setWorkspaceMode("query");
-          setSql(entrySql);
-        }}
-      />
+      {/* Sequel Ace Collapsible Activity Console Drawer (lazy-mounted on demand) */}
+      {consoleOpen ? (
+        <Suspense fallback={null}>
+          <LazyActivityConsoleDrawer
+            open={consoleOpen}
+            entries={activityConsole}
+            onClose={() => setConsoleOpen(false)}
+            onClear={clearActivityConsole}
+            onLoadIntoEditor={(entrySql) => {
+              setActiveParadigm("relational");
+              setWorkspaceMode("query");
+              setSql(entrySql);
+            }}
+          />
+        </Suspense>
+      ) : null}
 
       {/* Calm 28px Status Bar */}
       <StatusBar
@@ -2342,16 +2649,37 @@ export function App({ store = useSessionStore }: AppProps) {
         readOnly={effectiveRo}
         serverVersion={connection?.health.server_version}
         latencyMs={connection?.health.latency_ms}
-        airGapped={appSettings.air_gapped}
+        airGapped={Boolean(securityPolicy?.airGapped || appSettings.air_gapped)}
         managedByEnterprisePolicy={Boolean(securityPolicy?.managedByEnterprisePolicy)}
         rowCount={resultMeta?.total_rows ?? null}
         elapsedMs={resultMeta?.elapsed_ms ?? null}
         consoleCount={activityConsole.length}
         consoleOpen={consoleOpen}
+        updateStatus={updateCheckStatus}
+        updateInstallState={updateInstallState}
+        updateProgress={updateProgress}
+        skippedUpdateVersion={appSettings.skipped_update_version}
+        onOpenUpdateBanner={openUpdateBanner}
+        onRelaunchApp={() => void relaunchApp()}
         onPing={() => void pingActiveConnection()}
-        onToggleConsole={() => setConsoleOpen((v) => !v)}
-        onOpenShortcuts={() => setShortcutsOpen(true)}
-        onOpenPalette={() => setPaletteOpen(true)}
+        onToggleConsole={toggleConsoleDrawer}
+        onOpenShortcuts={openShortcutsModal}
+        onOpenPalette={openPaletteModal}
+      />
+
+      {/* VS Code-style non-intrusive Update Banner */}
+      <UpdateBanner
+        airGapped={Boolean(securityPolicy?.airGapped || appSettings.air_gapped)}
+        updateStatus={updateCheckStatus}
+        dismissed={updateBannerDismissed}
+        skippedVersion={appSettings.skipped_update_version}
+        installState={updateInstallState}
+        progress={updateProgress}
+        installError={updateInstallError}
+        onInstall={() => void installAvailableUpdate()}
+        onRelaunch={() => void relaunchApp()}
+        onDismiss={dismissUpdateBanner}
+        onSkipVersion={(ver) => void skipUpdateVersion(ver)}
       />
 
       {/* Lazy Modals & Drawers */}
@@ -2402,7 +2730,7 @@ export function App({ store = useSessionStore }: AppProps) {
             open={savedQueriesOpen}
             queries={savedQueries}
             folders={savedQueryFolders}
-            currentSql={activeSnippetDraft}
+            currentSql={getActiveSnippetDraft()}
             activeEngine={activeEngine}
             activeParadigm={paradigm}
             onClose={() => setSavedQueriesOpen(false)}
@@ -2437,7 +2765,12 @@ export function App({ store = useSessionStore }: AppProps) {
             engine={activeEngine}
             spannerDialect={spannerDialect}
             onClose={() => setErDiagramOpen(false)}
+            onOpenTable={(ns, tbl) => {
+              setActiveParadigm("relational");
+              void openTable(ns, tbl, "content");
+            }}
             onPreviewTable={(qualifiedName, previewSql) => {
+              setActiveParadigm("relational");
               useStagingStore.getState().setTableName(qualifiedName);
               setSql(previewSql);
               void executeQuery(false);
@@ -2451,7 +2784,7 @@ export function App({ store = useSessionStore }: AppProps) {
         <Suspense fallback={null}>
           <LazySchemaDiffModal
             open={schemaDiffOpen}
-            tabs={tabs}
+            tabs={store.getState().tabs}
             engine={activeEngine}
             spannerDialect={spannerDialect}
             onClose={() => setSchemaDiffOpen(false)}
@@ -2581,9 +2914,11 @@ export function App({ store = useSessionStore }: AppProps) {
             open={securityModalOpen}
             policy={securityPolicy}
             updateStatus={updateCheckStatus}
+            appSettings={appSettings}
             errorMessage={securityCheckError}
             onClose={() => setSecurityModalOpen(false)}
-            onCheckUpdates={checkForUpdates}
+            onCheckUpdates={() => checkForUpdates()}
+            onSaveUpdatePreferences={saveUpdatePreferences}
           />
         </Suspense>
       ) : null}

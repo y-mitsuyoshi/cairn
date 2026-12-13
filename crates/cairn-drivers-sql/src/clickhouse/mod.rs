@@ -43,6 +43,8 @@ use crate::tls::{ensure_rustls_ring_provider, TlsConfig};
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
 const STREAM_BATCH_ROWS: usize = 4_096;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_CH_STREAM_LINE_BYTES: usize = 16 * 1024 * 1024;
+const CANCEL_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Connection parameters for ClickHouse HTTP/HTTPS interface (default port 8123 or 8443).
 #[derive(Clone)]
@@ -76,8 +78,61 @@ impl fmt::Debug for ClickHouseConnectOptions {
     }
 }
 
-fn quote_ch_ident(ident: &str) -> String {
-    format!("`{}`", ident.replace('`', "``"))
+/// Safely quote a ClickHouse identifier inside backticks, escaping `\` before `` ` ``
+/// and rejecting NUL bytes (`\0`).
+pub fn quote_ch_ident(ident: &str) -> CairnResult<String> {
+    if ident.contains('\0') {
+        return Err(CairnError::invalid_input(
+            "ClickHouse identifier cannot contain NUL bytes",
+        ));
+    }
+    let escaped = ident.replace('\\', "\\\\").replace('`', "\\`");
+    Ok(format!("`{escaped}`"))
+}
+
+fn is_readonly_setting_override_error(body: &str) -> bool {
+    body.contains("Code: 164")
+        && (body.contains("Cannot modify 'readonly'")
+            || body.contains("setting 'readonly'")
+            || body.contains("readonly setting"))
+}
+
+fn looks_like_ch_exception(line: &str) -> bool {
+    line.contains("DB::Exception") || line.starts_with("Code: ")
+}
+
+async fn read_ch_line_bounded<R: tokio::io::AsyncBufRead + Unpin + ?Sized>(
+    reader: &mut R,
+    raw_buf: &mut Vec<u8>,
+    io_timeout: Duration,
+    cancel: &CancellationToken,
+) -> CairnResult<Option<String>> {
+    raw_buf.clear();
+    let mut limited = reader.take((MAX_CH_STREAM_LINE_BYTES + 1) as u64);
+    let read_res = tokio::select! {
+        () = cancel.cancelled() => return Err(CairnError::Cancelled),
+        r = tokio::time::timeout(io_timeout, limited.read_until(b'\n', raw_buf)) => match r {
+            Ok(inner) => inner.map_err(|e| {
+                CairnError::protocol(format!("ClickHouse stream read failed: {e}"))
+            })?,
+            Err(_) => {
+                return Err(CairnError::timeout(format!(
+                    "ClickHouse stream read timed out after {}s",
+                    io_timeout.as_secs()
+                )));
+            }
+        },
+    };
+    if read_res == 0 {
+        return Ok(None);
+    }
+    if raw_buf.len() > MAX_CH_STREAM_LINE_BYTES {
+        return Err(CairnError::protocol(format!(
+            "ClickHouse streaming row line exceeded {} MiB safety limit",
+            MAX_CH_STREAM_LINE_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(Some(String::from_utf8_lossy(raw_buf).into_owned()))
 }
 
 fn escape_ch_str(val: &str) -> String {
@@ -487,6 +542,18 @@ impl ClickHouseDriver {
         let resp = self.client.send(&req, cancel).await?;
         let text = resp.body_string_lossy();
         if !resp.is_success() {
+            if enforce_ro && is_readonly_setting_override_error(&text) {
+                let stmts = split_statements(sql, SqlDialect::ClickHouse);
+                if stmts.is_empty() || stmts.iter().all(|s| s.kind == StatementKind::Read) {
+                    let retry_req = self.build_request(sql, false, None, default_format);
+                    let retry_resp = self.client.send(&retry_req, cancel).await?;
+                    let retry_text = retry_resp.body_string_lossy();
+                    if retry_resp.is_success() {
+                        return Ok(retry_text);
+                    }
+                    return Err(map_ch_http_error(retry_resp.status, &retry_text));
+                }
+            }
             return Err(map_ch_http_error(resp.status, &text));
         }
         Ok(text)
@@ -535,7 +602,7 @@ impl ClickHouseDriver {
             req = req.header("X-ClickHouse-Key", pw.expose().to_string());
         }
         let cancel = CancellationToken::new();
-        let _ = client.send(&req, &cancel).await;
+        let _ = tokio::time::timeout(CANCEL_RPC_TIMEOUT, client.send(&req, &cancel)).await;
     }
 }
 
@@ -748,6 +815,7 @@ impl RelationalDriver for ClickHouseDriver {
         });
 
         let started = Instant::now();
+        let io_timeout = self.client.config().io_timeout;
         let exec_res = async {
             let default_fmt = if is_read {
                 Some("JSONCompactEachRowWithNamesAndTypes")
@@ -762,7 +830,20 @@ impl RelationalDriver for ClickHouseDriver {
                 let mut take = (&mut *streaming.body).take(MAX_ERROR_BODY_BYTES as u64);
                 let _ = take.read_to_end(&mut err_buf).await;
                 let err_text = String::from_utf8_lossy(&err_buf);
-                return Err(map_ch_http_error(streaming.status, &err_text));
+                if effective_ro && is_read && is_readonly_setting_override_error(&err_text) {
+                    // Server user already enforces readonly=1 and forbids overriding the setting.
+                    let retry_req = self.build_request(sql, false, Some(&query_id), default_fmt);
+                    streaming = self.client.send_streaming(&retry_req, &ctx.cancel).await?;
+                    if !streaming.is_success() {
+                        let mut retry_err = Vec::new();
+                        let mut take2 = (&mut *streaming.body).take(MAX_ERROR_BODY_BYTES as u64);
+                        let _ = take2.read_to_end(&mut retry_err).await;
+                        let retry_text = String::from_utf8_lossy(&retry_err);
+                        return Err(map_ch_http_error(streaming.status, &retry_text));
+                    }
+                } else {
+                    return Err(map_ch_http_error(streaming.status, &err_text));
+                }
             }
 
             let summary_header = streaming.header("x-clickhouse-summary").map(str::to_string);
@@ -780,15 +861,20 @@ impl RelationalDriver for ClickHouseDriver {
                 });
             }
 
-            // Read line 1 (column names) and line 2 (column types) incrementally
-            let mut names_line = String::new();
-            let n1 = tokio::select! {
-                () = ctx.cancel.cancelled() => return Err(CairnError::Cancelled),
-                r = streaming.body.read_line(&mut names_line) => {
-                    r.map_err(|e| CairnError::protocol(format!("ClickHouse stream read failed: {e}")))?
-                }
+            // Read line 1 (column names) and line 2 (column types) incrementally with timeout + cap
+            let mut raw_line = Vec::with_capacity(1024);
+            let Some(names_line) =
+                read_ch_line_bounded(&mut *streaming.body, &mut raw_line, io_timeout, &ctx.cancel)
+                    .await?
+            else {
+                let rows_affected = parse_ch_summary_written_rows(summary_header.as_deref());
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return Ok(RelationalExecutionOutcome::Affected {
+                    rows_affected,
+                    elapsed_ms,
+                });
             };
-            if n1 == 0 || names_line.trim().is_empty() {
+            if names_line.trim().is_empty() {
                 let rows_affected = parse_ch_summary_written_rows(summary_header.as_deref());
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 return Ok(RelationalExecutionOutcome::Affected {
@@ -796,18 +882,20 @@ impl RelationalDriver for ClickHouseDriver {
                     elapsed_ms,
                 });
             }
+            if looks_like_ch_exception(names_line.trim()) {
+                return Err(map_ch_http_error(500, names_line.trim()));
+            }
 
-            let mut types_line = String::new();
-            let n2 = tokio::select! {
-                () = ctx.cancel.cancelled() => return Err(CairnError::Cancelled),
-                r = streaming.body.read_line(&mut types_line) => {
-                    r.map_err(|e| CairnError::protocol(format!("ClickHouse types line read failed: {e}")))?
-                }
-            };
-            if n2 == 0 {
+            let Some(types_line) =
+                read_ch_line_bounded(&mut *streaming.body, &mut raw_line, io_timeout, &ctx.cancel)
+                    .await?
+            else {
                 return Err(CairnError::protocol(
                     "ClickHouse JSONCompactEachRowWithNamesAndTypes missing types header line",
                 ));
+            };
+            if looks_like_ch_exception(types_line.trim()) {
+                return Err(map_ch_http_error(500, types_line.trim()));
             }
 
             let col_names: Vec<String> = serde_json::from_str(names_line.trim()).map_err(|e| {
@@ -816,6 +904,13 @@ impl RelationalDriver for ClickHouseDriver {
             let col_types: Vec<String> = serde_json::from_str(types_line.trim()).map_err(|e| {
                 CairnError::protocol(format!("invalid ClickHouse column types header: {e}"))
             })?;
+            if col_names.len() != col_types.len() {
+                return Err(CairnError::protocol(format!(
+                    "ClickHouse header mismatch: {} column names vs {} column types",
+                    col_names.len(),
+                    col_types.len()
+                )));
+            }
 
             let kinds: Vec<ChArrowKind> = col_types
                 .iter()
@@ -840,26 +935,26 @@ impl RelationalDriver for ClickHouseDriver {
             let mut writer = ArrowPageWriter::create(&self.spill_dir, Arc::clone(&schema))?;
             let mut chunk: Vec<Vec<serde_json::Value>> =
                 Vec::with_capacity(STREAM_BATCH_ROWS.min(256));
-            let mut line_buf = String::new();
 
-            loop {
-                line_buf.clear();
-                let n = tokio::select! {
-                    () = ctx.cancel.cancelled() => return Err(CairnError::Cancelled),
-                    r = streaming.body.read_line(&mut line_buf) => {
-                        r.map_err(|e| CairnError::protocol(format!("ClickHouse row stream failed: {e}")))?
-                    }
-                };
-                if n == 0 {
-                    break;
-                }
+            while let Some(line_buf) =
+                read_ch_line_bounded(&mut *streaming.body, &mut raw_line, io_timeout, &ctx.cancel)
+                    .await?
+            {
                 let trimmed = line_buf.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let row: Vec<serde_json::Value> = serde_json::from_str(trimmed).map_err(|e| {
-                    CairnError::protocol(format!("invalid ClickHouse row JSON: {e}"))
-                })?;
+                let row: Vec<serde_json::Value> = match serde_json::from_str(trimmed) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if looks_like_ch_exception(trimmed) {
+                            return Err(map_ch_http_error(500, trimmed));
+                        }
+                        return Err(CairnError::protocol(format!(
+                            "invalid ClickHouse row JSON: {e}"
+                        )));
+                    }
+                };
                 chunk.push(row);
                 if chunk.len() >= STREAM_BATCH_ROWS {
                     let batch = build_ch_batch(&schema, &kinds, &chunk)?;
@@ -924,8 +1019,8 @@ impl RelationalDriver for ClickHouseDriver {
             .map(str::to_string)
             .or_else(|| self.active_database());
         let target = match db.as_deref() {
-            Some(d) => format!("{}.{}", quote_ch_ident(d), quote_ch_ident(table)),
-            None => quote_ch_ident(table),
+            Some(d) => format!("{}.{}", quote_ch_ident(d)?, quote_ch_ident(table)?),
+            None => quote_ch_ident(table)?,
         };
         let rows = self
             .query_compact_rows(&format!("SHOW CREATE TABLE {target}"), &ctx.cancel)
@@ -1163,15 +1258,13 @@ impl RelationalDriver for ClickHouseDriver {
         let total_bytes = json_cell_str(row.get(2)).and_then(|s| s.parse::<u64>().ok());
         let comment = json_cell_str(row.get(3)).filter(|s| !s.is_empty());
 
+        let count_sql = format!(
+            "SELECT count() FROM {}.{}",
+            quote_ch_ident(&db)?,
+            quote_ch_ident(table)?
+        );
         let exact_row_count = self
-            .query_compact_rows(
-                &format!(
-                    "SELECT count() FROM {}.{}",
-                    quote_ch_ident(&db),
-                    quote_ch_ident(table)
-                ),
-                &ctx.cancel,
-            )
+            .query_compact_rows(&count_sql, &ctx.cancel)
             .await
             .ok()
             .and_then(|r| r.first().and_then(|first| json_cell_str(first.first())))

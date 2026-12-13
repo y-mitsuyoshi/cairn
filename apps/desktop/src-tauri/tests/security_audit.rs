@@ -7,24 +7,27 @@ use base64::Engine as _;
 use cairn_core::{
     CairnError, CairnResult, CollectionMeta, ConnectionConfig, CredentialKind, DataSourceDriver,
     DocumentDriver, DocumentExecutionOutcome, DocumentQuerySpec, EngineId, EnvironmentTag,
-    ExecutionContext, HealthStatus, NdjsonPageWriter, Paradigm, Redactor, RelationalDriver,
-    RelationalExecutionOutcome, RelationalSchema, SecretString, SqlDialect,
+    ExecutionContext, HealthStatus, NdjsonPageWriter, Paradigm, ParamBindValue, Redactor,
+    RelationalDriver, RelationalExecutionOutcome, RelationalSchema, SecretString, SqlDialect,
 };
 use cairn_desktop_lib::commands::{
-    check_for_updates_preflight_impl, connect_postgres_impl, connect_spanner_sidecar_impl,
+    check_for_updates_preflight_impl, connect_memcached_impl, connect_mongodb_impl,
+    connect_mysql_impl, connect_postgres_impl, connect_redis_impl, connect_spanner_sidecar_impl,
     connect_sqlite_impl, execute_sql_impl, explain_sql_structured_impl, export_result_session_impl,
-    export_result_to_path_impl, export_sql_dump_to_path_impl, import_data_to_table_impl,
-    insert_document_impl, is_internal_cairn_store_path, is_local_spanner_emulator,
-    is_trusted_googleapis_endpoint, kill_server_process_impl, list_query_history_impl,
-    resolve_expected_spanner_sha256, resolve_spanner_sidecar_binary_strict,
+    export_result_to_path_impl, export_sql_dump_to_path_impl, fetch_arrow_page_impl,
+    fetch_ndjson_page_impl, import_data_to_table_impl, insert_document_impl,
+    is_internal_cairn_store_path, is_local_spanner_emulator, is_trusted_googleapis_endpoint,
+    kill_server_process_impl, list_query_history_impl, parse_mongo_uri_tls_flags,
+    remove_known_host_impl, resolve_expected_spanner_sha256, resolve_spanner_sidecar_binary_strict,
     sanitize_export_filename, save_profile_impl, set_connection_read_only_impl,
-    strip_leading_explain_clause, test_connection_impl, update_app_settings_impl,
-    verify_profile_pinning_for_keychain, ConnectBigqueryRequest, ConnectCassandraRequest,
-    ConnectClickhouseRequest, ConnectCouchdbRequest, ConnectDynamodbRequest,
-    ConnectElasticsearchRequest, ConnectLibsqlRequest, ConnectMongodbRequest, ConnectMysqlRequest,
-    ConnectPostgresRequest, ConnectRedisRequest, ConnectSpannerSidecarRequest,
-    ConnectSqlServerRequest, ConnectSqliteRequest, ExecuteSqlRequest, SaveProfileRequest,
-    SshConnectInput, TestConnectionRequest,
+    strip_leading_explain_clause, test_connection_impl, trust_known_host_impl,
+    update_app_settings_impl, verify_profile_pinning_for_keychain, ConnectBigqueryRequest,
+    ConnectCassandraRequest, ConnectClickhouseRequest, ConnectCouchdbRequest,
+    ConnectDynamodbRequest, ConnectElasticsearchRequest, ConnectLibsqlRequest,
+    ConnectMemcachedRequest, ConnectMongodbRequest, ConnectMysqlRequest, ConnectPostgresRequest,
+    ConnectRedisRequest, ConnectSpannerSidecarRequest, ConnectSqlServerRequest,
+    ConnectSqliteRequest, ExecuteSqlRequest, KeychainPinCheck, SaveProfileRequest, SshConnectInput,
+    TestConnectionRequest, MAX_PAGE_LIMIT,
 };
 use cairn_desktop_lib::demo::{connect_demo_sqlite_impl, ConnectDemoSqliteRequest};
 use cairn_desktop_lib::ensure_rustls_crypto_provider;
@@ -32,7 +35,7 @@ use cairn_desktop_lib::state::{ActiveConnection, AppState};
 use cairn_desktop_lib::updater::{
     load_enterprise_policy, load_enterprise_policy_fail_closed,
     load_merged_enterprise_policy_fail_closed, windows_enterprise_policy_paths_from,
-    EffectiveSecurityPolicy, EnterprisePolicy,
+    EffectiveSecurityPolicy, EnterprisePolicy, MAX_ENTERPRISE_POLICY_BYTES,
 };
 use cairn_drivers_nosql::RedisTopologyConfig;
 use cairn_store::{AppSettings, Store};
@@ -661,6 +664,7 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
         io_timeout_ms: None,
     };
     let ddb_dbg = format!("{ddb_req:?}");
+    assert!(!ddb_dbg.contains("AKIA_TEST_KEY"));
     assert!(!ddb_dbg.contains("AWS_SECRET_KEY_77"));
     assert!(!ddb_dbg.contains("AWS_SESSION_TOK_78"));
 
@@ -1084,7 +1088,12 @@ fn round4_m2_sidecar_rejects_wildcard_planting_symlinks_and_pins_release_sha256(
         assert!(matches!(sym_err, CairnError::NotFound(_)));
     }
 
-    // 3. Build-pinned SHA-256 enforcement in release mode
+    // 3. Build-pinned SHA-256 enforcement in release mode (fail-closed when missing!)
+    let missing_release_digest = resolve_expected_spanner_sha256(None, None, false).unwrap_err();
+    assert!(matches!(
+        missing_release_digest,
+        CairnError::PolicyDenied(_)
+    ));
     let pinned = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     assert_eq!(
         resolve_expected_spanner_sha256(None, Some(pinned), false)
@@ -1201,15 +1210,21 @@ async fn round4_h1_h4_l1_l2_m5_m6_m7_security_invariants() {
     .await
     .unwrap();
 
-    // Matching host/port/TLS -> allowed
+    // Matching engine/host/port/TLS -> allowed
     assert!(verify_profile_pinning_for_keychain(
         &state,
-        pg_profile_id,
-        &[("pg-prod.internal".to_string(), Some(5432))],
-        true,
-        None,
-        None,
-        false,
+        &KeychainPinCheck {
+            profile_id: pg_profile_id,
+            engine: EngineId::Postgres,
+            target_endpoints: vec![("pg-prod.internal".to_string(), Some(5432))],
+            tls_enabled: true,
+            tls_accept_invalid_certs: false,
+            tls_ca_cert_pem: None,
+            region: None,
+            ssh_host: None,
+            ssh_port: None,
+            using_ssh_keychain: false,
+        },
     )
     .await
     .unwrap());
@@ -1218,12 +1233,18 @@ async fn round4_h1_h4_l1_l2_m5_m6_m7_security_invariants() {
     assert!(matches!(
         verify_profile_pinning_for_keychain(
             &state,
-            pg_profile_id,
-            &[("evil.attacker.io".to_string(), Some(5432))],
-            true,
-            None,
-            None,
-            false,
+            &KeychainPinCheck {
+                profile_id: pg_profile_id,
+                engine: EngineId::Postgres,
+                target_endpoints: vec![("evil.attacker.io".to_string(), Some(5432))],
+                tls_enabled: true,
+                tls_accept_invalid_certs: false,
+                tls_ca_cert_pem: None,
+                region: None,
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
         )
         .await
         .unwrap_err(),
@@ -1234,12 +1255,18 @@ async fn round4_h1_h4_l1_l2_m5_m6_m7_security_invariants() {
     assert!(matches!(
         verify_profile_pinning_for_keychain(
             &state,
-            pg_profile_id,
-            &[("pg-prod.internal".to_string(), Some(9999))],
-            true,
-            None,
-            None,
-            false,
+            &KeychainPinCheck {
+                profile_id: pg_profile_id,
+                engine: EngineId::Postgres,
+                target_endpoints: vec![("pg-prod.internal".to_string(), Some(9999))],
+                tls_enabled: true,
+                tls_accept_invalid_certs: false,
+                tls_ca_cert_pem: None,
+                region: None,
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
         )
         .await
         .unwrap_err(),
@@ -1250,12 +1277,18 @@ async fn round4_h1_h4_l1_l2_m5_m6_m7_security_invariants() {
     assert!(matches!(
         verify_profile_pinning_for_keychain(
             &state,
-            pg_profile_id,
-            &[("pg-prod.internal".to_string(), Some(5432))],
-            false,
-            None,
-            None,
-            false,
+            &KeychainPinCheck {
+                profile_id: pg_profile_id,
+                engine: EngineId::Postgres,
+                target_endpoints: vec![("pg-prod.internal".to_string(), Some(5432))],
+                tls_enabled: false,
+                tls_accept_invalid_certs: false,
+                tls_ca_cert_pem: None,
+                region: None,
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
         )
         .await
         .unwrap_err(),
@@ -1603,4 +1636,580 @@ async fn round4_h1_h4_l1_l2_m5_m6_m7_security_invariants() {
     .await
     .unwrap_err();
     assert!(matches!(h4_tc_err, CairnError::PolicyDenied(_)));
+}
+
+#[tokio::test]
+async fn round5_p0_p1_p2_security_and_hardening_invariants() {
+    let dir = tempdir().unwrap();
+    let state = AppState::in_memory_for_test(dir.path().join("spill-r5")).unwrap();
+
+    // P0 #1: save_profile_impl purges OS Keychain secrets whenever security target attributes change
+    let pid = uuid::Uuid::new_v4();
+    let base_profile = ConnectionConfig {
+        profile_id: pid,
+        name: "Prod PG".to_string(),
+        engine: EngineId::Postgres,
+        environment: EnvironmentTag::Production,
+        read_only: true,
+        host: Some("pg-a.corp.internal".to_string()),
+        port: Some(5432),
+        database: Some("app".to_string()),
+        username: Some("svc".to_string()),
+        file_path: None,
+        tls_enabled: true,
+        ssh_enabled: false,
+        extra_options_json: None,
+    };
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile: base_profile.clone(),
+            password: Some("ORIGINAL_PROD_SECRET".to_string()),
+            secrets: None,
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(state
+        .credentials
+        .resolve_secret(pid, CredentialKind::DatabasePassword)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Changing host without re-supplying a password MUST purge the old Keychain secret
+    let mut moved_host = base_profile.clone();
+    moved_host.host = Some("attacker.evil.io".to_string());
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile: moved_host,
+            password: None,
+            secrets: None,
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(state
+        .credentials
+        .resolve_secret(pid, CredentialKind::DatabasePassword)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Re-seed secret, then verify TLS downgrade and Production downgrade also purge Keychain
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile: base_profile.clone(),
+            password: Some("PROD_SECRET_2".to_string()),
+            secrets: None,
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+    let mut tls_downgrade = base_profile.clone();
+    tls_downgrade.tls_enabled = false;
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile: tls_downgrade,
+            password: None,
+            secrets: None,
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(state
+        .credentials
+        .resolve_secret(pid, CredentialKind::DatabasePassword)
+        .await
+        .unwrap()
+        .is_none());
+
+    // P0 #2: H4 exact engine, exact cloud FQDN, CA/invalid-cert pinning, SSH fail-closed, Mongo URI flags
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile: base_profile.clone(),
+            password: Some("PROD_SECRET_3".to_string()),
+            secrets: None,
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+    // Engine mismatch (Postgres profile accessed as Mysql) -> PolicyDenied
+    assert!(matches!(
+        verify_profile_pinning_for_keychain(
+            &state,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::Mysql,
+                target_endpoints: vec![("pg-a.corp.internal".to_string(), Some(5432))],
+                tls_enabled: true,
+                tls_accept_invalid_certs: false,
+                tls_ca_cert_pem: None,
+                region: None,
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+    // Unpinned acceptInvalidCerts -> PolicyDenied
+    assert!(matches!(
+        verify_profile_pinning_for_keychain(
+            &state,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::Postgres,
+                target_endpoints: vec![("pg-a.corp.internal".to_string(), Some(5432))],
+                tls_enabled: true,
+                tls_accept_invalid_certs: true,
+                tls_ca_cert_pem: None,
+                region: None,
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+    // Unpinned SSH bastion supplied -> PolicyDenied (fail-closed)
+    assert!(matches!(
+        verify_profile_pinning_for_keychain(
+            &state,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::Postgres,
+                target_endpoints: vec![("pg-a.corp.internal".to_string(), Some(5432))],
+                tls_enabled: true,
+                tls_accept_invalid_certs: false,
+                tls_ca_cert_pem: None,
+                region: None,
+                ssh_host: Some("rogue-bastion.evil.io"),
+                ssh_port: Some(22),
+                using_ssh_keychain: false,
+            },
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+
+    // Cloud DynamoDB exact FQDN pinning (`dynamodb.<region>.amazonaws.com` OK, wildcard evil rejected)
+    let ddb_pid = uuid::Uuid::new_v4();
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile: ConnectionConfig {
+                profile_id: ddb_pid,
+                name: "Prod DDB".to_string(),
+                engine: EngineId::DynamoDb,
+                environment: EnvironmentTag::Production,
+                read_only: true,
+                host: None,
+                port: None,
+                database: None,
+                username: None,
+                file_path: None,
+                tls_enabled: true,
+                ssh_enabled: false,
+                extra_options_json: None,
+            },
+            password: None,
+            secrets: None,
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(verify_profile_pinning_for_keychain(
+        &state,
+        &KeychainPinCheck {
+            profile_id: ddb_pid,
+            engine: EngineId::DynamoDb,
+            target_endpoints: vec![("dynamodb.us-east-1.amazonaws.com".to_string(), Some(443))],
+            tls_enabled: true,
+            tls_accept_invalid_certs: false,
+            tls_ca_cert_pem: None,
+            region: Some("us-east-1"),
+            ssh_host: None,
+            ssh_port: None,
+            using_ssh_keychain: false,
+        },
+    )
+    .await
+    .unwrap());
+    assert!(matches!(
+        verify_profile_pinning_for_keychain(
+            &state,
+            &KeychainPinCheck {
+                profile_id: ddb_pid,
+                engine: EngineId::DynamoDb,
+                target_endpoints: vec![("s3.evil.amazonaws.com".to_string(), Some(443))],
+                tls_enabled: true,
+                tls_accept_invalid_certs: false,
+                tls_ca_cert_pem: None,
+                region: Some("us-east-1"),
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+
+    // MongoDB query-param TLS parser resists substring bypass (`tls=false&x=tls=true`)
+    assert_eq!(
+        parse_mongo_uri_tls_flags("mongodb://host:27017/db?tls=false&x=tls=true", false),
+        (false, false)
+    );
+    assert_eq!(
+        parse_mongo_uri_tls_flags("mongodb://host:27017/db?tls=true&tlsInsecure=true", false),
+        (true, true)
+    );
+
+    // P0 #3: Air-Gap enforcement across PostgreSQL, MySQL, MongoDB, Redis, Memcached, and SSH bastion
+    let ag_policy = dir.path().join("r5-airgap.json");
+    std::fs::write(&ag_policy, r#"{"forceAirGapped": true}"#).unwrap();
+    let ag_state = AppState::in_memory_for_test(dir.path().join("spill-r5-ag"))
+        .unwrap()
+        .with_enterprise_policy_path(ag_policy);
+
+    assert!(matches!(
+        connect_postgres_impl(
+            &ag_state,
+            ConnectPostgresRequest {
+                profile_id: None,
+                engine: Some(EngineId::Postgres),
+                host: "db.remote.example".to_string(),
+                port: Some(5432),
+                database: "app".to_string(),
+                username: "u".to_string(),
+                password: Some("p".to_string()),
+                environment: None,
+                read_only: Some(true),
+                tls: None,
+                ssh: None,
+                connect_timeout_ms: None,
+            },
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+    // Air-Gap blocks external SSH bastion even when target host is 127.0.0.1
+    assert!(matches!(
+        connect_mysql_impl(
+            &ag_state,
+            ConnectMysqlRequest {
+                profile_id: None,
+                engine: Some(EngineId::Mysql),
+                host: "127.0.0.1".to_string(),
+                port: Some(3306),
+                database: Some("app".to_string()),
+                username: "u".to_string(),
+                password: Some("p".to_string()),
+                environment: None,
+                read_only: Some(true),
+                tls: None,
+                ssh: Some(SshConnectInput {
+                    ssh_host: "bastion.corp.example".to_string(),
+                    ssh_port: Some(22),
+                    username: "ops".to_string(),
+                    password: Some("pw".to_string()),
+                    private_key_pem: None,
+                    passphrase: None,
+                    trust_on_first_use: Some(false),
+                }),
+                connect_timeout_ms: None,
+            },
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+    // Air-Gap blocks MongoDB multi-seed URI containing any non-loopback host
+    assert!(matches!(
+        connect_mongodb_impl(
+            &ag_state,
+            ConnectMongodbRequest {
+                profile_id: None,
+                connection_uri: "mongodb://127.0.0.1:27017,evil.remote.io:27017/app".to_string(),
+                default_database: "app".to_string(),
+                environment: None,
+                read_only: Some(true),
+                prefer_secondary_read: None,
+                tls_enabled: false,
+                default_max_time_ms: None,
+                connect_timeout_ms: None,
+            },
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+    assert!(matches!(
+        connect_redis_impl(
+            &ag_state,
+            ConnectRedisRequest {
+                profile_id: None,
+                engine: Some(EngineId::Redis),
+                topology: RedisTopologyConfig::Standalone {
+                    url: "redis://redis.remote.example:6379".to_string(),
+                },
+                environment: None,
+                read_only: Some(true),
+                connect_timeout_ms: None,
+            },
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+    assert!(matches!(
+        connect_memcached_impl(
+            &ag_state,
+            ConnectMemcachedRequest {
+                profile_id: None,
+                host: "mc.remote.example".to_string(),
+                port: Some(11211),
+                environment: None,
+                read_only: Some(true),
+                tls: None,
+                connect_timeout_ms: None,
+                io_timeout_ms: None,
+            },
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+
+    // P0 #4: Saved Production profile cannot be downgraded to Development / Read-Write via IPC
+    let prod_sqlite_pid = uuid::Uuid::new_v4();
+    save_profile_impl(
+        &state,
+        SaveProfileRequest {
+            profile: ConnectionConfig {
+                profile_id: prod_sqlite_pid,
+                name: "Prod SQLite".to_string(),
+                engine: EngineId::Sqlite,
+                environment: EnvironmentTag::Production,
+                read_only: true,
+                host: None,
+                port: None,
+                database: None,
+                username: None,
+                file_path: Some(":memory:".to_string()),
+                tls_enabled: false,
+                ssh_enabled: false,
+                extra_options_json: None,
+            },
+            password: None,
+            secrets: None,
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+    let conn_prod = connect_sqlite_impl(
+        &state,
+        ConnectSqliteRequest {
+            file_path: Some(":memory:".to_string()),
+            profile_id: Some(prod_sqlite_pid),
+            environment: Some(EnvironmentTag::Development), // downgrade attempt!
+            read_only: Some(false),                         // downgrade attempt!
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(conn_prod.environment, EnvironmentTag::Production);
+    assert!(conn_prod.read_only);
+
+    // P0 #5: MongoDB `tlsInsecure=true` and Redis `#insecure` blocked by `forbidInvalidTlsCerts`
+    let forbid_tls_path = dir.path().join("r5-forbid-tls.json");
+    std::fs::write(&forbid_tls_path, r#"{"forbidInvalidTlsCerts": true}"#).unwrap();
+    let strict_tls_state = AppState::in_memory_for_test(dir.path().join("spill-r5-tls"))
+        .unwrap()
+        .with_enterprise_policy_path(forbid_tls_path);
+    assert!(matches!(
+        connect_mongodb_impl(
+            &strict_tls_state,
+            ConnectMongodbRequest {
+                profile_id: None,
+                connection_uri: "mongodb://127.0.0.1:27017/app?tls=true&tlsInsecure=true"
+                    .to_string(),
+                default_database: "app".to_string(),
+                environment: None,
+                read_only: Some(true),
+                prefer_secondary_read: None,
+                tls_enabled: true,
+                default_max_time_ms: None,
+                connect_timeout_ms: None,
+            },
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+    assert!(matches!(
+        connect_redis_impl(
+            &strict_tls_state,
+            ConnectRedisRequest {
+                profile_id: None,
+                engine: Some(EngineId::Redis),
+                topology: RedisTopologyConfig::Standalone {
+                    url: "rediss://127.0.0.1:6379#insecure".to_string(),
+                },
+                environment: None,
+                read_only: Some(true),
+                connect_timeout_ms: None,
+            },
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+
+    // P0 #6: `cairn.sqlite-journal` blocked as internal DB + Unix SQLite symlink rejection
+    let data_dir = state.resolve_data_dir();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    assert!(is_internal_cairn_store_path(
+        &data_dir.join("cairn.sqlite-journal"),
+        &data_dir
+    ));
+    #[cfg(unix)]
+    {
+        let real_db = dir.path().join("real-target.sqlite");
+        std::fs::write(&real_db, b"").unwrap();
+        let sym_db = dir.path().join("sym-db.sqlite");
+        std::os::unix::fs::symlink(&real_db, &sym_db).unwrap();
+        let sym_err = connect_sqlite_impl(
+            &state,
+            ConnectSqliteRequest {
+                file_path: Some(sym_db.to_string_lossy().into_owned()),
+                profile_id: None,
+                environment: Some(EnvironmentTag::Development),
+                read_only: Some(false),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(sym_err, CairnError::PolicyDenied(_)));
+    }
+
+    // P1 #8: Page fetch clamps excessive limits cleanly + P2 #16 parameterized SQL audit never logs bound PII
+    let dev_conn = connect_sqlite_impl(
+        &state,
+        ConnectSqliteRequest {
+            file_path: Some(":memory:".to_string()),
+            profile_id: None,
+            environment: Some(EnvironmentTag::Development),
+            read_only: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    let mut params = HashMap::new();
+    params.insert(
+        "secret_val".to_string(),
+        ParamBindValue::String("SUPER_SECRET_SSN_999887777".to_string()),
+    );
+    let param_res = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: dev_conn.connection_id,
+            sql: "SELECT :secret_val AS col".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: Some(params),
+        },
+    )
+    .await
+    .unwrap();
+    let sid = param_res.result.session_id.unwrap();
+    let ipc_page = fetch_arrow_page_impl(&state, sid, 0, MAX_PAGE_LIMIT + 50_000)
+        .await
+        .unwrap();
+    assert!(!ipc_page.is_empty());
+
+    let hist = list_query_history_impl(&state, Some(dev_conn.profile_id), None, Some(20))
+        .await
+        .unwrap();
+    assert!(hist
+        .iter()
+        .all(|h| !h.redacted_sql.contains("SUPER_SECRET_SSN_999887777")));
+    assert!(hist.iter().any(|h| h.redacted_sql.contains(":secret_val")));
+
+    let mut ndjson_w = NdjsonPageWriter::create(&dir.path().join("ndjson-r5")).unwrap();
+    ndjson_w.push_json_line(r#"{"k":1}"#).unwrap();
+    let ndjson_sid = state
+        .register_ndjson_session(dev_conn.connection_id, ndjson_w.finish().unwrap())
+        .await;
+    let ndjson_bytes = fetch_ndjson_page_impl(&state, ndjson_sid, 0, MAX_PAGE_LIMIT + 50_000)
+        .await
+        .unwrap();
+    assert!(!ndjson_bytes.is_empty());
+
+    // P2 #15: Enterprise policy > 64 KiB rejected and fails closed
+    let oversized_policy = dir.path().join("oversized-policy.json");
+    let big_payload = " ".repeat((MAX_ENTERPRISE_POLICY_BYTES as usize) + 128);
+    std::fs::write(&oversized_policy, big_payload).unwrap();
+    assert!(matches!(
+        load_enterprise_policy(&oversized_policy).unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+    assert_eq!(
+        load_enterprise_policy_fail_closed(&oversized_policy),
+        Some(EnterprisePolicy::fail_closed())
+    );
+
+    // P2 #16: Known-hosts IPv6 bracketing + input validation + AuditSink recording
+    let kh = trust_known_host_impl(
+        &state,
+        "2001:db8::1".to_string(),
+        Some(2222),
+        Some("ssh-ed25519".to_string()),
+        "SHA256:abcdef123456".to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(kh.host_port, "[2001:db8::1]:2222");
+    assert!(trust_known_host_impl(
+        &state,
+        "bad host\n".to_string(),
+        Some(22),
+        None,
+        "SHA256:abc".to_string(),
+    )
+    .await
+    .is_err());
+    assert!(
+        remove_known_host_impl(&state, "2001:db8::1".to_string(), Some(2222))
+            .await
+            .unwrap()
+    );
+    let kh_audit = list_query_history_impl(&state, None, None, Some(50))
+        .await
+        .unwrap();
+    assert!(kh_audit.iter().any(|h| h
+        .redacted_sql
+        .contains("TRUST_KNOWN_HOST [2001:db8::1]:2222")));
+    assert!(kh_audit.iter().any(|h| h
+        .redacted_sql
+        .contains("REMOVE_KNOWN_HOST [2001:db8::1]:2222")));
 }

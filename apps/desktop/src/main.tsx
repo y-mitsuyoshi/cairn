@@ -2,7 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import { App } from "./App";
-import { LOCALE_STORAGE_KEY, normalizeLocaleId } from "./i18n";
+import { detectInitialLocale, preloadLocale } from "./i18n";
 import "./index.css";
 
 // Synchronize persisted theme & locale before initial paint to eliminate startup FOUC (CSP-safe).
@@ -15,19 +15,27 @@ try {
     document.documentElement.classList.remove("light");
     document.documentElement.classList.add("dark");
   }
-  const savedLocale = normalizeLocaleId(window.localStorage.getItem(LOCALE_STORAGE_KEY));
-  if (savedLocale) {
-    document.documentElement.lang = savedLocale;
-  }
 } catch {
   // Ignore restricted storage environments
 }
 
-const rootEl = document.getElementById("root");
-if (rootEl) {
-  createRoot(rootEl).render(
-    <StrictMode>
-      <App />
-    </StrictMode>,
-  );
+const initialLocale = detectInitialLocale();
+document.documentElement.lang = initialLocale;
+
+async function bootstrap(): Promise<void> {
+  try {
+    await preloadLocale(initialLocale);
+  } catch {
+    // Fall back gracefully to built-in English dictionary if dynamic chunk fails
+  }
+  const rootEl = document.getElementById("root");
+  if (rootEl) {
+    createRoot(rootEl).render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+  }
 }
+
+void bootstrap();

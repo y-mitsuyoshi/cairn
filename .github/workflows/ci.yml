@@ -60,33 +60,111 @@ jobs:
           forbidden = re.compile(
               r"(\.unwrap\s*\(|\.expect\s*\(|\.unwrap_unchecked\s*\(|\bunsafe\s*(\{|fn\b|impl\b|trait\b)|\btransmute\b)"
           )
+          def strip_rust_literals_and_comments(text: str) -> list[str]:
+              out = []
+              i = 0
+              n = len(text)
+              while i < n:
+                  ch = text[i]
+                  if ch == "/" and i + 1 < n and text[i + 1] == "/":
+                      while i < n and text[i] != "\n":
+                          i += 1
+                      continue
+                  if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                      depth = 1
+                      i += 2
+                      while i < n and depth > 0:
+                          if text[i] == "\n":
+                              out.append("\n")
+                              i += 1
+                          elif text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                              depth += 1
+                              i += 2
+                          elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                              depth -= 1
+                              i += 2
+                          else:
+                              i += 1
+                      continue
+                  prev_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+                  if not prev_ident and (ch == "r" or (ch == "b" and i + 1 < n and text[i + 1] == "r")):
+                      j = i + (2 if ch == "b" else 1)
+                      hashes = 0
+                      while j < n and text[j] == "#":
+                          hashes += 1
+                          j += 1
+                      if j < n and text[j] == '"':
+                          i = j + 1
+                          closing = '"' + ("#" * hashes)
+                          while i < n:
+                              if text.startswith(closing, i):
+                                  i += len(closing)
+                                  break
+                              if text[i] == "\n":
+                                  out.append("\n")
+                              i += 1
+                          continue
+                  if ch == '"':
+                      i += 1
+                      while i < n:
+                          if text[i] == "\\":
+                              if i + 1 < n and text[i + 1] == "\n":
+                                  out.append("\n")
+                              i += 2
+                              continue
+                          if text[i] == "\n":
+                              out.append("\n")
+                              i += 1
+                              continue
+                          if text[i] == '"':
+                              i += 1
+                              break
+                          i += 1
+                      continue
+                  if ch == "'":
+                      if i + 2 < n and text[i + 1] == "\\" and i + 3 < n and text[i + 3] == "'":
+                          i += 4
+                          continue
+                      if i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
+                          i += 3
+                          continue
+                  out.append(ch)
+                  i += 1
+              return "".join(out).splitlines()
+
           violations = []
           for base in prod_roots:
               if not base.exists():
                   continue
               for rs in sorted(base.rglob("*.rs")):
-                  lines = rs.read_text(encoding="utf-8").splitlines()
+                  raw_text = rs.read_text(encoding="utf-8")
+                  lines = raw_text.splitlines()
+                  code_lines = strip_rust_literals_and_comments(raw_text)
                   in_cfg_test = False
                   brace_depth = 0
-                  waiting_block = False
-                  for idx, raw in enumerate(lines, 1):
-                      stripped = raw.strip()
-                      if stripped.startswith("//"):
-                          continue
-                      if not in_cfg_test and "#[cfg(test)]" in stripped:
+                  waiting_item = False
+                  for idx, (raw, code) in enumerate(zip(lines, code_lines), 1):
+                      if not in_cfg_test and "#[cfg(test)]" in code:
                           in_cfg_test = True
-                          waiting_block = True
+                          waiting_item = True
                           brace_depth = 0
                       if in_cfg_test:
-                          opens = raw.count("{")
-                          closes = raw.count("}")
-                          if waiting_block and opens > 0:
-                              waiting_block = False
-                          brace_depth += opens - closes
-                          if not waiting_block and brace_depth <= 0:
-                              in_cfg_test = False
+                          opens = code.count("{")
+                          closes = code.count("}")
+                          if waiting_item:
+                              if opens > 0:
+                                  waiting_item = False
+                                  brace_depth += opens - closes
+                                  if brace_depth <= 0:
+                                      in_cfg_test = False
+                              elif ";" in code:
+                                  in_cfg_test = False
+                                  waiting_item = False
+                          else:
+                              brace_depth += opens - closes
+                              if brace_depth <= 0:
+                                  in_cfg_test = False
                           continue
-                      code = re.sub(r"//.*", "", raw)
                       if forbidden.search(code):
                           violations.append(f"{rs}:{idx}: {raw.strip()}")
           if violations:
@@ -259,7 +337,7 @@ jobs:
             EXT=".exe"
           fi
           mkdir -p apps/desktop/src-tauri/binaries
-          cp "target/release/cairn-plugin-spanner${EXT}" \
+          cp "${CARGO_TARGET_DIR:-target}/release/cairn-plugin-spanner${EXT}" \
             "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}${EXT}"
           chmod +x "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}${EXT}" || true
           ls -lh apps/desktop/src-tauri/binaries/

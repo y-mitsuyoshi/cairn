@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,11 +39,11 @@ use cairn_drivers_sql::{
 };
 use cairn_plugin_host::{PluginManifest, SidecarDriver};
 use cairn_store::{
-    AppSettings, HistoryEntry, HostKeyCheckResult, ImportProfilesResult, KnownHostEntry,
-    SavedQuery, Store, DEFAULT_SCHEMA_CACHE_TTL_SECS, MAX_HISTORY_ENTRIES,
+    normalize_update_channel, AppSettings, HistoryEntry, HostKeyCheckResult, ImportProfilesResult,
+    KnownHostEntry, SavedQuery, Store, DEFAULT_SCHEMA_CACHE_TTL_SECS, MAX_HISTORY_ENTRIES,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State, Url};
 use tauri_plugin_updater::UpdaterExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -54,8 +55,12 @@ use crate::demo::{
 };
 use crate::state::{ActiveConnection, AppState};
 use crate::updater::{
-    evaluate_update_check_preflight, is_symlink_or_reparse_point,
-    load_effective_enterprise_policy_fail_closed, EffectiveSecurityPolicy, UpdateCheckStatus,
+    evaluate_install_update_preflight, evaluate_update_check_preflight,
+    fetch_downloads_manifest_https, is_symlink_or_reparse_point,
+    load_effective_enterprise_policy_fail_closed, parse_downloads_manifest_to_status,
+    resolve_manifest_feed_url, resolve_signed_updater_endpoints, should_initialize_updater,
+    EffectiveSecurityPolicy, UpdateCheckMode, UpdateCheckStatus, UpdateInstallResult,
+    UpdateProgressEvent, DEFAULT_RELEASE_DOWNLOADS_MANIFEST_URL,
 };
 
 /// Optional build-time SHA-256 digest of the bundled `cairn-plugin-spanner` sidecar binary.
@@ -63,6 +68,10 @@ const BUNDLED_SPANNER_SHA256: Option<&str> = option_env!("CAIRN_BUNDLED_SPANNER_
 
 /// Upper bound on inline string exports returned over IPC to prevent host/WebView OOM.
 pub const MAX_INLINE_EXPORT_BYTES: usize = 50 * 1024 * 1024;
+/// Upper bound on row/document count per IPC page fetch to prevent host/WebView OOM (P1 #8).
+pub const MAX_PAGE_LIMIT: usize = 10_000;
+/// Upper bound on serialized IPC page bytes returned by `fetch_arrow_page`/`fetch_ndjson_page` (P1 #8).
+pub const MAX_PAGE_SLICE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_HISTORY_LIMIT: usize = 200;
 const DEFAULT_SAVED_QUERIES_LIMIT: usize = 200;
 const MAX_SAVED_QUERIES_LIMIT: usize = 1_000;
@@ -721,10 +730,15 @@ pub struct ConnectDynamodbRequest {
 
 impl fmt::Debug for ConnectDynamodbRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let access_key_redacted = if self.access_key_id.is_empty() {
+            "None"
+        } else {
+            "[REDACTED]"
+        };
         f.debug_struct("ConnectDynamodbRequest")
             .field("profile_id", &self.profile_id)
             .field("region", &self.region)
-            .field("access_key_id", &self.access_key_id)
+            .field("access_key_id", &access_key_redacted)
             .field("secret_access_key", &redacted_opt(&self.secret_access_key))
             .field("session_token", &redacted_opt(&self.session_token))
             .field(
@@ -1025,18 +1039,63 @@ impl HostKeyVerifier for StoreHostKeyVerifier {
         key_type: &str,
         sha256_fingerprint: &str,
     ) -> CairnResult<()> {
-        match self.store.known_hosts().verify_or_pin(
-            host_port,
-            key_type,
-            sha256_fingerprint,
-            self.trust_on_first_use,
-        )? {
+        let do_verify = || {
+            self.store.known_hosts().verify_or_pin(
+                host_port,
+                key_type,
+                sha256_fingerprint,
+                self.trust_on_first_use,
+            )
+        };
+        let check_res = match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(do_verify)?
+            }
+            _ => do_verify()?,
+        };
+        match check_res {
             HostKeyCheckResult::Trusted | HostKeyCheckResult::NewlyTrusted => Ok(()),
             HostKeyCheckResult::Mismatch { expected, actual } => Err(CairnError::tls(format!(
                 "SSH host key mismatch for `{host_port}` (possible MITM): expected {expected}, got {actual}"
             ))),
         }
     }
+}
+
+/// Resolve effective `(environment, read_only, EffectiveSecurityPolicy)` enforcing that a caller
+/// referencing a saved `profile_id` can NEVER downgrade `Production` to a non-production
+/// environment or silently drop `saved.read_only` (Round-5 P0 #4).
+async fn resolve_effective_profile_posture(
+    state: &AppState,
+    req_profile_id: Option<Uuid>,
+    req_environment: Option<EnvironmentTag>,
+    req_read_only: Option<bool>,
+) -> CairnResult<(EnvironmentTag, bool, EffectiveSecurityPolicy)> {
+    let saved_opt = if let Some(pid) = req_profile_id {
+        run_store_blocking(state.store.clone(), move |store| store.profiles().get(pid)).await?
+    } else {
+        None
+    };
+
+    let (effective_env, requested_ro) = match saved_opt {
+        Some(saved) => {
+            let env = if saved.environment.is_production() {
+                EnvironmentTag::Production
+            } else {
+                req_environment.unwrap_or(saved.environment)
+            };
+            let ro = req_read_only.unwrap_or(false) || saved.read_only;
+            (env, ro)
+        }
+        None => (
+            req_environment.unwrap_or(EnvironmentTag::Development),
+            req_read_only.unwrap_or(false),
+        ),
+    };
+
+    let (effective_ro, policy) =
+        resolve_effective_read_only(state, effective_env, requested_ro).await?;
+    Ok((effective_env, effective_ro, policy))
 }
 
 /// Resolve effective `read_only` flag for a connection/operation after applying
@@ -1126,12 +1185,24 @@ fn extract_host_port_from_endpoint(raw: &str) -> Option<(String, Option<u16>, Op
 }
 
 /// Extract all `(host_lowercase, Option<port>)` pairs from a single endpoint or comma-separated
-/// seed list (e.g., MongoDB replica set URI or Redis cluster nodes).
-fn extract_endpoints_from_str(raw: &str, fallback_port: Option<u16>) -> Vec<(String, Option<u16>)> {
+/// seed list, failing closed if any non-empty element is malformed (prevents silent-drop bypasses).
+fn extract_endpoints_strict(
+    raw: &str,
+    fallback_port: Option<u16>,
+) -> CairnResult<Vec<(String, Option<u16>)>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(CairnError::invalid_input(
+            "endpoint contains invalid whitespace or control characters",
+        ));
+    }
+
     if let Some(sep) = trimmed.find("://") {
         let after = &trimmed[sep + 3..];
         let auth_end = after.find(['/', '?', '#']).unwrap_or(after.len());
@@ -1142,25 +1213,114 @@ fn extract_endpoints_from_str(raw: &str, fallback_port: Option<u16>) -> Vec<(Str
         if auth.contains(',') {
             let mut out = Vec::new();
             for part in auth.split(',') {
-                if let Some((h, p, _)) = extract_host_port_from_endpoint(part) {
-                    out.push((h, p.or(fallback_port)));
-                }
+                let Some((h, p, _)) = extract_host_port_from_endpoint(part) else {
+                    return Err(CairnError::invalid_input(format!(
+                        "malformed endpoint entry in seed list: `{}`",
+                        Redactor::redact(part)
+                    )));
+                };
+                out.push((h, p.or(fallback_port)));
             }
-            return out;
+            return Ok(out);
         }
     } else if trimmed.contains(',') {
         let mut out = Vec::new();
         for part in trimmed.split(',') {
-            if let Some((h, p, _)) = extract_host_port_from_endpoint(part) {
-                out.push((h, p.or(fallback_port)));
-            }
+            let Some((h, p, _)) = extract_host_port_from_endpoint(part) else {
+                return Err(CairnError::invalid_input(format!(
+                    "malformed endpoint entry in host list: `{}`",
+                    Redactor::redact(part)
+                )));
+            };
+            out.push((h, p.or(fallback_port)));
         }
-        return out;
+        return Ok(out);
     }
 
-    extract_host_port_from_endpoint(trimmed)
-        .map(|(h, p, _)| vec![(h, p.or(fallback_port))])
-        .unwrap_or_default()
+    let Some((h, p, _)) = extract_host_port_from_endpoint(trimmed) else {
+        return Err(CairnError::invalid_input(format!(
+            "malformed endpoint: `{}`",
+            Redactor::redact(trimmed)
+        )));
+    };
+    Ok(vec![(h, p.or(fallback_port))])
+}
+
+fn extract_endpoints_from_str(raw: &str, fallback_port: Option<u16>) -> Vec<(String, Option<u16>)> {
+    extract_endpoints_strict(raw, fallback_port).unwrap_or_default()
+}
+
+fn default_port_for_engine(engine: EngineId, tls_enabled: bool) -> Option<u16> {
+    match engine {
+        EngineId::Postgres => Some(5432),
+        EngineId::CockroachDb => Some(26257),
+        EngineId::Redshift => Some(5439),
+        EngineId::Mysql | EngineId::MariaDb => Some(3306),
+        EngineId::TiDb => Some(4000),
+        EngineId::ClickHouse => Some(if tls_enabled { 8443 } else { 8123 }),
+        EngineId::Cassandra => Some(9042),
+        EngineId::SqlServer => Some(1433),
+        EngineId::MongoDb => Some(27017),
+        EngineId::Redis | EngineId::Valkey => Some(6379),
+        EngineId::Memcached => Some(11211),
+        EngineId::Elasticsearch => Some(9200),
+        EngineId::CouchDb => Some(if tls_enabled { 6984 } else { 5984 }),
+        EngineId::Libsql | EngineId::BigQuery | EngineId::CloudSpanner | EngineId::DynamoDb => {
+            Some(if tls_enabled { 443 } else { 80 })
+        }
+        EngineId::Sqlite => None,
+    }
+}
+
+/// Strictly parse MongoDB URI query parameters to determine `(tls_enabled, allow_invalid_certs)`
+/// without substring bypasses (Round-5 P0 #2d & #5).
+pub fn parse_mongo_uri_tls_flags(uri: &str, req_tls_enabled: bool) -> (bool, bool) {
+    let trimmed = uri.trim();
+    let is_srv = trimmed.to_ascii_lowercase().starts_with("mongodb+srv://");
+    let mut tls_enabled = req_tls_enabled || is_srv;
+    let mut allow_invalid_certs = false;
+
+    if let Some(q_start) = trimmed.find('?') {
+        let after_q = &trimmed[q_start + 1..];
+        let query = match after_q.find('#') {
+            Some(hash) => &after_q[..hash],
+            None => after_q,
+        };
+        for pair in query.split('&') {
+            let Some((raw_k, raw_v)) = pair.split_once('=') else {
+                continue;
+            };
+            let k = raw_k.trim().to_ascii_lowercase();
+            let v = raw_v.trim().to_ascii_lowercase();
+            let is_true = matches!(v.as_str(), "true" | "1");
+            let is_false = matches!(v.as_str(), "false" | "0");
+            match k.as_str() {
+                "tls" | "ssl" => {
+                    if is_true {
+                        tls_enabled = true;
+                    } else if is_false {
+                        tls_enabled = false;
+                    }
+                }
+                "tlsallowinvalidcertificates"
+                | "tlsallowinvalidhostnames"
+                | "tlsinsecure"
+                | "sslinvalidhostnameallowed"
+                    if is_true =>
+                {
+                    allow_invalid_certs = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (tls_enabled, allow_invalid_certs)
+}
+
+fn redis_url_has_insecure_fragment(url: &str) -> bool {
+    url.split_once('#')
+        .is_some_and(|(_, frag)| frag.trim().eq_ignore_ascii_case("insecure"))
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -1177,8 +1337,12 @@ fn is_loopback_endpoint(raw: &str) -> bool {
     if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("mock://") {
         return true;
     }
-    let endpoints = extract_endpoints_from_str(trimmed, None);
-    !endpoints.is_empty() && endpoints.iter().all(|(h, _)| is_loopback_host(h))
+    match extract_endpoints_strict(trimmed, None) {
+        Ok(endpoints) => {
+            !endpoints.is_empty() && endpoints.iter().all(|(h, _)| is_loopback_host(h))
+        }
+        Err(_) => false,
+    }
 }
 
 /// Returns `true` ONLY when an endpoint is omitted (official default) or uses `https://`
@@ -1224,6 +1388,38 @@ fn enforce_air_gap_for_endpoint(
         return Err(CairnError::policy_denied(format!(
             "Air-Gapped mode blocks external-network {engine_label} connections (only loopback endpoints are allowed)"
         )));
+    }
+    Ok(())
+}
+
+/// Fail-closed Air-Gap check across all resolved target endpoints (Round-5 P0 #3).
+fn enforce_air_gap_for_endpoints(
+    effective_policy: &EffectiveSecurityPolicy,
+    endpoints: &[(String, Option<u16>)],
+    engine_label: &str,
+) -> CairnResult<()> {
+    if !effective_policy.air_gapped {
+        return Ok(());
+    }
+    if endpoints.is_empty() || !endpoints.iter().all(|(h, _)| is_loopback_host(h)) {
+        return Err(CairnError::policy_denied(format!(
+            "Air-Gapped mode blocks external-network {engine_label} connections (only loopback endpoints are allowed)"
+        )));
+    }
+    Ok(())
+}
+
+fn enforce_air_gap_for_ssh_opt(
+    effective_policy: &EffectiveSecurityPolicy,
+    ssh_opt: Option<&SshConnectInput>,
+) -> CairnResult<()> {
+    if !effective_policy.air_gapped {
+        return Ok(());
+    }
+    if let Some(ssh) = ssh_opt {
+        let ssh_endpoints =
+            extract_endpoints_strict(&ssh.ssh_host, Some(ssh.ssh_port.unwrap_or(22)))?;
+        enforce_air_gap_for_endpoints(effective_policy, &ssh_endpoints, "SSH bastion")?;
     }
     Ok(())
 }
@@ -1316,72 +1512,150 @@ fn extract_saved_profile_endpoints(profile: &ConnectionConfig) -> Vec<(String, O
 }
 
 fn extract_saved_ssh_pin(profile: &ConnectionConfig) -> (Option<String>, Option<u16>) {
+    if let Some(raw_extra) = profile.extra_options_json.as_deref() {
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(raw_extra)
+        {
+            let host = map
+                .get("sshHost")
+                .or_else(|| map.get("ssh_host"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            let port = map
+                .get("sshPort")
+                .or_else(|| map.get("ssh_port"))
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u16::try_from(n).ok());
+            if host.is_some() {
+                return (host, port);
+            }
+        }
+    }
+    // Legacy compatibility: older profiles stored SSH bastion host[:port] in `file_path`.
+    if profile.ssh_enabled && profile.engine != EngineId::Sqlite {
+        if let Some(legacy) = profile.file_path.as_deref().map(str::trim) {
+            if let Some((h, p, _)) = extract_host_port_from_endpoint(legacy) {
+                return (Some(h), p);
+            }
+        }
+    }
+    (None, None)
+}
+
+fn extract_saved_tls_overrides(profile: &ConnectionConfig) -> (bool, Option<String>) {
     let Some(raw_extra) = profile.extra_options_json.as_deref() else {
-        return (None, None);
+        return (false, None);
     };
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw_extra)
     else {
-        return (None, None);
+        return (false, None);
     };
-    let host = map
-        .get("sshHost")
-        .or_else(|| map.get("ssh_host"))
+    let accept_invalid = map
+        .get("tlsAcceptInvalidCerts")
+        .or_else(|| map.get("tls_accept_invalid_certs"))
+        .or_else(|| map.get("acceptInvalidCerts"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let ca_pem = map
+        .get("tlsCaCertPem")
+        .or_else(|| map.get("caCertPem"))
+        .or_else(|| map.get("tls_ca_cert_pem"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
-    let port = map
-        .get("sshPort")
-        .or_else(|| map.get("ssh_port"))
-        .and_then(|v| v.as_u64())
-        .and_then(|n| u16::try_from(n).ok());
-    (host, port)
+        .map(str::to_string);
+    (accept_invalid, ca_pem)
 }
 
-/// Verify H4 profile host/port/TLS/SSH pinning before permitting any OS Keychain credential lookup.
+fn is_valid_aws_region_slug(region: &str) -> bool {
+    let r = region.trim();
+    !r.is_empty()
+        && r.len() <= 32
+        && r.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Structured target descriptor for H4 Keychain pinning verification (Round-5 P0 #2).
+#[derive(Debug, Clone)]
+pub struct KeychainPinCheck<'a> {
+    pub profile_id: Uuid,
+    pub engine: EngineId,
+    pub target_endpoints: Vec<(String, Option<u16>)>,
+    pub tls_enabled: bool,
+    pub tls_accept_invalid_certs: bool,
+    pub tls_ca_cert_pem: Option<&'a str>,
+    pub region: Option<&'a str>,
+    pub ssh_host: Option<&'a str>,
+    pub ssh_port: Option<u16>,
+    pub using_ssh_keychain: bool,
+}
+
+/// Verify H4 profile engine/host/port/TLS/CA/SSH pinning before permitting OS Keychain lookup.
 ///
-/// Returns `Ok(true)` when the saved profile matches the target and Keychain lookup is permitted,
-/// `Ok(false)` when no saved profile exists for `profile_id` (caller MUST NOT resolve Keychain),
-/// or `Err(PolicyDenied)` when target host, port, TLS posture, or SSH bastion deviates from the
-/// saved profile (blocking cross-profile credential relay and TLS downgrade exfiltration).
+/// Security invariants (Round-5 P0 #2):
+/// - Requires exact `saved.engine == pin.engine`.
+/// - Forbids TLS downgrade (`saved.tls_enabled == true -> false`), unpinned `acceptInvalidCerts`,
+///   and unpinned custom CA PEMs.
+/// - Requires exact host + resolved default port match (`sp == rp`).
+/// - When `allowed.is_empty()` (default cloud endpoints), allows ONLY exact engine service FQDNs
+///   (`spanner.googleapis.com`, `bigquery.googleapis.com`, `dynamodb.<region>.amazonaws.com`),
+///   NEVER wildcard `*.amazonaws.com` or URI-less non-cloud engines.
+/// - Fails closed on SSH whenever `pin.ssh_host.is_some() || pin.using_ssh_keychain`.
 pub async fn verify_profile_pinning_for_keychain(
     state: &AppState,
-    profile_id: Uuid,
-    target_endpoints: &[(String, Option<u16>)],
-    target_tls_enabled: bool,
-    target_ssh_host: Option<&str>,
-    target_ssh_port: Option<u16>,
-    using_ssh_keychain: bool,
+    pin: &KeychainPinCheck<'_>,
 ) -> CairnResult<bool> {
-    let saved_opt = run_store_blocking(state.store.clone(), move |store| {
-        store.profiles().get(profile_id)
-    })
-    .await?;
+    let pid = pin.profile_id;
+    let saved_opt =
+        run_store_blocking(state.store.clone(), move |store| store.profiles().get(pid)).await?;
 
     let Some(saved) = saved_opt else {
         return Ok(false);
     };
 
-    if saved.tls_enabled && !target_tls_enabled {
+    if saved.engine != pin.engine {
+        return Err(CairnError::policy_denied(
+            "Keychain credential lookup denied: target engine does not match saved profile",
+        ));
+    }
+
+    if saved.tls_enabled && !pin.tls_enabled {
         return Err(CairnError::policy_denied(
             "Keychain credential lookup denied: cannot downgrade TLS (saved profile requires tlsEnabled=true)",
         ));
     }
 
+    let (saved_accept_invalid, saved_ca_pem) = extract_saved_tls_overrides(&saved);
+    if pin.tls_accept_invalid_certs && !saved_accept_invalid {
+        return Err(CairnError::policy_denied(
+            "Keychain credential lookup denied: acceptInvalidCerts is not pinned on saved profile",
+        ));
+    }
+    if let Some(req_ca) = pin.tls_ca_cert_pem.map(str::trim).filter(|s| !s.is_empty()) {
+        if saved_ca_pem.as_deref() != Some(req_ca) {
+            return Err(CairnError::policy_denied(
+                "Keychain credential lookup denied: custom CA certificate does not match saved profile",
+            ));
+        }
+    }
+
+    let saved_default_port = default_port_for_engine(saved.engine, saved.tls_enabled);
+    let req_default_port = default_port_for_engine(pin.engine, pin.tls_enabled);
+
     let allowed = extract_saved_profile_endpoints(&saved);
     if !allowed.is_empty() {
-        if target_endpoints.is_empty() {
+        if pin.target_endpoints.is_empty() {
             return Err(CairnError::policy_denied(
                 "Keychain credential lookup denied: target host is required for pinned profile",
             ));
         }
-        for (req_host, req_port) in target_endpoints {
+        for (req_host, req_port) in &pin.target_endpoints {
+            let eff_req_port = (*req_port).or(req_default_port);
             let matched = allowed.iter().any(|(saved_host, saved_port)| {
-                saved_host.eq_ignore_ascii_case(req_host)
-                    && match (saved_port, req_port) {
-                        (Some(sp), Some(rp)) => sp == rp,
-                        _ => true,
-                    }
+                let eff_saved_port = (*saved_port).or(saved_default_port);
+                saved_host.eq_ignore_ascii_case(req_host) && eff_saved_port == eff_req_port
             });
             if !matched {
                 return Err(CairnError::policy_denied(
@@ -1389,50 +1663,105 @@ pub async fn verify_profile_pinning_for_keychain(
                 ));
             }
         }
-    } else if !target_endpoints.is_empty() {
-        // Profile has no explicit host (e.g. default cloud endpoint for Spanner/BigQuery/DynamoDB):
-        // only allow official cloud endpoints, never an attacker-controlled override host.
-        let cloud_ok = target_endpoints.iter().all(|(h, _)| {
-            h.eq_ignore_ascii_case("googleapis.com")
-                || h.to_ascii_lowercase().ends_with(".googleapis.com")
-                || h.eq_ignore_ascii_case("amazonaws.com")
-                || h.to_ascii_lowercase().ends_with(".amazonaws.com")
-        });
-        if !cloud_ok {
+    } else {
+        // Default cloud endpoints (no explicit host on saved profile): strictly exact service FQDNs only!
+        let exact_cloud_ok = match saved.engine {
+            EngineId::CloudSpanner => pin.target_endpoints.iter().all(|(h, p)| {
+                h.eq_ignore_ascii_case("spanner.googleapis.com") && p.unwrap_or(443) == 443
+            }),
+            EngineId::BigQuery => pin.target_endpoints.iter().all(|(h, p)| {
+                h.eq_ignore_ascii_case("bigquery.googleapis.com") && p.unwrap_or(443) == 443
+            }),
+            EngineId::DynamoDb => {
+                if pin.target_endpoints.is_empty() {
+                    true
+                } else if let Some(reg) = pin
+                    .region
+                    .map(str::trim)
+                    .filter(|r| is_valid_aws_region_slug(r))
+                {
+                    let std_host = format!("dynamodb.{reg}.amazonaws.com");
+                    let fips_host = format!("dynamodb-fips.{reg}.amazonaws.com");
+                    pin.target_endpoints.iter().all(|(h, p)| {
+                        (h.eq_ignore_ascii_case(&std_host) || h.eq_ignore_ascii_case(&fips_host))
+                            && p.unwrap_or(443) == 443
+                    })
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !exact_cloud_ok {
             return Err(CairnError::policy_denied(
-                "Keychain credential lookup denied: target host does not match saved cloud profile",
+                "Keychain credential lookup denied: target host does not match saved profile service endpoint",
             ));
         }
     }
 
-    if using_ssh_keychain {
+    if pin.ssh_host.is_some() || pin.using_ssh_keychain {
         let (saved_ssh_host, saved_ssh_port) = extract_saved_ssh_pin(&saved);
-        if !saved.ssh_enabled && saved_ssh_host.is_none() {
+        let Some(expected_host) = saved_ssh_host.filter(|_| saved.ssh_enabled) else {
             return Err(CairnError::policy_denied(
-                "Keychain SSH credential lookup denied: saved profile does not have SSH enabled",
+                "Keychain credential lookup denied: SSH bastion host is not pinned on saved profile",
+            ));
+        };
+        let actual_host = pin
+            .ssh_host
+            .map(str::trim)
+            .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if actual_host != expected_host.trim_start_matches('[').trim_end_matches(']') {
+            return Err(CairnError::policy_denied(
+                "Keychain credential lookup denied: SSH host does not match saved profile",
             ));
         }
-        if let Some(expected_host) = saved_ssh_host {
-            let actual_host = target_ssh_host
-                .map(str::trim)
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default();
-            if actual_host != expected_host {
-                return Err(CairnError::policy_denied(
-                    "Keychain SSH credential lookup denied: SSH host does not match saved profile",
-                ));
-            }
-            if let (Some(sp), Some(rp)) = (saved_ssh_port, target_ssh_port) {
-                if sp != rp {
-                    return Err(CairnError::policy_denied(
-                        "Keychain SSH credential lookup denied: SSH port does not match saved profile",
-                    ));
-                }
-            }
+        if saved_ssh_port.unwrap_or(22) != pin.ssh_port.unwrap_or(22) {
+            return Err(CairnError::policy_denied(
+                "Keychain credential lookup denied: SSH port does not match saved profile",
+            ));
         }
     }
 
     Ok(true)
+}
+
+fn normalized_profile_endpoints_set(profile: &ConnectionConfig) -> Vec<(String, Option<u16>)> {
+    let default_port = default_port_for_engine(profile.engine, profile.tls_enabled);
+    let mut eps: Vec<(String, Option<u16>)> = extract_saved_profile_endpoints(profile)
+        .into_iter()
+        .map(|(h, p)| (h.to_ascii_lowercase(), p.or(default_port)))
+        .collect();
+    eps.sort();
+    eps.dedup();
+    eps
+}
+
+/// Returns `true` when updating `old` -> `new` alters a security-critical target attribute
+/// (engine, host/port endpoints, SSH bastion, TLS downgrade, CA/invalid-cert relaxation, or
+/// Production downgrade), requiring OS Keychain purge for `profile_id` (Round-5 P0 #1).
+fn profile_security_target_changed(old: &ConnectionConfig, new: &ConnectionConfig) -> bool {
+    if old.engine != new.engine {
+        return true;
+    }
+    if old.tls_enabled && !new.tls_enabled {
+        return true;
+    }
+    if old.environment.is_production() && !new.environment.is_production() {
+        return true;
+    }
+    if normalized_profile_endpoints_set(old) != normalized_profile_endpoints_set(new) {
+        return true;
+    }
+    if old.ssh_enabled != new.ssh_enabled
+        || extract_saved_ssh_pin(old) != extract_saved_ssh_pin(new)
+    {
+        return true;
+    }
+    let (old_invalid, old_ca) = extract_saved_tls_overrides(old);
+    let (new_invalid, new_ca) = extract_saved_tls_overrides(new);
+    (!old_invalid && new_invalid) || old_ca != new_ca
 }
 
 fn resolve_sql_dialect(raw: Option<&str>) -> SqlDialect {
@@ -1490,8 +1819,39 @@ fn pipeline_has_write_stage(pipeline_json: &str) -> CairnResult<bool> {
 
 fn format_host_port(host: &str, port: Option<u16>) -> CairnResult<String> {
     let trimmed = host.trim();
-    if trimmed.is_empty() {
-        return Err(CairnError::invalid_input("SSH host must not be empty"));
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(CairnError::invalid_input(
+            "SSH host must be non-empty and free of whitespace or control characters",
+        ));
+    }
+    if trimmed.starts_with('[') {
+        let Some(close) = trimmed.find(']') else {
+            return Err(CairnError::invalid_input(
+                "malformed bracketed IPv6 SSH host",
+            ));
+        };
+        let after = &trimmed[close + 1..];
+        if after.is_empty() {
+            return Ok(format!("{trimmed}:{}", port.unwrap_or(22)));
+        }
+        if let Some(p_str) = after.strip_prefix(':') {
+            let parsed = p_str
+                .parse::<u16>()
+                .map_err(|_| CairnError::invalid_input("invalid SSH port"))?;
+            let final_port = port.unwrap_or(parsed);
+            return Ok(format!("{}:{final_port}", &trimmed[..=close]));
+        }
+        return Err(CairnError::invalid_input(
+            "malformed bracketed IPv6 SSH host",
+        ));
+    }
+    // Bare IPv6 address (contains multiple colons) MUST be bracketed before appending `:port`.
+    if trimmed.bytes().filter(|&b| b == b':').count() >= 2 {
+        return Ok(format!("[{trimmed}]:{}", port.unwrap_or(22)));
     }
     if let Some(p) = port {
         let suffix = format!(":{p}");
@@ -1526,17 +1886,27 @@ async fn resolve_password_pinned(
     state.credentials.resolve_secret(pid, kind).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn maybe_open_ssh_tunnel(
     state: &AppState,
     req_profile_id: Option<Uuid>,
+    engine: EngineId,
+    effective_policy: &EffectiveSecurityPolicy,
     ssh_opt: Option<SshConnectInput>,
     target_host: &str,
     target_port: u16,
-    target_tls_enabled: bool,
+    tls: &TlsConfig,
+    timeout_cap: Option<Duration>,
 ) -> CairnResult<Option<SshTunnelHandle>> {
     let Some(ssh) = ssh_opt else {
         return Ok(None);
     };
+
+    // Round-5 P0 #3: Air-Gapped mode blocks non-loopback SSH bastions & non-loopback targets.
+    let ssh_endpoints = extract_endpoints_strict(&ssh.ssh_host, Some(ssh.ssh_port.unwrap_or(22)))?;
+    enforce_air_gap_for_endpoints(effective_policy, &ssh_endpoints, "SSH bastion")?;
+    let target_endpoints = extract_endpoints_strict(target_host, Some(target_port))?;
+    enforce_air_gap_for_endpoints(effective_policy, &target_endpoints, "SSH target")?;
 
     let needs_ssh_keychain = req_profile_id.is_some()
         && (ssh.private_key_pem.as_deref().is_none_or(str::is_empty)
@@ -1544,15 +1914,20 @@ async fn maybe_open_ssh_tunnel(
         && ssh.password.as_deref().is_none_or(str::is_empty);
 
     let ssh_keychain_allowed = if let Some(pid) = req_profile_id.filter(|_| needs_ssh_keychain) {
-        let endpoints = extract_endpoints_from_str(target_host, Some(target_port));
         verify_profile_pinning_for_keychain(
             state,
-            pid,
-            &endpoints,
-            target_tls_enabled,
-            Some(&ssh.ssh_host),
-            ssh.ssh_port,
-            true,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine,
+                target_endpoints,
+                tls_enabled: tls.enabled,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: None,
+                ssh_host: Some(&ssh.ssh_host),
+                ssh_port: ssh.ssh_port,
+                using_ssh_keychain: true,
+            },
         )
         .await?
     } else {
@@ -1601,6 +1976,9 @@ async fn maybe_open_ssh_tunnel(
         trust_on_first_use: ssh.trust_on_first_use.unwrap_or(false),
     });
 
+    let connect_timeout =
+        clamp_timeout(Some(15_000), timeout_cap).unwrap_or(Duration::from_secs(15));
+
     let tunnel = SshTunnelHandle::open(
         SshTunnelConfig {
             ssh_host: ssh.ssh_host,
@@ -1609,7 +1987,7 @@ async fn maybe_open_ssh_tunnel(
             auth,
             target_host: target_host.to_string(),
             target_port,
-            connect_timeout: Duration::from_secs(15),
+            connect_timeout,
         },
         verifier,
     )
@@ -1883,11 +2261,16 @@ fn resolve_comparable_path(path: &Path) -> PathBuf {
 }
 
 /// Returns `true` when `candidate` points to cairn's internal `<data_dir>/cairn.sqlite`
-/// (or its `-wal`/`-shm` sidecars) so user SQL connections can never tamper with app settings,
-/// SSH known hosts, or audit history (L1).
+/// (or its `-wal`/`-shm`/`-journal` sidecars) so user SQL connections can never tamper with app
+/// settings, SSH known hosts, or audit history (L1 / Round-5 P0 #6).
 pub fn is_internal_cairn_store_path(candidate: &Path, data_dir: &Path) -> bool {
     let cmp_candidate = resolve_comparable_path(candidate);
-    for fname in ["cairn.sqlite", "cairn.sqlite-wal", "cairn.sqlite-shm"] {
+    for fname in [
+        "cairn.sqlite",
+        "cairn.sqlite-wal",
+        "cairn.sqlite-shm",
+        "cairn.sqlite-journal",
+    ] {
         let protected = resolve_comparable_path(&data_dir.join(fname));
         #[cfg(windows)]
         {
@@ -1906,6 +2289,42 @@ pub fn is_internal_cairn_store_path(candidate: &Path, data_dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Reject symlinks, Windows NTFS reparse points, and non-regular files (directories, FIFOs,
+/// sockets, devices) for a user-selected SQLite database path and its `-wal`/`-shm`/`-journal`
+/// sidecars (Round-5 P0 #6).
+fn reject_sqlite_symlink_or_non_regular(path: &Path) -> CairnResult<()> {
+    let check_one = |p: &Path, label: &str| -> CairnResult<()> {
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(CairnError::policy_denied(format!(
+                        "refusing to open symlinked SQLite {label} `{}`",
+                        p.display()
+                    )));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(CairnError::policy_denied(format!(
+                        "refusing to open non-regular file as SQLite {label} `{}`",
+                        p.display()
+                    )));
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(CairnError::io(err)),
+        }
+    };
+
+    check_one(path, "database file")?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(suffix);
+        let sidecar = PathBuf::from(os);
+        check_one(&sidecar, "sidecar file")?;
+    }
+    Ok(())
 }
 
 struct BuiltDriver {
@@ -1931,9 +2350,9 @@ async fn build_sqlite_driver(
     state: &AppState,
     req: ConnectSqliteRequest,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, _policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, _policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let spill_dir = Some(state.spill_dir.clone());
 
@@ -1943,20 +2362,21 @@ async fn build_sqlite_driver(
         Some(path) => {
             let path_buf = PathBuf::from(path);
             let data_dir = state.resolve_data_dir();
-            if is_internal_cairn_store_path(&path_buf, &data_dir) {
-                return Err(CairnError::policy_denied(
-                    "opening cairn's internal metadata database (`cairn.sqlite`) as a user connection is forbidden",
-                ));
-            }
-            if let Some(parent) = path_buf.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if !parent.exists() {
-                    return Err(CairnError::invalid_input(format!(
-                        "parent directory `{}` does not exist; create the folder first or choose an existing directory",
-                        parent.display()
-                    )));
+            tokio::task::spawn_blocking(move || -> CairnResult<SqliteDriver> {
+                if is_internal_cairn_store_path(&path_buf, &data_dir) {
+                    return Err(CairnError::policy_denied(
+                        "opening cairn's internal metadata database (`cairn.sqlite`) as a user connection is forbidden",
+                    ));
                 }
-            }
-            tokio::task::spawn_blocking(move || {
+                if let Some(parent) = path_buf.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    if !parent.exists() {
+                        return Err(CairnError::invalid_input(format!(
+                            "parent directory `{}` does not exist; create the folder first or choose an existing directory",
+                            parent.display()
+                        )));
+                    }
+                }
+                reject_sqlite_symlink_or_non_regular(&path_buf)?;
                 SqliteDriver::open_file(&path_buf, read_only, spill_dir)
             })
             .await
@@ -1994,9 +2414,9 @@ async fn build_postgres_driver(
     req: ConnectPostgresRequest,
     timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, effective_policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let engine = match req.engine.unwrap_or(EngineId::Postgres) {
         EngineId::Postgres | EngineId::CockroachDb | EngineId::Redshift => {
@@ -2022,6 +2442,10 @@ async fn build_postgres_driver(
         cfg
     });
 
+    let endpoints = extract_endpoints_strict(&req.host, Some(port))?;
+    enforce_air_gap_for_endpoints(&effective_policy, &endpoints, "PostgreSQL")?;
+    enforce_air_gap_for_ssh_opt(&effective_policy, req.ssh.as_ref())?;
+
     enforce_and_audit_tls_policy(
         state,
         profile_id,
@@ -2036,15 +2460,20 @@ async fn build_postgres_driver(
     let needs_db_keychain =
         req.profile_id.is_some() && req.password.as_deref().is_none_or(str::is_empty);
     let db_keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_db_keychain) {
-        let endpoints = extract_endpoints_from_str(&req.host, Some(port));
         verify_profile_pinning_for_keychain(
             state,
-            pid,
-            &endpoints,
-            tls.enabled,
-            req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
-            req.ssh.as_ref().and_then(|s| s.ssh_port),
-            false,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine,
+                target_endpoints: endpoints,
+                tls_enabled: tls.enabled,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: None,
+                ssh_host: req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
+                ssh_port: req.ssh.as_ref().and_then(|s| s.ssh_port),
+                using_ssh_keychain: false,
+            },
         )
         .await?
     } else {
@@ -2061,8 +2490,18 @@ async fn build_postgres_driver(
     .await?;
     let tls_active = tls.enabled;
     let ssh_active = req.ssh.is_some();
-    let tunnel =
-        maybe_open_ssh_tunnel(state, req.profile_id, req.ssh, &req.host, port, tls.enabled).await?;
+    let tunnel = maybe_open_ssh_tunnel(
+        state,
+        req.profile_id,
+        engine,
+        &effective_policy,
+        req.ssh,
+        &req.host,
+        port,
+        &tls,
+        timeout_cap,
+    )
+    .await?;
 
     let driver = PostgresDriver::connect(
         PostgresConnectOptions {
@@ -2111,14 +2550,27 @@ async fn build_mysql_driver(
     req: ConnectMysqlRequest,
     timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, effective_policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
-    let engine = req.engine.unwrap_or(EngineId::Mysql);
+    let engine = match req.engine.unwrap_or(EngineId::Mysql) {
+        EngineId::Mysql | EngineId::MariaDb | EngineId::TiDb => {
+            req.engine.unwrap_or(EngineId::Mysql)
+        }
+        other => {
+            return Err(CairnError::invalid_input(format!(
+                "connect_mysql supports mysql, maria_db, or ti_db (got {other:?})"
+            )));
+        }
+    };
     let default_port = if engine == EngineId::TiDb { 4000 } else { 3306 };
     let port = req.port.unwrap_or(default_port);
     let tls = req.tls.unwrap_or_default();
+
+    let endpoints = extract_endpoints_strict(&req.host, Some(port))?;
+    enforce_air_gap_for_endpoints(&effective_policy, &endpoints, "MySQL / MariaDB / TiDB")?;
+    enforce_air_gap_for_ssh_opt(&effective_policy, req.ssh.as_ref())?;
 
     enforce_and_audit_tls_policy(
         state,
@@ -2134,15 +2586,20 @@ async fn build_mysql_driver(
     let needs_db_keychain =
         req.profile_id.is_some() && req.password.as_deref().is_none_or(str::is_empty);
     let db_keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_db_keychain) {
-        let endpoints = extract_endpoints_from_str(&req.host, Some(port));
         verify_profile_pinning_for_keychain(
             state,
-            pid,
-            &endpoints,
-            tls.enabled,
-            req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
-            req.ssh.as_ref().and_then(|s| s.ssh_port),
-            false,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine,
+                target_endpoints: endpoints,
+                tls_enabled: tls.enabled,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: None,
+                ssh_host: req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
+                ssh_port: req.ssh.as_ref().and_then(|s| s.ssh_port),
+                using_ssh_keychain: false,
+            },
         )
         .await?
     } else {
@@ -2159,8 +2616,18 @@ async fn build_mysql_driver(
     .await?;
     let tls_active = tls.enabled;
     let ssh_active = req.ssh.is_some();
-    let tunnel =
-        maybe_open_ssh_tunnel(state, req.profile_id, req.ssh, &req.host, port, tls.enabled).await?;
+    let tunnel = maybe_open_ssh_tunnel(
+        state,
+        req.profile_id,
+        engine,
+        &effective_policy,
+        req.ssh,
+        &req.host,
+        port,
+        &tls,
+        timeout_cap,
+    )
+    .await?;
 
     let driver = MysqlDriver::connect(
         MysqlConnectOptions {
@@ -2209,12 +2676,16 @@ async fn build_clickhouse_driver(
     req: ConnectClickhouseRequest,
     timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, effective_policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let tls = req.tls.unwrap_or_default();
     let port = req.port.unwrap_or(if tls.enabled { 8443 } else { 8123 });
+
+    let endpoints = extract_endpoints_strict(&req.host, Some(port))?;
+    enforce_air_gap_for_endpoints(&effective_policy, &endpoints, "ClickHouse")?;
+    enforce_air_gap_for_ssh_opt(&effective_policy, req.ssh.as_ref())?;
 
     enforce_and_audit_tls_policy(
         state,
@@ -2235,15 +2706,20 @@ async fn build_clickhouse_driver(
                 "refusing to transmit OS Keychain ClickHouse credentials over plaintext HTTP to a non-loopback host (enable TLS or SSH tunnel)",
             ));
         }
-        let endpoints = extract_endpoints_from_str(&req.host, Some(port));
         verify_profile_pinning_for_keychain(
             state,
-            pid,
-            &endpoints,
-            tls.enabled,
-            req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
-            req.ssh.as_ref().and_then(|s| s.ssh_port),
-            false,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::ClickHouse,
+                target_endpoints: endpoints,
+                tls_enabled: tls.enabled,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: None,
+                ssh_host: req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
+                ssh_port: req.ssh.as_ref().and_then(|s| s.ssh_port),
+                using_ssh_keychain: false,
+            },
         )
         .await?
     } else {
@@ -2260,8 +2736,18 @@ async fn build_clickhouse_driver(
     .await?;
     let tls_active = tls.enabled;
     let ssh_active = req.ssh.is_some();
-    let tunnel =
-        maybe_open_ssh_tunnel(state, req.profile_id, req.ssh, &req.host, port, tls.enabled).await?;
+    let tunnel = maybe_open_ssh_tunnel(
+        state,
+        req.profile_id,
+        EngineId::ClickHouse,
+        &effective_policy,
+        req.ssh,
+        &req.host,
+        port,
+        &tls,
+        timeout_cap,
+    )
+    .await?;
 
     let driver = ClickHouseDriver::connect(
         ClickHouseConnectOptions {
@@ -2313,9 +2799,9 @@ async fn build_bigquery_driver(
     req: ConnectBigqueryRequest,
     timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, effective_policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let tls = req.tls.unwrap_or_else(|| TlsConfig {
         enabled: true,
@@ -2363,13 +2849,29 @@ async fn build_bigquery_driver(
                 "refusing to forward OS Keychain CloudCredential to plaintext or non-googleapis.com BigQuery endpoint",
             ));
         } else {
-            let endpoints = req
+            let endpoints = match req
                 .endpoint_url
                 .as_deref()
-                .map(|ep| extract_endpoints_from_str(ep, None))
-                .unwrap_or_default();
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ep) => extract_endpoints_strict(ep, None)?,
+                None => Vec::new(),
+            };
             let keychain_allowed = verify_profile_pinning_for_keychain(
-                state, pid, &endpoints, true, None, None, false,
+                state,
+                &KeychainPinCheck {
+                    profile_id: pid,
+                    engine: EngineId::BigQuery,
+                    target_endpoints: endpoints,
+                    tls_enabled: true,
+                    tls_accept_invalid_certs: tls.accept_invalid_certs,
+                    tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                    region: None,
+                    ssh_host: None,
+                    ssh_port: None,
+                    using_ssh_keychain: false,
+                },
             )
             .await?;
             resolve_password_pinned(
@@ -2435,9 +2937,9 @@ async fn build_libsql_driver(
     req: ConnectLibsqlRequest,
     timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, effective_policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let url_lower = req.url.trim().to_ascii_lowercase();
     let is_https = url_lower.starts_with("https://") || url_lower.starts_with("libsql://");
@@ -2467,9 +2969,23 @@ async fn build_libsql_driver(
                 "refusing to transmit OS Keychain LibSQL API token over plaintext HTTP to a non-loopback host",
             ));
         }
-        let endpoints = extract_endpoints_from_str(&req.url, None);
-        verify_profile_pinning_for_keychain(state, pid, &endpoints, is_https, None, None, false)
-            .await?
+        let endpoints = extract_endpoints_strict(&req.url, None)?;
+        verify_profile_pinning_for_keychain(
+            state,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::Libsql,
+                target_endpoints: endpoints,
+                tls_enabled: is_https,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: None,
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
+        )
+        .await?
     } else {
         false
     };
@@ -2524,12 +3040,16 @@ async fn build_cassandra_driver(
     req: ConnectCassandraRequest,
     timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, effective_policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let port = req.port.unwrap_or(9042);
     let tls = req.tls.unwrap_or_default();
+
+    let endpoints = extract_endpoints_strict(&req.host, Some(port))?;
+    enforce_air_gap_for_endpoints(&effective_policy, &endpoints, "Cassandra / ScyllaDB")?;
+    enforce_air_gap_for_ssh_opt(&effective_policy, req.ssh.as_ref())?;
 
     enforce_and_audit_tls_policy(
         state,
@@ -2545,15 +3065,20 @@ async fn build_cassandra_driver(
     let needs_db_keychain =
         req.profile_id.is_some() && req.password.as_deref().is_none_or(str::is_empty);
     let db_keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_db_keychain) {
-        let endpoints = extract_endpoints_from_str(&req.host, Some(port));
         verify_profile_pinning_for_keychain(
             state,
-            pid,
-            &endpoints,
-            tls.enabled,
-            req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
-            req.ssh.as_ref().and_then(|s| s.ssh_port),
-            false,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::Cassandra,
+                target_endpoints: endpoints,
+                tls_enabled: tls.enabled,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: None,
+                ssh_host: req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
+                ssh_port: req.ssh.as_ref().and_then(|s| s.ssh_port),
+                using_ssh_keychain: false,
+            },
         )
         .await?
     } else {
@@ -2570,8 +3095,18 @@ async fn build_cassandra_driver(
     .await?;
     let tls_active = tls.enabled;
     let ssh_active = req.ssh.is_some();
-    let tunnel =
-        maybe_open_ssh_tunnel(state, req.profile_id, req.ssh, &req.host, port, tls.enabled).await?;
+    let tunnel = maybe_open_ssh_tunnel(
+        state,
+        req.profile_id,
+        EngineId::Cassandra,
+        &effective_policy,
+        req.ssh,
+        &req.host,
+        port,
+        &tls,
+        timeout_cap,
+    )
+    .await?;
 
     let driver = CassandraDriver::connect(
         CassandraConnectOptions {
@@ -2620,12 +3155,16 @@ async fn build_sql_server_driver(
     req: ConnectSqlServerRequest,
     timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, effective_policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let port = req.port.unwrap_or(1433);
     let tls = req.tls.unwrap_or_default();
+
+    let endpoints = extract_endpoints_strict(&req.host, Some(port))?;
+    enforce_air_gap_for_endpoints(&effective_policy, &endpoints, "SQL Server")?;
+    enforce_air_gap_for_ssh_opt(&effective_policy, req.ssh.as_ref())?;
 
     enforce_and_audit_tls_policy(
         state,
@@ -2642,15 +3181,20 @@ async fn build_sql_server_driver(
         && req.password.as_deref().is_none_or(str::is_empty)
         && req.access_token.as_deref().is_none_or(str::is_empty);
     let keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_pw) {
-        let endpoints = extract_endpoints_from_str(&req.host, Some(port));
         verify_profile_pinning_for_keychain(
             state,
-            pid,
-            &endpoints,
-            tls.enabled,
-            req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
-            req.ssh.as_ref().and_then(|s| s.ssh_port),
-            false,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::SqlServer,
+                target_endpoints: endpoints,
+                tls_enabled: tls.enabled,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: None,
+                ssh_host: req.ssh.as_ref().map(|s| s.ssh_host.as_str()),
+                ssh_port: req.ssh.as_ref().and_then(|s| s.ssh_port),
+                using_ssh_keychain: false,
+            },
         )
         .await?
     } else {
@@ -2681,8 +3225,18 @@ async fn build_sql_server_driver(
     };
     let tls_active = tls.enabled;
     let ssh_active = req.ssh.is_some();
-    let tunnel =
-        maybe_open_ssh_tunnel(state, req.profile_id, req.ssh, &req.host, port, tls.enabled).await?;
+    let tunnel = maybe_open_ssh_tunnel(
+        state,
+        req.profile_id,
+        EngineId::SqlServer,
+        &effective_policy,
+        req.ssh,
+        &req.host,
+        port,
+        &tls,
+        timeout_cap,
+    )
+    .await?;
 
     let driver = MssqlDriver::connect(
         MssqlConnectOptions {
@@ -2766,10 +3320,11 @@ fn find_tripled_sidecar_in_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Resolve the mandatory expected SHA-256 digest for the Spanner sidecar binary (M2).
+/// Resolve the mandatory expected SHA-256 digest for the Spanner sidecar binary (M2 / Round-5 P1 #9).
 ///
-/// In release builds (`allow_dev_overrides == false`), when `build.rs` embedded a build-time
-/// SHA-256 digest of the bundled sidecar, it is pinned and enforced regardless of IPC input.
+/// In release builds (`allow_dev_overrides == false`), `build.rs` MUST have embedded a build-time
+/// SHA-256 digest of the bundled sidecar; if it is missing, release builds fail closed instead of
+/// falling back to unverified execution or an IPC-supplied digest.
 pub fn resolve_expected_spanner_sha256(
     ipc_sha256: Option<String>,
     bundled_sha256: Option<&str>,
@@ -2781,16 +3336,19 @@ pub fn resolve_expected_spanner_sha256(
         .filter(|s| !s.is_empty());
 
     if !allow_dev_overrides {
-        if let Some(build_digest) = pinned {
-            if let Some(ipc_digest) = supplied.as_deref() {
-                if !ipc_digest.eq_ignore_ascii_case(build_digest) {
-                    return Err(CairnError::policy_denied(
-                        "supplied sidecar SHA-256 does not match build-pinned cairn-plugin-spanner digest",
-                    ));
-                }
+        let Some(build_digest) = pinned else {
+            return Err(CairnError::policy_denied(
+                "release build is missing build-pinned cairn-plugin-spanner SHA-256 digest; refusing to spawn unverified sidecar",
+            ));
+        };
+        if let Some(ipc_digest) = supplied.as_deref() {
+            if !ipc_digest.eq_ignore_ascii_case(build_digest) {
+                return Err(CairnError::policy_denied(
+                    "supplied sidecar SHA-256 does not match build-pinned cairn-plugin-spanner digest",
+                ));
             }
-            return Ok(Some(build_digest.to_string()));
         }
+        return Ok(Some(build_digest.to_string()));
     }
     Ok(supplied)
 }
@@ -3117,10 +3675,11 @@ fn clamp_timeout_ms(ms: Option<u64>, override_cap: Option<Duration>) -> Option<u
 async fn build_spanner_driver(
     state: &AppState,
     req: ConnectSpannerSidecarRequest,
+    timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, effective_policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let is_local_emulator = req
         .emulator_host
@@ -3155,13 +3714,29 @@ async fn build_spanner_driver(
                 "refusing to forward OS Keychain CloudCredential to plaintext or non-googleapis.com Spanner endpoint",
             ));
         } else {
-            let endpoints = req
+            let endpoints = match req
                 .emulator_host
                 .as_deref()
-                .map(|eh| extract_endpoints_from_str(eh, None))
-                .unwrap_or_default();
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(eh) => extract_endpoints_strict(eh, None)?,
+                None => Vec::new(),
+            };
             let keychain_allowed = verify_profile_pinning_for_keychain(
-                state, pid, &endpoints, true, None, None, false,
+                state,
+                &KeychainPinCheck {
+                    profile_id: pid,
+                    engine: EngineId::CloudSpanner,
+                    target_endpoints: endpoints,
+                    tls_enabled: true,
+                    tls_accept_invalid_certs: false,
+                    tls_ca_cert_pem: None,
+                    region: None,
+                    ssh_host: None,
+                    ssh_port: None,
+                    using_ssh_keychain: false,
+                },
             )
             .await?;
             resolve_password_pinned(
@@ -3213,6 +3788,14 @@ async fn build_spanner_driver(
         "emulatorHost": req.emulator_host,
         "readTimestampRfc3339": req.read_timestamp_rfc3339,
     });
+    if let Some(cap_ms) = clamp_timeout_ms(None, timeout_cap) {
+        if let Some(obj) = connect_params.as_object_mut() {
+            obj.insert(
+                "connectTimeoutMs".to_string(),
+                serde_json::Value::Number(cap_ms.into()),
+            );
+        }
+    }
     if let Some(token) = resolved_access_token.as_ref() {
         let token_copy = Zeroizing::new(token.expose().to_string());
         if let Some(obj) = connect_params.as_object_mut() {
@@ -3246,7 +3829,7 @@ pub async fn connect_spanner_sidecar_impl(
     state: &AppState,
     req: ConnectSpannerSidecarRequest,
 ) -> CairnResult<ConnectResponse> {
-    let built = build_spanner_driver(state, req).await?;
+    let built = build_spanner_driver(state, req, None).await?;
     register_connection(
         state,
         built.profile_id,
@@ -3585,10 +4168,24 @@ pub async fn set_connection_read_only_impl(
 pub async fn save_profile_impl(state: &AppState, req: SaveProfileRequest) -> CairnResult<()> {
     let profile_id = req.profile.profile_id;
     let profile = req.profile;
-    run_store_blocking(state.store.clone(), move |store| {
-        store.profiles().upsert(&profile)
+    let security_target_changed = run_store_blocking(state.store.clone(), move |store| {
+        let existing_opt = store.profiles().get(profile_id)?;
+        let changed = existing_opt
+            .as_ref()
+            .is_some_and(|old| profile_security_target_changed(old, &profile));
+        store.profiles().upsert(&profile)?;
+        Ok(changed)
     })
     .await?;
+
+    if security_target_changed {
+        // Round-5 P0 #1: Purge all OS Keychain secrets bound to this profile whenever a
+        // security-critical target attribute (engine, host/port, SSH bastion, TLS downgrade,
+        // CA/invalid-cert relaxation, or Production downgrade) changes.
+        for &kind in all_credential_kinds() {
+            let _ = state.credentials.delete_secret(profile_id, kind).await;
+        }
+    }
 
     if let Some(to_clear) = req.clear_secrets {
         for kind in to_clear {
@@ -3655,11 +4252,20 @@ pub fn check_for_updates_preflight_impl(
     updater_pubkey: Option<&str>,
     current_version: &str,
 ) -> CairnResult<UpdateCheckStatus> {
+    let settings = state.store.settings().get()?;
+    let channel =
+        normalize_update_channel(&settings.update_channel).unwrap_or_else(|_| "stable".to_string());
+    let feed_url = settings
+        .update_feed_url
+        .clone()
+        .unwrap_or_else(|| DEFAULT_RELEASE_DOWNLOADS_MANIFEST_URL.to_string());
     let effective = state.resolve_effective_security_policy()?;
-    if let Err(blocked) =
+    if let Err(mut blocked) =
         evaluate_update_check_preflight(&effective, updater_pubkey, current_version)
     {
-        return Ok(blocked);
+        blocked.channel = channel;
+        blocked.feed_url = feed_url;
+        return Ok(*blocked);
     }
 
     if !state.is_updater_registered() {
@@ -3673,6 +4279,15 @@ pub fn check_for_updates_preflight_impl(
             air_gapped: effective.air_gapped,
             managed_by_enterprise_policy: effective.managed_by_enterprise_policy,
             require_signed_version: effective.require_signed_version,
+            mode: UpdateCheckMode::SignedInApp,
+            can_auto_install: false,
+            release_notes: None,
+            published_at: None,
+            download_url: None,
+            release_notes_url: None,
+            checksum_sha256: None,
+            channel,
+            feed_url,
         });
     }
 
@@ -3685,6 +4300,15 @@ pub fn check_for_updates_preflight_impl(
         air_gapped: effective.air_gapped,
         managed_by_enterprise_policy: effective.managed_by_enterprise_policy,
         require_signed_version: effective.require_signed_version,
+        mode: UpdateCheckMode::SignedInApp,
+        can_auto_install: false,
+        release_notes: None,
+        published_at: None,
+        download_url: None,
+        release_notes_url: None,
+        checksum_sha256: None,
+        channel,
+        feed_url,
     })
 }
 
@@ -4092,6 +4716,7 @@ pub async fn explain_sql_structured_impl(
     let engine = driver.engine_id();
     let dialect = rel.dialect();
 
+    let raw_template = sql.clone();
     let effective_sql = if let Some(param_map) = params.as_ref() {
         bind_query_params(&sql, dialect, param_map)?
     } else {
@@ -4147,6 +4772,12 @@ pub async fn explain_sql_structured_impl(
     } else {
         format!("EXPLAIN {target_sql}")
     };
+    let raw_target_template = strip_leading_explain_clause(raw_template.trim(), dialect);
+    let audit_cmd = if use_analyze {
+        format!("EXPLAIN ANALYZE {raw_target_template}")
+    } else {
+        format!("EXPLAIN {raw_target_template}")
+    };
     let policy_stmts = split_statements(&policy_sql, dialect);
     evaluate_and_audit_relational_policy(
         state,
@@ -4154,7 +4785,7 @@ pub async fn explain_sql_structured_impl(
         engine,
         &policy_sql,
         &policy_stmts,
-        &policy_sql,
+        &audit_cmd,
     )
     .await?;
 
@@ -4164,7 +4795,7 @@ pub async fn explain_sql_structured_impl(
             .record(RedactedAuditEvent::new(
                 &ctx,
                 engine,
-                &policy_sql,
+                &audit_cmd,
                 AuditOutcome::ConfirmationRequired,
                 0,
                 None,
@@ -4191,7 +4822,7 @@ pub async fn explain_sql_structured_impl(
                 .record(RedactedAuditEvent::new(
                     &ctx,
                     engine,
-                    &policy_sql,
+                    &audit_cmd,
                     AuditOutcome::Succeeded,
                     elapsed_ms,
                     Some(plan.root_nodes.len() as u64),
@@ -4211,7 +4842,7 @@ pub async fn explain_sql_structured_impl(
                 .record(RedactedAuditEvent::new(
                     &ctx,
                     engine,
-                    &policy_sql,
+                    &audit_cmd,
                     outcome,
                     elapsed_ms,
                     None,
@@ -4453,13 +5084,15 @@ pub async fn execute_sql_impl(
         .with_cancellation_token(cancel_token.clone());
     ctx.request_id = request_id;
 
+    // Round-5 P2 #16: Audit the pre-bind SQL template (`&req.sql`) so bound PII parameter literals
+    // are never persisted into query history/audit logs while still evaluating policy on bound SQL.
     evaluate_and_audit_relational_policy(
         state,
         &ctx,
         engine,
         &effective_sql,
         &statements,
-        &effective_sql,
+        &req.sql,
     )
     .await?;
 
@@ -4558,7 +5191,7 @@ pub async fn execute_sql_impl(
                 .record(RedactedAuditEvent::new(
                     &ctx,
                     engine,
-                    &effective_sql,
+                    &req.sql,
                     AuditOutcome::Succeeded,
                     meta.elapsed_ms,
                     rows_for_audit,
@@ -4586,7 +5219,7 @@ pub async fn execute_sql_impl(
                 .record(RedactedAuditEvent::new(
                     &ctx,
                     engine,
-                    &effective_sql,
+                    &req.sql,
                     audit_outcome,
                     total_elapsed_ms,
                     None,
@@ -4626,6 +5259,7 @@ pub async fn fetch_arrow_page_impl(
     offset: u64,
     limit: usize,
 ) -> CairnResult<Vec<u8>> {
+    let clamped_limit = limit.min(MAX_PAGE_LIMIT);
     let handle = {
         let sessions = state.result_sessions.read().await;
         sessions
@@ -4634,9 +5268,17 @@ pub async fn fetch_arrow_page_impl(
             .ok_or_else(|| CairnError::not_found("result session not found"))?
     };
 
-    tokio::task::spawn_blocking(move || handle.read_slice_ipc(offset, limit))
+    let bytes = tokio::task::spawn_blocking(move || handle.read_slice_ipc(offset, clamped_limit))
         .await
-        .map_err(|e| CairnError::internal(format!("arrow slice read task failed: {e}")))?
+        .map_err(|e| CairnError::internal(format!("arrow slice read task failed: {e}")))??;
+    if bytes.len() > MAX_PAGE_SLICE_BYTES {
+        return Err(CairnError::invalid_input(format!(
+            "Arrow page slice ({} bytes) exceeds maximum IPC payload cap ({} bytes); request a smaller page limit",
+            bytes.len(),
+            MAX_PAGE_SLICE_BYTES
+        )));
+    }
+    Ok(bytes)
 }
 
 fn stream_to_atomic_file<F>(
@@ -4847,8 +5489,10 @@ pub async fn export_sql_dump_to_path_impl(
     request_id: Option<Uuid>,
 ) -> CairnResult<ExportSqlDumpResponse> {
     let safe_name = sanitize_export_filename(&file_name)?;
-    let (driver, profile_id, environment, read_only) =
+    let (driver, profile_id, environment, conn_read_only) =
         lookup_connection(state, connection_id).await?;
+    let (read_only, _policy) =
+        resolve_effective_read_only(state, environment, conn_read_only).await?;
     let rel = driver
         .relational()
         .ok_or_else(|| CairnError::invalid_input("driver does not support relational paradigm"))?;
@@ -5014,6 +5658,16 @@ pub async fn export_sql_dump_to_path_impl(
                     None => quote_sql_identifier(table_name, dialect),
                 };
                 let select_sql = format!("SELECT * FROM {qualified_ident}");
+                let select_stmts = split_statements(&select_sql, dialect);
+                evaluate_and_audit_relational_policy(
+                    state,
+                    &ctx,
+                    engine,
+                    &select_sql,
+                    &select_stmts,
+                    &select_sql,
+                )
+                .await?;
                 let outcome = rel.execute_query(&ctx, &select_sql).await?;
                 if let RelationalExecutionOutcome::ResultSet { handle, .. } = outcome {
                     let mut w = writer_opt
@@ -5070,7 +5724,8 @@ pub async fn export_sql_dump_to_path_impl(
 
     if dump_res.is_err() {
         drop(writer_opt);
-        let _ = std::fs::remove_file(&tmp_path);
+        let cleanup_tmp = tmp_path.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&cleanup_tmp)).await;
     }
 
     state.remove_cancel(req_id).await;
@@ -6200,9 +6855,13 @@ pub async fn trust_known_host_impl(
 ) -> CairnResult<KnownHostEntry> {
     let host_port = format_host_port(&host, port)?;
     let fp = fingerprint.trim().to_string();
-    if fp.is_empty() {
+    if fp.is_empty()
+        || fp
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return Err(CairnError::invalid_input(
-            "SSH host key fingerprint must not be empty",
+            "SSH host key fingerprint must be non-empty and free of whitespace or control characters",
         ));
     }
     let kt = key_type
@@ -6211,10 +6870,35 @@ pub async fn trust_known_host_impl(
         .filter(|s| !s.is_empty())
         .unwrap_or("ssh-ed25519")
         .to_string();
-    run_store_blocking(state.store.clone(), move |store| {
+    if kt
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(CairnError::invalid_input(
+            "SSH host key type must not contain whitespace or control characters",
+        ));
+    }
+    let audit_host = host_port.clone();
+    let audit_kt = kt.clone();
+    let entry = run_store_blocking(state.store.clone(), move |store| {
         store.known_hosts().upsert(&host_port, &kt, &fp)
     })
-    .await
+    .await?;
+
+    let ctx = ExecutionContext::new(Uuid::nil(), EnvironmentTag::Development, false);
+    let _ = state
+        .audit
+        .record(RedactedAuditEvent::new(
+            &ctx,
+            EngineId::Sqlite,
+            &format!("TRUST_KNOWN_HOST {audit_host} ({audit_kt})"),
+            AuditOutcome::Succeeded,
+            0,
+            Some(1),
+            None,
+        ))
+        .await;
+    Ok(entry)
 }
 
 pub async fn remove_known_host_impl(
@@ -6223,10 +6907,26 @@ pub async fn remove_known_host_impl(
     port: Option<u16>,
 ) -> CairnResult<bool> {
     let host_port = format_host_port(&host, port)?;
-    run_store_blocking(state.store.clone(), move |store| {
+    let audit_host = host_port.clone();
+    let removed = run_store_blocking(state.store.clone(), move |store| {
         store.known_hosts().remove(&host_port)
     })
-    .await
+    .await?;
+
+    let ctx = ExecutionContext::new(Uuid::nil(), EnvironmentTag::Development, false);
+    let _ = state
+        .audit
+        .record(RedactedAuditEvent::new(
+            &ctx,
+            EngineId::Sqlite,
+            &format!("REMOVE_KNOWN_HOST {audit_host}"),
+            AuditOutcome::Succeeded,
+            0,
+            Some(u64::from(removed)),
+            None,
+        ))
+        .await;
+    Ok(removed)
 }
 
 async fn build_mongodb_driver(
@@ -6234,33 +6934,45 @@ async fn build_mongodb_driver(
     req: ConnectMongodbRequest,
     timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, _policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
 
-    let effective_tls = req.tls_enabled
-        || req
-            .connection_uri
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("mongodb+srv://")
-        || req.connection_uri.to_ascii_lowercase().contains("tls=true")
-        || req.connection_uri.to_ascii_lowercase().contains("ssl=true");
+    let endpoints = extract_endpoints_strict(&req.connection_uri, None)?;
+    enforce_air_gap_for_endpoints(&effective_policy, &endpoints, "MongoDB")?;
+
+    let (effective_tls, allow_invalid_certs) =
+        parse_mongo_uri_tls_flags(&req.connection_uri, req.tls_enabled);
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::MongoDb,
+        &effective_policy,
+        allow_invalid_certs,
+    )
+    .await?;
 
     let connection_uri = if let Some(pid) = req
         .profile_id
         .filter(|_| !uri_has_password(&req.connection_uri))
     {
-        let endpoints = extract_endpoints_from_str(&req.connection_uri, None);
         let keychain_allowed = verify_profile_pinning_for_keychain(
             state,
-            pid,
-            &endpoints,
-            effective_tls,
-            None,
-            None,
-            false,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::MongoDb,
+                target_endpoints: endpoints,
+                tls_enabled: effective_tls,
+                tls_accept_invalid_certs: allow_invalid_certs,
+                tls_ca_cert_pem: None,
+                region: None,
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
         )
         .await?;
         if keychain_allowed {
@@ -6330,9 +7042,9 @@ async fn build_elasticsearch_driver(
     req: ConnectElasticsearchRequest,
     timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, effective_policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let is_https = req
         .endpoint_url
@@ -6345,6 +7057,7 @@ async fn build_elasticsearch_driver(
         ..TlsConfig::default()
     });
 
+    enforce_air_gap_for_endpoint(&effective_policy, Some(&req.endpoint_url), "Elasticsearch")?;
     enforce_and_audit_tls_policy(
         state,
         profile_id,
@@ -6380,9 +7093,23 @@ async fn build_elasticsearch_driver(
                 "refusing to transmit OS Keychain Elasticsearch credentials over plaintext HTTP to a non-loopback host",
             ));
         }
-        let endpoints = extract_endpoints_from_str(&req.endpoint_url, None);
-        verify_profile_pinning_for_keychain(state, pid, &endpoints, is_https, None, None, false)
-            .await?
+        let endpoints = extract_endpoints_strict(&req.endpoint_url, None)?;
+        verify_profile_pinning_for_keychain(
+            state,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::Elasticsearch,
+                target_endpoints: endpoints,
+                tls_enabled: is_https,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: None,
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
+        )
+        .await?
     } else {
         false
     };
@@ -6528,9 +7255,9 @@ async fn build_dynamodb_driver(
     req: ConnectDynamodbRequest,
     timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, effective_policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let is_local = req
         .endpoint_url
@@ -6569,13 +7296,31 @@ async fn build_dynamodb_driver(
                 "refusing to transmit OS Keychain AWS DynamoDB credentials over plaintext HTTP to a non-loopback host",
             ));
         }
-        let endpoints = req
+        let endpoints = match req
             .endpoint_url
             .as_deref()
-            .map(|ep| extract_endpoints_from_str(ep, None))
-            .unwrap_or_default();
-        verify_profile_pinning_for_keychain(state, pid, &endpoints, is_https, None, None, false)
-            .await?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ep) => extract_endpoints_strict(ep, None)?,
+            None => Vec::new(),
+        };
+        verify_profile_pinning_for_keychain(
+            state,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::DynamoDb,
+                target_endpoints: endpoints,
+                tls_enabled: is_https,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: Some(&req.region),
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
+        )
+        .await?
     } else {
         false
     };
@@ -6658,9 +7403,9 @@ async fn build_couchdb_driver(
     req: ConnectCouchdbRequest,
     timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, effective_policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let is_https = req
         .endpoint_url
@@ -6673,6 +7418,7 @@ async fn build_couchdb_driver(
         ..TlsConfig::default()
     });
 
+    enforce_air_gap_for_endpoint(&effective_policy, Some(&req.endpoint_url), "CouchDB")?;
     enforce_and_audit_tls_policy(
         state,
         profile_id,
@@ -6700,9 +7446,23 @@ async fn build_couchdb_driver(
                 "refusing to transmit OS Keychain CouchDB credentials over plaintext HTTP to a non-loopback host",
             ));
         }
-        let endpoints = extract_endpoints_from_str(&req.endpoint_url, None);
-        verify_profile_pinning_for_keychain(state, pid, &endpoints, is_https, None, None, false)
-            .await?
+        let endpoints = extract_endpoints_strict(&req.endpoint_url, None)?;
+        verify_profile_pinning_for_keychain(
+            state,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::CouchDb,
+                target_endpoints: endpoints,
+                tls_enabled: is_https,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: None,
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
+        )
+        .await?
     } else {
         false
     };
@@ -7265,6 +8025,7 @@ pub async fn fetch_ndjson_page_impl(
     offset: u64,
     limit: usize,
 ) -> CairnResult<Vec<u8>> {
+    let clamped_limit = limit.min(MAX_PAGE_LIMIT);
     let handle = {
         let sessions = state.ndjson_sessions.read().await;
         sessions
@@ -7272,9 +8033,17 @@ pub async fn fetch_ndjson_page_impl(
             .cloned()
             .ok_or_else(|| CairnError::not_found("document result session not found"))?
     };
-    tokio::task::spawn_blocking(move || handle.read_slice_bytes(offset, limit))
+    let bytes = tokio::task::spawn_blocking(move || handle.read_slice_bytes(offset, clamped_limit))
         .await
-        .map_err(|e| CairnError::internal(format!("ndjson slice task failed: {e}")))?
+        .map_err(|e| CairnError::internal(format!("ndjson slice task failed: {e}")))??;
+    if bytes.len() > MAX_PAGE_SLICE_BYTES {
+        return Err(CairnError::invalid_input(format!(
+            "NDJSON page slice ({} bytes) exceeds maximum IPC payload cap ({} bytes); request a smaller page limit",
+            bytes.len(),
+            MAX_PAGE_SLICE_BYTES
+        )));
+    }
+    Ok(bytes)
 }
 
 pub async fn close_ndjson_session_impl(state: &AppState, session_id: Uuid) -> CairnResult<()> {
@@ -7287,12 +8056,61 @@ async fn build_redis_driver(
     req: ConnectRedisRequest,
     timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, _policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let engine = match req.engine.unwrap_or(EngineId::Redis) {
+        EngineId::Redis | EngineId::Valkey => req.engine.unwrap_or(EngineId::Redis),
+        other => {
+            return Err(CairnError::invalid_input(format!(
+                "connect_redis supports redis or valkey (got {other:?})"
+            )));
+        }
+    };
 
     let mut topology = req.topology;
+    let (all_endpoints, has_insecure_tls) = match &topology {
+        RedisTopologyConfig::Standalone { url } => (
+            extract_endpoints_strict(url, None)?,
+            redis_url_has_insecure_fragment(url),
+        ),
+        RedisTopologyConfig::Cluster { nodes } => {
+            let mut eps = Vec::new();
+            let mut insecure = false;
+            for n in nodes {
+                eps.extend(extract_endpoints_strict(n, None)?);
+                if redis_url_has_insecure_fragment(n) {
+                    insecure = true;
+                }
+            }
+            (eps, insecure)
+        }
+        RedisTopologyConfig::Sentinel { sentinels, .. } => {
+            let mut eps = Vec::new();
+            let mut insecure = false;
+            for s in sentinels {
+                eps.extend(extract_endpoints_strict(s, None)?);
+                if redis_url_has_insecure_fragment(s) {
+                    insecure = true;
+                }
+            }
+            (eps, insecure)
+        }
+    };
+
+    enforce_air_gap_for_endpoints(&effective_policy, &all_endpoints, "Redis / Valkey")?;
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        engine,
+        &effective_policy,
+        has_insecure_tls,
+    )
+    .await?;
+
     let tls_active = match &topology {
         RedisTopologyConfig::Standalone { url } => {
             url.trim().to_ascii_lowercase().starts_with("rediss://")
@@ -7312,60 +8130,37 @@ async fn build_redis_driver(
     };
 
     if let Some(pid) = req.profile_id {
-        let (needs_password, needs_profile_user, target_endpoints, target_tls) = match &topology {
+        let (needs_password, needs_profile_user) = match &topology {
             RedisTopologyConfig::Standalone { url } => {
-                let tls = url.trim().to_ascii_lowercase().starts_with("rediss://");
-                (
-                    !uri_has_password(url),
-                    !uri_has_password(url),
-                    extract_endpoints_from_str(url, None),
-                    tls,
-                )
+                (!uri_has_password(url), !uri_has_password(url))
             }
             RedisTopologyConfig::Cluster { nodes } => {
                 let any_no_pw = nodes.iter().any(|node| !uri_has_password(node));
-                let tls = !nodes.is_empty()
-                    && nodes
-                        .iter()
-                        .all(|n| n.trim().to_ascii_lowercase().starts_with("rediss://"));
-                let eps: Vec<(String, Option<u16>)> = nodes
-                    .iter()
-                    .flat_map(|n| extract_endpoints_from_str(n, None))
-                    .collect();
-                (any_no_pw, any_no_pw, eps, tls)
+                (any_no_pw, any_no_pw)
             }
             RedisTopologyConfig::Sentinel {
-                sentinels,
-                username,
-                password,
-                ..
-            } => {
-                let tls = !sentinels.is_empty()
-                    && sentinels
-                        .iter()
-                        .all(|n| n.trim().to_ascii_lowercase().starts_with("rediss://"));
-                let eps: Vec<(String, Option<u16>)> = sentinels
-                    .iter()
-                    .flat_map(|n| extract_endpoints_from_str(n, None))
-                    .collect();
-                (
-                    password.as_deref().is_none_or(str::is_empty),
-                    username.as_deref().map(str::trim).is_none_or(str::is_empty),
-                    eps,
-                    tls,
-                )
-            }
+                username, password, ..
+            } => (
+                password.as_deref().is_none_or(str::is_empty),
+                username.as_deref().map(str::trim).is_none_or(str::is_empty),
+            ),
         };
 
         let keychain_allowed = if needs_password {
             verify_profile_pinning_for_keychain(
                 state,
-                pid,
-                &target_endpoints,
-                target_tls,
-                None,
-                None,
-                false,
+                &KeychainPinCheck {
+                    profile_id: pid,
+                    engine,
+                    target_endpoints: all_endpoints,
+                    tls_enabled: tls_active,
+                    tls_accept_invalid_certs: has_insecure_tls,
+                    tls_ca_cert_pem: None,
+                    region: None,
+                    ssh_host: None,
+                    ssh_port: None,
+                    using_ssh_keychain: false,
+                },
             )
             .await?
         } else {
@@ -7428,7 +8223,7 @@ async fn build_redis_driver(
     }
 
     let driver = RedisDriver::connect(RedisConnectOptions {
-        engine: req.engine.unwrap_or(EngineId::Redis),
+        engine,
         topology,
         read_only,
         connect_timeout_ms: clamp_timeout_ms(req.connect_timeout_ms, timeout_cap),
@@ -7465,12 +8260,15 @@ async fn build_memcached_driver(
     req: ConnectMemcachedRequest,
     timeout_cap: Option<Duration>,
 ) -> CairnResult<BuiltDriver> {
-    let environment = req.environment.unwrap_or(EnvironmentTag::Development);
-    let (read_only, effective_policy) =
-        resolve_effective_read_only(state, environment, req.read_only.unwrap_or(false)).await?;
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
     let port = req.port.unwrap_or(11211);
     let tls = req.tls.unwrap_or_default();
+
+    let endpoints = extract_endpoints_strict(&req.host, Some(port))?;
+    enforce_air_gap_for_endpoints(&effective_policy, &endpoints, "Memcached")?;
 
     enforce_and_audit_tls_policy(
         state,
@@ -7563,7 +8361,9 @@ pub async fn test_connection_impl(
                 r.engine = Some(EngineId::TiDb);
                 build_mysql_driver(state, r, Some(HARD_TIMEOUT)).await
             }
-            TestConnectionRequest::CloudSpanner(r) => build_spanner_driver(state, r).await,
+            TestConnectionRequest::CloudSpanner(r) => {
+                build_spanner_driver(state, r, Some(HARD_TIMEOUT)).await
+            }
             TestConnectionRequest::ClickHouse(r) => {
                 build_clickhouse_driver(state, r, Some(HARD_TIMEOUT)).await
             }
@@ -8238,74 +9038,384 @@ pub async fn get_effective_security_policy(
         .map_err(Into::into)
 }
 
-#[tauri::command]
-pub async fn check_for_updates(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<UpdateCheckStatus, IpcError> {
-    let updater_pubkey = app
-        .config()
+fn extract_configured_updater_pubkey(app: &AppHandle) -> Option<String> {
+    app.config()
         .plugins
         .0
         .get("updater")
         .and_then(|v| v.get("pubkey"))
         .and_then(|v| v.as_str())
-        .map(str::to_string);
+        .map(str::to_string)
+}
+
+fn extract_default_updater_endpoint(app: &AppHandle) -> String {
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("endpoints"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| DEFAULT_RELEASE_DOWNLOADS_MANIFEST_URL.to_string())
+}
+
+fn build_signed_updater(
+    app: &AppHandle,
+    custom_feed_url: Option<&str>,
+    channel: &str,
+) -> CairnResult<tauri_plugin_updater::Updater> {
+    let custom_endpoints = resolve_signed_updater_endpoints(custom_feed_url, channel)?;
+    if custom_endpoints.is_empty() {
+        app.updater()
+            .map_err(|e| CairnError::internal(format!("updater init failed: {e}")))
+    } else {
+        let mut parsed_urls = Vec::with_capacity(custom_endpoints.len());
+        for raw in custom_endpoints {
+            let parsed = Url::parse(&raw).map_err(|e| {
+                CairnError::invalid_input(format!("invalid updater endpoint URL: {e}"))
+            })?;
+            parsed_urls.push(parsed);
+        }
+        let builder = app
+            .updater_builder()
+            .endpoints(parsed_urls)
+            .map_err(|e| CairnError::invalid_input(format!("invalid updater endpoints: {e}")))?;
+        builder
+            .build()
+            .map_err(|e| CairnError::internal(format!("updater build failed: {e}")))
+    }
+}
+
+async fn resolve_settings_and_policy_async(
+    state: &AppState,
+) -> CairnResult<(AppSettings, EffectiveSecurityPolicy)> {
+    let store = state.store.clone();
+    let policy_path_override = state.enterprise_policy_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let settings = store.settings().get()?;
+        let enterprise =
+            load_effective_enterprise_policy_fail_closed(policy_path_override.as_deref());
+        let effective = EffectiveSecurityPolicy::resolve(&settings, enterprise.as_ref());
+        Ok((settings, effective))
+    })
+    .await
+    .map_err(|e| CairnError::internal(format!("settings/policy worker task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateCheckStatus, IpcError> {
+    let updater_pubkey = extract_configured_updater_pubkey(&app);
     let current_version = app.package_info().version.to_string();
 
-    let effective = resolve_effective_security_policy_async(&state)
+    let (settings, effective) = resolve_settings_and_policy_async(&state)
         .await
         .map_err(IpcError::from)?;
+    let channel =
+        normalize_update_channel(&settings.update_channel).unwrap_or_else(|_| "stable".to_string());
 
-    if let Err(blocked) =
-        evaluate_update_check_preflight(&effective, updater_pubkey.as_deref(), &current_version)
-    {
-        return Ok(blocked);
-    }
-
-    if !state.is_updater_registered() {
+    // Strict Policy Gate FIRST: Air-Gapped or enterprise disable -> ZERO outbound network.
+    if effective.air_gapped || !effective.updater_enabled {
+        let reason = if effective.air_gapped {
+            "Updates blocked: Air-Gapped offline mode is active".to_string()
+        } else {
+            "Updates disabled by enterprise security policy".to_string()
+        };
         return Ok(UpdateCheckStatus {
             allowed: false,
             update_available: false,
             current_version,
             latest_version: None,
-            reason: "Restart cairn to initialize the signed updater after exiting Air-Gapped mode"
-                .to_string(),
+            reason,
             air_gapped: effective.air_gapped,
             managed_by_enterprise_policy: effective.managed_by_enterprise_policy,
             require_signed_version: effective.require_signed_version,
+            mode: UpdateCheckMode::Disabled,
+            can_auto_install: false,
+            release_notes: None,
+            published_at: None,
+            download_url: None,
+            release_notes_url: None,
+            checksum_sha256: None,
+            channel,
+            feed_url: settings
+                .update_feed_url
+                .unwrap_or_else(|| extract_default_updater_endpoint(&app)),
         });
     }
 
-    let updater = app
-        .updater()
-        .map_err(|e| IpcError::from(CairnError::internal(format!("updater init failed: {e}"))))?;
+    // Mode 1: Signed release build with valid non-placeholder Ed25519 pubkey.
+    if should_initialize_updater(&effective, updater_pubkey.as_deref()) {
+        let signed_feed_url = settings
+            .update_feed_url
+            .clone()
+            .unwrap_or_else(|| extract_default_updater_endpoint(&app));
+        if !state.is_updater_registered() {
+            return Ok(UpdateCheckStatus {
+                allowed: false,
+                update_available: false,
+                current_version,
+                latest_version: None,
+                reason:
+                    "Restart cairn to initialize the signed updater after exiting Air-Gapped mode"
+                        .to_string(),
+                air_gapped: false,
+                managed_by_enterprise_policy: effective.managed_by_enterprise_policy,
+                require_signed_version: effective.require_signed_version,
+                mode: UpdateCheckMode::SignedInApp,
+                can_auto_install: false,
+                release_notes: None,
+                published_at: None,
+                download_url: None,
+                release_notes_url: None,
+                checksum_sha256: None,
+                channel,
+                feed_url: signed_feed_url,
+            });
+        }
 
-    match updater.check().await {
-        Ok(Some(update)) => Ok(UpdateCheckStatus {
-            allowed: true,
-            update_available: true,
-            current_version,
-            latest_version: Some(update.version),
-            reason: "Signed update available".to_string(),
-            air_gapped: false,
-            managed_by_enterprise_policy: effective.managed_by_enterprise_policy,
-            require_signed_version: effective.require_signed_version,
-        }),
+        let updater = build_signed_updater(&app, settings.update_feed_url.as_deref(), &channel)
+            .map_err(IpcError::from)?;
+
+        return match updater.check().await {
+            Ok(Some(update)) => Ok(UpdateCheckStatus {
+                allowed: true,
+                update_available: true,
+                current_version,
+                latest_version: Some(update.version),
+                reason: "Signed update available".to_string(),
+                air_gapped: false,
+                managed_by_enterprise_policy: effective.managed_by_enterprise_policy,
+                require_signed_version: effective.require_signed_version,
+                mode: UpdateCheckMode::SignedInApp,
+                can_auto_install: true,
+                release_notes: update.body,
+                published_at: update.date.map(|d| d.to_string()),
+                download_url: Some(update.download_url.to_string()),
+                release_notes_url: None,
+                checksum_sha256: None,
+                channel,
+                feed_url: signed_feed_url,
+            }),
+            Ok(None) => Ok(UpdateCheckStatus {
+                allowed: true,
+                update_available: false,
+                current_version,
+                latest_version: None,
+                reason: "cairn is up to date".to_string(),
+                air_gapped: false,
+                managed_by_enterprise_policy: effective.managed_by_enterprise_policy,
+                require_signed_version: effective.require_signed_version,
+                mode: UpdateCheckMode::SignedInApp,
+                can_auto_install: false,
+                release_notes: None,
+                published_at: None,
+                download_url: None,
+                release_notes_url: None,
+                checksum_sha256: None,
+                channel,
+                feed_url: signed_feed_url,
+            }),
+            Err(err) => Err(IpcError::from(CairnError::network(format!(
+                "signed update check failed: {}",
+                Redactor::redact(&err.to_string())
+            )))),
+        };
+    }
+
+    // Mode 2: Unsigned OSS build (placeholder/unset pubkey) — NEVER bypasses signature
+    // verification (`can_auto_install = false`), safely notifies from HTTPS `downloads.json`.
+    let manifest_url = resolve_manifest_feed_url(settings.update_feed_url.as_deref(), &channel)
+        .map_err(IpcError::from)?;
+    match fetch_downloads_manifest_https(&manifest_url).await {
+        Ok(Some(manifest)) => Ok(parse_downloads_manifest_to_status(
+            &manifest,
+            &current_version,
+            &channel,
+            &manifest_url,
+            &effective,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )),
         Ok(None) => Ok(UpdateCheckStatus {
             allowed: true,
             update_available: false,
             current_version,
             latest_version: None,
-            reason: "cairn is up to date".to_string(),
+            reason: "No published release manifest available at the configured feed yet"
+                .to_string(),
             air_gapped: false,
             managed_by_enterprise_policy: effective.managed_by_enterprise_policy,
             require_signed_version: effective.require_signed_version,
+            mode: UpdateCheckMode::ManifestNotify,
+            can_auto_install: false,
+            release_notes: None,
+            published_at: None,
+            download_url: None,
+            release_notes_url: None,
+            checksum_sha256: None,
+            channel,
+            feed_url: manifest_url,
         }),
-        Err(err) => Err(IpcError::from(CairnError::network(format!(
-            "signed update check failed: {err}"
-        )))),
+        Err(err) => Ok(UpdateCheckStatus {
+            allowed: true,
+            update_available: false,
+            current_version,
+            latest_version: None,
+            reason: format!(
+                "Release feed currently unreachable: {}",
+                Redactor::redact(&err.to_string())
+            ),
+            air_gapped: false,
+            managed_by_enterprise_policy: effective.managed_by_enterprise_policy,
+            require_signed_version: effective.require_signed_version,
+            mode: UpdateCheckMode::ManifestNotify,
+            can_auto_install: false,
+            release_notes: None,
+            published_at: None,
+            download_url: None,
+            release_notes_url: None,
+            checksum_sha256: None,
+            channel,
+            feed_url: manifest_url,
+        }),
     }
+}
+
+#[tauri::command]
+pub async fn install_available_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateInstallResult, IpcError> {
+    let updater_pubkey = extract_configured_updater_pubkey(&app);
+    let (settings, effective) = resolve_settings_and_policy_async(&state)
+        .await
+        .map_err(IpcError::from)?;
+
+    evaluate_install_update_preflight(
+        &effective,
+        updater_pubkey.as_deref(),
+        state.is_updater_registered(),
+    )
+    .map_err(IpcError::from)?;
+
+    let channel =
+        normalize_update_channel(&settings.update_channel).unwrap_or_else(|_| "stable".to_string());
+    let updater = build_signed_updater(&app, settings.update_feed_url.as_deref(), &channel)
+        .map_err(IpcError::from)?;
+
+    let Some(update) = updater.check().await.map_err(|err| {
+        IpcError::from(CairnError::network(format!(
+            "signed update check failed: {}",
+            Redactor::redact(&err.to_string())
+        )))
+    })?
+    else {
+        return Err(IpcError::from(CairnError::not_found(
+            "No signed update is currently available",
+        )));
+    };
+
+    let target_version = update.version.clone();
+    let started = Instant::now();
+    let downloaded_acc = Arc::new(AtomicU64::new(0));
+    let total_seen = Arc::new(AtomicU64::new(0));
+
+    let app_chunk = app.clone();
+    let dl_chunk = Arc::clone(&downloaded_acc);
+    let tot_chunk = Arc::clone(&total_seen);
+
+    let app_finish = app.clone();
+    let dl_finish = Arc::clone(&downloaded_acc);
+    let tot_finish = Arc::clone(&total_seen);
+
+    update
+        .download_and_install(
+            move |chunk_len, content_len| {
+                let added = u64::try_from(chunk_len).unwrap_or(u64::MAX);
+                let downloaded = dl_chunk
+                    .fetch_add(added, Ordering::Relaxed)
+                    .saturating_add(added);
+                if let Some(total) = content_len {
+                    tot_chunk.store(total, Ordering::Relaxed);
+                }
+                let percent = content_len.filter(|&t| t > 0).map(|t| {
+                    let pct = downloaded.saturating_mul(100) / t;
+                    u8::try_from(pct.min(100)).unwrap_or(100)
+                });
+                let _ = app_chunk.emit(
+                    "cairn://update-progress",
+                    UpdateProgressEvent {
+                        downloaded_bytes: downloaded,
+                        total_bytes: content_len,
+                        percent,
+                        stage: "downloading".to_string(),
+                    },
+                );
+            },
+            move || {
+                let downloaded = dl_finish.load(Ordering::Relaxed);
+                let total = tot_finish.load(Ordering::Relaxed);
+                let _ = app_finish.emit(
+                    "cairn://update-progress",
+                    UpdateProgressEvent {
+                        downloaded_bytes: downloaded,
+                        total_bytes: (total > 0).then_some(total),
+                        percent: Some(100),
+                        stage: "verifying".to_string(),
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|err| {
+            IpcError::from(CairnError::network(format!(
+                "signed update download/install failed: {}",
+                Redactor::redact(&err.to_string())
+            )))
+        })?;
+
+    let final_dl = downloaded_acc.load(Ordering::Relaxed);
+    let final_tot = total_seen.load(Ordering::Relaxed);
+    let _ = app.emit(
+        "cairn://update-progress",
+        UpdateProgressEvent {
+            downloaded_bytes: final_dl,
+            total_bytes: (final_tot > 0).then_some(final_tot),
+            percent: Some(100),
+            stage: "ready".to_string(),
+        },
+    );
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let ctx = ExecutionContext::new(Uuid::nil(), EnvironmentTag::Development, false);
+    let _ = state
+        .audit
+        .record(RedactedAuditEvent::new(
+            &ctx,
+            EngineId::Sqlite,
+            &format!("INSTALL_SIGNED_UPDATE v{target_version}"),
+            AuditOutcome::Succeeded,
+            elapsed_ms,
+            Some(1),
+            None,
+        ))
+        .await;
+
+    Ok(UpdateInstallResult {
+        installed: true,
+        version: target_version,
+        restart_required: true,
+    })
+}
+
+#[tauri::command]
+pub async fn relaunch_app(app: AppHandle) {
+    app.restart()
 }
 
 #[tauri::command]

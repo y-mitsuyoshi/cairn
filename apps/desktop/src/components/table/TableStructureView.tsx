@@ -11,7 +11,9 @@ export interface TableStructureViewProps {
   table: TableMeta | null;
   readOnly: boolean;
   onBuildDdl: (op: LocalDdlOperation) => Promise<string>;
-  onExecuteDdl: (sql: string) => Promise<{ ok: boolean; error?: string | undefined }>;
+  onExecuteDdl: (
+    sql: string,
+  ) => Promise<{ ok: boolean; needsConfirmation?: boolean | undefined; error?: string | undefined }>;
 }
 
 export function TableStructureView({
@@ -65,6 +67,8 @@ export function TableStructureView({
       setColDefault("");
       setIdxName("");
       setIdxColumns("");
+    } else if (res.needsConfirmation) {
+      setPendingDdl(null);
     } else if (res.error) {
       setDdlError(res.error);
     }

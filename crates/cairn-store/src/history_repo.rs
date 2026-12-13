@@ -12,6 +12,21 @@ use crate::map_store_err;
 /// Maximum number of history entries retained automatically on insert.
 pub const MAX_HISTORY_ENTRIES: usize = 5_000;
 
+/// Maximum byte size persisted for a single redacted history SQL statement (256 KiB).
+pub const MAX_HISTORY_SQL_BYTES: usize = 256 * 1024;
+const MAX_HISTORY_STATUS_BYTES: usize = 64;
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub id: Uuid,
@@ -65,7 +80,15 @@ impl HistoryRepo {
             .map_err(|_| CairnError::storage("store lock poisoned"))?;
 
         let id = Uuid::new_v4();
-        let redacted_sql = Redactor::redact(raw_sql);
+        let bounded_raw = truncate_utf8_bytes(raw_sql, MAX_HISTORY_SQL_BYTES * 2);
+        let redacted_full = Redactor::redact(bounded_raw);
+        let redacted_sql = if redacted_full.len() > MAX_HISTORY_SQL_BYTES {
+            let prefix = truncate_utf8_bytes(&redacted_full, MAX_HISTORY_SQL_BYTES);
+            format!("{prefix}...[truncated]")
+        } else {
+            redacted_full
+        };
+        let bounded_status = truncate_utf8_bytes(status.trim(), MAX_HISTORY_STATUS_BYTES);
         let executed_at_ms = now_epoch_ms();
         let engine_json = serde_json::to_string(&engine)?;
         let env_json = serde_json::to_string(&environment)?;
@@ -82,7 +105,7 @@ impl HistoryRepo {
                     engine_json,
                     env_json,
                     redacted_sql,
-                    status,
+                    bounded_status,
                     elapsed_ms as i64,
                     row_count.map(|r| r as i64),
                     executed_at_ms as i64,
@@ -98,7 +121,7 @@ impl HistoryRepo {
             engine,
             environment,
             redacted_sql,
-            status: status.to_string(),
+            status: bounded_status.to_string(),
             elapsed_ms,
             row_count,
             executed_at_ms,
@@ -116,6 +139,7 @@ impl HistoryRepo {
         search: Option<&str>,
         limit: usize,
     ) -> CairnResult<Vec<HistoryEntry>> {
+        let limit = limit.min(MAX_HISTORY_ENTRIES);
         let guard = self
             .conn
             .lock()

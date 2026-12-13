@@ -1,0 +1,163 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ==========================================================================
+   Warm Cairn Studio Design System (Light + Dark)
+   Matched verbatim to apps/desktop/src/index.css
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg-canvas: #f7f4ee;
+  --bg-surface: #ffffff;
+  --bg-elevated: #efece4;
+  --bg-hover: #eae6dc;
+  --bg-editor: #ffffff;
+  --bg-editor-gutter: #f7f4ee;
+  --bg-editor-active: #f5f1e9;
+  --bg-zebra: #faf8f4;
+
+  /* Borders */
+  --border-subtle: #e4dfd4;
+  --border-strong: #cfc7b8;
+
+  /* Text */
+  --text-primary: #1f1c18;
+  --text-secondary: #665f56;
+  --text-muted: #7d756a;
+
+  /* Brand Accent (Terracotta / Warm Amber-Clay) */
+  --accent: #c25934;
+  --accent-hover: #a94a29;
+  --accent-solid: #c25934;
+  --accent-solid-hover: #a94a29;
+  --accent-soft: rgba(194, 89, 52, 0.12);
+  --accent-fg: #fffbf7;
+
+  /* Semantic / Environment */
+  --env-dev: #2f7d57;
+  --env-dev-soft: rgba(47, 125, 87, 0.12);
+  --env-staging: #b7791f;
+  --env-staging-soft: rgba(183, 121, 31, 0.12);
+  --env-prod: #c53b3b;
+  --env-prod-soft: rgba(197, 59, 59, 0.12);
+
+  /* Status */
+  --status-info: #2f6f8f;
+  --status-info-soft: rgba(47, 111, 143, 0.12);
+
+  /* 8 Harmonized Connection Color Tags */
+  --tag-terracotta: #c25934;
+  --tag-sage: #2f7d57;
+  --tag-ocean: #2f6f8f;
+  --tag-ochre: #b7791f;
+  --tag-plum: #7d4b6e;
+  --tag-teal: #2a7a76;
+  --tag-crimson: #c53b3b;
+  --tag-stone: #665f56;
+
+  /* Scrollbars */
+  --cairn-scrollbar-track: #f1ede5;
+  --cairn-scrollbar-thumb: #d1c9ba;
+
+  /* Typography (Latin + CJK system stack, zero external font requests) */
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont,
+    "Hiragino Sans", "Yu Gothic UI", "Meiryo", "PingFang SC", "Microsoft YaHei",
+    "Noto Sans CJK JP", "Noto Sans CJK SC", sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", "SF Mono", Consolas, ui-monospace, monospace;
+}
+
+.dark {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg-canvas: #151412;
+  --bg-surface: #1e1c19;
+  --bg-elevated: #272420;
+  --bg-hover: #2f2b26;
+  --bg-editor: #1a1815;
+  --bg-editor-gutter: #151412;
+  --bg-editor-active: rgba(242, 238, 231, 0.045);
+  --bg-zebra: #1b1916;
+
+  /* Borders */
+  --border-subtle: #35302a;
+  --border-strong: #4a433b;
+
+  /* Text */
+  --text-primary: #f2eee7;
+  --text-secondary: #a8a095;
+  --text-muted: #8b8378;
+
+  /* Brand Accent */
+  --accent: #e27b52;
+  --accent-hover: #eb8d67;
+  --accent-solid: #c85e37;
+  --accent-solid-hover: #d66b43;
+  --accent-soft: rgba(226, 123, 82, 0.15);
+  --accent-fg: #fffbf7;
+
+  /* Semantic / Environment */
+  --env-dev: #5eb384;
+  --env-dev-soft: rgba(94, 179, 132, 0.14);
+  --env-staging: #e0a44b;
+  --env-staging-soft: rgba(224, 164, 75, 0.14);
+  --env-prod: #e86464;
+  --env-prod-soft: rgba(232, 100, 100, 0.16);
+
+  /* Status */
+  --status-info: #62a8c9;
+  --status-info-soft: rgba(98, 168, 201, 0.15);
+
+  /* 8 Harmonized Connection Color Tags */
+  --tag-terracotta: #e27b52;
+  --tag-sage: #5eb384;
+  --tag-ocean: #62a8c9;
+  --tag-ochre: #e0a44b;
+  --tag-plum: #c48bb2;
+  --tag-teal: #5cbab5;
+  --tag-crimson: #e86464;
+  --tag-stone: #a8a095;
+
+  /* Scrollbars */
+  --cairn-scrollbar-track: #151412;
+  --cairn-scrollbar-thumb: #3f3932;
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  overflow-x: clip;
+}
+
+body {
+  min-height: 100vh;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  overflow-x: clip;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--cairn-scrollbar-thumb) var(--cairn-scrollbar-track);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

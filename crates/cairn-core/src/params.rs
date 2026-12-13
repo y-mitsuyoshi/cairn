@@ -184,7 +184,13 @@ pub fn extract_query_params(sql: &str, dialect: SqlDialect) -> Vec<QueryParamSpe
 fn format_bound_value(value: &ParamBindValue, dialect: SqlDialect) -> CairnResult<String> {
     match value {
         ParamBindValue::Null => Ok("NULL".to_string()),
-        ParamBindValue::Bool(b) => Ok(if *b {
+        ParamBindValue::Bool(b) => Ok(if dialect == SqlDialect::TSql {
+            if *b {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            }
+        } else if *b {
             "TRUE".to_string()
         } else {
             "FALSE".to_string()

@@ -14,12 +14,14 @@ use cairn_drivers_nosql::mongo::KillOpGuard;
 use cairn_drivers_nosql::{
     build_current_op_command, build_kill_op_command, build_kill_op_command_bson,
     build_mongo_client_options, build_operation_comment, build_prefix_tree,
-    build_redis_metrics_snapshot, contains_write_aggregation_stage, decode_cluster_cursor,
-    document_to_extended_json, encode_cluster_cursor, extract_op_id, format_stream_value_json,
+    build_redis_metrics_snapshot, build_sentinel_node_connection_info,
+    contains_write_aggregation_stage, decode_cluster_cursor, document_to_extended_json,
+    effective_mongo_max_time_ms, encode_cluster_cursor, extract_op_id, format_stream_value_json,
     format_zset_value_json, pack_cluster_cursor_u64, parse_extended_json_array,
-    parse_extended_json_document, parse_mongo_kill_op_id, parse_redis_client_list,
-    parse_redis_info, unpack_cluster_cursor_u64, validate_kv_write_payload, MongoConnectOptions,
-    RedisConnectOptions, RedisDriver, RedisTopologyConfig,
+    parse_extended_json_document, parse_mongo_kill_op_id, parse_non_empty_mongo_filter,
+    parse_redis_client_list, parse_redis_info, sentinel_urls_require_tls,
+    unpack_cluster_cursor_u64, validate_kv_write_payload, MongoConnectOptions, RedisConnectOptions,
+    RedisDriver, RedisTopologyConfig, DEFAULT_MONGO_MAX_TIME_MS,
 };
 use mongodb::options::Tls as MongoTls;
 use redis::Value as RedisValue;
@@ -98,7 +100,24 @@ fn mongodb_write_stage_detection_and_kill_op_builders() {
     let req_id = Uuid::new_v4();
     let comment = build_operation_comment(req_id);
     let curr_op = build_current_op_command(req_id);
-    assert_eq!(curr_op.get_str("command.comment").unwrap(), comment);
+    let or_clauses = curr_op.get_array("$or").unwrap();
+    assert_eq!(or_clauses.len(), 2);
+    assert_eq!(
+        or_clauses[0]
+            .as_document()
+            .unwrap()
+            .get_str("command.comment")
+            .unwrap(),
+        comment
+    );
+    assert_eq!(
+        or_clauses[1]
+            .as_document()
+            .unwrap()
+            .get_str("cursor.originatingCommand.comment")
+            .unwrap(),
+        comment
+    );
 
     let kill_cmd = build_kill_op_command(42_991);
     assert_eq!(kill_cmd.get_i32("killOp").unwrap(), 1);
@@ -844,4 +863,94 @@ async fn redis_driver_enforces_connect_timeout_on_unresponsive_endpoint() {
         elapsed < std::time::Duration::from_secs(3),
         "connect should fail promptly within timeout, took {elapsed:?}"
     );
+}
+
+#[test]
+fn round5_mongodb_max_time_zero_and_empty_filter_guards() {
+    assert_eq!(effective_mongo_max_time_ms(Some(0), 30_000), 30_000);
+    assert_eq!(
+        effective_mongo_max_time_ms(Some(0), 0),
+        DEFAULT_MONGO_MAX_TIME_MS
+    );
+    assert_eq!(effective_mongo_max_time_ms(Some(5_000), 30_000), 5_000);
+    assert_eq!(effective_mongo_max_time_ms(None, 12_000), 12_000);
+
+    assert!(matches!(
+        parse_non_empty_mongo_filter("{}"),
+        Err(CairnError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        parse_non_empty_mongo_filter("   "),
+        Err(CairnError::InvalidInput(_))
+    ));
+    let valid = parse_non_empty_mongo_filter(r#"{"_id":"doc-1"}"#).unwrap();
+    assert_eq!(valid.get_str("_id").unwrap(), "doc-1");
+}
+
+#[tokio::test]
+async fn round5_redis_sentinel_tls_mode_redacted_serialize_and_disconnect() {
+    // 1. Sentinel TLS mode propagation when any sentinel URL uses `rediss://`
+    let tls_sentinels = vec![
+        "redis://10.0.0.1:26379".to_string(),
+        "REDISS://:SentSecret@10.0.0.2:26379".to_string(),
+    ];
+    let plain_sentinels = vec!["redis://10.0.0.1:26379".to_string()];
+    assert!(sentinel_urls_require_tls(&tls_sentinels));
+    assert!(!sentinel_urls_require_tls(&plain_sentinels));
+
+    let pass = cairn_core::SecretString::new("MasterTopSecret!");
+    let tls_info =
+        build_sentinel_node_connection_info(&tls_sentinels, Some("default"), Some(&pass));
+    let plain_info =
+        build_sentinel_node_connection_info(&plain_sentinels, Some("default"), Some(&pass));
+    assert!(
+        format!("{tls_info:?}").contains("Secure"),
+        "expected TlsMode::Secure for rediss:// sentinels, got: {tls_info:?}"
+    );
+    assert!(
+        !format!("{plain_info:?}").contains("Secure"),
+        "did not expect TlsMode::Secure for plain redis:// sentinels, got: {plain_info:?}"
+    );
+
+    // 2. Serialize redacts inline URL credentials and never emits Sentinel password
+    let standalone_json = serde_json::to_string(&RedisTopologyConfig::Standalone {
+        url: "rediss://default:TopSecretInline@cache.internal:6379/0".to_string(),
+    })
+    .unwrap();
+    assert!(standalone_json.contains("[REDACTED]"));
+    assert!(!standalone_json.contains("TopSecretInline"));
+
+    let sentinel_json = serde_json::to_string(&RedisTopologyConfig::Sentinel {
+        sentinels: tls_sentinels,
+        service_name: "mymaster".to_string(),
+        username: Some("default".to_string()),
+        password: Some("MasterTopSecret!".to_string()),
+    })
+    .unwrap();
+    assert!(sentinel_json.contains("[REDACTED]"));
+    assert!(!sentinel_json.contains("SentSecret"));
+    assert!(!sentinel_json.contains("MasterTopSecret!"));
+
+    // 3. disconnect() drops connection handle and subsequent operations fail cleanly
+    let recorded = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let port = spawn_mock_resp_server(Arc::clone(&recorded)).await;
+    let driver = RedisDriver::connect(RedisConnectOptions {
+        engine: EngineId::Redis,
+        topology: RedisTopologyConfig::Standalone {
+            url: format!("redis://127.0.0.1:{port}/"),
+        },
+        read_only: true,
+        connect_timeout_ms: Some(2_000),
+    })
+    .await
+    .unwrap();
+
+    let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, true);
+    assert!(driver.ping(&ctx).await.unwrap().ok);
+    driver.disconnect().await.unwrap();
+    assert!(driver.is_disconnected());
+    assert!(matches!(
+        driver.ping(&ctx).await,
+        Err(CairnError::Network(_))
+    ));
 }

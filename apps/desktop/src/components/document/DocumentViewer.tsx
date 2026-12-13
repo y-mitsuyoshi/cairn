@@ -1,7 +1,8 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 
-import type { CollectionMeta, EnvironmentTag } from "../../ipc/tauriClient";
+import { useI18n } from "../../i18n";
+import type { CollectionMeta, EngineId, EnvironmentTag } from "../../ipc/tauriClient";
 import type { DocumentQueryMode, PendingDocConfirmation } from "../../store/sessionStore";
 import { useToastStore } from "../../store/toastStore";
 import {
@@ -14,8 +15,10 @@ import {
   isExtendedJsonWrapper,
   validateJsonText,
 } from "../../utils/documentUtils";
+import { getEngineMeta } from "../../utils/engineCatalog";
 
 export interface DocumentViewerProps {
+  engine?: EngineId | undefined;
   collections?: CollectionMeta[] | undefined;
   databases?: string[] | undefined;
   mode?: DocumentQueryMode | undefined;
@@ -115,9 +118,9 @@ const JsonTreeBranch = memo(function JsonTreeBranch({
     return (
       <div style={{ paddingLeft: `${depth * 14}px` }} className="leading-5">
         {label !== undefined ? (
-          <span className="text-sky-700 dark:text-sky-300">&quot;{label}&quot;: </span>
+          <span className="text-[var(--status-info)]">&quot;{label}&quot;: </span>
         ) : null}
-        <span className="italic text-slate-500">null</span>
+        <span className="italic text-[var(--text-muted)]">null</span>
       </div>
     );
   }
@@ -126,9 +129,9 @@ const JsonTreeBranch = memo(function JsonTreeBranch({
     return (
       <div style={{ paddingLeft: `${depth * 14}px` }} className="leading-5">
         {label !== undefined ? (
-          <span className="text-sky-700 dark:text-sky-300">&quot;{label}&quot;: </span>
+          <span className="text-[var(--status-info)]">&quot;{label}&quot;: </span>
         ) : null}
-        <span className="text-emerald-700 dark:text-emerald-300">&quot;{value}&quot;</span>
+        <span className="text-[var(--env-dev)]">&quot;{value}&quot;</span>
       </div>
     );
   }
@@ -137,9 +140,9 @@ const JsonTreeBranch = memo(function JsonTreeBranch({
     return (
       <div style={{ paddingLeft: `${depth * 14}px` }} className="leading-5">
         {label !== undefined ? (
-          <span className="text-sky-700 dark:text-sky-300">&quot;{label}&quot;: </span>
+          <span className="text-[var(--status-info)]">&quot;{label}&quot;: </span>
         ) : null}
-        <span className="text-amber-700 dark:text-amber-300">{String(value)}</span>
+        <span className="text-[var(--env-staging)]">{String(value)}</span>
       </div>
     );
   }
@@ -151,9 +154,9 @@ const JsonTreeBranch = memo(function JsonTreeBranch({
       return (
         <div style={{ paddingLeft: `${depth * 14}px` }} className="leading-5">
           {label !== undefined ? (
-            <span className="text-sky-700 dark:text-sky-300">&quot;{label}&quot;: </span>
+            <span className="text-[var(--status-info)]">&quot;{label}&quot;: </span>
           ) : null}
-          <span className="rounded bg-violet-500/15 px-1 text-violet-700 dark:text-violet-300">
+          <span className="rounded bg-[var(--tag-plum)]/15 px-1 text-[var(--tag-plum)]">
             {formatted}
           </span>
         </div>
@@ -167,13 +170,13 @@ const JsonTreeBranch = memo(function JsonTreeBranch({
           type="button"
           onClick={() => setExpanded((prev) => !prev)}
           style={{ paddingLeft: `${depth * 14}px` }}
-          className="flex w-full items-center gap-1 text-left leading-5 hover:bg-slate-200/60 dark:hover:bg-slate-800/60"
+          className="flex w-full items-center gap-1 text-left leading-5 hover:bg-[var(--bg-hover)]"
         >
-          <span className="text-[10px] text-slate-500">{expanded ? "▾" : "▸"}</span>
+          <span className="text-[10px] text-[var(--text-muted)]">{expanded ? "▾" : "▸"}</span>
           {label !== undefined ? (
-            <span className="text-sky-700 dark:text-sky-300">&quot;{label}&quot;: </span>
+            <span className="text-[var(--status-info)]">&quot;{label}&quot;: </span>
           ) : null}
-          <span className="text-slate-500">
+          <span className="text-[var(--text-muted)]">
             {expanded ? "{" : `{ ${entries.length} ${entries.length === 1 ? "field" : "fields"} }`}
           </span>
         </button>
@@ -182,7 +185,7 @@ const JsonTreeBranch = memo(function JsonTreeBranch({
             {entries.map(([k, v]) => (
               <JsonTreeBranch key={k} label={k} value={v} depth={depth + 1} />
             ))}
-            <div style={{ paddingLeft: `${depth * 14}px` }} className="text-slate-500">
+            <div style={{ paddingLeft: `${depth * 14}px` }} className="text-[var(--text-muted)]">
               {"}"}
             </div>
           </div>
@@ -198,13 +201,13 @@ const JsonTreeBranch = memo(function JsonTreeBranch({
           type="button"
           onClick={() => setExpanded((prev) => !prev)}
           style={{ paddingLeft: `${depth * 14}px` }}
-          className="flex w-full items-center gap-1 text-left leading-5 hover:bg-slate-200/60 dark:hover:bg-slate-800/60"
+          className="flex w-full items-center gap-1 text-left leading-5 hover:bg-[var(--bg-hover)]"
         >
-          <span className="text-[10px] text-slate-500">{expanded ? "▾" : "▸"}</span>
+          <span className="text-[10px] text-[var(--text-muted)]">{expanded ? "▾" : "▸"}</span>
           {label !== undefined ? (
-            <span className="text-sky-700 dark:text-sky-300">&quot;{label}&quot;: </span>
+            <span className="text-[var(--status-info)]">&quot;{label}&quot;: </span>
           ) : null}
-          <span className="text-slate-500">
+          <span className="text-[var(--text-muted)]">
             {expanded ? "[" : `[ ${value.length} items ]`}
           </span>
         </button>
@@ -213,7 +216,7 @@ const JsonTreeBranch = memo(function JsonTreeBranch({
             {value.map((item, idx) => (
               <JsonTreeBranch key={idx} label={String(idx)} value={item} depth={depth + 1} />
             ))}
-            <div style={{ paddingLeft: `${depth * 14}px` }} className="text-slate-500">
+            <div style={{ paddingLeft: `${depth * 14}px` }} className="text-[var(--text-muted)]">
               ]
             </div>
           </div>
@@ -226,6 +229,7 @@ const JsonTreeBranch = memo(function JsonTreeBranch({
 });
 
 export function DocumentViewer({
+  engine = "mongo_db",
   collections = [],
   databases = [],
   mode = "find",
@@ -271,6 +275,9 @@ export function DocumentViewer({
   onOpenImport,
   onClearError,
 }: DocumentViewerProps) {
+  const { t } = useI18n();
+  const engineLabel = getEngineMeta(engine).label;
+
   const [viewMode, setViewMode] = useState<"tree" | "table">("tree");
   const [exportScope, setExportScope] = useState<"page" | "all">("page");
   // Security (M7): CSV formula guard defaults to ON
@@ -290,15 +297,20 @@ export function DocumentViewer({
 
   const isProd = environment === "production";
 
+  // P1 Production CONFIRMATION_REQUIRED fix: when pendingConfirmation becomes active,
+  // close Insert/Edit/Delete sub-modals immediately so the inline banner is visible & actionable.
+  useEffect(() => {
+    if (pendingConfirmation) {
+      setInsertOpen(false);
+      setEditingDoc(null);
+      setDeletingFilter(null);
+    }
+  }, [pendingConfirmation]);
+
   // Perf: only flatten documents when Flatten Table view is active.
   const flatTable = useMemo(
     () => (viewMode === "table" ? flattenDocuments(documents) : EMPTY_FLAT),
     [viewMode, documents],
-  );
-
-  const formattedDocs = useMemo(
-    () => documents.map((d) => JSON.stringify(d, null, 2)),
-    [documents],
   );
 
   const itemCount = viewMode === "tree" ? documents.length : flatTable.rows.length;
@@ -356,43 +368,43 @@ export function DocumentViewer({
   };
 
   const renderDocCard = (doc: Record<string, unknown>, idx: number) => {
-    const idFilter = extractDocumentIdFilter(doc);
-    const pretty = formattedDocs[idx] ?? JSON.stringify(doc, null, 2);
+    const idFilter = extractDocumentIdFilter(doc, engine);
 
     return (
-      <div className="border-b border-slate-200 px-3 py-2 dark:border-slate-900">
-        <div className="mb-1 flex items-center justify-between text-[10px] text-slate-500">
+      <div className="border-b border-[var(--border-subtle)] px-3 py-2">
+        <div className="mb-1 flex items-center justify-between text-[10px] text-[var(--text-muted)]">
           <span>Document #{pageWindow.offset + idx + 1}</span>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => copyJson(pretty)}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              onClick={() => copyJson(JSON.stringify(doc, null, 2))}
+              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              Copy
+              {t("common.copy")}
             </button>
             {!readOnly && idFilter && onReplaceDocument ? (
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  const pretty = JSON.stringify(doc, null, 2);
                   setEditingDoc({
                     filterJson: idFilter,
                     originalText: pretty,
                     draftText: pretty,
-                  })
-                }
-                className="rounded border border-amber-500/40 px-1.5 py-0.5 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                  });
+                }}
+                className="rounded border border-[var(--env-staging)]/40 bg-[var(--env-staging-soft)] px-1.5 py-0.5 text-[var(--env-staging)] hover:opacity-90"
               >
-                Edit
+                {t("doc.edit")}
               </button>
             ) : null}
             {!readOnly && idFilter && onDeleteDocument ? (
               <button
                 type="button"
                 onClick={() => setDeletingFilter(idFilter)}
-                className="rounded border border-red-500/40 px-1.5 py-0.5 text-red-600 hover:bg-red-500/15 dark:text-red-300"
+                className="rounded border border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] px-1.5 py-0.5 text-[var(--env-prod)] hover:opacity-90"
               >
-                Delete
+                {t("doc.delete")}
               </button>
             ) : null}
           </div>
@@ -405,29 +417,31 @@ export function DocumentViewer({
   };
 
   return (
-    <div className="flex min-h-0 flex-1">
+    <div className="flex min-h-0 flex-1 bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Collections Sidebar */}
-      <aside className="w-60 shrink-0 overflow-auto border-r border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-900/50">
+      <aside className="w-60 shrink-0 overflow-auto border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-xs">
         <div className="mb-2 flex items-center justify-between">
-          <h2 className="font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
-            Collections
+          <h2 className="font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            {t("doc.collections")}
           </h2>
           {onRefreshCollections ? (
             <button
               type="button"
               disabled={!connected || isLoading}
               onClick={() => onRefreshCollections(database || undefined)}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
             >
-              Refresh
+              {t("doc.refresh")}
             </button>
           ) : null}
         </div>
 
         {!connected ? (
-          <p className="text-slate-500">Connect to MongoDB to browse collections.</p>
+          <p className="text-[var(--text-muted)]">
+            Connect to {engineLabel} to browse collections.
+          </p>
         ) : collections.length === 0 ? (
-          <p className="text-slate-500">No collections discovered.</p>
+          <p className="text-[var(--text-muted)]">No collections discovered.</p>
         ) : (
           <ul className="space-y-1">
             {collections.map((c) => {
@@ -444,17 +458,17 @@ export function DocumentViewer({
                         onCollectionChange?.(c.name);
                       }
                     }}
-                    className={`flex w-full items-center justify-between rounded px-2 py-1 text-left font-mono ${
+                    className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-left font-mono transition ${
                       isSelected
-                        ? "bg-emerald-600/20 text-emerald-900 dark:bg-emerald-600/25 dark:text-emerald-200"
-                        : "text-slate-700 hover:bg-slate-200 dark:text-slate-300 dark:hover:bg-slate-800"
+                        ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent)]"
+                        : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                     }`}
                   >
                     <span className="truncate">
                       {c.database}.{c.name}
                     </span>
                     {c.estimated_document_count !== null ? (
-                      <span className="ml-1 shrink-0 text-[10px] text-slate-500">
+                      <span className="ml-1 shrink-0 tabular-nums text-[10px] text-[var(--text-muted)]">
                         {c.estimated_document_count}
                       </span>
                     ) : null}
@@ -471,39 +485,41 @@ export function DocumentViewer({
         <div
           className={`space-y-2 border-b px-3 py-2 text-xs ${
             isProd
-              ? "border-red-500/50 bg-red-50/40 dark:bg-red-950/15"
-              : "border-slate-200 bg-slate-100/60 dark:border-slate-800 dark:bg-slate-900/40"
+              ? "border-[var(--env-prod)]/50 bg-[var(--env-prod-soft)]"
+              : "border-[var(--border-subtle)] bg-[var(--bg-surface)]"
           }`}
         >
           <div className="flex flex-wrap items-center gap-2">
             {/* Find vs Aggregation Pipeline Toggle */}
-            <div className="flex items-center gap-0.5 rounded border border-slate-300 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-950">
+            <div className="flex items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
               <button
                 type="button"
                 onClick={() => onModeChange?.("find")}
-                className={`rounded px-2 py-0.5 text-[11px] ${
-                  mode === "find" ? "bg-emerald-600 text-white" : "text-slate-500 dark:text-slate-400"
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                  mode === "find"
+                    ? "bg-[var(--accent-solid)] text-[var(--accent-fg)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                Find
+                {t("doc.find")}
               </button>
               <button
                 type="button"
                 onClick={() => onModeChange?.("aggregate")}
-                className={`rounded px-2 py-0.5 text-[11px] ${
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
                   mode === "aggregate"
-                    ? "bg-emerald-600 text-white"
-                    : "text-slate-500 dark:text-slate-400"
+                    ? "bg-[var(--accent-solid)] text-[var(--accent-fg)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                Aggregate
+                {t("doc.aggregate")}
               </button>
             </div>
 
             <input
               type="text"
               aria-label="Document database"
-              list="cairn-mongo-databases"
+              list="cairn-doc-databases"
               value={database}
               onChange={(e) => {
                 const nextDb = e.target.value;
@@ -513,9 +529,9 @@ export function DocumentViewer({
                 }
               }}
               placeholder="Database"
-              className="w-28 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              className="w-28 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             />
-            <datalist id="cairn-mongo-databases">
+            <datalist id="cairn-doc-databases">
               {databases.map((db) => (
                 <option key={db} value={db} />
               ))}
@@ -526,7 +542,7 @@ export function DocumentViewer({
               value={collection}
               onChange={(e) => onCollectionChange?.(e.target.value)}
               placeholder="Collection"
-              className="w-36 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              className="w-36 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
             />
 
             {mode === "find" ? (
@@ -550,10 +566,10 @@ export function DocumentViewer({
                     }
                   }}
                   placeholder='Filter e.g. {"status":"active"}'
-                  className={`min-w-44 flex-1 rounded border bg-white px-2 py-1 font-mono text-slate-900 dark:bg-slate-950 dark:text-slate-100 ${
+                  className={`min-w-44 flex-1 rounded-md border bg-[var(--bg-surface)] px-2 py-1 font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] ${
                     filterValidation.valid
-                      ? "border-slate-300 dark:border-slate-700"
-                      : "border-red-500"
+                      ? "border-[var(--border-strong)]"
+                      : "border-[var(--env-prod)]"
                   }`}
                 />
                 <input
@@ -562,7 +578,7 @@ export function DocumentViewer({
                   value={projectionJson}
                   onChange={(e) => onProjectionChange?.(e.target.value)}
                   placeholder="Projection (optional)"
-                  className="w-32 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="w-32 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                 />
                 <input
                   type="text"
@@ -570,7 +586,7 @@ export function DocumentViewer({
                   value={sortJson}
                   onChange={(e) => onSortChange?.(e.target.value)}
                   placeholder="Sort (optional)"
-                  className="w-28 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="w-28 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
                 />
                 <input
                   type="number"
@@ -581,15 +597,15 @@ export function DocumentViewer({
                     const parsed = Number.parseInt(e.target.value, 10);
                     onLimitChange?.(Number.isFinite(parsed) && parsed > 0 ? parsed : 100);
                   }}
-                  className="w-20 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="w-20 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[var(--text-primary)]"
                 />
                 <button
                   type="button"
                   disabled={!connected || isLoading || !collection.trim() || !filterValidation.valid}
                   onClick={() => onRunFind?.()}
-                  className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                  className="rounded-lg bg-[var(--accent-solid)] px-3 py-1 font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
                 >
-                  {isLoading ? "Running..." : "Run Find"}
+                  {isLoading ? t("editor.running") : t("doc.runFind")}
                 </button>
               </>
             ) : (
@@ -599,9 +615,9 @@ export function DocumentViewer({
                   !connected || isLoading || !collection.trim() || !pipelineValidation.valid
                 }
                 onClick={() => onRunAggregate?.(false)}
-                className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                className="rounded-lg bg-[var(--accent-solid)] px-3 py-1 font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
               >
-                {isLoading ? "Running..." : "Run Pipeline"}
+                {isLoading ? t("editor.running") : t("doc.runPipeline")}
               </button>
             )}
 
@@ -609,9 +625,9 @@ export function DocumentViewer({
               <button
                 type="button"
                 onClick={onCancel}
-                className="rounded border border-red-500/60 bg-red-100 px-2.5 py-1 font-medium text-red-800 hover:bg-red-200 dark:bg-red-950/60 dark:text-red-200 dark:hover:bg-red-900/60"
+                className="rounded-lg border border-[var(--env-prod)]/60 bg-[var(--env-prod-soft)] px-2.5 py-1 font-medium text-[var(--env-prod)] hover:opacity-90"
               >
-                Cancel
+                {t("conn.cancel")}
               </button>
             ) : null}
 
@@ -621,9 +637,9 @@ export function DocumentViewer({
                   type="button"
                   disabled={!connected || !collection.trim()}
                   onClick={onOpenImport}
-                  className="rounded border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
                 >
-                  Import
+                  {t("schema.import")}
                 </button>
               ) : null}
               {!readOnly && onInsertDocument ? (
@@ -631,9 +647,9 @@ export function DocumentViewer({
                   type="button"
                   disabled={!connected || !collection.trim()}
                   onClick={() => setInsertOpen(true)}
-                  className="rounded border border-emerald-600/50 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-40 dark:bg-emerald-950/50 dark:text-emerald-200"
+                  className="rounded-lg border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-2.5 py-1 font-medium text-[var(--accent)] hover:opacity-90 disabled:opacity-40"
                 >
-                  + Insert Doc
+                  {t("doc.insertDoc")}
                 </button>
               ) : null}
             </div>
@@ -655,39 +671,39 @@ export function DocumentViewer({
                   }
                 }}
                 placeholder='[ { "$match": {} }, { "$limit": 50 } ]'
-                className={`w-full rounded border bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 dark:bg-slate-950 dark:text-slate-100 ${
+                className={`w-full rounded-md border bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] ${
                   pipelineValidation.valid
-                    ? "border-slate-300 dark:border-slate-700"
-                    : "border-red-500"
+                    ? "border-[var(--border-strong)]"
+                    : "border-[var(--env-prod)]"
                 }`}
               />
               {!pipelineValidation.valid ? (
-                <p className="font-mono text-[11px] text-red-600 dark:text-red-400">
+                <p className="font-mono text-[11px] text-[var(--env-prod)]">
                   Invalid JSON Pipeline: {pipelineValidation.error}
                 </p>
               ) : null}
             </div>
           ) : !filterValidation.valid ? (
-            <p className="font-mono text-[11px] text-red-600 dark:text-red-400">
+            <p className="font-mono text-[11px] text-[var(--env-prod)]">
               Invalid Filter JSON: {filterValidation.error}
             </p>
           ) : null}
         </div>
 
         {/* Status, Export & View Toggle Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-100/80 px-3 py-1.5 text-xs dark:border-slate-800 dark:bg-slate-900/60">
-          <span className="font-mono text-slate-600 dark:text-slate-400">
-            MongoDB Extended JSON — {totalItems.toLocaleString()} documents
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-1.5 text-xs">
+          <span className="font-mono tabular-nums text-[var(--text-secondary)]">
+            {engineLabel} Extended JSON — {totalItems.toLocaleString()} documents
             {elapsedMs !== null ? ` (${elapsedMs} ms)` : ""}
           </span>
           <div className="flex flex-wrap items-center gap-2">
             {onExport && documents.length > 0 ? (
-              <div className="flex items-center gap-1 border-r border-slate-300 pr-2 dark:border-slate-800">
+              <div className="flex items-center gap-1 border-r border-[var(--border-subtle)] pr-2">
                 <select
                   aria-label="Document export scope"
                   value={exportScope}
                   onChange={(e) => setExportScope(e.target.value as "page" | "all")}
-                  className="rounded border border-slate-300 bg-white px-1 py-0.5 text-[10px] text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300"
+                  className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.5 text-[10px] text-[var(--text-secondary)]"
                 >
                   <option value="page">Page ({documents.length})</option>
                   <option value="all">All ({totalItems.toLocaleString()})</option>
@@ -697,7 +713,7 @@ export function DocumentViewer({
                     key={fmt}
                     type="button"
                     onClick={() => onExport(fmt, exportScope, csvFormulaGuard)}
-                    className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] uppercase text-slate-700 hover:bg-slate-200 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
                     {fmt}
                   </button>
@@ -712,42 +728,46 @@ export function DocumentViewer({
                         csvFormulaGuard,
                       )
                     }
-                    className="rounded border border-emerald-600/50 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-200"
+                    className="rounded-md border border-[var(--accent)]/50 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:opacity-90"
                   >
                     Save File
                   </button>
                 ) : null}
-                <label className="ml-1 flex cursor-pointer items-center gap-1 text-[10px] text-slate-500">
+                <label className="ml-1 flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-muted)]">
                   <input
                     type="checkbox"
                     aria-label="Document CSV Formula Guard"
                     checked={csvFormulaGuard}
                     onChange={(e) => setCsvFormulaGuard(e.target.checked)}
-                    className="h-3 w-3 accent-emerald-500"
+                    className="h-3 w-3 accent-[var(--accent-solid)]"
                   />
                   <span>Safe CSV</span>
                 </label>
               </div>
             ) : null}
 
-            <div className="flex items-center gap-1 rounded border border-slate-300 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-950">
+            <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
               <button
                 type="button"
                 onClick={() => setViewMode("tree")}
-                className={`rounded px-2 py-0.5 ${
-                  viewMode === "tree" ? "bg-emerald-600 text-white" : "text-slate-500 dark:text-slate-400"
+                className={`rounded-md px-2 py-0.5 transition ${
+                  viewMode === "tree"
+                    ? "bg-[var(--accent-solid)] text-[var(--accent-fg)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                JSON Tree
+                {t("doc.treeView")}
               </button>
               <button
                 type="button"
                 onClick={() => setViewMode("table")}
-                className={`rounded px-2 py-0.5 ${
-                  viewMode === "table" ? "bg-emerald-600 text-white" : "text-slate-500 dark:text-slate-400"
+                className={`rounded-md px-2 py-0.5 transition ${
+                  viewMode === "table"
+                    ? "bg-[var(--accent-solid)] text-[var(--accent-fg)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                Flatten Table
+                {t("doc.tableView")}
               </button>
             </div>
           </div>
@@ -755,38 +775,38 @@ export function DocumentViewer({
 
         {/* Backend Policy Confirmation Banner (P0 guardrail — never auto-bypassed) */}
         {pendingConfirmation ? (
-          <div className="flex items-center justify-between gap-3 border-b border-amber-500/50 bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
-            <span className="truncate font-mono">
+          <div className="flex items-center justify-between gap-3 border-b border-[var(--env-staging)]/50 bg-[var(--env-staging-soft)] px-4 py-2 text-xs text-[var(--text-primary)]">
+            <span className="truncate font-mono text-[var(--env-staging)]">
               {pendingConfirmation.reason} ({pendingConfirmation.kind})
             </span>
             <div className="flex shrink-0 items-center gap-2">
               <button
                 type="button"
                 onClick={() => onDismissConfirmation?.()}
-                className="rounded border border-slate-400 px-2.5 py-1 text-slate-700 hover:bg-slate-200 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-800"
+                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
               >
-                Cancel
+                {t("conn.cancel")}
               </button>
               <button
                 type="button"
                 onClick={() => onConfirmPendingAction?.()}
-                className="rounded bg-amber-600 px-2.5 py-1 font-semibold text-white hover:bg-amber-500"
+                className="rounded-lg bg-[var(--env-staging)] px-2.5 py-1 font-semibold text-white hover:opacity-90"
               >
-                Confirm &amp; Execute
+                {t("common.confirmExecute")}
               </button>
             </div>
           </div>
         ) : null}
 
         {errorMessage ? (
-          <div className="flex items-center justify-between gap-2 border-b border-red-500/40 bg-red-50 px-4 py-2 font-mono text-xs text-red-800 dark:bg-red-950/40 dark:text-red-200">
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] px-4 py-2 font-mono text-xs text-[var(--env-prod)]">
             <span className="break-all">{errorMessage}</span>
             {onClearError ? (
               <button
                 type="button"
                 aria-label="Dismiss error"
                 onClick={onClearError}
-                className="shrink-0 rounded px-1.5 py-0.5 hover:bg-red-500/20"
+                className="shrink-0 rounded px-1.5 py-0.5 hover:bg-[var(--env-prod)]/20"
               >
                 ✕
               </button>
@@ -796,7 +816,7 @@ export function DocumentViewer({
 
         {/* Delete Confirmation Banner */}
         {deletingFilter ? (
-          <div className="flex items-center justify-between gap-3 border-b border-red-500/50 bg-red-100/80 px-4 py-2 text-xs text-red-900 dark:bg-red-950/50 dark:text-red-200">
+          <div className="flex items-center justify-between gap-3 border-b border-[var(--env-prod)]/50 bg-[var(--env-prod-soft)] px-4 py-2 text-xs text-[var(--env-prod)]">
             <span className="truncate font-mono">
               {isProd ? "[PRODUCTION] " : ""}Delete document matching {deletingFilter}?
             </span>
@@ -804,9 +824,9 @@ export function DocumentViewer({
               <button
                 type="button"
                 onClick={() => setDeletingFilter(null)}
-                className="rounded border border-slate-400 px-2.5 py-1 text-slate-700 hover:bg-slate-200 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-800"
+                className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
               >
-                Cancel
+                {t("conn.cancel")}
               </button>
               <button
                 type="button"
@@ -816,7 +836,7 @@ export function DocumentViewer({
                   // P0 fix: always pass confirmedDangerous = false initially so PreExecutionPolicy runs cleanly.
                   void onDeleteDocument?.(target, false);
                 }}
-                className="rounded bg-red-600 px-2.5 py-1 font-semibold text-white hover:bg-red-500"
+                className="rounded-lg bg-[var(--env-prod)] px-2.5 py-1 font-semibold text-white hover:opacity-90"
               >
                 Confirm Delete
               </button>
@@ -825,24 +845,27 @@ export function DocumentViewer({
         ) : null}
 
         {/* Virtualized Document Viewport */}
-        <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto font-mono text-xs">
+        <div
+          ref={scrollRef}
+          className="min-h-0 flex-1 overflow-auto bg-[var(--bg-surface)] font-mono text-xs"
+        >
           {documents.length === 0 ? (
-            <div className="flex h-full items-center justify-center p-4 text-slate-500">
+            <div className="flex h-full items-center justify-center p-4 font-sans text-[var(--text-muted)]">
               {connected
-                ? "Select a collection and click Run Find to inspect Extended JSON documents."
-                : "Connect to MongoDB to query documents."}
+                ? `Select a collection and click ${t("doc.runFind")} to inspect ${engineLabel} documents.`
+                : `Connect to ${engineLabel} to query documents.`}
             </div>
           ) : viewMode === "table" ? (
             <>
               <div
                 style={{ width: `${totalTableWidth}px` }}
-                className="sticky top-0 z-10 flex min-w-max border-b border-slate-300 bg-slate-100 font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                className="sticky top-0 z-10 flex min-w-max border-b border-[var(--border-strong)] bg-[var(--bg-elevated)] font-semibold text-[var(--text-secondary)]"
               >
                 {flatTable.columns.map((col, idx) => (
                   <div
                     key={idx}
                     style={{ width: `${FLAT_COL_WIDTH_PX}px` }}
-                    className="shrink-0 truncate border-r border-slate-200 px-2.5 py-1.5 dark:border-slate-800"
+                    className="shrink-0 truncate border-r border-[var(--border-subtle)] px-2.5 py-1.5"
                   >
                     {col}
                   </div>
@@ -870,15 +893,15 @@ export function DocumentViewer({
                           height: `${vRow.size}px`,
                           transform: `translateY(${vRow.start}px)`,
                         }}
-                        className="flex border-b border-slate-200 hover:bg-slate-100 dark:border-slate-900 dark:hover:bg-slate-900/60"
+                        className="flex border-b border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]"
                       >
                         {flatTable.columns.map((_col, idx) => (
                           <div
                             key={idx}
                             style={{ width: `${FLAT_COL_WIDTH_PX}px` }}
-                            className="shrink-0 truncate border-r border-slate-200 px-2.5 py-1 text-slate-800 dark:border-slate-900 dark:text-slate-200"
+                            className="shrink-0 truncate border-r border-[var(--border-subtle)] px-2.5 py-1 text-[var(--text-primary)]"
                           >
-                            {row[idx] ?? <span className="italic text-slate-500">null</span>}
+                            {row[idx] ?? <span className="italic text-[var(--text-muted)]">null</span>}
                           </div>
                         ))}
                       </div>
@@ -891,15 +914,15 @@ export function DocumentViewer({
                     <div
                       key={rowIdx}
                       style={{ width: `${totalTableWidth}px` }}
-                      className="flex border-b border-slate-200 hover:bg-slate-100 dark:border-slate-900 dark:hover:bg-slate-900/60"
+                      className="flex border-b border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]"
                     >
                       {flatTable.columns.map((_col, idx) => (
                         <div
                           key={idx}
                           style={{ width: `${FLAT_COL_WIDTH_PX}px` }}
-                          className="shrink-0 truncate border-r border-slate-200 px-2.5 py-1 text-slate-800 dark:border-slate-900 dark:text-slate-200"
+                          className="shrink-0 truncate border-r border-[var(--border-subtle)] px-2.5 py-1 text-[var(--text-primary)]"
                         >
-                          {row[idx] ?? <span className="italic text-slate-500">null</span>}
+                          {row[idx] ?? <span className="italic text-[var(--text-muted)]">null</span>}
                         </div>
                       ))}
                     </div>
@@ -945,8 +968,8 @@ export function DocumentViewer({
         </div>
 
         {/* Bounded NDJSON Pagination Footer */}
-        <div className="flex items-center justify-between border-t border-slate-200 bg-slate-100/80 px-3 py-1.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400">
-          <span className="font-mono">
+        <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-1.5 text-xs text-[var(--text-secondary)]">
+          <span className="font-mono tabular-nums">
             {totalItems === 0
               ? "Showing 0 documents"
               : `Showing ${pageWindow.offset + 1}–${Math.min(
@@ -959,17 +982,17 @@ export function DocumentViewer({
               type="button"
               disabled={!canPrev || isLoading}
               onClick={() => onPageChange?.(Math.max(0, pageWindow.offset - pageSize))}
-              className="rounded border border-slate-300 bg-white px-2.5 py-0.5 text-slate-800 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
             >
-              Prev
+              {t("grid.prev")}
             </button>
             <button
               type="button"
               disabled={!canNext || isLoading}
               onClick={() => onPageChange?.(pageWindow.offset + pageSize)}
-              className="rounded border border-slate-300 bg-white px-2.5 py-0.5 text-slate-800 hover:bg-slate-200 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
             >
-              Next
+              {t("grid.next")}
             </button>
           </div>
         </div>
@@ -980,8 +1003,8 @@ export function DocumentViewer({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Insert MongoDB Document"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-6 backdrop-blur-xs dark:bg-slate-950/75"
+          aria-label={`Insert ${engineLabel} Document`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-6 backdrop-blur-[2px]"
           onClick={() => setInsertOpen(false)}
           onKeyDown={(e) => {
             if (e.key === "Escape") {
@@ -994,19 +1017,20 @@ export function DocumentViewer({
         >
           <div
             ref={insertDialogRef}
-            className="flex w-full max-w-xl flex-col overflow-hidden rounded-lg border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+            style={{ boxShadow: "var(--shadow-modal)" }}
+            className="flex w-full max-w-xl flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-4 py-3">
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
                 Insert Document into {database}.{collection}
               </h3>
               <button
                 type="button"
                 onClick={() => setInsertOpen(false)}
-                className="rounded border border-slate-300 px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                Close
+                {t("common.close")}
               </button>
             </div>
             <div className="space-y-2 p-4">
@@ -1015,17 +1039,17 @@ export function DocumentViewer({
                 rows={10}
                 value={insertDraft}
                 onChange={(e) => setInsertDraft(e.target.value)}
-                className="w-full rounded border border-slate-300 bg-slate-50 p-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2 font-mono text-xs text-[var(--text-primary)]"
               />
               {insertValidation && !insertValidation.valid ? (
-                <p className="font-mono text-[11px] text-red-600 dark:text-red-400">
+                <p className="font-mono text-[11px] text-[var(--env-prod)]">
                   {insertValidation.error}
                 </p>
               ) : null}
             </div>
-            <div className="flex items-center justify-between border-t border-slate-200 px-4 py-3 text-xs dark:border-slate-800">
+            <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 px-4 py-3 text-xs">
               {isProd ? (
-                <span className="font-semibold text-red-600 dark:text-red-300">
+                <span className="font-semibold text-[var(--env-prod)]">
                   Production write policy active (confirmation required)
                 </span>
               ) : (
@@ -1035,14 +1059,13 @@ export function DocumentViewer({
                 type="button"
                 disabled={!insertValidation?.valid}
                 onClick={() => {
-                  // P0 fix: always pass confirmedDangerous = false initially so PreExecutionPolicy runs.
-                  void Promise.resolve(onInsertDocument?.(insertDraft, false)).then((ok) => {
-                    if (ok !== false) {
-                      setInsertOpen(false);
-                    }
+                  // P0/P1 fix: always pass confirmedDangerous = false initially so PreExecutionPolicy runs,
+                  // and close the modal even when ok === false so pendingConfirmation/error banners are visible.
+                  void Promise.resolve(onInsertDocument?.(insertDraft, false)).then(() => {
+                    setInsertOpen(false);
                   });
                 }}
-                className="rounded bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                className="rounded-lg bg-[var(--accent-solid)] px-3 py-1.5 font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
               >
                 Insert Document
               </button>
@@ -1057,7 +1080,7 @@ export function DocumentViewer({
           role="dialog"
           aria-modal="true"
           aria-label="Edit Document with JSON Diff"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-6 backdrop-blur-xs dark:bg-slate-950/75"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-6 backdrop-blur-[2px]"
           onClick={() => setEditingDoc(null)}
           onKeyDown={(e) => {
             if (e.key === "Escape") {
@@ -1070,24 +1093,25 @@ export function DocumentViewer({
         >
           <div
             ref={editDialogRef}
-            className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+            style={{ boxShadow: "var(--shadow-modal)" }}
+            className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-              <h3 className="font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-4 py-3">
+              <h3 className="truncate font-mono text-sm font-semibold text-[var(--text-primary)]">
                 Edit Document ({editingDoc.filterJson})
               </h3>
               <button
                 type="button"
                 onClick={() => setEditingDoc(null)}
-                className="rounded border border-slate-300 px-2 py-0.5 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                Close
+                {t("common.close")}
               </button>
             </div>
             <div className="grid min-h-0 flex-1 gap-3 overflow-auto p-4 md:grid-cols-2">
               <div className="flex flex-col space-y-1">
-                <span className="text-[11px] font-semibold uppercase text-slate-500">
+                <span className="text-[11px] font-semibold uppercase text-[var(--text-muted)]">
                   Edited Extended JSON
                 </span>
                 <textarea
@@ -1099,28 +1123,28 @@ export function DocumentViewer({
                       prev ? { ...prev, draftText: e.target.value } : null,
                     )
                   }
-                  className="flex-1 rounded border border-slate-300 bg-slate-50 p-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-2 font-mono text-xs text-[var(--text-primary)]"
                 />
                 {editValidation && !editValidation.valid ? (
-                  <p className="font-mono text-[11px] text-red-600 dark:text-red-400">
+                  <p className="font-mono text-[11px] text-[var(--env-prod)]">
                     {editValidation.error}
                   </p>
                 ) : null}
               </div>
               <div className="flex flex-col space-y-1">
-                <span className="text-[11px] font-semibold uppercase text-slate-500">
+                <span className="text-[11px] font-semibold uppercase text-[var(--text-muted)]">
                   JSON Diff Preview
                 </span>
-                <pre className="max-h-80 flex-1 overflow-auto rounded border border-slate-300 bg-slate-100 p-2 font-mono text-[11px] text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200">
+                <pre className="max-h-80 flex-1 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[11px] text-[var(--text-primary)]">
                   {editDiffLines.map((line, i) => (
                     <div
                       key={i}
                       className={
                         line.kind === "add"
-                          ? "bg-emerald-500/15 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300"
+                          ? "bg-[var(--env-dev-soft)] text-[var(--env-dev)]"
                           : line.kind === "remove"
-                            ? "bg-red-500/15 text-red-800 dark:bg-red-500/20 dark:text-red-300"
-                            : "text-slate-600 dark:text-slate-400"
+                            ? "bg-[var(--env-prod-soft)] text-[var(--env-prod)]"
+                            : "text-[var(--text-secondary)]"
                       }
                     >
                       {line.kind === "add" ? "+ " : line.kind === "remove" ? "- " : "  "}
@@ -1130,9 +1154,9 @@ export function DocumentViewer({
                 </pre>
               </div>
             </div>
-            <div className="flex items-center justify-between border-t border-slate-200 px-4 py-3 text-xs dark:border-slate-800">
+            <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 px-4 py-3 text-xs">
               {isProd ? (
-                <span className="font-semibold text-red-600 dark:text-red-300">
+                <span className="font-semibold text-[var(--env-prod)]">
                   Production write policy active (confirmation required)
                 </span>
               ) : (
@@ -1143,16 +1167,15 @@ export function DocumentViewer({
                 disabled={!editValidation?.valid}
                 onClick={() => {
                   const target = editingDoc;
-                  // P0 fix: always pass confirmedDangerous = false initially so PreExecutionPolicy runs.
+                  // P0/P1 fix: always pass confirmedDangerous = false initially so PreExecutionPolicy runs,
+                  // and close the modal even when ok === false so pendingConfirmation/error banners are visible.
                   void Promise.resolve(
                     onReplaceDocument?.(target.filterJson, target.draftText, false),
-                  ).then((ok) => {
-                    if (ok !== false) {
-                      setEditingDoc(null);
-                    }
+                  ).then(() => {
+                    setEditingDoc(null);
                   });
                 }}
-                className="rounded bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-500 disabled:opacity-40"
+                className="rounded-lg bg-[var(--env-staging)] px-3 py-1.5 font-semibold text-white hover:opacity-90 disabled:opacity-40"
               >
                 Save Document
               </button>

@@ -43,13 +43,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
 
             let data_dir = app.path().app_data_dir().ok();
-            let store = match &data_dir {
-                Some(dir) => {
-                    Store::open(dir.join("cairn.sqlite")).or_else(|_| Store::open_in_memory())?
-                }
-                None => Store::open_in_memory()?,
+            let (store, store_fallback_fail_closed) = match &data_dir {
+                Some(dir) => match Store::open(dir.join("cairn.sqlite")) {
+                    Ok(s) => (s, false),
+                    Err(_) => {
+                        // Fail-closed on metadata DB open failure: never silently revert to online
+                        // `air_gapped = false` or enable auto-updater with wiped settings/known_hosts.
+                        let mem = Store::open_in_memory()?;
+                        let _ = mem.settings().set(&cairn_store::AppSettings {
+                            air_gapped: true,
+                            ..cairn_store::AppSettings::default()
+                        });
+                        (mem, true)
+                    }
+                },
+                None => (Store::open_in_memory()?, false),
             };
-            let settings = store.settings().get().unwrap_or_default();
+            let mut settings = store.settings().get().unwrap_or_default();
+            if store_fallback_fail_closed {
+                settings.air_gapped = true;
+            }
             let enterprise = load_effective_enterprise_policy_fail_closed(None);
             let effective = EffectiveSecurityPolicy::resolve(&settings, enterprise.as_ref());
 
@@ -102,6 +115,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::update_app_settings,
             commands::get_effective_security_policy,
             commands::check_for_updates,
+            commands::install_available_update,
+            commands::relaunch_app,
             commands::format_sql_command,
             commands::extract_sql_params,
             commands::explain_sql,

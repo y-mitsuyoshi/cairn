@@ -460,5 +460,56 @@ async fn sqlite_list_databases_server_metrics_and_structured_explain() {
         .as_deref()
         .unwrap_or("")
         .contains("CREATE TABLE orders"));
+
+    // Multi-byte UTF-8 comment in explain_structured must never panic
+    let utf8_plan = rel
+        .explain_structured(&ctx, "-- 日本語コメント\nSELECT * FROM orders", false)
+        .await
+        .unwrap();
+    assert!(!utf8_plan.root_nodes.is_empty());
+
+    // ATTACH DATABASE is blocked at SQLite C engine level (SQLITE_LIMIT_ATTACHED = 0) even in RW mode
+    let attach_err = rel
+        .execute_query(&ctx, "ATTACH DATABASE ':memory:' AS leaked")
+        .await
+        .unwrap_err();
+    assert!(
+        !matches!(attach_err, CairnError::Cancelled),
+        "ATTACH DATABASE must be rejected by SQLITE_LIMIT_ATTACHED=0"
+    );
+
+    // Per-context Read-Only blocks writes & PRAGMA query_only = OFF even on RW connection
+    let ro_ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Production, true);
+    let ro_pragma_err = rel
+        .execute_query(&ro_ctx, "PRAGMA query_only = OFF")
+        .await
+        .unwrap_err();
+    assert!(matches!(ro_pragma_err, CairnError::ReadOnlyViolation(_)));
+
+    let ro_insert_err = rel
+        .execute_query(
+            &ro_ctx,
+            "INSERT INTO orders(id, customer, total) VALUES (3, 'Eve', 1.0)",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(ro_insert_err, CairnError::ReadOnlyViolation(_)));
+
+    // Multi-statement script executes all statements instead of truncating after statement 1
+    let multi = rel
+        .execute_query(
+            &ctx,
+            "INSERT INTO orders(id, customer, total) VALUES (3, 'Carol', 10.0); \
+             SELECT COUNT(*) AS cnt FROM orders;",
+        )
+        .await
+        .unwrap();
+    match multi {
+        RelationalExecutionOutcome::ResultSet { handle, .. } => {
+            assert_eq!(handle.total_rows, 1);
+        }
+        RelationalExecutionOutcome::Affected { .. } => panic!("expected ResultSet"),
+    }
+
     driver.disconnect().await.unwrap();
 }

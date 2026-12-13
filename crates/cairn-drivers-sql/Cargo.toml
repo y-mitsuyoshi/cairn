@@ -16,7 +16,7 @@ base64.workspace = true
 cairn-core = { workspace = true, features = ["http-tls"] }
 futures-util.workspace = true
 mysql_async.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["limits"] }
 russh.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true

@@ -1,0 +1,2 @@
+afb8dfd0024f44bf06788e8a66f527e5a7859c594b8beae44d664dc673e1e220  cairn-linux-x64.deb
+39bb08e6cd9013a276b2ba0b19e830402aa246fc573e8602294cdc98a1fa6697  cairn-windows-x64-setup.exe

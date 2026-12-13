@@ -1,4 +1,5 @@
-import type { RelationalSchema } from "../ipc/tauriClient";
+import type { EngineId, RelationalSchema } from "../ipc/tauriClient";
+import type { SpannerDialectKind } from "./sqlUtils";
 
 export type SqlDiagnosticSeverity = "error" | "warning" | "info";
 
@@ -56,6 +57,20 @@ interface SqlToken {
   to: number;
 }
 
+function usesBackslashStringEscapes(
+  engine?: EngineId,
+  spannerDialect?: SpannerDialectKind,
+): boolean {
+  return (
+    engine === "mysql" ||
+    engine === "maria_db" ||
+    engine === "ti_db" ||
+    engine === "click_house" ||
+    engine === "big_query" ||
+    (engine === "cloud_spanner" && spannerDialect !== "postgres")
+  );
+}
+
 /**
  * DataGrip-inspired zero-dependency live SQL linter.
  * Quote/comment/dollar-quote aware; skipped on huge buffers (>100KB) for 60fps typing.
@@ -63,10 +78,14 @@ interface SqlToken {
 export function lintSqlText(
   sql: string,
   schema?: RelationalSchema | null,
+  engine?: EngineId,
+  spannerDialect?: SpannerDialectKind,
 ): SqlDiagnostic[] {
   if (!sql.trim() || sql.length > MAX_LINT_BYTES) {
     return [];
   }
+
+  const allowBackslashEscape = usesBackslashStringEscapes(engine, spannerDialect);
 
   const diagnostics: SqlDiagnostic[] = [];
   const tokens: SqlToken[] = [];
@@ -153,7 +172,7 @@ export function lintSqlText(
       i += 1;
       let closed = false;
       while (i < len) {
-        if (sql[i] === "\\" && quote !== '"') {
+        if (allowBackslashEscape && quote === "'" && sql[i] === "\\") {
           i += 2;
           continue;
         }
@@ -328,7 +347,33 @@ export function lintSqlText(
         if (!targetTok) continue;
         // Skip subqueries `FROM (SELECT ...)` or `FROM LATERAL ...` or `EXTRACT(DAY FROM col)`
         if (targetTok.kind === "symbol" && targetTok.text === "(") continue;
-        if (idx > 0 && stmt[idx - 1]?.upper === "EXTRACT") continue;
+        // Skip function calls like EXTRACT(DAY FROM col), TRIM(BOTH 'x' FROM col), SUBSTRING(a FROM 1)
+        const isInsideFromFuncCall = (() => {
+          if (kw.upper !== "FROM") return false;
+          let parenDepth = 0;
+          for (let back = idx - 1; back >= 0; back -= 1) {
+            const bt = stmt[back];
+            if (!bt) continue;
+            if (bt.kind === "symbol" && bt.text === ")") {
+              parenDepth += 1;
+            } else if (bt.kind === "symbol" && bt.text === "(") {
+              if (parenDepth === 0) {
+                const fnTok = stmt[back - 1];
+                return Boolean(
+                  fnTok &&
+                    fnTok.kind === "word" &&
+                    (fnTok.upper === "EXTRACT" ||
+                      fnTok.upper === "TRIM" ||
+                      fnTok.upper === "SUBSTRING" ||
+                      fnTok.upper === "OVERLAY"),
+                );
+              }
+              parenDepth -= 1;
+            }
+          }
+          return false;
+        })();
+        if (isInsideFromFuncCall) continue;
         if (targetTok.upper === "LATERAL" || targetTok.upper === "UNNEST" || targetTok.upper === "VALUES") {
           continue;
         }

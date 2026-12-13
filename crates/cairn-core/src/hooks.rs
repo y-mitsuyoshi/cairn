@@ -276,7 +276,10 @@ const KV_DANGEROUS_COMMANDS: &[&str] = &[
     "BGREWRITEAOF",
 ];
 
-const MEMCACHED_READ_ONLY_COMMANDS: &[&str] = &["GET", "GETS", "STATS", "VERSION"];
+const MEMCACHED_READ_ONLY_COMMANDS: &[&str] = &["GET", "GETS", "VERSION"];
+
+const MEMCACHED_READ_ONLY_STATS_SUBCOMMANDS: &[&str] =
+    &["ITEMS", "SLABS", "SETTINGS", "SIZES", "CONNS", "CACHEDUMP"];
 
 /// Default open-source `PreExecutionPolicy` enforcing Read-Only mode, Production safeguards,
 /// destructive SQL/Document checks, and Redis/Valkey `KEYS *` / flush guards.
@@ -403,13 +406,18 @@ impl DefaultSafetyPolicy {
 
         if engine == EngineId::Memcached {
             let subcmd = command.get(1).map(|s| s.trim().to_ascii_uppercase());
-            let is_read = if cmd == "LRU_CRAWLER" {
-                subcmd.as_deref() == Some("METADUMP")
-            } else {
-                MEMCACHED_READ_ONLY_COMMANDS.contains(&cmd.as_str())
+            let is_read = match cmd.as_str() {
+                "LRU_CRAWLER" => subcmd.as_deref() == Some("METADUMP"),
+                "STATS" => match subcmd.as_deref() {
+                    None | Some("") => true,
+                    Some(sub) => MEMCACHED_READ_ONLY_STATS_SUBCOMMANDS.contains(&sub),
+                },
+                _ => MEMCACHED_READ_ONLY_COMMANDS.contains(&cmd.as_str()),
             };
             let display_cmd = match (cmd.as_str(), subcmd.as_deref()) {
-                ("LRU_CRAWLER", Some(sub)) if !sub.is_empty() => format!("{cmd} {sub}"),
+                ("LRU_CRAWLER" | "STATS", Some(sub)) if !sub.is_empty() => {
+                    format!("{cmd} {sub}")
+                }
                 _ => cmd.clone(),
             };
             if ctx.read_only && !is_read {

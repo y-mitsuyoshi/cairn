@@ -1,9 +1,12 @@
+use std::collections::HashMap;
+
 use cairn_core::{
-    build_ddl_sql, build_schema_migration_sql, diff_table_schemas, parse_clickhouse_explain_json,
-    parse_text_explain_plan, AddColumnSpec, ColumnDefSpec, ColumnMeta, CreateDatabaseSpec,
-    CreateIndexSpec, CreateTableSpec, DdlAction, DiffChangeKind, DropColumnSpec, DropIndexSpec,
-    DropTableSpec, EngineId, ExplainWarningSeverity, ForeignKeyMeta, IndexMeta, SqlDialect,
-    TableMeta, TruncateTableSpec,
+    bind_query_params, build_ddl_sql, build_schema_migration_sql, diff_table_schemas,
+    format_typed_sql_literal, parse_clickhouse_explain_json, parse_text_explain_plan,
+    AddColumnSpec, ColumnDefSpec, ColumnMeta, CreateDatabaseSpec, CreateIndexSpec, CreateTableSpec,
+    DdlAction, DiffChangeKind, DropColumnSpec, DropIndexSpec, DropTableSpec, EngineId,
+    ExplainWarningSeverity, ForeignKeyMeta, IndexMeta, ParamBindValue, SqlDialect, TableMeta,
+    TruncateTableSpec,
 };
 
 fn sample_column(name: &str, data_type: &str, nullable: bool, pk: bool) -> ColumnDefSpec {
@@ -100,12 +103,13 @@ fn build_ddl_sql_generates_dialect_accurate_statements() {
         "{spanner_sql}"
     );
 
-    // ClickHouse MergeTree + ORDER BY
+    // ClickHouse MergeTree + ORDER BY (no NOT NULL keyword)
     let ch_sql = build_ddl_sql(&create_action, SqlDialect::ClickHouse).unwrap();
     assert!(
         ch_sql.contains("ENGINE = MergeTree() ORDER BY (`id`)"),
         "{ch_sql}"
     );
+    assert!(!ch_sql.contains("NOT NULL"), "{ch_sql}");
 
     // T-SQL bracket quoting + ADD without COLUMN + IDENTITY(1,1)
     let tsql_create = build_ddl_sql(&create_action, SqlDialect::TSql).unwrap();
@@ -393,9 +397,22 @@ fn diff_table_schemas_handles_identical_and_multi_dialect_migrations() {
         .iter()
         .any(|w| w.contains("Cloud Spanner restricts in-place ALTER COLUMN")));
 
-    // ClickHouse MODIFY COLUMN & T-SQL ALTER COLUMN
-    let ch_sql = build_schema_migration_sql(&source, &target, SqlDialect::ClickHouse).unwrap();
-    assert!(ch_sql.contains("ALTER TABLE `orders` MODIFY COLUMN `amount` DECIMAL(12, 2);"));
+    // ClickHouse MODIFY COLUMN (with DEFAULT, no NOT NULL, comments for indexes & FKs)
+    let ch_diff = diff_table_schemas(&source, &target, SqlDialect::ClickHouse).unwrap();
+    let expected_ch_sql = concat!(
+        "ALTER TABLE `orders` MODIFY COLUMN `amount` DECIMAL(12, 2) DEFAULT 0.00;\n",
+        "ALTER TABLE `orders` ADD COLUMN `currency` VARCHAR(3) DEFAULT 'USD';\n",
+        "ALTER TABLE `orders` DROP COLUMN `legacy_code`;\n",
+        "-- ClickHouse does not support standard CREATE INDEX for `idx_currency`\n",
+        "-- ClickHouse does not support standard DROP INDEX for `idx_legacy`\n",
+        "-- ClickHouse does not support FOREIGN KEY constraints (skipped ADD `fk_currency`)\n",
+        "-- ClickHouse does not support FOREIGN KEY constraints (skipped DROP `fk_old`)"
+    );
+    assert_eq!(ch_diff.migration_sql, expected_ch_sql);
+    assert!(ch_diff
+        .warnings
+        .iter()
+        .any(|w| w.contains("ClickHouse does not support FOREIGN KEY constraints")));
 
     let tsql_sql = build_schema_migration_sql(&source, &target, SqlDialect::TSql).unwrap();
     assert!(
@@ -453,4 +470,252 @@ fn parse_clickhouse_and_text_explain_plans_extract_nodes_and_warnings() {
         .warnings
         .iter()
         .any(|w| w.message.contains("Full table scan")));
+}
+
+#[test]
+fn round5_ddl_type_sqli_defense_dialect_syntax_and_tsql_booleans() {
+    // P0 #2: Multi-action ALTER TABLE & GENERATED ALWAYS AS SQLi blocked
+    for malicious_type in [
+        "INT, DROP COLUMN secret_col",
+        "INT GENERATED ALWAYS AS (evil_fn()) STORED",
+        "TEXT REFERENCES secrets(id)",
+        "VARCHAR(10) DEFAULT 1",
+    ] {
+        let action = DdlAction::AddColumn(AddColumnSpec {
+            namespace: None,
+            table_name: "users".to_string(),
+            column: sample_column("c", malicious_type, true, false),
+        });
+        assert_eq!(
+            build_ddl_sql(&action, SqlDialect::Postgres)
+                .unwrap_err()
+                .code(),
+            "INVALID_INPUT",
+            "must reject `{malicious_type}`"
+        );
+    }
+
+    // Legitimate multi-word & parameterized types pass cleanly
+    for valid_type in [
+        "DOUBLE PRECISION",
+        "INT UNSIGNED ZEROFILL",
+        "CHARACTER VARYING(120)",
+        "TIMESTAMP WITH TIME ZONE",
+        "VARCHAR(50) CHARACTER SET utf8mb4",
+        "ARRAY<STRING(MAX)>",
+        "Nullable(DateTime64(3))",
+    ] {
+        let action = DdlAction::AddColumn(AddColumnSpec {
+            namespace: None,
+            table_name: "users".to_string(),
+            column: sample_column("c", valid_type, true, false),
+        });
+        assert!(
+            build_ddl_sql(&action, SqlDialect::Postgres).is_ok(),
+            "must allow valid type `{valid_type}`"
+        );
+    }
+
+    // P1 #5: CQL ADD/DROP without COLUMN and without NOT NULL
+    let cql_add = build_ddl_sql(
+        &DdlAction::AddColumn(AddColumnSpec {
+            namespace: Some("ks".to_string()),
+            table_name: "events".to_string(),
+            column: sample_column("payload", "text", false, false),
+        }),
+        SqlDialect::Cql,
+    )
+    .unwrap();
+    assert_eq!(
+        cql_add,
+        "ALTER TABLE \"ks\".\"events\" ADD \"payload\" text;"
+    );
+
+    let cql_drop = build_ddl_sql(
+        &DdlAction::DropColumn(DropColumnSpec {
+            namespace: Some("ks".to_string()),
+            table_name: "events".to_string(),
+            column_name: "payload".to_string(),
+            if_exists: false,
+        }),
+        SqlDialect::Cql,
+    )
+    .unwrap();
+    assert_eq!(cql_drop, "ALTER TABLE \"ks\".\"events\" DROP \"payload\";");
+
+    // MySQL CREATE INDEX omits IF NOT EXISTS
+    let mysql_idx = build_ddl_sql(
+        &DdlAction::CreateIndex(CreateIndexSpec {
+            namespace: None,
+            table_name: "users".to_string(),
+            index_name: "idx_email".to_string(),
+            columns: vec!["email".to_string()],
+            unique: false,
+            if_not_exists: true,
+        }),
+        SqlDialect::Mysql,
+    )
+    .unwrap();
+    assert_eq!(mysql_idx, "CREATE INDEX `idx_email` ON `users` (`email`);");
+
+    // Spanner GoogleSQL wraps DEFAULT in parens
+    let mut sp_col = sample_column("active", "BOOL", false, false);
+    sp_col.default_value = Some("TRUE".to_string());
+    let sp_add = build_ddl_sql(
+        &DdlAction::AddColumn(AddColumnSpec {
+            namespace: None,
+            table_name: "users".to_string(),
+            column: sp_col,
+        }),
+        SqlDialect::SpannerGoogleSql,
+    )
+    .unwrap();
+    assert_eq!(
+        sp_add,
+        "ALTER TABLE `users` ADD COLUMN `active` BOOL NOT NULL DEFAULT (TRUE);"
+    );
+
+    // ClickHouse & BigQuery reject standard CREATE/DROP INDEX
+    assert_eq!(
+        build_ddl_sql(
+            &DdlAction::CreateIndex(CreateIndexSpec {
+                namespace: None,
+                table_name: "events".to_string(),
+                index_name: "idx_x".to_string(),
+                columns: vec!["id".to_string()],
+                unique: false,
+                if_not_exists: false,
+            }),
+            SqlDialect::ClickHouse,
+        )
+        .unwrap_err()
+        .code(),
+        "UNSUPPORTED"
+    );
+
+    // Schema-qualified PG DROP INDEX + introspected PG/T-SQL defaults preserved cleanly
+    let mut pg_src = TableMeta {
+        name: "public.orders".to_string(),
+        kind: "table".to_string(),
+        columns: vec![ColumnMeta {
+            name: "status".to_string(),
+            data_type: "character varying(32)".to_string(),
+            nullable: false,
+            is_primary_key: false,
+            default_expr: Some("'pending'::character varying".to_string()),
+        }],
+        indexes: vec![IndexMeta {
+            name: "idx_old".to_string(),
+            columns: vec!["status".to_string()],
+            unique: false,
+        }],
+        foreign_keys: vec![],
+        parent_table: None,
+    };
+    let pg_tgt = TableMeta {
+        name: "public.orders".to_string(),
+        kind: "table".to_string(),
+        columns: vec![ColumnMeta {
+            name: "status".to_string(),
+            data_type: "character varying(32)".to_string(),
+            nullable: false,
+            is_primary_key: false,
+            default_expr: Some("'active'::character varying".to_string()),
+        }],
+        indexes: vec![],
+        foreign_keys: vec![],
+        parent_table: None,
+    };
+    let pg_diff = diff_table_schemas(&pg_src, &pg_tgt, SqlDialect::Postgres).unwrap();
+    assert!(
+        pg_diff
+            .migration_sql
+            .contains("SET DEFAULT 'active'::character varying;"),
+        "{}",
+        pg_diff.migration_sql
+    );
+    assert!(
+        pg_diff
+            .migration_sql
+            .contains("DROP INDEX IF EXISTS \"public\".\"idx_old\";"),
+        "{}",
+        pg_diff.migration_sql
+    );
+
+    // BigQuery default-only diff emits SET DEFAULT (never empty migration_sql)
+    pg_src.indexes.clear();
+    let bq_diff = diff_table_schemas(&pg_src, &pg_tgt, SqlDialect::BigQuery).unwrap();
+    assert!(!bq_diff.is_identical);
+    assert!(
+        bq_diff.migration_sql.contains("SET DEFAULT 'active';"),
+        "{}",
+        bq_diff.migration_sql
+    );
+
+    // ClickHouse columns omit NOT NULL and wrap nullable types in Nullable(T)
+    let ch_non_null = build_ddl_sql(
+        &DdlAction::AddColumn(AddColumnSpec {
+            namespace: None,
+            table_name: "events".to_string(),
+            column: sample_column("tenant", "String", false, false),
+        }),
+        SqlDialect::ClickHouse,
+    )
+    .unwrap();
+    assert_eq!(
+        ch_non_null,
+        "ALTER TABLE `events` ADD COLUMN `tenant` String;"
+    );
+
+    let ch_nullable = build_ddl_sql(
+        &DdlAction::AddColumn(AddColumnSpec {
+            namespace: None,
+            table_name: "events".to_string(),
+            column: sample_column("note", "String", true, false),
+        }),
+        SqlDialect::ClickHouse,
+    )
+    .unwrap();
+    assert_eq!(
+        ch_nullable,
+        "ALTER TABLE `events` ADD COLUMN `note` Nullable(String);"
+    );
+
+    let ch_already_nullable = build_ddl_sql(
+        &DdlAction::AddColumn(AddColumnSpec {
+            namespace: None,
+            table_name: "events".to_string(),
+            column: sample_column("ts", "Nullable(DateTime64(3))", true, false),
+        }),
+        SqlDialect::ClickHouse,
+    )
+    .unwrap();
+    assert_eq!(
+        ch_already_nullable,
+        "ALTER TABLE `events` ADD COLUMN `ts` Nullable(DateTime64(3));"
+    );
+
+    // T-SQL boolean binding & typed import literal emit 1 / 0
+    let mut vals = HashMap::new();
+    vals.insert("flag".to_string(), ParamBindValue::Bool(true));
+    vals.insert("off".to_string(), ParamBindValue::Bool(false));
+    let bound = bind_query_params(
+        "SELECT * FROM t WHERE a = :flag AND b = :off",
+        SqlDialect::TSql,
+        &vals,
+    )
+    .unwrap();
+    assert_eq!(bound, "SELECT * FROM t WHERE a = 1 AND b = 0");
+    assert_eq!(
+        format_typed_sql_literal(Some("true"), Some("BIT"), SqlDialect::TSql),
+        "1"
+    );
+    assert_eq!(
+        format_typed_sql_literal(Some("false"), Some("BIT"), SqlDialect::TSql),
+        "0"
+    );
+    assert_eq!(
+        format_typed_sql_literal(Some("false"), Some("BOOLEAN"), SqlDialect::TSql),
+        "0"
+    );
 }

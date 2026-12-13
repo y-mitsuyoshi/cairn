@@ -55,9 +55,13 @@ import {
   type TableMeta,
   type TestConnectionRequest,
   type TlsConfig,
+  type UpdateChannel,
   type UpdateCheckStatus,
+  type UpdateProgressEvent,
   decodeArrowIpcBytesLazy,
   isIpcError,
+  isTauriRuntime,
+  listenUpdateProgress,
   tauriIpcClient,
 } from "../ipc/tauriClient";
 import { computeBoundedPageWindow } from "../utils/documentUtils";
@@ -68,25 +72,22 @@ import {
   mergeProfileExtra,
   parseProfileExtra,
 } from "../utils/engineCatalog";
-import {
-  type ExportFormat,
-  downloadTextFile,
-  exportArrowPage,
-  exportDocuments,
-  quoteQualifiedTableName,
-} from "../utils/exportData";
+import type { ExportFormat } from "../utils/exportData";
 import {
   type LocalDdlOperation,
   type LocalTableSchemaDiff,
   buildDdlSqlLocal,
+  buildSelectLimitSql,
   diffTableSchemasLocal,
   engineToSqlDialect,
   extractSqlParamsLocal,
   extractStatementAtOffset,
   fallbackFormatSql,
+  findTableMeta,
   inferTargetTableFromSql,
   redactKvCommandForDisplay,
   redactSqlForClientStorage,
+  utf8ByteOffsetToUtf16Index,
 } from "../utils/sqlUtils";
 import {
   applyRedisTlsScheme,
@@ -108,10 +109,11 @@ export const MAX_CACHED_ARROW_PAGES = 16;
 export const MAX_PINNED_RESULTS_PER_TAB = 5;
 export const MAX_PINNED_ROWS = 2000;
 export const MAX_ACTIVITY_CONSOLE_ENTRIES = 500;
+export const MAX_KV_CLI_LINES = 500;
 export const MAX_FK_HISTORY = 10;
 
 export type ActiveParadigm = "relational" | "document" | "key_value";
-export type WorkspaceMode = "content" | "structure" | "relations" | "info" | "query";
+export type WorkspaceMode = "content" | "structure" | "relations" | "info" | "er" | "query";
 export type SpannerDialect = "google_sql" | "postgres";
 export type RedisTopologyMode = "standalone" | "cluster" | "sentinel";
 export type DocumentQueryMode = "find" | "aggregate";
@@ -156,6 +158,8 @@ export interface ActivityLogEntry {
   category: "query" | "connection" | "ddl" | "document" | "kv" | "export";
   status: "ok" | "error";
   summary: string;
+  /** Full redacted SQL preserved for loading back into the editor without truncation. */
+  rawSql?: string;
   detail?: string;
   elapsedMs?: number;
   rowCount?: number | null;
@@ -330,8 +334,11 @@ export interface ConnectionFormPatch {
   awsAccessKeyId?: string;
   awsSecretAccessKey?: string;
   awsSessionToken?: string;
+  bigqueryProjectId?: string;
   bigqueryDataset?: string;
   bigqueryLocation?: string;
+  bigqueryEndpointUrl?: string;
+  esAuthMode?: "none" | "basic" | "api_key" | "bearer";
   cassandraKeyspace?: string;
   tlsEnabled?: boolean;
   tlsAcceptInvalidCerts?: boolean;
@@ -395,8 +402,11 @@ export interface SessionState {
   awsAccessKeyId: string;
   awsSecretAccessKey: string;
   awsSessionToken: string;
+  bigqueryProjectId: string;
   bigqueryDataset: string;
   bigqueryLocation: string;
+  bigqueryEndpointUrl: string;
+  esAuthMode: "none" | "basic" | "api_key" | "bearer";
   cassandraKeyspace: string;
   tlsEnabled: boolean;
   tlsAcceptInvalidCerts: boolean;
@@ -444,8 +454,13 @@ export interface SessionState {
   selectedProfileId: string | null;
   profileName: string;
   appSettings: AppSettings;
+  appSettingsLoaded: boolean;
   securityPolicy: EffectiveSecurityPolicy | null;
   updateCheckStatus: UpdateCheckStatus | null;
+  updateBannerDismissed: boolean;
+  updateInstallState: "idle" | "downloading" | "verifying" | "ready" | "error";
+  updateProgress: UpdateProgressEvent | null;
+  updateInstallError: string | null;
   queryHistory: QueryHistoryEntry[];
   savedQueries: SavedQuery[];
   savedQueryFolders: string[];
@@ -561,6 +576,7 @@ export interface SessionState {
   dismissKvConfirmation(): void;
   clearExplainPlan(): void;
   setWorkspaceMode(mode: WorkspaceMode): void;
+  setActiveTable(table: ActiveTableRef | null): void;
   openTable(namespace: string | null, tableName: string, mode?: WorkspaceMode): Promise<void>;
   loadTableInfo(namespace: string | null, tableName: string): Promise<TableInfoSummary | null>;
   pushFkHistory(entry: FkBreadcrumbEntry): void;
@@ -587,6 +603,7 @@ export interface SessionState {
     source: TableMeta,
     target: TableMeta,
     targetNamespace?: string | null,
+    engineOverride?: EngineId,
   ): Promise<LocalTableSchemaDiff>;
   exportSqlDumpToFile(
     namespace: string | null,
@@ -605,7 +622,18 @@ export interface SessionState {
   toggleAirGapped(enabled: boolean): Promise<void>;
   setTheme(theme: CairnTheme): Promise<void>;
   setLocale(locale: LocaleId): Promise<void>;
-  checkForUpdates(): Promise<UpdateCheckStatus | null>;
+  checkForUpdates(options?: { silent?: boolean }): Promise<UpdateCheckStatus | null>;
+  installAvailableUpdate(): Promise<boolean>;
+  relaunchApp(): Promise<void>;
+  dismissUpdateBanner(): void;
+  openUpdateBanner(): void;
+  skipUpdateVersion(version: string): Promise<void>;
+  saveUpdatePreferences(patch: {
+    auto_check_updates?: boolean;
+    update_channel?: UpdateChannel;
+    update_feed_url?: string | null;
+    skipped_update_version?: string | null;
+  }): Promise<{ ok: boolean; error?: string }>;
   loadQueryHistory(search?: string, limit?: number, allProfiles?: boolean): Promise<void>;
   clearQueryHistory(allProfiles?: boolean): Promise<void>;
   loadSavedQueries(opts?: { folder?: string; search?: string; tag?: string }): Promise<void>;
@@ -766,7 +794,7 @@ function buildTargetSummaryRedacted(state: SessionState): string {
     case "cloud_spanner":
       return `${state.spannerProjectId.trim() || "project"}/${state.spannerInstanceId.trim() || "instance"}/${state.spannerDatabaseId.trim() || "db"}`;
     case "big_query":
-      return `${state.spannerProjectId.trim() || "project"}${state.bigqueryDataset.trim() ? `.${state.bigqueryDataset.trim()}` : ""}`;
+      return `${state.bigqueryProjectId.trim() || state.spannerProjectId.trim() || "project"}${state.bigqueryDataset.trim() ? `.${state.bigqueryDataset.trim()}` : ""}`;
     case "libsql":
     case "elasticsearch":
     case "couch_db":
@@ -800,6 +828,76 @@ function pushFileSavedToast(message: string, savedPath: string): void {
       }
     },
   });
+}
+
+function extractHostFromUri(rawUri: string): string | null {
+  const trimmed = rawUri.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.hostname || null;
+  } catch {
+    // Fallback for multi-host mongodb://a:27017,b:27017/db
+    const m = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:[^@/\s]+@)?([^:/?\s,]+)/.exec(trimmed);
+    return m?.[1] ?? null;
+  }
+}
+
+function defaultDatabaseForPgEngine(engine: EngineId): string {
+  if (engine === "cockroach_db") return "defaultdb";
+  if (engine === "redshift") return "dev";
+  return "postgres";
+}
+
+function buildRedisTopology(current: SessionState): RedisTopologyConfig {
+  if (current.redisTopologyMode === "cluster") {
+    const nodes = splitNodeList(current.redisNodes).map((u) =>
+      applyRedisTlsScheme(
+        injectUriCredentials(u, current.redisUsername, current.redisPassword, true),
+        current.redisTlsEnabled,
+      ),
+    );
+    return { mode: "cluster", nodes };
+  }
+  if (current.redisTopologyMode === "sentinel") {
+    const sentinels = splitNodeList(current.redisNodes).map((u) =>
+      applyRedisTlsScheme(u, current.redisTlsEnabled),
+    );
+    return {
+      mode: "sentinel",
+      sentinels,
+      service_name: current.redisSentinelServiceName.trim() || "mymaster",
+      ...(current.redisUsername.trim() ? { username: current.redisUsername.trim() } : {}),
+      ...(current.redisPassword ? { password: current.redisPassword } : {}),
+    };
+  }
+  const url = applyRedisTlsScheme(
+    injectUriCredentials(
+      current.redisUrl || "redis://127.0.0.1:6379",
+      current.redisUsername,
+      current.redisPassword,
+      true,
+    ),
+    current.redisTlsEnabled,
+  );
+  return { mode: "standalone", url };
+}
+
+function resolveEsAuthMode(
+  current: SessionState,
+): "none" | "basic" | "api_key" | "bearer" | undefined {
+  if (current.cloudApiToken.trim().length > 0) {
+    return "api_key";
+  }
+  if (current.username.trim().length > 0 || current.password.length > 0) {
+    return "basic";
+  }
+  // When reconnecting a saved profile whose in-memory token was cleared per H3,
+  // omit/preserve saved esAuthMode so Rust resolves the OS Keychain ApiToken slot!
+  if (current.selectedProfileId) {
+    return current.esAuthMode !== "none" ? current.esAuthMode : undefined;
+  }
+  return "none";
 }
 
 function formatError(err: unknown): string {
@@ -889,6 +987,92 @@ export function applyThemeToDocument(theme: string): void {
   } catch {
     // Ignore storage restrictions
   }
+}
+
+const PREVIEW_SETTINGS_STORAGE_KEY = "cairn.preview.settings.v1";
+
+function readPreviewSettings(): Partial<AppSettings> {
+  if (typeof window === "undefined") {
+    return {};
+  }
+  const out: Partial<AppSettings> = {};
+  try {
+    const storedTheme = window.localStorage.getItem("cairn:theme");
+    if (storedTheme === "dark" || storedTheme === "light") {
+      out.theme = storedTheme;
+    }
+    const storedLocale = window.localStorage.getItem("cairn:locale");
+    if (storedLocale) {
+      out.locale = storedLocale;
+    }
+    const raw = window.localStorage.getItem(PREVIEW_SETTINGS_STORAGE_KEY);
+    if (!raw) {
+      return out;
+    }
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed["air_gapped"] === "boolean") {
+      out.air_gapped = parsed["air_gapped"];
+    }
+    if (parsed["theme"] === "dark" || parsed["theme"] === "light") {
+      out.theme = parsed["theme"];
+    }
+    if (typeof parsed["locale"] === "string") {
+      out.locale = parsed["locale"];
+    }
+    if (typeof parsed["auto_check_updates"] === "boolean") {
+      out.auto_check_updates = parsed["auto_check_updates"];
+    }
+    if (parsed["update_channel"] === "stable" || parsed["update_channel"] === "beta") {
+      out.update_channel = parsed["update_channel"];
+    }
+    if (typeof parsed["update_feed_url"] === "string" || parsed["update_feed_url"] === null) {
+      out.update_feed_url = parsed["update_feed_url"];
+    }
+    if (
+      typeof parsed["skipped_update_version"] === "string" ||
+      parsed["skipped_update_version"] === null
+    ) {
+      out.skipped_update_version = parsed["skipped_update_version"];
+    }
+    return out;
+  } catch {
+    return out;
+  }
+}
+
+function writePreviewSettings(settings: AppSettings): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    window.localStorage.setItem(
+      PREVIEW_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        air_gapped: settings.air_gapped,
+        theme: settings.theme,
+        locale: settings.locale ?? null,
+        auto_check_updates: settings.auto_check_updates ?? true,
+        update_channel: settings.update_channel ?? "stable",
+        update_feed_url: settings.update_feed_url ?? null,
+        skipped_update_version: settings.skipped_update_version ?? null,
+      }),
+    );
+  } catch {
+    // Ignore storage quota or private-browsing errors
+  }
+}
+
+export function buildLocalPreviewSecurityPolicy(
+  settings: Pick<AppSettings, "air_gapped">,
+): EffectiveSecurityPolicy {
+  return {
+    airGapped: Boolean(settings.air_gapped),
+    updaterEnabled: !settings.air_gapped,
+    requireSignedVersion: true,
+    enforceReadOnlyProduction: false,
+    managedByEnterprisePolicy: false,
+    telemetryEnabled: false,
+  };
 }
 
 export function isReadOnlyForcedByPolicy(
@@ -1021,12 +1205,14 @@ function buildConnectionConfigFromState(
       base.tls_enabled = state.tlsEnabled;
       base.ssh_enabled = state.sshEnabled;
       if (state.sshEnabled) {
-        base.file_path = JSON.stringify({
+        const sshPin = {
           sshHost: state.sshHost.trim(),
           sshPort: parseOptionalInt(state.sshPort) ?? 22,
           sshUsername: state.sshUsername.trim(),
           sshTrustOnFirstUse: state.sshTrustOnFirstUse,
-        });
+        };
+        base.file_path = JSON.stringify(sshPin);
+        base.extra_options_json = mergeProfileExtra(base.extra_options_json, sshPin);
       }
       if (state.tlsEnabled) {
         base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
@@ -1067,14 +1253,21 @@ function buildConnectionConfigFromState(
       break;
     }
     case "big_query": {
-      base.host = state.endpointUrl.trim() ? sanitizeUriPassword(state.endpointUrl.trim()) : null;
-      base.database = `${state.spannerProjectId.trim()}${state.bigqueryDataset.trim() ? `/${state.bigqueryDataset.trim()}` : ""}`;
-      base.tls_enabled = true;
-      if (state.bigqueryLocation.trim()) {
-        base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
-          location: state.bigqueryLocation.trim(),
-        });
-      }
+      const bqEndpoint = (state.bigqueryEndpointUrl.trim() || state.endpointUrl.trim());
+      const bqProject = state.bigqueryProjectId.trim() || state.spannerProjectId.trim();
+      base.host = bqEndpoint ? sanitizeUriPassword(bqEndpoint) : null;
+      base.database = `${bqProject}${state.bigqueryDataset.trim() ? `/${state.bigqueryDataset.trim()}` : ""}`;
+      base.tls_enabled = bqEndpoint ? !bqEndpoint.toLowerCase().startsWith("http://") : true;
+      base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
+        ...(state.bigqueryLocation.trim() ? { location: state.bigqueryLocation.trim() } : {}),
+        ...(bqEndpoint ? { endpointUrl: sanitizeUriPassword(bqEndpoint) } : {}),
+        ...(base.tls_enabled
+          ? {
+              tlsAcceptInvalidCerts: state.tlsAcceptInvalidCerts,
+              tlsCaCertPem: state.tlsCaCertPem.trim() || null,
+            }
+          : {}),
+      });
       if (state.cloudApiToken.trim()) {
         extraSecrets.cloud_credential = state.cloudApiToken.trim();
       }
@@ -1083,10 +1276,29 @@ function buildConnectionConfigFromState(
     case "libsql":
     case "elasticsearch":
     case "couch_db": {
-      base.host = sanitizeUriPassword(state.endpointUrl.trim()) || null;
+      const sanitizedEndpoint = sanitizeUriPassword(state.endpointUrl.trim());
+      base.host = sanitizedEndpoint || null;
       base.database = state.database.trim() || null;
       base.username = state.username.trim() || null;
-      base.tls_enabled = state.tlsEnabled;
+      base.tls_enabled =
+        state.tlsEnabled || sanitizedEndpoint.toLowerCase().startsWith("https://");
+      const inferredEsAuth: "none" | "basic" | "api_key" | "bearer" =
+        state.cloudApiToken.trim().length > 0
+          ? "api_key"
+          : state.username.trim().length > 0 || state.password.length > 0
+            ? "basic"
+            : state.esAuthMode;
+      base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
+        ...(sanitizedEndpoint ? { endpointUrl: sanitizedEndpoint } : {}),
+        ...(state.engine === "elasticsearch" ? { esAuthMode: inferredEsAuth } : {}),
+        ...(base.tls_enabled
+          ? {
+              tlsAcceptInvalidCerts: state.tlsAcceptInvalidCerts,
+              tlsCaCertPem: state.tlsCaCertPem.trim() || null,
+              tlsClientCertPem: state.tlsClientCertPem.trim() || null,
+            }
+          : {}),
+      });
       if (state.password) {
         secretPassword = state.password;
       }
@@ -1096,27 +1308,48 @@ function buildConnectionConfigFromState(
       break;
     }
     case "dynamo_db": {
-      base.host = state.endpointUrl.trim() ? sanitizeUriPassword(state.endpointUrl.trim()) : null;
+      const sanitizedEndpoint = state.endpointUrl.trim()
+        ? sanitizeUriPassword(state.endpointUrl.trim())
+        : null;
+      base.host = sanitizedEndpoint;
       base.database = state.awsRegion.trim() || "us-east-1";
       base.username = state.awsAccessKeyId.trim() || null;
-      base.tls_enabled = true;
+      // Derive TLS flag from endpoint scheme so DynamoDB Local (`http://localhost:8000`) is never locked out.
+      base.tls_enabled = sanitizedEndpoint
+        ? !sanitizedEndpoint.toLowerCase().startsWith("http://")
+        : true;
+      if (base.tls_enabled) {
+        base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
+          tlsAcceptInvalidCerts: state.tlsAcceptInvalidCerts,
+          tlsCaCertPem: state.tlsCaCertPem.trim() || null,
+        });
+      }
+      // Align Keychain secret slots with Rust `build_dynamodb_driver` (`commands.rs:6583-6614`):
+      // CloudCredential = secret_access_key, ApiToken = session_token.
       if (state.awsSecretAccessKey.trim()) {
-        secretPassword = state.awsSecretAccessKey.trim();
+        extraSecrets.cloud_credential = state.awsSecretAccessKey.trim();
       }
       if (state.awsSessionToken.trim()) {
-        extraSecrets.cloud_credential = state.awsSessionToken.trim();
+        extraSecrets.api_token = state.awsSessionToken.trim();
       }
       break;
     }
     case "mongo_db": {
       const sanitizedUri = sanitizeUriPassword(state.mongoUri.trim());
-      base.host = state.host.trim() || null;
-      base.port = parseOptionalInt(state.port) ?? null;
+      const parsedHost = extractHostFromUri(sanitizedUri);
+      base.host = parsedHost ?? (state.host.trim() || null);
+      base.port = parseOptionalInt(state.port) ?? 27017;
       base.database = state.mongoDefaultDatabase.trim() || null;
       base.username = state.username.trim() || null;
-      base.tls_enabled = state.mongoTlsEnabled;
+      base.tls_enabled =
+        state.mongoTlsEnabled || sanitizedUri.toLowerCase().startsWith("mongodb+srv://");
       base.file_path = JSON.stringify({
         uri: sanitizedUri,
+        preferSecondaryRead: state.mongoPreferSecondaryRead,
+        defaultMaxTimeMs: parseOptionalInt(state.mongoMaxTimeMs) ?? null,
+      });
+      base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
+        connectionUri: sanitizedUri,
         preferSecondaryRead: state.mongoPreferSecondaryRead,
         defaultMaxTimeMs: parseOptionalInt(state.mongoMaxTimeMs) ?? null,
       });
@@ -1146,6 +1379,13 @@ function buildConnectionConfigFromState(
     case "memcached": {
       base.host = state.host.trim() || "127.0.0.1";
       base.port = parseOptionalInt(state.port) ?? 11211;
+      base.tls_enabled = state.tlsEnabled;
+      if (state.tlsEnabled) {
+        base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
+          tlsAcceptInvalidCerts: state.tlsAcceptInvalidCerts,
+          tlsCaCertPem: state.tlsCaCertPem.trim() || null,
+        });
+      }
       break;
     }
   }
@@ -1504,6 +1744,9 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
   let tabCounter = 1;
   const tabOpSeqs = new Map<string, number>();
   let tabPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  // Use native IPC inside live Tauri desktop webviews or when tests inject a mock client;
+  // fall back to localStorage preview state cleanly when running dist in a plain browser.
+  const canInvokeNativeIpc = (): boolean => ipc !== tauriIpcClient || isTauriRuntime();
 
   const scheduleTabPersistence = (tabs: WorkspaceTab[], activeTabId: string) => {
     if (ipc !== tauriIpcClient) {
@@ -1623,8 +1866,11 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       awsAccessKeyId: "",
       awsSecretAccessKey: "",
       awsSessionToken: "",
+      bigqueryProjectId: "",
       bigqueryDataset: "",
       bigqueryLocation: "",
+      bigqueryEndpointUrl: "",
+      esAuthMode: "none",
       cassandraKeyspace: "",
       tlsEnabled: false,
       tlsAcceptInvalidCerts: false,
@@ -1671,9 +1917,18 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         air_gapped: false,
         default_page_size: DEFAULT_PAGE_SIZE,
         theme: "dark",
+        auto_check_updates: true,
+        update_channel: "stable",
+        update_feed_url: null,
+        skipped_update_version: null,
       },
+      appSettingsLoaded: false,
       securityPolicy: null,
       updateCheckStatus: null,
+      updateBannerDismissed: false,
+      updateInstallState: "idle",
+      updateProgress: null,
+      updateInstallError: null,
       queryHistory: [],
       savedQueries: [],
       savedQueryFolders: [],
@@ -1855,6 +2110,13 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         const remaining = syncedTabs.filter((t) => t.id !== tabId);
         if (remaining.length === 0) {
           return;
+        }
+
+        // Prune closed tab sequence entries so tabOpSeqs never grows unboundedly
+        for (const key of Array.from(tabOpSeqs.keys())) {
+          if (key.startsWith(`${tabId}:`)) {
+            tabOpSeqs.delete(key);
+          }
         }
 
         if (fresh.activeTabId === tabId) {
@@ -2132,6 +2394,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         applyTabPatch(get().activeTabId, { workspaceMode });
       },
 
+      setActiveTable(activeTable) {
+        applyTabPatch(get().activeTabId, { activeTable, tableInfo: null });
+      },
+
       async openTable(namespace, tableName, mode = "content") {
         const originTabId = get().activeTabId;
         const tab = getTabById(originTabId);
@@ -2152,12 +2418,12 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           return;
         }
         if (mode === "content") {
-          const tableIdent = quoteQualifiedTableName(
-            qualified,
-            targetEngine,
-            get().spannerDialect,
-          );
-          const previewSql = `SELECT * FROM ${tableIdent} LIMIT 200;`;
+          const previewSql = buildSelectLimitSql({
+            engine: targetEngine,
+            tableName: qualified,
+            spannerDialect: get().spannerDialect,
+            limit: 200,
+          });
           await get().executeSqlText(previewSql, {
             updateEditor: true,
             tabIdOverride: originTabId,
@@ -2220,8 +2486,20 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         if (history.length === 0) return;
         const last = history[history.length - 1];
         const remaining = history.slice(0, -1);
-        applyTabPatch(originTabId, { fkNavHistory: remaining });
+        const restoredMeta = last ? findTableMeta(tab?.schema, last.tableName) : null;
+        applyTabPatch(originTabId, {
+          fkNavHistory: remaining,
+          ...(last
+            ? {
+                activeTable: restoredMeta
+                  ? { namespace: restoredMeta.namespace || null, name: restoredMeta.table.name }
+                  : { namespace: null, name: last.tableName },
+                tableInfo: null,
+              }
+            : {}),
+        });
         if (last) {
+          useStagingStore.getState().setTableName(last.tableName);
           await get().executeSqlText(last.sql, {
             updateEditor: true,
             tabIdOverride: originTabId,
@@ -2365,13 +2643,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 ...(current.engine !== "postgres" ? { engine: current.engine } : {}),
                 host: current.host.trim() || "127.0.0.1",
                 ...(port !== undefined ? { port } : {}),
-                database:
-                  current.database.trim() ||
-                  (current.engine === "cockroach_db"
-                    ? "defaultdb"
-                    : current.engine === "redshift"
-                      ? "dev"
-                      : "postgres"),
+                database: current.database.trim() || defaultDatabaseForPgEngine(current.engine),
                 username: current.username.trim(),
                 ...(current.password ? { password: current.password } : {}),
                 environment: current.environment,
@@ -2455,17 +2727,21 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               if (!ipc.connectBigquery) {
                 throw new Error("BigQuery IPC client is not available.");
               }
+              const tls = buildTlsConfig(current);
+              const bqProject = current.bigqueryProjectId.trim() || current.spannerProjectId.trim();
+              const bqEndpoint = current.bigqueryEndpointUrl.trim() || current.endpointUrl.trim();
               const req: ConnectBigqueryRequest = {
                 ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
-                projectId: current.spannerProjectId.trim(),
+                projectId: bqProject,
                 ...(current.bigqueryDataset.trim() ? { dataset: current.bigqueryDataset.trim() } : {}),
                 ...(current.bigqueryLocation.trim()
                   ? { location: current.bigqueryLocation.trim() }
                   : {}),
-                ...(current.endpointUrl.trim() ? { endpointUrl: current.endpointUrl.trim() } : {}),
+                ...(bqEndpoint ? { endpointUrl: bqEndpoint } : {}),
                 ...(current.cloudApiToken.trim() ? { accessToken: current.cloudApiToken.trim() } : {}),
                 environment: current.environment,
                 readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
               };
               resp = await ipc.connectBigquery(req);
               break;
@@ -2568,12 +2844,12 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 throw new Error("Elasticsearch / OpenSearch IPC client is not available.");
               }
               const tls = buildTlsConfig(current);
+              const authMode = resolveEsAuthMode(current);
               const hasApiKey = current.cloudApiToken.trim().length > 0;
-              const hasBasic = current.username.trim().length > 0 || current.password.length > 0;
               const req: ConnectElasticsearchRequest = {
                 ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
                 endpointUrl: current.endpointUrl.trim() || "http://127.0.0.1:9200",
-                authMode: hasApiKey ? "api_key" : hasBasic ? "basic" : "none",
+                ...(authMode !== undefined ? { authMode } : {}),
                 ...(current.username.trim() ? { username: current.username.trim() } : {}),
                 ...(current.password ? { password: current.password } : {}),
                 ...(hasApiKey ? { apiKey: current.cloudApiToken.trim() } : {}),
@@ -2630,40 +2906,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               if (!ipc.connectRedis) {
                 throw new Error("Redis/Valkey IPC client is not available.");
               }
-              let topology: RedisTopologyConfig;
-              if (current.redisTopologyMode === "cluster") {
-                const nodes = splitNodeList(current.redisNodes).map((u) =>
-                  applyRedisTlsScheme(
-                    injectUriCredentials(u, current.redisUsername, current.redisPassword, true),
-                    current.redisTlsEnabled,
-                  ),
-                );
-                topology = { mode: "cluster", nodes };
-              } else if (current.redisTopologyMode === "sentinel") {
-                const sentinels = splitNodeList(current.redisNodes).map((u) =>
-                  applyRedisTlsScheme(u, current.redisTlsEnabled),
-                );
-                topology = {
-                  mode: "sentinel",
-                  sentinels,
-                  service_name: current.redisSentinelServiceName.trim() || "mymaster",
-                  ...(current.redisUsername.trim()
-                    ? { username: current.redisUsername.trim() }
-                    : {}),
-                  ...(current.redisPassword ? { password: current.redisPassword } : {}),
-                };
-              } else {
-                const url = applyRedisTlsScheme(
-                  injectUriCredentials(
-                    current.redisUrl || "redis://127.0.0.1:6379",
-                    current.redisUsername,
-                    current.redisPassword,
-                    true,
-                  ),
-                  current.redisTlsEnabled,
-                );
-                topology = { mode: "standalone", url };
-              }
+              const topology = buildRedisTopology(current);
               const req: ConnectRedisRequest = {
                 ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
                 engine: current.engine,
@@ -2812,8 +3055,8 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 ...baseCommon,
                 host: current.host.trim() || "127.0.0.1",
                 ...(port !== undefined ? { port } : {}),
-                database: current.database.trim() || "postgres",
-                username: current.username.trim() || "postgres",
+                database: current.database.trim() || defaultDatabaseForPgEngine(current.engine),
+                username: current.username.trim(),
                 ...(current.password ? { password: current.password } : {}),
                 ...(tls ? { tls } : {}),
                 ...(ssh ? { ssh } : {}),
@@ -2828,7 +3071,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 host: current.host.trim() || "127.0.0.1",
                 ...(port !== undefined ? { port } : {}),
                 ...(current.database.trim() ? { database: current.database.trim() } : {}),
-                username: current.username.trim() || (current.engine === "sql_server" ? "sa" : "root"),
+                username: current.username.trim(),
                 ...(current.password ? { password: current.password } : {}),
                 ...(tls ? { tls } : {}),
                 ...(ssh ? { ssh } : {}),
@@ -2846,21 +3089,24 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 ...(ssh ? { ssh } : {}),
               };
               break;
-            case "big_query":
+            case "big_query": {
+              const bqProject = current.bigqueryProjectId.trim() || current.spannerProjectId.trim();
+              const bqEndpoint = current.bigqueryEndpointUrl.trim() || current.endpointUrl.trim();
               reqPayload = {
                 ...baseCommon,
-                projectId: current.spannerProjectId.trim(),
+                projectId: bqProject,
                 ...(current.bigqueryDataset.trim() ? { dataset: current.bigqueryDataset.trim() } : {}),
                 ...(current.bigqueryLocation.trim()
                   ? { location: current.bigqueryLocation.trim() }
                   : {}),
-                ...(current.endpointUrl.trim() ? { endpointUrl: current.endpointUrl.trim() } : {}),
+                ...(bqEndpoint ? { endpointUrl: bqEndpoint } : {}),
                 ...(current.cloudApiToken.trim()
                   ? { accessToken: current.cloudApiToken.trim() }
                   : {}),
                 ...(tls ? { tls } : {}),
               };
               break;
+            }
             case "libsql":
               reqPayload = {
                 ...baseCommon,
@@ -2874,8 +3120,8 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 ...baseCommon,
                 host: current.host.trim() || "127.0.0.1",
                 ...(port !== undefined ? { port } : {}),
-                ...(current.cassandraKeyspace.trim()
-                  ? { keyspace: current.cassandraKeyspace.trim() }
+                ...(current.cassandraKeyspace.trim() || current.database.trim()
+                  ? { keyspace: current.cassandraKeyspace.trim() || current.database.trim() }
                   : {}),
                 ...(current.username.trim() ? { username: current.username.trim() } : {}),
                 ...(current.password ? { password: current.password } : {}),
@@ -2912,12 +3158,12 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               };
               break;
             case "elasticsearch": {
+              const authMode = resolveEsAuthMode(current);
               const hasKey = current.cloudApiToken.trim().length > 0;
-              const hasBasic = current.username.trim().length > 0 || current.password.length > 0;
               reqPayload = {
                 ...baseCommon,
                 endpointUrl: current.endpointUrl.trim() || "http://127.0.0.1:9200",
-                authMode: hasKey ? "api_key" : hasBasic ? "basic" : "none",
+                ...(authMode !== undefined ? { authMode } : {}),
                 ...(current.username.trim() ? { username: current.username.trim() } : {}),
                 ...(current.password ? { password: current.password } : {}),
                 ...(hasKey ? { apiKey: current.cloudApiToken.trim() } : {}),
@@ -2954,18 +3200,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             case "valkey":
               reqPayload = {
                 ...baseCommon,
-                topology: {
-                  mode: "standalone",
-                  url: applyRedisTlsScheme(
-                    injectUriCredentials(
-                      current.redisUrl || "redis://127.0.0.1:6379",
-                      current.redisUsername,
-                      current.redisPassword,
-                      true,
-                    ),
-                    current.redisTlsEnabled,
-                  ),
-                },
+                topology: buildRedisTopology(current),
               };
               break;
             case "memcached":
@@ -2985,17 +3220,52 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             server_version: res.serverVersion,
             detail: res.message,
           };
-          useToastStore
-            .getState()
-            .pushToast(
-              `Connection OK (${health.latency_ms}ms${health.server_version ? ` · ${health.server_version}` : ""})`,
-              "success",
-            );
+          if (res.ok) {
+            useToastStore
+              .getState()
+              .pushToast(
+                `Connection OK (${health.latency_ms}ms${health.server_version ? ` · ${health.server_version}` : ""})`,
+                "success",
+              );
+            appendActivity({
+              tabId: current.activeTabId,
+              engine: current.engine,
+              category: "connection",
+              status: "ok",
+              summary: `Connection test OK (${getEngineMeta(current.engine).shortLabel})`,
+              elapsedMs: health.latency_ms,
+            });
+          } else {
+            const failMsg = res.message || "Connection test failed";
+            useToastStore.getState().pushToast(`Connection test failed: ${failMsg}`, "error");
+            appendActivity({
+              tabId: current.activeTabId,
+              engine: current.engine,
+              category: "connection",
+              status: "error",
+              summary: `Connection test failed (${getEngineMeta(current.engine).shortLabel})`,
+              detail: failMsg,
+              elapsedMs: health.latency_ms,
+            });
+          }
           return health;
         } catch (err) {
           const msg = formatError(err);
           useToastStore.getState().pushToast(`Connection test failed: ${msg}`, "error");
-          return null;
+          appendActivity({
+            tabId: current.activeTabId,
+            engine: current.engine,
+            category: "connection",
+            status: "error",
+            summary: `Connection test failed (${getEngineMeta(current.engine).shortLabel})`,
+            detail: msg,
+          });
+          return {
+            ok: false,
+            latency_ms: 0,
+            server_version: null,
+            detail: msg,
+          };
         }
       },
 
@@ -3100,7 +3370,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       },
 
       async loadSqlitePathHints() {
-        if (!ipc.getSqlitePathHints) {
+        if (!ipc.getSqlitePathHints || !canInvokeNativeIpc()) {
           return null;
         }
         try {
@@ -3488,8 +3758,8 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         return buildDdlSqlLocal(op, targetEngine, get().spannerDialect);
       },
 
-      async diffTableSchemas(source, target, targetNamespace) {
-        const targetEngine = get().connection?.engine ?? get().engine;
+      async diffTableSchemas(source, target, targetNamespace, engineOverride) {
+        const targetEngine = engineOverride ?? get().connection?.engine ?? get().engine;
         const local = diffTableSchemasLocal(
           source,
           target,
@@ -3499,13 +3769,23 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         );
         if (ipc.diffTableSchemas) {
           try {
+            // Rust `diff_table_schemas(source, target)` generates `ALTER TABLE source` to match `target`.
+            // In cairn's Schema Diff UI, `source` is desired and `target` is the table to migrate.
             const resp = await ipc.diffTableSchemas({
-              sourceTable: source,
-              targetTable: target,
+              sourceTable: target,
+              targetTable: source,
               dialect: engineToSqlDialect(targetEngine, get().spannerDialect),
             });
-            if (resp.migrationSql.length > 0) {
-              return { ...local, migrationSql: resp.migrationSql };
+            const normalizedSql = Array.isArray(resp.migrationSql)
+              ? resp.migrationSql.map((s) => s.trim()).filter((s) => s.length > 0)
+              : typeof resp.migrationSql === "string" && resp.migrationSql.trim().length > 0
+                ? resp.migrationSql
+                    .split(/\r?\n/)
+                    .map((line) => line.trim())
+                    .filter((line) => line.length > 0)
+                : [];
+            if (normalizedSql.length > 0) {
+              return { ...local, migrationSql: normalizedSql };
             }
           } catch {
             // Use local schema diff
@@ -3552,9 +3832,13 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         // Fallback: combine DDL + current page SQL inserts into a browser download
         const ddl = (await get().getTableDdl(namespace ?? undefined, table)) ?? "";
         const page = get().pageData;
+        const { downloadTextFile, exportArrowPage } = await import("../utils/exportData");
         const inserts = page
           ? exportArrowPage(page, "sql", {
-              tableName: namespace && namespace !== "main" && namespace !== "public" ? `${namespace}.${table}` : table,
+              tableName:
+                namespace && namespace !== "main" && namespace !== "public"
+                  ? `${namespace}.${table}`
+                  : table,
               engine: conn.engine,
               spannerDialect: get().spannerDialect,
             })
@@ -3566,7 +3850,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       },
 
       async loadProfiles() {
-        if (!ipc.listProfiles) {
+        if (!ipc.listProfiles || !canInvokeNativeIpc()) {
           return;
         }
         try {
@@ -3622,6 +3906,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
 
       async exportProfilesJson() {
         try {
+          const { downloadTextFile } = await import("../utils/exportData");
           if (ipc.exportProfilesJson) {
             const resp = await ipc.exportProfilesJson();
             downloadTextFile(resp.json, "cairn-profiles.json", "application/json;charset=utf-8");
@@ -3714,8 +3999,11 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           mongoTlsEnabled: false,
           redisTlsEnabled: false,
           endpointUrl: "",
+          bigqueryProjectId: "",
           bigqueryDataset: "",
           bigqueryLocation: "",
+          bigqueryEndpointUrl: "",
+          esAuthMode: "none",
           cassandraKeyspace: "",
           awsRegion: "us-east-1",
           awsAccessKeyId: "",
@@ -3741,7 +4029,9 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           case "sql_server":
           case "click_house":
           case "cassandra": {
-            const sshMeta = tryParseJsonRecord(profile.file_path);
+            const sshMeta = extraOpts?.["sshHost"]
+              ? extraOpts
+              : tryParseJsonRecord(profile.file_path);
             set({
               ...basePatch,
               host: profile.host ?? "127.0.0.1",
@@ -3792,25 +4082,50 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           }
           case "big_query": {
             const parts = (profile.database ?? "").split("/");
+            const bqEp =
+              typeof extraOpts?.["endpointUrl"] === "string"
+                ? extraOpts["endpointUrl"]
+                : (profile.host ?? "");
             set({
               ...basePatch,
-              spannerProjectId: parts[0] ?? "",
+              bigqueryProjectId: parts[0] ?? "",
               bigqueryDataset: parts[1] ?? "",
               bigqueryLocation:
                 typeof extraOpts?.["location"] === "string" ? extraOpts["location"] : "",
-              endpointUrl: profile.host ?? "",
+              bigqueryEndpointUrl: bqEp,
+              endpointUrl: bqEp,
+              tlsEnabled: profile.tls_enabled,
+              tlsAcceptInvalidCerts: Boolean(extraOpts?.["tlsAcceptInvalidCerts"]),
+              tlsCaCertPem:
+                typeof extraOpts?.["tlsCaCertPem"] === "string" ? extraOpts["tlsCaCertPem"] : "",
             });
             break;
           }
           case "libsql":
           case "elasticsearch":
           case "couch_db": {
+            const rawAuth = extraOpts?.["esAuthMode"];
+            const esAuthMode: "none" | "basic" | "api_key" | "bearer" =
+              rawAuth === "basic" || rawAuth === "api_key" || rawAuth === "bearer"
+                ? rawAuth
+                : "none";
             set({
               ...basePatch,
-              endpointUrl: profile.host ?? "",
+              endpointUrl:
+                typeof extraOpts?.["endpointUrl"] === "string"
+                  ? extraOpts["endpointUrl"]
+                  : (profile.host ?? ""),
               database: profile.database ?? "",
               username: profile.username ?? "",
               tlsEnabled: profile.tls_enabled,
+              tlsAcceptInvalidCerts: Boolean(extraOpts?.["tlsAcceptInvalidCerts"]),
+              tlsCaCertPem:
+                typeof extraOpts?.["tlsCaCertPem"] === "string" ? extraOpts["tlsCaCertPem"] : "",
+              tlsClientCertPem:
+                typeof extraOpts?.["tlsClientCertPem"] === "string"
+                  ? extraOpts["tlsClientCertPem"]
+                  : "",
+              esAuthMode,
             });
             break;
           }
@@ -3820,17 +4135,23 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               endpointUrl: profile.host ?? "",
               awsRegion: profile.database ?? "us-east-1",
               awsAccessKeyId: profile.username ?? "",
+              tlsEnabled: profile.tls_enabled,
+              tlsAcceptInvalidCerts: Boolean(extraOpts?.["tlsAcceptInvalidCerts"]),
+              tlsCaCertPem:
+                typeof extraOpts?.["tlsCaCertPem"] === "string" ? extraOpts["tlsCaCertPem"] : "",
             });
             break;
           }
           case "mongo_db": {
             const meta = tryParseJsonRecord(profile.file_path);
             const uri =
-              typeof meta?.["uri"] === "string"
-                ? meta["uri"]
-                : profile.file_path && !profile.file_path.startsWith("{")
-                  ? profile.file_path
-                  : "mongodb://127.0.0.1:27017";
+              typeof extraOpts?.["connectionUri"] === "string"
+                ? extraOpts["connectionUri"]
+                : typeof meta?.["uri"] === "string"
+                  ? meta["uri"]
+                  : profile.file_path && !profile.file_path.startsWith("{")
+                    ? profile.file_path
+                    : "mongodb://127.0.0.1:27017";
             set({
               ...basePatch,
               host: profile.host ?? "127.0.0.1",
@@ -3839,11 +4160,15 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               mongoTlsEnabled: profile.tls_enabled,
               mongoUri: uri,
               mongoDefaultDatabase: profile.database ?? "",
-              mongoPreferSecondaryRead: Boolean(meta?.["preferSecondaryRead"]),
+              mongoPreferSecondaryRead: Boolean(
+                extraOpts?.["preferSecondaryRead"] ?? meta?.["preferSecondaryRead"],
+              ),
               mongoMaxTimeMs:
-                typeof meta?.["defaultMaxTimeMs"] === "number"
-                  ? String(meta["defaultMaxTimeMs"])
-                  : "5000",
+                typeof extraOpts?.["defaultMaxTimeMs"] === "number"
+                  ? String(extraOpts["defaultMaxTimeMs"])
+                  : typeof meta?.["defaultMaxTimeMs"] === "number"
+                    ? String(meta["defaultMaxTimeMs"])
+                    : "5000",
             });
             break;
           }
@@ -3878,6 +4203,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               ...basePatch,
               host: profile.host ?? "127.0.0.1",
               port: profile.port !== null ? String(profile.port) : "11211",
+              tlsEnabled: profile.tls_enabled,
+              tlsAcceptInvalidCerts: Boolean(extraOpts?.["tlsAcceptInvalidCerts"]),
+              tlsCaCertPem:
+                typeof extraOpts?.["tlsCaCertPem"] === "string" ? extraOpts["tlsCaCertPem"] : "",
             });
             break;
           }
@@ -3914,6 +4243,9 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           profileFolder: "",
           profileColorTag: "terracotta",
           profileFavorite: false,
+          bigqueryProjectId: "",
+          bigqueryEndpointUrl: "",
+          esAuthMode: "none",
         });
       },
 
@@ -3934,6 +4266,29 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       },
 
       async loadAppSettings() {
+        if (!canInvokeNativeIpc()) {
+          const current = get().appSettings;
+          const preview = readPreviewSettings();
+          const merged: AppSettings = {
+            ...current,
+            auto_check_updates: true,
+            update_channel: "stable",
+            update_feed_url: null,
+            skipped_update_version: null,
+            ...preview,
+          };
+          applyThemeToDocument(merged.theme);
+          const normalizedLocale = normalizeLocaleId(merged.locale);
+          if (normalizedLocale) {
+            useI18nStore.getState().setLocale(normalizedLocale);
+          }
+          set({
+            appSettings: merged,
+            appSettingsLoaded: true,
+            securityPolicy: buildLocalPreviewSecurityPolicy(merged),
+          });
+          return;
+        }
         try {
           const settings = ipc.getAppSettings ? await ipc.getAppSettings() : null;
           const policy = ipc.getEffectiveSecurityPolicy
@@ -3946,12 +4301,21 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               useI18nStore.getState().setLocale(normalizedLocale);
             }
             set({
-              appSettings: settings,
+              appSettings: {
+                auto_check_updates: true,
+                update_channel: "stable",
+                update_feed_url: null,
+                skipped_update_version: null,
+                ...settings,
+              },
+              appSettingsLoaded: true,
               pageSize:
                 settings.default_page_size > 0 ? settings.default_page_size : DEFAULT_PAGE_SIZE,
               docPageSize:
                 settings.default_page_size > 0 ? settings.default_page_size : DEFAULT_PAGE_SIZE,
             });
+          } else {
+            set({ appSettingsLoaded: true });
           }
           if (policy) {
             set((state) => ({
@@ -3962,6 +4326,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             }));
           }
         } catch {
+          set({ appSettingsLoaded: true });
           // Ignore non-Tauri test environments during initial mount hydration
         }
       },
@@ -3971,13 +4336,24 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         if (securityPolicy?.managedByEnterprisePolicy) {
           return;
         }
-        if (!ipc.updateAppSettings) {
-          return;
-        }
         const nextSettings: AppSettings = {
           ...appSettings,
           air_gapped: enabled,
         };
+        if (!canInvokeNativeIpc()) {
+          writePreviewSettings(nextSettings);
+          set({
+            appSettings: nextSettings,
+            securityPolicy: buildLocalPreviewSecurityPolicy(nextSettings),
+          });
+          useToastStore
+            .getState()
+            .pushToast(enabled ? "Air-Gapped mode enabled" : "Air-Gapped mode disabled", "info");
+          return;
+        }
+        if (!ipc.updateAppSettings) {
+          return;
+        }
         try {
           await ipc.updateAppSettings(nextSettings);
           set({ appSettings: nextSettings });
@@ -4002,11 +4378,15 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         };
         applyThemeToDocument(theme);
         set({ appSettings: nextSettings });
+        if (!canInvokeNativeIpc()) {
+          writePreviewSettings(nextSettings);
+          return;
+        }
         if (ipc.updateAppSettings) {
           try {
             await ipc.updateAppSettings(nextSettings);
-          } catch (err) {
-            applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
+          } catch {
+            // Keep theme applied cleanly without injecting a tab errorMessage that dismisses WelcomeWorkspace
           }
         }
       },
@@ -4019,6 +4399,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           locale,
         };
         set({ appSettings: nextSettings });
+        if (!canInvokeNativeIpc()) {
+          writePreviewSettings(nextSettings);
+          return;
+        }
         if (ipc.updateAppSettings) {
           try {
             await ipc.updateAppSettings(nextSettings);
@@ -4028,21 +4412,200 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
       },
 
-      async checkForUpdates() {
+      async checkForUpdates(options) {
+        const silent = Boolean(options?.silent);
+        if (!canInvokeNativeIpc()) {
+          const airGapped = Boolean(get().appSettings.air_gapped);
+          const previewStatus: UpdateCheckStatus = {
+            allowed: !airGapped,
+            updateAvailable: false,
+            currentVersion: "0.2.0",
+            latestVersion: null,
+            reason: airGapped
+              ? "Update checks are disabled while Air-Gapped mode is active."
+              : "Desktop runtime required for signed update checks (browser preview).",
+            airGapped,
+            managedByEnterprisePolicy: false,
+            requireSignedVersion: true,
+            mode: "disabled",
+            canAutoInstall: false,
+          };
+          set({ updateCheckStatus: previewStatus, securityCheckError: null });
+          return previewStatus;
+        }
         if (!ipc.checkForUpdates) {
           return null;
         }
-        set({ securityCheckError: null });
+        if (!silent) {
+          set({ securityCheckError: null });
+        }
         try {
           const status = await ipc.checkForUpdates();
-          set({ updateCheckStatus: status, securityCheckError: null });
+          const skipped = get().appSettings.skipped_update_version ?? null;
+          const isSkipped = Boolean(status.latestVersion && skipped === status.latestVersion);
+          set((state) => ({
+            updateCheckStatus: status,
+            securityCheckError: null,
+            updateBannerDismissed: status.updateAvailable
+              ? silent && isSkipped
+                ? true
+                : false
+              : state.updateBannerDismissed,
+          }));
           return status;
         } catch (err) {
+          if (silent) {
+            return null;
+          }
           const msg = formatError(err);
           set({ securityCheckError: msg });
           applyTabPatch(get().activeTabId, { errorMessage: msg });
           return null;
         }
+      },
+
+      async installAvailableUpdate() {
+        if (!ipc.installAvailableUpdate) {
+          return false;
+        }
+        const status = get().updateCheckStatus;
+        if (!status?.allowed || !status.canAutoInstall) {
+          return false;
+        }
+        set({
+          updateInstallState: "downloading",
+          updateInstallError: null,
+          updateProgress: {
+            downloadedBytes: 0,
+            totalBytes: null,
+            percent: 0,
+            stage: "downloading",
+          },
+        });
+        let unlisten: (() => void) | null = null;
+        try {
+          const subscribe = ipc.listenUpdateProgress ?? listenUpdateProgress;
+          unlisten = await subscribe((ev) => {
+            set({
+              updateProgress: ev,
+              updateInstallState: ev.stage === "verifying" ? "verifying" : "downloading",
+            });
+          });
+          const res = await ipc.installAvailableUpdate();
+          if (res.installed) {
+            set({
+              updateInstallState: "ready",
+              updateBannerDismissed: false,
+              updateInstallError: null,
+              updateProgress: {
+                downloadedBytes: get().updateProgress?.downloadedBytes ?? 0,
+                totalBytes: get().updateProgress?.totalBytes ?? null,
+                percent: 100,
+                stage: "ready",
+              },
+            });
+            return true;
+          }
+          set({ updateInstallState: "idle" });
+          return false;
+        } catch (err) {
+          const msg = formatError(err);
+          set({
+            updateInstallState: "error",
+            updateInstallError: msg,
+          });
+          useToastStore.getState().pushToast(msg, "error", 5000);
+          return false;
+        } finally {
+          try {
+            unlisten?.();
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+      },
+
+      async relaunchApp() {
+        if (ipc.relaunchApp) {
+          try {
+            await ipc.relaunchApp();
+          } catch (err) {
+            const msg = formatError(err);
+            set({ updateInstallError: msg });
+            useToastStore.getState().pushToast(msg, "error", 5000);
+          }
+        }
+      },
+
+      dismissUpdateBanner() {
+        set({ updateBannerDismissed: true });
+      },
+
+      openUpdateBanner() {
+        set({ updateBannerDismissed: false });
+      },
+
+      async skipUpdateVersion(version) {
+        const trimmed = version.trim();
+        set({ updateBannerDismissed: true });
+        await get().saveUpdatePreferences({
+          skipped_update_version: trimmed || null,
+        });
+      },
+
+      async saveUpdatePreferences(patch) {
+        const current = get().appSettings;
+        let normalizedFeedUrl: string | null | undefined =
+          patch.update_feed_url !== undefined ? patch.update_feed_url : current.update_feed_url;
+        if (typeof normalizedFeedUrl === "string") {
+          const trimmed = normalizedFeedUrl.trim();
+          if (!trimmed) {
+            normalizedFeedUrl = null;
+          } else {
+            if (
+              !trimmed.startsWith("https://") ||
+              /\s/.test(trimmed) ||
+              trimmed.includes("?") ||
+              trimmed.includes("#") ||
+              trimmed.slice("https://".length).split("/")[0]?.includes("@")
+            ) {
+              return {
+                ok: false,
+                error: "Update feed URL must be a valid https:// origin without credentials or query params.",
+              };
+            }
+            normalizedFeedUrl = trimmed.replace(/\/+$/, "");
+          }
+        }
+
+        const nextSettings: AppSettings = {
+          ...current,
+          ...(patch.auto_check_updates !== undefined
+            ? { auto_check_updates: patch.auto_check_updates }
+            : {}),
+          ...(patch.update_channel !== undefined ? { update_channel: patch.update_channel } : {}),
+          ...(patch.update_feed_url !== undefined
+            ? { update_feed_url: normalizedFeedUrl ?? null }
+            : {}),
+          ...(patch.skipped_update_version !== undefined
+            ? { skipped_update_version: patch.skipped_update_version }
+            : {}),
+        };
+
+        if (!canInvokeNativeIpc()) {
+          writePreviewSettings(nextSettings);
+          set({ appSettings: nextSettings });
+          return { ok: true };
+        }
+        if (ipc.updateAppSettings) {
+          try {
+            await ipc.updateAppSettings(nextSettings);
+          } catch (err) {
+            return { ok: false, error: formatError(err) };
+          }
+        }
+        set({ appSettings: nextSettings });
+        return { ok: true };
       },
 
       async loadQueryHistory(search, limit = 100, allProfiles = false) {
@@ -4303,7 +4866,9 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           }
         }
         if (!stmtSql) {
-          stmtSql = extractStatementAtOffset(sql, byteOffset)?.sql ?? sql;
+          // Convert UTF-8 byte offset back to UTF-16 code-unit index for CJK/emoji safety!
+          const utf16Offset = utf8ByteOffsetToUtf16Index(sql, byteOffset);
+          stmtSql = extractStatementAtOffset(sql, utf16Offset)?.sql ?? sql;
         }
         await get().executeSqlText(stmtSql, { tabIdOverride: originTabId });
       },
@@ -4474,6 +5039,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             category: /^\s*(CREATE|ALTER|DROP|TRUNCATE)\b/i.test(sqlText) ? "ddl" : "query",
             status: "ok",
             summary: sqlText.trim().replace(/\s+/g, " ").slice(0, 140),
+            rawSql: redactSqlForClientStorage(sqlText),
             elapsedMs: primaryMeta.elapsed_ms,
             rowCount: primaryMeta.is_result_set ? primaryMeta.total_rows : primaryMeta.rows_affected,
           });
@@ -4509,6 +5075,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             category: "query",
             status: "error",
             summary: sqlText.trim().replace(/\s+/g, " ").slice(0, 140),
+            rawSql: redactSqlForClientStorage(sqlText),
             detail: msg,
           });
           return { ok: false, error: msg };
@@ -4816,6 +5383,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               dialect: engineToSqlDialect(targetEngine, spannerDialect),
               csvFormulaGuard,
             });
+            const { downloadTextFile } = await import("../utils/exportData");
             downloadTextFile(resp.content, `cairn-export-all.${format}`);
             useToastStore
               .getState()
@@ -4833,6 +5401,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         if (!pageData) {
           return;
         }
+        const { downloadTextFile, exportArrowPage } = await import("../utils/exportData");
         const content = exportArrowPage(pageData, format, {
           engine: targetEngine,
           spannerDialect,
@@ -5453,6 +6022,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               format,
               csvFormulaGuard,
             });
+            const { downloadTextFile } = await import("../utils/exportData");
             downloadTextFile(resp.content, `cairn-documents-all.${format}`);
             useToastStore
               .getState()
@@ -5469,6 +6039,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         if (documents.length === 0) {
           return;
         }
+        const { downloadTextFile, exportDocuments } = await import("../utils/exportData");
         const content = exportDocuments(documents, format, csvFormulaGuard);
         downloadTextFile(content, `cairn-documents-page.${format}`);
         useToastStore
@@ -5648,7 +6219,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               ...(liveTab?.kvCliOutput ?? []),
               `> ${redactedDisplay}`,
               `${outcome.reply_text} (${outcome.elapsed_ms} ms)`,
-            ],
+            ].slice(-MAX_KV_CLI_LINES),
           });
           appendActivity({
             tabId: originTabId,
@@ -5677,7 +6248,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               ...(liveTab?.kvCliOutput ?? []),
               `> ${redactedDisplay}`,
               `ERROR: ${msg}`,
-            ],
+            ].slice(-MAX_KV_CLI_LINES),
           });
         }
       },

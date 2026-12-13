@@ -39,10 +39,13 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::http_util::{error_body_preview, upgrade_to_https_if_requested};
+
 pub use codec::{
     build_dynamodb_find_request, build_dynamodb_key_map, decode_attribute_value,
     decode_dynamodb_item, encode_attribute_value, encode_dynamodb_item, is_typed_attribute_value,
-    is_typed_dynamodb_item, parse_and_encode_dynamodb_item, DynamoFindRequest, DynamoKeyAttr,
+    is_typed_dynamodb_item, is_valid_dynamodb_number_str, parse_and_encode_dynamodb_item,
+    DynamoFindRequest, DynamoKeyAttr,
 };
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Document];
@@ -52,7 +55,6 @@ const MAX_METRICS_TABLES: usize = 32;
 const MAX_PAGINATION_PAGES: usize = 500;
 const MAX_BATCH_WRITE_ITEMS: usize = 25;
 const MAX_UNPROCESSED_RETRIES: usize = 5;
-const MAX_ERROR_BODY_PREVIEW: usize = 512;
 
 /// Standard AWS regions offered in `list_databases` alongside the active configured region.
 const STANDARD_AWS_REGIONS: &[&str] = &[
@@ -274,7 +276,7 @@ impl DynamoDbDriver {
             service: "dynamodb",
             access_key_id: self.opts.access_key_id.trim(),
             secret_access_key: &self.opts.secret_access_key,
-            session_token: self.opts.session_token.as_ref(),
+            session_token: self.opts.session_token.as_ref().filter(|s| !s.is_empty()),
             amz_date: &amz_date,
             extra_headers: &extra,
             payload: &payload,
@@ -336,8 +338,10 @@ impl DynamoDbDriver {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                Some(next) => start_table = Some(next.to_string()),
-                None => break,
+                Some(next) if start_table.as_deref() != Some(next) => {
+                    start_table = Some(next.to_string());
+                }
+                _ => break,
             }
         }
         names.sort();
@@ -462,9 +466,7 @@ fn build_dynamodb_endpoint(
     };
 
     let (mut http_cfg, base_path) = HttpClientConfig::from_url(&raw_url)?;
-    if opts.tls.enabled && matches!(http_cfg.scheme, HttpScheme::Http) {
-        http_cfg.scheme = HttpScheme::Https;
-    }
+    upgrade_to_https_if_requested(&mut http_cfg, &raw_url, opts.tls.enabled);
     let mut tls_cfg = opts.tls.clone();
     tls_cfg.enabled = matches!(http_cfg.scheme, HttpScheme::Https);
     http_cfg.tls = tls_cfg;
@@ -509,14 +511,8 @@ fn map_dynamodb_http_error(status: u16, body: &str) -> CairnError {
                 .or_else(|| v.get("Message"))
                 .and_then(Value::as_str)
         })
-        .unwrap_or_else(|| {
-            let trimmed = body.trim();
-            if trimmed.len() > MAX_ERROR_BODY_PREVIEW {
-                &trimmed[..MAX_ERROR_BODY_PREVIEW]
-            } else {
-                trimmed
-            }
-        });
+        .map(str::to_string)
+        .unwrap_or_else(|| error_body_preview(body));
 
     let full = if err_type.is_empty() {
         format!("DynamoDB HTTP {status}: {err_msg}")
@@ -672,8 +668,16 @@ impl DocumentDriver for DynamoDbDriver {
         );
 
         let started = Instant::now();
-        let key_schema = self.get_or_fetch_key_schema(&table, &op_cancel).await;
         let mut writer = NdjsonPageWriter::create(&self.spill_dir)?;
+        if spec.limit == Some(0) {
+            let handle = writer.finish()?;
+            return Ok(DocumentExecutionOutcome {
+                handle,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+
+        let key_schema = self.get_or_fetch_key_schema(&table, &op_cancel).await;
         let mut written: u64 = 0;
         let mut last_key: Option<Value> = None;
 
@@ -718,9 +722,14 @@ impl DocumentDriver for DynamoDbDriver {
             if spec.limit.is_some_and(|lim| written >= lim) {
                 break;
             }
-            match resp.get("LastEvaluatedKey").filter(|v| !v.is_null()) {
-                Some(next_key) => last_key = Some(next_key.clone()),
-                None => break,
+            match resp
+                .get("LastEvaluatedKey")
+                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+            {
+                Some(next_key) if last_key.as_ref() != Some(next_key) => {
+                    last_key = Some(next_key.clone());
+                }
+                _ => break,
             }
         }
 
@@ -785,9 +794,17 @@ impl DocumentDriver for DynamoDbDriver {
         let key_schema = self.get_or_fetch_key_schema(table, &ctx.cancel).await;
         let key_map = build_dynamodb_key_map(filter_json, &key_schema)?;
         let mut item = parse_and_encode_dynamodb_item(replacement_json)?;
-        // Ensure key attributes from filter are preserved in the replacement item.
-        for (k, v) in key_map {
-            item.entry(k).or_insert(v);
+        // Enforce primary key immutability: reject conflicting key values in `replacement_json`
+        // (which would silently create a separate item in DynamoDB) and inject any omitted keys.
+        for (k, expected_val) in key_map {
+            if let Some(existing) = item.get(&k) {
+                if existing != &expected_val {
+                    return Err(CairnError::invalid_input(format!(
+                        "DynamoDB replace_document cannot mutate primary key attribute `{k}`"
+                    )));
+                }
+            }
+            item.insert(k, expected_val);
         }
 
         let body = serde_json::json!({

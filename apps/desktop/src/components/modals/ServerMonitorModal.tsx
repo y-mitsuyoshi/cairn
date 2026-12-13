@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { useI18n } from "../../i18n";
 import type {
   EnvironmentTag,
   ServerMetricsSnapshot,
@@ -23,7 +24,7 @@ export interface ServerMonitorModalProps {
 function MetricSparkline({ samples }: { samples: number[] }) {
   if (samples.length < 2) {
     return (
-      <div className="flex h-10 items-center text-[10px] text-slate-400">
+      <div className="flex h-10 items-center text-[10px] text-[var(--text-muted)]">
         Collecting trend...
       </div>
     );
@@ -68,6 +69,7 @@ export function ServerMonitorModal({
   onRefresh,
   onKillProcess,
 }: ServerMonitorModalProps) {
+  const { t } = useI18n();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const onRefreshRef = useRef(onRefresh);
@@ -148,7 +150,7 @@ export function ServerMonitorModal({
       role="dialog"
       aria-modal="true"
       aria-label="Server Monitor & Diagnostics"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-6 backdrop-blur-xs dark:bg-slate-950/75"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-6 backdrop-blur-[2px]"
       onClick={onClose}
       onKeyDown={(e) => {
         if (e.key === "Escape") {
@@ -174,28 +176,29 @@ export function ServerMonitorModal({
     >
       <div
         ref={dialogRef}
-        className="flex max-h-[86vh] w-full max-w-4xl flex-col overflow-hidden rounded-lg border border-slate-300 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+        style={{ boxShadow: "var(--shadow-modal)" }}
+        className="flex max-h-[86vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-4 py-3">
           <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Server Monitor &amp; Active Processes
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+              {t("modal.serverMonitor")} &amp; Active Processes
             </h2>
             {metrics ? (
-              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
+              <span className="rounded bg-[var(--env-dev-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--env-dev)]">
                 {metrics.summary}
               </span>
             ) : null}
           </div>
           <div className="flex items-center gap-2 text-xs">
-            <label className="flex cursor-pointer items-center gap-1.5 text-slate-600 dark:text-slate-300">
+            <label className="flex cursor-pointer items-center gap-1.5 text-[var(--text-secondary)]">
               <input
                 type="checkbox"
                 checked={autoRefresh}
                 disabled={!connected}
                 onChange={(e) => setAutoRefresh(e.target.checked)}
-                className="h-3.5 w-3.5 accent-emerald-500"
+                className="h-3.5 w-3.5 accent-[var(--accent-solid)]"
               />
               <span>Auto-refresh (5s)</span>
             </label>
@@ -203,16 +206,16 @@ export function ServerMonitorModal({
               type="button"
               disabled={!connected}
               onClick={() => void onRefresh()}
-              className="rounded border border-slate-300 px-2.5 py-1 text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
             >
-              Refresh
+              {t("schema.refresh")}
             </button>
             <button
               type="button"
               onClick={onClose}
-              className="rounded border border-slate-300 px-2.5 py-1 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              Close
+              {t("common.close")}
             </button>
           </div>
         </div>
@@ -221,13 +224,13 @@ export function ServerMonitorModal({
           {errorMessage ? (
             <div
               role="alert"
-              className="rounded border border-red-500/40 bg-red-50 px-3 py-2 font-mono text-xs text-red-800 dark:bg-red-950/40 dark:text-red-200"
+              className="rounded-lg border border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] px-3 py-2 font-mono text-xs text-[var(--env-prod)]"
             >
               {errorMessage}
             </div>
           ) : null}
           {!connected ? (
-            <p className="py-8 text-center text-slate-500">
+            <p className="py-8 text-center text-[var(--text-muted)]">
               Connect to a database server to view live metrics and active sessions.
             </p>
           ) : (
@@ -237,21 +240,23 @@ export function ServerMonitorModal({
                 {(metrics?.metrics ?? []).map((m) => (
                   <div
                     key={m.key}
-                    className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/70"
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5"
                   >
-                    <div className="text-[10px] uppercase text-slate-500">{m.label}</div>
-                    <div className="mt-0.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    <div className="text-[10px] uppercase text-[var(--text-muted)]">{m.label}</div>
+                    <div className="mt-0.5 font-mono tabular-nums text-sm font-semibold text-[var(--text-primary)]">
                       {m.value}
                       {m.unit ? (
-                        <span className="ml-1 text-[10px] font-normal text-slate-500">
+                        <span className="ml-1 text-[10px] font-normal text-[var(--text-muted)]">
                           {m.unit}
                         </span>
                       ) : null}
                     </div>
                   </div>
                 ))}
-                <div className="rounded border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-950/70">
-                  <div className="text-[10px] uppercase text-slate-500">{primaryMetricLabel}</div>
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5">
+                  <div className="text-[10px] uppercase text-[var(--text-muted)]">
+                    {primaryMetricLabel}
+                  </div>
                   <MetricSparkline samples={metricHistory} />
                 </div>
               </div>
@@ -259,40 +264,40 @@ export function ServerMonitorModal({
               {/* Active Server Processes / Sessions Table */}
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
-                  <h3 className="font-semibold text-slate-700 dark:text-slate-300">
+                  <h3 className="font-semibold text-[var(--text-primary)]">
                     Active Processes / Queries ({processes.length})
                   </h3>
                   {readOnly ? (
-                    <span className="text-[11px] text-amber-700 dark:text-amber-300">
+                    <span className="text-[11px] text-[var(--env-staging)]">
                       Read-Only active (process termination disabled)
                     </span>
                   ) : null}
                 </div>
                 {processes.length === 0 ? (
-                  <p className="rounded border border-slate-200 bg-slate-50 p-4 text-center text-slate-500 dark:border-slate-800 dark:bg-slate-950/50">
+                  <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4 text-center text-[var(--text-muted)]">
                     No active server processes reported for this engine.
                   </p>
                 ) : (
-                  <div className="overflow-auto rounded border border-slate-200 dark:border-slate-800">
+                  <div className="overflow-auto rounded-xl border border-[var(--border-subtle)]">
                     <table className="w-full border-collapse font-mono text-[11px]">
-                      <thead className="bg-slate-100 text-slate-700 dark:bg-slate-950 dark:text-slate-300">
+                      <thead className="bg-[var(--bg-elevated)] text-[var(--text-secondary)]">
                         <tr>
-                          <th className="border-b border-slate-200 px-2 py-1.5 text-left dark:border-slate-800">
+                          <th className="border-b border-[var(--border-subtle)] px-2 py-1.5 text-left">
                             ID
                           </th>
-                          <th className="border-b border-slate-200 px-2 py-1.5 text-left dark:border-slate-800">
+                          <th className="border-b border-[var(--border-subtle)] px-2 py-1.5 text-left">
                             User / Host
                           </th>
-                          <th className="border-b border-slate-200 px-2 py-1.5 text-left dark:border-slate-800">
+                          <th className="border-b border-[var(--border-subtle)] px-2 py-1.5 text-left">
                             DB / State
                           </th>
-                          <th className="border-b border-slate-200 px-2 py-1.5 text-right dark:border-slate-800">
+                          <th className="border-b border-[var(--border-subtle)] px-2 py-1.5 text-right">
                             Duration
                           </th>
-                          <th className="border-b border-slate-200 px-2 py-1.5 text-left dark:border-slate-800">
+                          <th className="border-b border-[var(--border-subtle)] px-2 py-1.5 text-left">
                             Query / Command
                           </th>
-                          <th className="border-b border-slate-200 px-2 py-1.5 text-right dark:border-slate-800">
+                          <th className="border-b border-[var(--border-subtle)] px-2 py-1.5 text-right">
                             Action
                           </th>
                         </tr>
@@ -301,7 +306,7 @@ export function ServerMonitorModal({
                         {processes.map((proc) => (
                           <tr
                             key={proc.id}
-                            className="border-b border-slate-200 text-slate-800 dark:border-slate-800 dark:text-slate-200"
+                            className="border-b border-[var(--border-subtle)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]/60"
                           >
                             <td className="px-2 py-1.5 font-semibold">{proc.id}</td>
                             <td className="px-2 py-1.5">
@@ -312,7 +317,7 @@ export function ServerMonitorModal({
                               {proc.database ?? "-"}
                               {proc.state ? ` · ${proc.state}` : ""}
                             </td>
-                            <td className="px-2 py-1.5 text-right">
+                            <td className="px-2 py-1.5 text-right tabular-nums">
                               {proc.durationMs !== null && proc.durationMs !== undefined
                                 ? `${proc.durationMs} ms`
                                 : "-"}
@@ -331,16 +336,16 @@ export function ServerMonitorModal({
                                         // Pass confirmedDangerous = true ONLY after explicit user 2-step confirmation click
                                         void onKillProcess(proc.id, true);
                                       }}
-                                      className="rounded bg-red-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-red-500"
+                                      className="rounded-md bg-[var(--env-prod)] px-2 py-0.5 text-[10px] font-semibold text-white hover:opacity-90"
                                     >
                                       {isProd ? "Confirm Prod Kill" : "Confirm Kill"}
                                     </button>
                                     <button
                                       type="button"
                                       onClick={() => setConfirmKillId(null)}
-                                      className="rounded px-1 text-[10px] text-slate-500"
+                                      className="rounded px-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                                     >
-                                      Cancel
+                                      {t("conn.cancel")}
                                     </button>
                                   </div>
                                 ) : (
@@ -348,13 +353,13 @@ export function ServerMonitorModal({
                                     type="button"
                                     aria-label={`Kill process ${proc.id}`}
                                     onClick={() => setConfirmKillId(proc.id)}
-                                    className="rounded border border-red-500/40 px-2 py-0.5 text-[10px] text-red-600 hover:bg-red-500/15 dark:text-red-300"
+                                    className="rounded-md border border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] px-2 py-0.5 text-[10px] text-[var(--env-prod)] hover:opacity-90"
                                   >
                                     Kill
                                   </button>
                                 )
                               ) : (
-                                <span className="text-slate-400">—</span>
+                                <span className="text-[var(--text-muted)]">—</span>
                               )}
                             </td>
                           </tr>

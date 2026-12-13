@@ -1302,9 +1302,15 @@ async fn mssql_e2e_tds74_prelogin_login7_xor_ro_intent_nbcrow_and_attention_canc
                 let resp = [0x01, 0x00, 0x06, 0x00, 0x01, 0xFF, PRELOGIN_ENCRYPT_NOT_SUP];
                 write_mock_tds_packet(&mut sock, TDS_PACKET_TABULAR_RESULT, &resp).await;
             } else if ptype == TDS_PACKET_LOGIN7 {
-                // Assert ReadOnlyIntent bit (0x20) in OptionFlags3 (byte 27)
+                // Assert ReadOnlyIntent bit (0x20) in TypeFlags (byte 26), NOT OptionFlags3 (byte 27)
+                let type_flags = payload[26];
                 let opt3 = payload[27];
-                if (opt3 & 0x20) != 0 {
+                assert_eq!(
+                    opt3 & 0x20,
+                    0,
+                    "fReadOnlyIntent must not be in OptionFlags3"
+                );
+                if (type_flags & 0x20) != 0 {
                     *saw_ro_intent_srv.lock().unwrap() = true;
                 }
                 let mut tokens = Vec::new();
@@ -1608,4 +1614,191 @@ fn pg_flavor_detection_and_all_connect_options_redact_secrets_in_debug() {
             "secret leaked in Debug output: {dbg}"
         );
     }
+}
+
+#[tokio::test]
+async fn round5_security_utf8_mssql_cassandra_clickhouse_pg_and_ssh_regressions() {
+    // 1. Cross-driver UTF-8 explain prefix stripper must never panic on multi-byte SQL
+    assert_eq!(
+        cairn_drivers_sql::strip_leading_explain_prefix("-- 日本語\nSELECT 1"),
+        "-- 日本語\nSELECT 1"
+    );
+    assert_eq!(
+        cairn_drivers_sql::strip_leading_explain_prefix("EXPLAIN 日本語"),
+        "日本語"
+    );
+
+    // 2. MSSQL LOGIN7 fReadOnlyIntent in header[26], semicolon-free T-SQL RO, odd-byte UTF-16LE
+    let login7 = cairn_drivers_sql::mssql::wire::encode_login7(
+        &cairn_drivers_sql::mssql::wire::Login7Params {
+            host: "127.0.0.1",
+            database: "master",
+            username: "sa",
+            password: None,
+            access_token: None,
+            read_only_intent: true,
+        },
+    )
+    .unwrap();
+    assert_ne!(login7[26] & 0x20, 0);
+    assert_eq!(login7[27] & 0x20, 0);
+
+    assert!(!cairn_drivers_sql::is_tsql_read_only_safe(
+        "SELECT 1\nDROP TABLE users"
+    ));
+    assert!(!cairn_drivers_sql::is_tsql_read_only_safe(
+        "SELECT * INTO leaked FROM users"
+    ));
+    assert!(!cairn_drivers_sql::is_tsql_read_only_safe(
+        "SELECT 1 EXEC xp_cmdshell 'whoami'"
+    ));
+    assert!(cairn_drivers_sql::is_tsql_read_only_safe(
+        "SELECT id FROM orders ORDER BY id OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY"
+    ));
+    assert!(cairn_drivers_sql::mssql::wire::decode_utf16le_checked(&[0x41, 0x00, 0x42]).is_err());
+
+    // 3. MSSQL explain_structured MUST propagate SET SHOWPLAN_XML ON error and NEVER run target SQL
+    let saw_raw_sql = Arc::new(Mutex::new(false));
+    let saw_raw_sql_srv = Arc::clone(&saw_raw_sql);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        while let Some((ptype, payload)) = read_mock_tds_packet(&mut sock).await {
+            if ptype == TDS_PACKET_PRELOGIN {
+                let resp = [0x01, 0x00, 0x06, 0x00, 0x01, 0xFF, PRELOGIN_ENCRYPT_NOT_SUP];
+                write_mock_tds_packet(&mut sock, TDS_PACKET_TABULAR_RESULT, &resp).await;
+            } else if ptype == TDS_PACKET_LOGIN7 {
+                let mut tokens = Vec::new();
+                push_tds_done(&mut tokens, 0, 0);
+                write_mock_tds_packet(&mut sock, TDS_PACKET_TABULAR_RESULT, &tokens).await;
+            } else if ptype == TDS_PACKET_SQL_BATCH {
+                let sql_utf16 = &payload[22..];
+                let units: Vec<u16> = sql_utf16
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let sql = String::from_utf16_lossy(&units);
+                if sql.contains("SHOWPLAN_XML ON") {
+                    // Return TDS ERROR token (class 14 = permission denied)
+                    let mut err_body = Vec::new();
+                    err_body.extend_from_slice(&262i32.to_le_bytes());
+                    err_body.push(1); // state
+                    err_body.push(14); // class >= 11 (fatal)
+                    let msg_u16 = encode_utf16le("SHOWPLAN permission denied");
+                    err_body.extend_from_slice(&((msg_u16.len() / 2) as u16).to_le_bytes());
+                    err_body.extend_from_slice(&msg_u16);
+                    push_tds_b_varchar(&mut err_body, "mock-srv");
+                    push_tds_b_varchar(&mut err_body, "");
+                    err_body.extend_from_slice(&1i32.to_le_bytes());
+                    let mut tokens = vec![0xAA];
+                    tokens.extend_from_slice(&(err_body.len() as u16).to_le_bytes());
+                    tokens.extend_from_slice(&err_body);
+                    push_tds_done(&mut tokens, 0, 0);
+                    write_mock_tds_packet(&mut sock, TDS_PACKET_TABULAR_RESULT, &tokens).await;
+                } else {
+                    *saw_raw_sql_srv.lock().unwrap() = true;
+                    let mut tokens = Vec::new();
+                    push_tds_done(&mut tokens, 0, 0);
+                    write_mock_tds_packet(&mut sock, TDS_PACKET_TABULAR_RESULT, &tokens).await;
+                }
+            }
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let ms_drv = MssqlDriver::connect(
+        MssqlConnectOptions {
+            host: "127.0.0.1".to_string(),
+            port,
+            database: "master".to_string(),
+            username: "sa".to_string(),
+            password: Some(SecretString::new("pw")),
+            access_token: None,
+            read_only: false,
+            tls: TlsConfig::default(),
+            tls_strict_tds8: false,
+            spill_dir: Some(dir.path().to_path_buf()),
+            connect_timeout: Some(Duration::from_secs(5)),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+    let err = ms_drv
+        .relational()
+        .unwrap()
+        .explain_structured(&ctx, "DROP TABLE users", false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("SHOWPLAN permission denied"));
+    assert!(
+        !*saw_raw_sql.lock().unwrap(),
+        "raw SQL must NEVER execute when SET SHOWPLAN_XML ON fails"
+    );
+    ms_drv.disconnect().await.unwrap();
+    server.abort();
+
+    // 4. Cassandra WARNING (0x08) + TRACING (0x02) frame stripping, COMPRESSION rejection & USE RO bypass
+    assert!(!is_cql_read_only_safe("USE app_ks; DROP TABLE users;"));
+    assert!(is_cql_read_only_safe("USE app_ks; SELECT * FROM events;"));
+
+    let mut flagged_body = Vec::new();
+    flagged_body.extend_from_slice(&[0x11u8; 16]); // TRACING UUID
+    flagged_body.extend_from_slice(&1u16.to_be_bytes()); // 1 warning
+    cql_write_str(
+        &mut flagged_body,
+        "Aggregation query used without partition key",
+    );
+    flagged_body.extend_from_slice(&1i32.to_be_bytes()); // RESULT kind = Void
+    let mut raw_frame = vec![
+        0x84, // response v4
+        cairn_drivers_sql::cassandra::wire::CQL_FLAG_TRACING
+            | cairn_drivers_sql::cassandra::wire::CQL_FLAG_WARNING,
+    ];
+    raw_frame.extend_from_slice(&1i16.to_be_bytes());
+    raw_frame.push(OP_RESULT);
+    raw_frame.extend_from_slice(&(flagged_body.len() as u32).to_be_bytes());
+    raw_frame.extend_from_slice(&flagged_body);
+    let mut cur = Cursor::new(raw_frame);
+    let parsed_frame = cairn_drivers_sql::cassandra::wire::read_cql_frame(&mut cur)
+        .await
+        .unwrap();
+    assert!(matches!(
+        cairn_drivers_sql::cassandra::wire::decode_result_body(&parsed_frame.body).unwrap(),
+        cairn_drivers_sql::cassandra::wire::CqlResult::Void
+    ));
+
+    // Compressed frame MUST be rejected
+    let comp_frame = [0x84u8, 0x01, 0x00, 0x01, OP_RESULT, 0, 0, 0, 0];
+    assert!(
+        cairn_drivers_sql::cassandra::wire::read_cql_frame(&mut Cursor::new(comp_frame))
+            .await
+            .is_err()
+    );
+    // Varint > 512 bytes MUST be rejected
+    assert!(cairn_drivers_sql::cassandra::wire::decode_cql_varint(&[1u8; 513]).is_err());
+
+    // 5. ClickHouse backtick + backslash escaping & NUL byte rejection
+    let quoted = cairn_drivers_sql::clickhouse::quote_ch_ident(r"ns\`; DROP TABLE x --").unwrap();
+    assert_eq!(quoted, r"`ns\\\`; DROP TABLE x --`");
+    assert!(cairn_drivers_sql::clickhouse::quote_ch_ident("bad\0ident").is_err());
+
+    // 6. SSH IPv6 host_port_key bracketing & bracket stripping
+    assert_eq!(cairn_drivers_sql::strip_ipv6_brackets("[::1]"), "::1");
+    assert_eq!(cairn_drivers_sql::format_host_port("::1", 22), "[::1]:22");
+    assert_eq!(cairn_drivers_sql::format_host_port("[::1]", 22), "[::1]:22");
+    let ipv6_ssh = SshTunnelConfig {
+        ssh_host: "::1".to_string(),
+        ssh_port: 2222,
+        username: "ops".to_string(),
+        auth: SshAuth::Password(SecretString::new("pw")),
+        target_host: "[::1]".to_string(),
+        target_port: 5432,
+        connect_timeout: Duration::from_secs(5),
+    };
+    assert_eq!(ipv6_ssh.host_port_key(), "[::1]:2222");
 }
