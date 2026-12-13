@@ -100,7 +100,7 @@ describe("cairn Landing Page (App.tsx)", () => {
     });
 
     expect(document.documentElement.lang).toBe("ja");
-    expect(container.textContent).toContain("20種のDBを、1つの軽量アプリで。");
+    expect(container.textContent).toContain("SQL も NoSQL も、ひとつの軽快なアプリで。");
     expect(container.textContent).toContain("macOS 版をダウンロード (.dmg)");
   });
 

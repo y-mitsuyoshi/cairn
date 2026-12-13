@@ -1,9 +1,9 @@
 import type { Messages } from "./types";
 
 export const en: Messages = {
-  "meta.title": "cairn — Fast Desktop Client for 20 Databases",
+  "meta.title": "cairn — Fast, Native Desktop Database Client",
   "meta.description":
-    "Open-source (Apache-2.0) Rust desktop client for PostgreSQL, MySQL, SQLite, MongoDB, Redis, Cloud Spanner, and 14 more databases. Windows, macOS, and Linux.",
+    "Open-source (Apache-2.0) Rust desktop client for PostgreSQL, MySQL, SQLite, MongoDB, Redis, Cloud Spanner, and more SQL and NoSQL databases. Windows, macOS, and Linux.",
   "a11y.skipToContent": "Skip to main content",
   "a11y.primaryNav": "Primary navigation",
   "a11y.languageSelect": "Select language",
@@ -20,7 +20,7 @@ export const en: Messages = {
   "hero.eyebrow": "v{version} · Apache-2.0 · Open Source",
   "hero.headline": "One fast desktop client for all your databases.",
   "hero.subtitle":
-    "PostgreSQL, MySQL, SQLite, MongoDB, Redis, Cloud Spanner, and 14 more. Built in Rust, zero telemetry, safe for production.",
+    "PostgreSQL, MySQL, SQLite, MongoDB, Redis, Cloud Spanner, and more. Built in Rust, zero telemetry, safe for production.",
   "hero.downloadFor": "Download for {os} (.{format})",
   "hero.getFromMicrosoftStore": "Get from Microsoft Store",
   "hero.directDownloadExe": "Direct .exe",
@@ -93,7 +93,7 @@ export const en: Messages = {
   "features.aiByok.body":
     "Bring your own Bedrock, Claude, OpenAI, Gemini, or local LLM key to draft queries, fix errors, and inspect schema structure. Only schema metadata is sent; keys stay in your OS keychain.",
 
-  "databases.title": "20 databases, native Rust drivers.",
+  "databases.title": "SQL, NoSQL, and cloud — native Rust drivers.",
   "databases.subtitle":
     "No Java runtime, no JDBC driver hunts. Cloud Spanner runs in an isolated sidecar.",
   "databases.filterAll": "All",

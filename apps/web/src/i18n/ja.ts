@@ -1,9 +1,9 @@
 import type { Messages } from "./types";
 
 export const ja: Messages = {
-  "meta.title": "cairn — 20種類のDBに対応する軽量デスクトップクライアント",
+  "meta.title": "cairn — SQL も NoSQL も、軽快に扱う DB クライアント",
   "meta.description":
-    "PostgreSQL・MySQL・SQLite・MongoDB・Redis・Cloud Spanner など20種類に対応する Rust 製オープンソース（Apache-2.0）DBクライアント。Windows・macOS・Linux 対応。",
+    "PostgreSQL・MySQL・SQLite から MongoDB・Redis・Cloud Spanner まで。Rust 製の軽量・高セキュリティなオープンソース（Apache-2.0）DB クライアント。Windows・macOS・Linux 対応。",
   "a11y.skipToContent": "本文へスキップ",
   "a11y.primaryNav": "メインナビゲーション",
   "a11y.languageSelect": "言語を選択",
@@ -18,7 +18,7 @@ export const ja: Messages = {
   "nav.github": "GitHub",
 
   "hero.eyebrow": "v{version} · Apache-2.0 · OSS",
-  "hero.headline": "20種のDBを、1つの軽量アプリで。",
+  "hero.headline": "SQL も NoSQL も、ひとつの軽快なアプリで。",
   "hero.subtitle":
     "PostgreSQL・MySQL・SQLite から MongoDB・Redis・Cloud Spanner まで。Rust 製で起動が速く、本番の誤操作を防ぐ設計です。",
   "hero.downloadFor": "{os} 版をダウンロード (.{format})",
@@ -93,7 +93,7 @@ export const ja: Messages = {
   "features.aiByok.body":
     "手持ちの Bedrock・Claude・OpenAI・Gemini やローカル LLM のキーを設定すれば、クエリ作成・エラー修正・DB構造の確認に使えます。送信するのはスキーマ構造のみで、キーは OS キーチェーンに保存されます。",
 
-  "databases.title": "20種類のデータベースに対応。",
+  "databases.title": "SQL から NoSQL まで、ネイティブ駆動。",
   "databases.subtitle":
     "Java ランタイムや JDBC ドライバの追加導入は不要。Cloud Spanner は独立サイドカーで動作します。",
   "databases.filterAll": "すべて",

@@ -1,9 +1,9 @@
 import type { Messages } from "./types";
 
 export const es: Messages = {
-  "meta.title": "cairn — Cliente de escritorio rápido para 20 bases de datos",
+  "meta.title": "cairn — Cliente de escritorio rápido para SQL y NoSQL",
   "meta.description":
-    "Cliente de escritorio de código abierto (Apache-2.0) en Rust para PostgreSQL, MySQL, SQLite, MongoDB, Redis, Cloud Spanner y 14 motores más.",
+    "Cliente de escritorio de código abierto (Apache-2.0) en Rust para PostgreSQL, MySQL, SQLite, MongoDB, Redis, Cloud Spanner y más motores SQL y NoSQL.",
   "a11y.skipToContent": "Ir al contenido principal",
   "a11y.primaryNav": "Navegación principal",
   "a11y.languageSelect": "Seleccionar idioma",
@@ -20,7 +20,7 @@ export const es: Messages = {
   "hero.eyebrow": "v{version} · Apache-2.0 · Código abierto",
   "hero.headline": "Un solo cliente rápido y seguro para todas tus bases de datos.",
   "hero.subtitle":
-    "PostgreSQL, MySQL, SQLite, MongoDB, Redis, Cloud Spanner y 14 motores más. Hecho en Rust, sin telemetría, seguro en producción.",
+    "PostgreSQL, MySQL, SQLite, MongoDB, Redis, Cloud Spanner y más. Hecho en Rust, sin telemetría, seguro en producción.",
   "hero.downloadFor": "Descargar para {os} (.{format})",
   "hero.getFromMicrosoftStore": "Obtener en Microsoft Store",
   "hero.directDownloadExe": "Descarga directa .exe",
@@ -93,7 +93,7 @@ export const es: Messages = {
   "features.aiByok.body":
     "Usa tu propia clave de Bedrock, Claude, OpenAI, Gemini o LLM local para redactar consultas, corregir errores y revisar esquemas. Solo se envían metadatos de esquema y las claves quedan en el llavero del sistema.",
 
-  "databases.title": "20 bases de datos, controladores nativos en Rust.",
+  "databases.title": "SQL y NoSQL con controladores nativos en Rust.",
   "databases.subtitle":
     "Sin runtime de Java ni descargas de JDBC. Cloud Spanner corre en un sidecar aislado.",
   "databases.filterAll": "Todos",

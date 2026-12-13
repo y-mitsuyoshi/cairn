@@ -1,9 +1,9 @@
 import type { Messages } from "./types";
 
 export const zhCN: Messages = {
-  "meta.title": "cairn — 支持 20 种数据库的轻量桌面客户端",
+  "meta.title": "cairn — 轻量、安全的开源数据库桌面客户端",
   "meta.description":
-    "基于 Rust 与 Apache-2.0 协议的开源桌面数据库客户端，支持 PostgreSQL、MySQL、SQLite、MongoDB、Redis、Cloud Spanner 等 20 种引擎。",
+    "基于 Rust 与 Apache-2.0 协议的开源桌面数据库客户端，支持 PostgreSQL、MySQL、SQLite、MongoDB、Redis、Cloud Spanner 等主流 SQL 与 NoSQL 引擎。",
   "a11y.skipToContent": "跳至正文内容",
   "a11y.primaryNav": "主导航",
   "a11y.languageSelect": "选择语言",
@@ -18,9 +18,9 @@ export const zhCN: Messages = {
   "nav.github": "GitHub",
 
   "hero.eyebrow": "v{version} · Apache-2.0 · 开源",
-  "hero.headline": "一个轻量、安全的桌面端，连接 20 种数据库。",
+  "hero.headline": "SQL 与 NoSQL，尽在一个轻量桌面端。",
   "hero.subtitle":
-    "支持 PostgreSQL、MySQL、SQLite、MongoDB、Redis、Cloud Spanner 等 20 种引擎。Rust 原生内核，零遥测，专为生产安全设计。",
+    "支持 PostgreSQL、MySQL、SQLite、MongoDB、Redis、Cloud Spanner 等主流引擎。Rust 原生内核，零遥测，专为生产安全设计。",
   "hero.downloadFor": "下载 {os} 版本 (.{format})",
   "hero.getFromMicrosoftStore": "从 Microsoft Store 获取",
   "hero.directDownloadExe": "直接下载 .exe",
@@ -92,7 +92,7 @@ export const zhCN: Messages = {
   "features.aiByok.body":
     "接入自己的 Bedrock、Claude、OpenAI、Gemini 或本地模型密钥，用于生成查询、修复报错与理解表结构。仅发送表结构元数据，密钥仅保存在系统钥匙串。",
 
-  "databases.title": "内置 20 种数据库原生驱动。",
+  "databases.title": "主流 SQL 与 NoSQL，原生 Rust 驱动。",
   "databases.subtitle": "无需安装 Java 运行时或手动寻找 JDBC 驱动；Cloud Spanner 通过隔离 Sidecar 运行。",
   "databases.filterAll": "全部",
   "databases.group.relational": "关系型 SQL",
