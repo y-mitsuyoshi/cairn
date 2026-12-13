@@ -217,3 +217,28 @@ python3 scripts/generate-release-manifest.py \
 
 As soon as step 2 finishes, visitors on the landing page get the new installers immediately from Cloudflare's edge, and existing desktop installations pointing at `https://cairn.example.com` detect the new version automatically on their next startup or **Check for Updates** command.
 
+---
+
+## 8. Free Windows Authenticode Code Signing via SignPath Foundation (Smart App Control)
+
+To distribute direct `.exe` / `.msi` installers from the Cloudflare Landing Page without Windows 11 Smart App Control blocks at zero cost, `.github/workflows/release.yml` includes built-in optional integration with **SignPath Foundation** (`signpath/github-action-submit-signing-request@v3`).
+
+### Signing Order (Preserving Sidecar SHA-256 Pinning)
+When `SIGNPATH_API_TOKEN` and `SIGNPATH_ORGANIZATION_ID` are configured in GitHub Secrets, the `windows-latest` release job automatically signs all three layers in integrity-preserving order:
+1. Signs `cairn-plugin-spanner-x86_64-pc-windows-msvc.exe` **first** so `build.rs` pins the SHA-256 of the signed sidecar binary.
+2. Compiles `cairn-desktop.exe` (`--no-bundle`) and signs `cairn-desktop.exe`.
+3. Bundles NSIS (`.exe`) and MSI (`.msi`) with `tauri bundle`, signs both installers via SignPath, and marks `"windowsAuthenticode": true` in `downloads.json`.
+
+### Required GitHub Repository Secrets & Variables
+After your project is approved by [SignPath Foundation](https://signpath.org/) (see [`CODE_SIGNING_POLICY.md`](../CODE_SIGNING_POLICY.md) and [`PRIVACY.md`](../PRIVACY.md)):
+
+| Kind | Name | Value |
+| :--- | :--- | :--- |
+| Secret | `SIGNPATH_API_TOKEN` | SignPath CI user API token |
+| Secret | `SIGNPATH_ORGANIZATION_ID` | Your SignPath Organization UUID |
+| Variable (optional) | `SIGNPATH_PROJECT_SLUG` | Defaults to `cairn` |
+| Variable (optional) | `SIGNPATH_SIGNING_POLICY_SLUG` | Defaults to `release-signing` |
+
+When those secrets are unset, `.github/workflows/release.yml` continues to succeed with unsigned OSS builds.
+
+

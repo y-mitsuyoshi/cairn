@@ -108,6 +108,8 @@ export interface Messages {
   readonly "footer.github": string;
   readonly "footer.releaseNotes": string;
   readonly "footer.checksums": string;
+  readonly "footer.codeSigningPolicy": string;
+  readonly "footer.privacyPolicy": string;
 }
 
 export type MessageKey = keyof Messages;

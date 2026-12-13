@@ -463,7 +463,7 @@ fn ndjson_export_honors_csv_formula_guard_table_name_and_dialect() {
 #[test]
 fn parses_windows_whoami_sid_safely() {
     assert_eq!(
-        parse_windows_whoami_sid("\"DESKTOP-DEV\\yuma\",\"S-1-5-21-100-200-300-1001\"\r\n"),
+        parse_windows_whoami_sid("\"DESKTOP-DEV\\alice\",\"S-1-5-21-100-200-300-1001\"\r\n"),
         Some("*S-1-5-21-100-200-300-1001".to_string())
     );
     assert_eq!(parse_windows_whoami_sid("not-a-sid"), None);

@@ -119,4 +119,6 @@ export const ja: Messages = {
   "footer.github": "GitHub",
   "footer.releaseNotes": "リリースノート",
   "footer.checksums": "SHA256SUMS.txt",
+  "footer.codeSigningPolicy": "コード署名ポリシー",
+  "footer.privacyPolicy": "プライバシーポリシー",
 };

@@ -69,6 +69,7 @@ jobs:
               "Cargo.toml": m.group(1),
               "package.json": json.loads((root / "package.json").read_text(encoding="utf-8"))["version"],
               "apps/desktop/package.json": json.loads((root / "apps/desktop/package.json").read_text(encoding="utf-8"))["version"],
+              "apps/web/package.json": json.loads((root / "apps/web/package.json").read_text(encoding="utf-8"))["version"],
               "apps/desktop/src-tauri/tauri.conf.json": json.loads((root / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"],
           }
           mismatches = {k: v for k, v in versions.items() if v != expected_version}
@@ -79,7 +80,7 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"tag={tag}\n")
               out.write(f"version={expected_version}\n")
-          print(f"OK: tag `{tag}` matches all 4 manifests ({expected_version})")
+          print(f"OK: tag `{tag}` matches all 5 manifests ({expected_version})")
           PY
       - name: Production Rust safety & unified naming gate (AGENTS.md §2, §6)
         shell: bash
@@ -347,6 +348,33 @@ jobs:
           cp "${CARGO_TARGET_DIR:-target}/release/cairn-plugin-spanner${EXT}" \
             "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}${EXT}"
           chmod +x "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}${EXT}" || true
+      - name: Upload unsigned Windows Spanner sidecar for SignPath signing
+        id: upload_unsigned_spanner
+        if: runner.os == 'Windows' && secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-spanner-${{ needs.verify.outputs.tag }}
+          if-no-files-found: error
+          retention-days: 1
+          path: apps/desktop/src-tauri/binaries/cairn-plugin-spanner-x86_64-pc-windows-msvc.exe
+      - name: Sign Windows Spanner sidecar via SignPath Foundation
+        if: runner.os == 'Windows' && secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'cairn' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload_unsigned_spanner.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-spanner
+      - name: Stage signed Windows Spanner sidecar before desktop compilation
+        if: runner.os == 'Windows' && secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != ''
+        shell: bash
+        run: |
+          SIGNED_SIDECAR=$(find signed-spanner -type f -name '*.exe' | head -n 1)
+          test -s "$SIGNED_SIDECAR"
+          cp "$SIGNED_SIDECAR" apps/desktop/src-tauri/binaries/cairn-plugin-spanner-x86_64-pc-windows-msvc.exe
       - name: Run workspace Rust tests
         run: cargo test --workspace
       - name: Prune debug target if Linux disk space is low
@@ -357,7 +385,68 @@ jobs:
           if [ "$AVAIL_KB" -lt 8388608 ]; then
             rm -rf target/debug
           fi
+      - name: Build Tauri desktop binary only (Windows SignPath pre-bundle step)
+        if: runner.os == 'Windows' && secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != ''
+        shell: bash
+        env:
+          CI: "true"
+          ALLOW_UNSIGNED_RELEASE: ${{ vars.ALLOW_UNSIGNED_RELEASE || 'true' }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          CAIRN_UPDATER_PUBKEY: ${{ secrets.CAIRN_UPDATER_PUBKEY }}
+        run: |
+          for var in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD CAIRN_UPDATER_PUBKEY; do
+            if [ -z "${!var:-}" ]; then unset "$var"; fi
+          done
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${CAIRN_UPDATER_PUBKEY:-}" ]; then
+            CONFIG_JSON=$(python3 -c 'import json, os; print(json.dumps({"build": {"beforeBuildCommand": ""}, "bundle": {"createUpdaterArtifacts": True}, "plugins": {"updater": {"pubkey": os.environ["CAIRN_UPDATER_PUBKEY"]}}}))')
+          else
+            CONFIG_JSON='{"build":{"beforeBuildCommand":""}}'
+          fi
+          pnpm --filter @cairn/desktop exec tauri build --no-bundle --config "$CONFIG_JSON"
+      - name: Upload unsigned Windows desktop executable for SignPath signing
+        id: upload_unsigned_desktop
+        if: runner.os == 'Windows' && secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-desktop-${{ needs.verify.outputs.tag }}
+          if-no-files-found: error
+          retention-days: 1
+          path: target/release/cairn-desktop.exe
+      - name: Sign Windows desktop executable via SignPath Foundation
+        if: runner.os == 'Windows' && secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'cairn' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload_unsigned_desktop.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-desktop
+      - name: Stage signed Windows desktop executable & bundle NSIS/MSI
+        if: runner.os == 'Windows' && secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != ''
+        shell: bash
+        env:
+          CI: "true"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          CAIRN_UPDATER_PUBKEY: ${{ secrets.CAIRN_UPDATER_PUBKEY }}
+        run: |
+          SIGNED_EXE=$(find signed-desktop -type f -name '*.exe' | head -n 1)
+          test -s "$SIGNED_EXE"
+          cp "$SIGNED_EXE" target/release/cairn-desktop.exe
+          for var in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD CAIRN_UPDATER_PUBKEY; do
+            if [ -z "${!var:-}" ]; then unset "$var"; fi
+          done
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${CAIRN_UPDATER_PUBKEY:-}" ]; then
+            CONFIG_JSON=$(python3 -c 'import json, os; print(json.dumps({"build": {"beforeBuildCommand": ""}, "bundle": {"createUpdaterArtifacts": True}, "plugins": {"updater": {"pubkey": os.environ["CAIRN_UPDATER_PUBKEY"]}}}))')
+          else
+            CONFIG_JSON='{"build":{"beforeBuildCommand":""}}'
+          fi
+          pnpm --filter @cairn/desktop exec tauri bundle --bundles "${{ matrix.bundles }}" --config "$CONFIG_JSON"
       - name: Build Tauri desktop installers (${{ matrix.os }})
+        if: runner.os != 'Windows' || secrets.SIGNPATH_API_TOKEN == '' || secrets.SIGNPATH_ORGANIZATION_ID == ''
         shell: bash
         env:
           CI: "true"
@@ -413,6 +502,46 @@ jobs:
           cp "${MSI_FILES[0]}" release-assets/cairn-windows-x64.msi
           if [ -f "${NSIS_FILES[0]}.sig" ]; then
             cp "${NSIS_FILES[0]}.sig" release-assets/cairn-windows-x64-setup.exe.sig
+          fi
+          ls -lh release-assets/
+      - name: Upload unsigned Windows installers for SignPath signing
+        id: upload_unsigned_installers
+        if: runner.os == 'Windows' && secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-installers-${{ needs.verify.outputs.tag }}
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            release-assets/cairn-windows-x64-setup.exe
+            release-assets/cairn-windows-x64.msi
+      - name: Sign Windows installers via SignPath Foundation
+        if: runner.os == 'Windows' && secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'cairn' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload_unsigned_installers.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installers
+      - name: Replace normalized Windows installers with SignPath-signed artifacts
+        if: runner.os == 'Windows' && secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != ''
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          SIGNED_EXE=$(find signed-installers -type f -name 'cairn-windows-x64-setup.exe' | head -n 1)
+          SIGNED_MSI=$(find signed-installers -type f -name 'cairn-windows-x64.msi' | head -n 1)
+          test -s "$SIGNED_EXE"
+          test -s "$SIGNED_MSI"
+          cp "$SIGNED_EXE" release-assets/cairn-windows-x64-setup.exe
+          cp "$SIGNED_MSI" release-assets/cairn-windows-x64.msi
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            rm -f release-assets/cairn-windows-x64-setup.exe.sig
+            pnpm --filter @cairn/desktop exec tauri signer sign release-assets/cairn-windows-x64-setup.exe
           fi
           ls -lh release-assets/
       - name: Verify Spanner sidecar & normalize macOS installer
@@ -484,7 +613,7 @@ jobs:
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
-          HAS_WIN_SIGN: ${{ secrets.WINDOWS_AUTHENTICODE_ENABLED }}
+          HAS_WIN_SIGN: ${{ secrets.WINDOWS_AUTHENTICODE_ENABLED || secrets.SIGNPATH_API_TOKEN }}
           HAS_MAC_NOTARIZE: ${{ secrets.APPLE_ID }}
         run: |
           for f in \

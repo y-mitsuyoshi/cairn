@@ -116,4 +116,6 @@ export const zhCN: Messages = {
   "footer.github": "GitHub",
   "footer.releaseNotes": "发布说明",
   "footer.checksums": "SHA256SUMS.txt",
+  "footer.codeSigningPolicy": "代码签名政策",
+  "footer.privacyPolicy": "隐私政策",
 };

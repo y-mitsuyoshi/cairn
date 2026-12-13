@@ -119,4 +119,6 @@ export const es: Messages = {
   "footer.github": "GitHub",
   "footer.releaseNotes": "Notas de versión",
   "footer.checksums": "SHA256SUMS.txt",
+  "footer.codeSigningPolicy": "Política de firma de código",
+  "footer.privacyPolicy": "Política de privacidad",
 };
