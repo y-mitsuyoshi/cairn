@@ -1,6 +1,6 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import { preloadLocale, useI18nStore } from "../../i18n";
@@ -30,6 +30,14 @@ import { UpdateBanner } from "../UpdateBanner";
 import { WelcomeWorkspace } from "../WelcomeWorkspace";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+beforeAll(async () => {
+  await Promise.all([
+    import("../SqlEditor"),
+    import("../VirtualResultGrid"),
+    import("../ai/AiAssistantDrawer"),
+  ]);
+});
 
 function makeMockIpc(overrides: Partial<CairnIpcClient> = {}): CairnIpcClient {
   const defaultResp = (engine: ConnectResponse["engine"]): ConnectResponse => ({

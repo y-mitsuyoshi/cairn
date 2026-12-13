@@ -1,6 +1,6 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import {
@@ -20,6 +20,16 @@ import { AiAssistantDrawer } from "../ai/AiAssistantDrawer";
 import { ExplainPlanModal } from "../modals/ExplainPlanModal";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+// Preload lazy workspace modules before mounting <App /> so Vitest never tears down jsdom
+// while dynamic imports (e.g. CodeMirror inside SqlEditor) are still resolving.
+beforeAll(async () => {
+  await Promise.all([
+    import("../SqlEditor"),
+    import("../VirtualResultGrid"),
+    import("../ai/AiAssistantDrawer"),
+  ]);
+});
 
 function makeAiConfig(overrides: Partial<AiConfigView> = {}): AiConfigView {
   const provider: AiProviderId = overrides.provider ?? "anthropic";
@@ -690,7 +700,9 @@ describe("Round-6 BYOK AI Assistant UI & Store", () => {
     expect(assistCalls[0]?.currentSql).toBe("SELECT * FROM missing_tbl;");
 
     // 2. Contextual "Explain AI" from SQL Editor toolbar
-    store.getState().closeAiDrawer();
+    await act(async () => {
+      store.getState().closeAiDrawer();
+    });
     const explainAiBtn = Array.from(container.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Explain AI",
     );

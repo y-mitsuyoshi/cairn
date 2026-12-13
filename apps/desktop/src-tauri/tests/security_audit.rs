@@ -16,15 +16,17 @@ use cairn_desktop_lib::ai_commands::{
     save_ai_config_impl, test_ai_connection_impl, AiAssistRequest, SaveAiConfigRequest,
     TestAiConnectionRequest,
 };
+#[cfg(unix)]
+use cairn_desktop_lib::commands::export_result_to_path_impl;
 use cairn_desktop_lib::commands::{
     check_for_updates_preflight_impl, connect_memcached_impl, connect_mongodb_impl,
     connect_mysql_impl, connect_postgres_impl, connect_redis_impl, connect_spanner_sidecar_impl,
     connect_sqlite_impl, execute_sql_impl, explain_sql_structured_impl, export_result_session_impl,
-    export_result_to_path_impl, export_sql_dump_to_path_impl, fetch_arrow_page_impl,
-    fetch_ndjson_page_impl, import_data_to_table_impl, insert_document_impl,
-    is_internal_cairn_store_path, is_local_spanner_emulator, is_trusted_googleapis_endpoint,
-    kill_server_process_impl, list_query_history_impl, parse_mongo_uri_tls_flags,
-    remove_known_host_impl, resolve_expected_spanner_sha256, resolve_spanner_sidecar_binary_strict,
+    export_sql_dump_to_path_impl, fetch_arrow_page_impl, fetch_ndjson_page_impl,
+    import_data_to_table_impl, insert_document_impl, is_internal_cairn_store_path,
+    is_local_spanner_emulator, is_trusted_googleapis_endpoint, kill_server_process_impl,
+    list_query_history_impl, parse_mongo_uri_tls_flags, remove_known_host_impl,
+    resolve_expected_spanner_sha256, resolve_spanner_sidecar_binary_strict,
     sanitize_export_filename, save_profile_impl, set_connection_read_only_impl,
     strip_leading_explain_clause, test_connection_impl, trust_known_host_impl,
     update_app_settings_impl, verify_profile_pinning_for_keychain, ConnectBigqueryRequest,

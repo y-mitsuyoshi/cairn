@@ -31,7 +31,6 @@ rustls-pki-types = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
-tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls = { workspace = true, optional = true }
@@ -39,6 +38,12 @@ tokio-util.workspace = true
 uuid.workspace = true
 webpki-roots = { workspace = true, optional = true }
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+tempfile.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

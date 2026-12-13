@@ -1,7 +1,7 @@
 import { Table, Utf8, makeVector, tableToIPC, vectorFromArray } from "apache-arrow";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "../../App";
 import type { CairnIpcClient, RelationalSchema } from "../../ipc/tauriClient";
@@ -21,6 +21,14 @@ import { SecurityUpdatesModal } from "../modals/SecurityUpdatesModal";
 import { ServerMonitorModal } from "../modals/ServerMonitorModal";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+beforeAll(async () => {
+  await Promise.all([
+    import("../SqlEditor"),
+    import("../VirtualResultGrid"),
+    import("../ai/AiAssistantDrawer"),
+  ]);
+});
 
 if (typeof Range !== "undefined" && !Range.prototype.getClientRects) {
   Range.prototype.getClientRects = () =>
