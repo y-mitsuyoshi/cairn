@@ -1,0 +1,133 @@
+name: Build macOS DMG (Apple Silicon arm64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-macos-dmg-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos-dmg:
+    name: Build macOS arm64 DMG (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon arm64 runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCH=$(uname -m)
+          echo "Runner architecture: ${ARCH}"
+          if [ "${ARCH}" != "arm64" ]; then
+            echo "FAIL: expected Apple Silicon arm64 runner, got ${ARCH}" >&2
+            exit 1
+          fi
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install frontend dependencies & build desktop bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter @cairn/desktop build
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and stage Cloud Spanner sidecar binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET_TRIPLE=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
+          echo "Rust host target triple: ${TARGET_TRIPLE}"
+          if [ "${TARGET_TRIPLE}" != "aarch64-apple-darwin" ]; then
+            echo "FAIL: expected aarch64-apple-darwin host target, got ${TARGET_TRIPLE}" >&2
+            exit 1
+          fi
+          cargo build --release -p cairn-plugin-spanner
+          mkdir -p apps/desktop/src-tauri/binaries
+          cp "${CARGO_TARGET_DIR:-target}/release/cairn-plugin-spanner" \
+            "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}"
+          chmod +x "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}"
+          ls -lh "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}"
+
+      - name: Build Tauri v2 macOS .app and .dmg
+        shell: bash
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          pnpm --filter @cairn/desktop exec tauri build --bundles "app,dmg" --config '{"build":{"beforeBuildCommand":""}}'
+
+      - name: Verify sidecar, 0-OpenSSL Mach-O links & normalize DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_DIR="target/release/bundle/macos/cairn.app"
+          MACOS_DIR="${APP_DIR}/Contents/MacOS"
+          SIDECAR_BIN="${MACOS_DIR}/cairn-plugin-spanner"
+
+          test -d "${APP_DIR}"
+          ls -la "${MACOS_DIR}"
+
+          if [ ! -x "${SIDECAR_BIN}" ]; then
+            echo "FAIL: ${SIDECAR_BIN} missing or not executable" >&2
+            exit 1
+          fi
+
+          MAIN_EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "${APP_DIR}/Contents/Info.plist")
+          MAIN_BIN="${MACOS_DIR}/${MAIN_EXEC_NAME}"
+          if [ ! -x "${MAIN_BIN}" ]; then
+            echo "FAIL: main executable ${MAIN_BIN} missing or not executable" >&2
+            exit 1
+          fi
+
+          echo "=== Verifying Mach-O architectures & dynamic libraries (0 OpenSSL links) ==="
+          for bin in "${MAIN_BIN}" "${SIDECAR_BIN}"; do
+            echo "--- ${bin} ---"
+            file "${bin}"
+            OTOOL_OUT=$(otool -L "${bin}")
+            echo "${OTOOL_OUT}"
+            if echo "${OTOOL_OUT}" | grep -Eiq 'libssl|libcrypto|openssl'; then
+              echo "FAIL: forbidden OpenSSL dynamic link detected in ${bin}" >&2
+              exit 1
+            fi
+          done
+          echo "OK: 0 libssl/libcrypto/openssl links verified on main binary (${MAIN_EXEC_NAME}) and cairn-plugin-spanner"
+
+          mkdir -p macos-out
+          shopt -s nullglob
+          DMG_FILES=(target/release/bundle/dmg/*.dmg)
+          if [ "${#DMG_FILES[@]}" -eq 0 ] || [ ! -s "${DMG_FILES[0]}" ]; then
+            echo "FAIL: no non-empty DMG found in target/release/bundle/dmg/" >&2
+            exit 1
+          fi
+          cp "${DMG_FILES[0]}" macos-out/cairn-macos-arm64.dmg
+          ls -lh macos-out/cairn-macos-arm64.dmg
+          stat -f "sizeBytes=%z" macos-out/cairn-macos-arm64.dmg
+          shasum -a 256 macos-out/cairn-macos-arm64.dmg
+
+      - name: Upload macOS arm64 DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cairn-macos-arm64-dmg
+          if-no-files-found: error
+          retention-days: 14
+          path: macos-out/cairn-macos-arm64.dmg

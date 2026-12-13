@@ -28,3 +28,6 @@ Thumbs.db
 .env.local
 apps/desktop/src-tauri/gen/
 apps/desktop/src-tauri/binaries/
+
+# Cloudflare Wrangler local state
+.wrangler/
