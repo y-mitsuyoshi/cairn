@@ -182,6 +182,7 @@ function contentTypeForFilename(filename: string): string {
 }
 
 function applySecurityHeaders(headers: Headers, isHtml: boolean): void {
+  headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("X-Frame-Options", "DENY");
