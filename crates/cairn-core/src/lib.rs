@@ -13,6 +13,7 @@
 //! - Optional Pure-Rust HTTP/1.1 + `rustls` transport and AWS SigV4 helpers (`http-tls` feature)
 //! - Secret protection and redaction (`SecretString`, `Redactor`)
 
+pub mod ai;
 pub mod context;
 pub mod ddl;
 pub mod driver;
@@ -30,6 +31,18 @@ pub mod stats;
 #[cfg(feature = "http-tls")]
 pub mod tls;
 
+#[cfg(feature = "http-tls")]
+pub use ai::{
+    build_ai_http_call, build_ai_http_call_with_amz_date, parse_ai_http_response, send_ai_chat,
+    PreparedAiHttpCall,
+};
+pub use ai::{
+    build_ai_system_prompt, extract_and_classify_queries, is_loopback_ai_endpoint,
+    redact_ai_error_text, AiChatMessage, AiChatRequest, AiChatResponse, AiCredentials,
+    AiProviderId, AiQuerySafety, AiRequestConfig, AiSuggestedQuery, AiTaskKind, AiUsage,
+    ANTHROPIC_API_VERSION, DEFAULT_AI_MAX_TOKENS, DEFAULT_AI_TIMEOUT_MS, MAX_AI_REQUEST_MAX_TOKENS,
+    MAX_AI_RESPONSE_BYTES, MAX_AI_TIMEOUT_MS, MIN_AI_REQUEST_MAX_TOKENS, MIN_AI_TIMEOUT_MS,
+};
 pub use context::{now_epoch_ms, EnvironmentTag, ExecutionContext};
 pub use ddl::{
     build_ddl_sql, build_schema_migration_sql, diff_table_schemas, AddColumnSpec, ColumnDefSpec,

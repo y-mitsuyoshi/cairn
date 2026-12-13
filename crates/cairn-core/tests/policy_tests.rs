@@ -371,12 +371,26 @@ fn redactor_covers_sql_redis_headers_multiline_escaped_quotes_uri_and_pgp() {
 }
 
 #[test]
-fn all_credential_kinds_covers_all_six_variants() {
+fn all_credential_kinds_covers_all_nine_variants() {
     let kinds = all_credential_kinds();
-    assert_eq!(kinds.len(), 6);
+    assert_eq!(kinds.len(), 9);
     assert_eq!(kinds, CredentialKind::ALL);
     let unique: HashSet<CredentialKind> = kinds.iter().copied().collect();
-    assert_eq!(unique.len(), 6);
+    assert_eq!(unique.len(), 9);
+    assert!(unique.contains(&CredentialKind::AiApiKey));
+    assert!(unique.contains(&CredentialKind::AiAwsSecretKey));
+    assert!(unique.contains(&CredentialKind::AiAwsSessionToken));
+    for &kind in kinds {
+        let s = kind.as_str();
+        assert_eq!(kind.to_string(), s);
+        assert_eq!(s.parse::<CredentialKind>().unwrap(), kind);
+    }
+    assert_eq!(CredentialKind::AiApiKey.as_str(), "ai_api_key");
+    assert_eq!(CredentialKind::AiAwsSecretKey.as_str(), "ai_aws_secret_key");
+    assert_eq!(
+        CredentialKind::AiAwsSessionToken.as_str(),
+        "ai_aws_session_token"
+    );
 }
 
 struct StubDriver;

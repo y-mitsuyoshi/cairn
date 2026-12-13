@@ -13,6 +13,7 @@ import {
   IconColumns,
   IconCopy,
   IconGitCompare,
+  IconMessageSquare,
   IconPin,
   IconPlay,
   IconPlus,
@@ -29,6 +30,7 @@ import {
   type QueryParamSpec,
   type QueryResultMeta,
   type TableMeta,
+  isAiProviderConfigured,
   isTauriRuntime,
 } from "./ipc/tauriClient";
 import {
@@ -137,6 +139,9 @@ const LazyDataDiffModal = lazy(() =>
 const LazyShortcutsModal = lazy(() =>
   import("./components/modals/ShortcutsModal").then((m) => ({ default: m.ShortcutsModal })),
 );
+const LazyAiAssistantDrawer = lazy(() =>
+  import("./components/ai/AiAssistantDrawer").then((m) => ({ default: m.AiAssistantDrawer })),
+);
 
 export interface AppProps {
   store?: typeof useSessionStore | undefined;
@@ -147,10 +152,12 @@ const WorkspaceTabBar = memo(function WorkspaceTabBar({
   store,
   onOpenDiff,
   onOpenPalette,
+  onToggleAi,
 }: {
   store: typeof useSessionStore;
   onOpenDiff: () => void;
   onOpenPalette: () => void;
+  onToggleAi: () => void;
 }) {
   const { t } = useI18n();
   // Subscribe only to tab header metadata so SQL typing never re-renders the tab strip.
@@ -178,6 +185,8 @@ const WorkspaceTabBar = memo(function WorkspaceTabBar({
   const activeTabId = store((s) => s.activeTabId);
   const connectionEnv = store((s) => s.connection?.environment ?? null);
   const environment = store((s) => s.environment);
+  const aiConfig = store((s) => s.aiConfig);
+  const aiDrawerOpen = store((s) => s.aiDrawerOpen);
   const addTab = store((s) => s.addTab);
   const closeTab = store((s) => s.closeTab);
   const duplicateTab = store((s) => s.duplicateTab);
@@ -192,6 +201,7 @@ const WorkspaceTabBar = memo(function WorkspaceTabBar({
   );
 
   const isProd = (connectionEnv ?? environment) === "production";
+  const aiConfigured = isAiProviderConfigured(aiConfig);
 
   const commitRename = () => {
     if (renamingTabId) {
@@ -327,6 +337,27 @@ const WorkspaceTabBar = memo(function WorkspaceTabBar({
         ) : null}
         <button
           type="button"
+          onClick={onToggleAi}
+          aria-label={t("ai.title")}
+          aria-pressed={aiDrawerOpen}
+          title={`${t("ai.title")} (Cmd/Ctrl+Shift+A)`}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition ${
+            aiDrawerOpen
+              ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+              : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          <IconMessageSquare size={11} />
+          <span>{t("ai.buttonLabel")}</span>
+          {aiConfigured ? (
+            <span
+              data-testid="ai-configured-dot"
+              className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--env-dev)]"
+            />
+          ) : null}
+        </button>
+        <button
+          type="button"
           onClick={onOpenPalette}
           className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
@@ -381,6 +412,8 @@ const SqlEditorSection = memo(function SqlEditorSection({
   const formatActiveSql = store((s) => s.formatActiveSql);
   const explainActiveSql = store((s) => s.explainActiveSql);
   const cancelActiveQuery = store((s) => s.cancelActiveQuery);
+  const openAiDrawer = store((s) => s.openAiDrawer);
+  const sendAiAssist = store((s) => s.sendAiAssist);
 
   const isProd = (connection?.environment ?? environment) === "production";
 
@@ -439,6 +472,19 @@ const SqlEditorSection = memo(function SqlEditorSection({
     [explainActiveSql, extractSqlParams, onPromptParams, store],
   );
 
+  const handleExplainWithAi = useCallback(() => {
+    const cur = store.getState();
+    const sel = editorRef.current?.getSelectedSql() ?? "";
+    const targetSql = sel.trim() ? sel : cur.sql;
+    if (!targetSql.trim()) return;
+    openAiDrawer("assistant");
+    void sendAiAssist({
+      taskKind: "explain_query",
+      prompt: t("ai.explainPrompt"),
+      currentSql: targetSql,
+    });
+  }, [openAiDrawer, sendAiAssist, store, t]);
+
   return (
     <>
       <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5">
@@ -496,6 +542,15 @@ const SqlEditorSection = memo(function SqlEditorSection({
           className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           {t("editor.find")}
+        </button>
+        <button
+          type="button"
+          disabled={!sql.trim()}
+          onClick={handleExplainWithAi}
+          title={t("ai.explainTooltip")}
+          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+        >
+          {t("ai.explainAction")}
         </button>
         {isExecuting ? (
           <button
@@ -619,6 +674,8 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   const clearError = store((s) => s.clearError);
   const addTab = store((s) => s.addTab);
   const connectInNewTab = store((s) => s.connectInNewTab);
+  const openAiDrawer = store((s) => s.openAiDrawer);
+  const sendAiAssist = store((s) => s.sendAiAssist);
 
   const [editorHeightPx, setEditorHeightPx] = useState(176);
   const [sidebarWidthPx, setSidebarWidthPx] = useState(252);
@@ -992,6 +1049,16 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
             message={errorMessage}
             onDismiss={clearError}
             onRecoveryAction={onErrorRecoveryAction}
+            onFixWithAi={() => {
+              const cur = store.getState();
+              openAiDrawer("assistant");
+              void sendAiAssist({
+                taskKind: "fix_error",
+                prompt: t("ai.fixPrompt"),
+                currentSql: cur.sql,
+                errorMessage,
+              });
+            }}
           />
         ) : null}
 
@@ -1324,6 +1391,9 @@ const DocumentWorkspace = memo(function DocumentWorkspace({
   const exportCurrentDocuments = store((s) => s.exportCurrentDocuments);
   const exportCurrentDocumentsToFile = store((s) => s.exportCurrentDocumentsToFile);
   const clearError = store((s) => s.clearError);
+  const openAiDrawer = store((s) => s.openAiDrawer);
+  const sendAiAssist = store((s) => s.sendAiAssist);
+  const { t } = useI18n();
 
   return (
     <Suspense
@@ -1382,6 +1452,16 @@ const DocumentWorkspace = memo(function DocumentWorkspace({
         onExportToFile={(fmt, fn, guard) => void exportCurrentDocumentsToFile(fmt, fn, guard)}
         onOpenImport={onOpenImport}
         onClearError={clearError}
+        onFixWithAi={() => {
+          const cur = store.getState();
+          openAiDrawer("assistant");
+          void sendAiAssist({
+            taskKind: "fix_error",
+            prompt: t("ai.fixPrompt"),
+            currentSql: cur.docMode === "aggregate" ? cur.docPipelineJson : cur.docFilterJson,
+            errorMessage,
+          });
+        }}
       />
     </Suspense>
   );
@@ -1423,6 +1503,9 @@ const KeyValueWorkspace = memo(function KeyValueWorkspace({
   const updateKvTtl = store((s) => s.updateKvTtl);
   const deleteKvKeys = store((s) => s.deleteKvKeys);
   const clearError = store((s) => s.clearError);
+  const openAiDrawer = store((s) => s.openAiDrawer);
+  const sendAiAssist = store((s) => s.sendAiAssist);
+  const { t } = useI18n();
 
   return (
     <Suspense
@@ -1463,6 +1546,14 @@ const KeyValueWorkspace = memo(function KeyValueWorkspace({
         onUpdateTtl={updateKvTtl}
         onDeleteKeys={deleteKvKeys}
         onClearError={clearError}
+        onFixWithAi={() => {
+          openAiDrawer("assistant");
+          void sendAiAssist({
+            taskKind: "fix_error",
+            prompt: t("ai.fixPrompt"),
+            errorMessage,
+          });
+        }}
       />
     </Suspense>
   );
@@ -1509,8 +1600,14 @@ export function App({ store = useSessionStore }: AppProps) {
   const securityCheckError = store((s) => s.securityCheckError);
   const knownHostsError = store((s) => s.knownHostsError);
   const activityConsole = store((s) => s.activityConsole);
+  const aiDrawerOpen = store((s) => s.aiDrawerOpen);
 
   const loadAppSettings = store((s) => s.loadAppSettings);
+  const loadAiConfig = store((s) => s.loadAiConfig);
+  const openAiDrawer = store((s) => s.openAiDrawer);
+  const closeAiDrawer = store((s) => s.closeAiDrawer);
+  const sendAiAssist = store((s) => s.sendAiAssist);
+  const { t } = useI18n();
   const loadProfiles = store((s) => s.loadProfiles);
   const loadSqlitePathHints = store((s) => s.loadSqlitePathHints);
   const restoreWorkspaceTabs = store((s) => s.restoreWorkspaceTabs);
@@ -1643,6 +1740,7 @@ export function App({ store = useSessionStore }: AppProps) {
     void loadAppSettings();
     void loadProfiles();
     void loadSqlitePathHints();
+    void loadAiConfig();
     return () => {
       if (store === useSessionStore) {
         window.removeEventListener("beforeunload", flushWorkspaceTabs);
@@ -1655,6 +1753,7 @@ export function App({ store = useSessionStore }: AppProps) {
     loadAppSettings,
     loadProfiles,
     loadSqlitePathHints,
+    loadAiConfig,
   ]);
 
   // Silent startup background update check (Tauri desktop only, never when Air-Gapped or disabled)
@@ -1708,6 +1807,7 @@ export function App({ store = useSessionStore }: AppProps) {
     importModal.open ||
     paramPrompt.open ||
     ddlModal.open ||
+    aiDrawerOpen ||
     Boolean(explainPlan);
 
   // Global keyboard shortcuts (block tab shortcuts while any modal/drawer is open)
@@ -1739,6 +1839,15 @@ export function App({ store = useSessionStore }: AppProps) {
       if (key === "k") {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
+        return;
+      }
+      if (key === "a" && e.shiftKey) {
+        e.preventDefault();
+        if (store.getState().aiDrawerOpen) {
+          closeAiDrawer();
+        } else {
+          openAiDrawer("assistant");
+        }
         return;
       }
       if (anyModalOpen) {
@@ -1776,7 +1885,7 @@ export function App({ store = useSessionStore }: AppProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [addTab, anyModalOpen, closeTab, formatActiveSql, store, switchTab]);
+  }, [addTab, anyModalOpen, closeAiDrawer, closeTab, formatActiveSql, openAiDrawer, store, switchTab]);
 
   const handleInspectDdl = useCallback(
     (namespace: string, table: string) => {
@@ -2036,6 +2145,51 @@ export function App({ store = useSessionStore }: AppProps) {
     }
 
     base.push(
+      {
+        id: "open-ai-assistant",
+        category: "AI",
+        scope: "actions",
+        label: "Open AI Assistant",
+        shortcut: "Mod+Shift+A",
+        action: () => openAiDrawer("assistant"),
+      },
+      {
+        id: "configure-ai-keys",
+        category: "AI",
+        scope: "actions",
+        label: "Configure AI Keys (BYOK)",
+        action: () => openAiDrawer("settings"),
+      },
+      {
+        id: "ai-explain-query",
+        category: "AI",
+        scope: "actions",
+        label: "Ask AI to Explain Query",
+        action: () => {
+          const cur = store.getState();
+          openAiDrawer("assistant");
+          if (cur.sql.trim()) {
+            void sendAiAssist({
+              taskKind: "explain_query",
+              prompt: t("ai.explainPrompt"),
+              currentSql: cur.sql,
+            });
+          }
+        },
+      },
+      {
+        id: "ai-inspect-schema",
+        category: "AI",
+        scope: "actions",
+        label: "Ask AI to Inspect DB Schema",
+        action: () => {
+          openAiDrawer("assistant");
+          void sendAiAssist({
+            taskKind: "inspect_schema",
+            prompt: t("ai.inspectSchemaPrompt"),
+          });
+        },
+      },
       {
         id: "open-connections",
         category: "Connection",
@@ -2478,6 +2632,7 @@ export function App({ store = useSessionStore }: AppProps) {
     isDocumentConnected,
     isExecuting,
     isRelationalConnected,
+    openAiDrawer,
     openTable,
     profiles,
     refreshCollections,
@@ -2489,6 +2644,7 @@ export function App({ store = useSessionStore }: AppProps) {
     schema,
     securityPolicy?.managedByEnterprisePolicy,
     selectProfile,
+    sendAiAssist,
     setActiveParadigm,
     setReadOnly,
     setLocale,
@@ -2496,10 +2652,20 @@ export function App({ store = useSessionStore }: AppProps) {
     setTheme,
     setWorkspaceMode,
     spannerDialect,
+    store,
     switchDatabase,
+    t,
     toggleAirGapped,
     updatesCount,
   ]);
+
+  const toggleAiDrawer = useCallback(() => {
+    if (store.getState().aiDrawerOpen) {
+      closeAiDrawer();
+    } else {
+      openAiDrawer("assistant");
+    }
+  }, [closeAiDrawer, openAiDrawer, store]);
 
   const openDiffModal = useCallback(() => setDiffOpen(true), []);
   const openPaletteModal = useCallback(() => setPaletteOpen(true), []);
@@ -2550,6 +2716,7 @@ export function App({ store = useSessionStore }: AppProps) {
         store={store}
         onOpenDiff={openDiffModal}
         onOpenPalette={openPaletteModal}
+        onToggleAi={toggleAiDrawer}
       />
 
       {/* Row 2: Calm 48px Connection & Tools Bar */}
@@ -2839,6 +3006,17 @@ export function App({ store = useSessionStore }: AppProps) {
             open={Boolean(explainPlan)}
             plan={explainPlan}
             onClose={clearExplainPlan}
+            onAnalyzeWithAi={(planSummary) => {
+              const curSql = store.getState().sql;
+              clearExplainPlan();
+              openAiDrawer("assistant");
+              void sendAiAssist({
+                taskKind: "optimize_plan",
+                prompt: t("ai.optimizePrompt"),
+                currentSql: curSql,
+                explainPlanSummary: planSummary,
+              });
+            }}
           />
         </Suspense>
       ) : null}
@@ -2926,6 +3104,12 @@ export function App({ store = useSessionStore }: AppProps) {
       {shortcutsOpen ? (
         <Suspense fallback={null}>
           <LazyShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+        </Suspense>
+      ) : null}
+
+      {aiDrawerOpen ? (
+        <Suspense fallback={null}>
+          <LazyAiAssistantDrawer open={aiDrawerOpen} store={store} onClose={closeAiDrawer} />
         </Suspense>
       ) : null}
 

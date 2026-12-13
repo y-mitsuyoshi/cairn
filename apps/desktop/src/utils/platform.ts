@@ -48,6 +48,7 @@ export interface ShortcutEntry {
 
 export const APP_SHORTCUTS: readonly ShortcutEntry[] = [
   { id: "palette", group: "General", label: "Search Everywhere / Command Palette", shortcut: "Mod+K" },
+  { id: "ai-assistant", group: "General", label: "Toggle AI Assistant Drawer", shortcut: "Mod+Shift+A" },
   { id: "connections", group: "General", label: "Open Connection Manager", shortcut: "Mod+O" },
   { id: "saved", group: "General", label: "Saved Queries Library", shortcut: "Mod+S" },
   { id: "shortcuts", group: "General", label: "Keyboard Shortcuts Cheat Sheet", shortcut: "?" },

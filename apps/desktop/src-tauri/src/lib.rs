@@ -1,5 +1,6 @@
 //! Tauri v2 desktop application library entrypoint for `cairn`.
 
+pub mod ai_commands;
 pub mod commands;
 pub mod demo;
 pub mod state;
@@ -176,6 +177,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::export_profiles_json,
             commands::import_profiles_json,
             commands::test_connection,
+            ai_commands::get_ai_config,
+            ai_commands::save_ai_config,
+            ai_commands::clear_ai_credentials,
+            ai_commands::test_ai_connection,
+            ai_commands::ai_assist,
         ]);
 
     builder.run(tauri::generate_context!())?;

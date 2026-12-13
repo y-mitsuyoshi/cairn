@@ -428,3 +428,11 @@ export function IconInfo(props: IconProps) {
     </svg>
   );
 }
+
+export function IconMessageSquare(props: IconProps) {
+  return (
+    <svg {...baseProps(props.size ?? 14, props)}>
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+    </svg>
+  );
+}

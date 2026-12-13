@@ -96,7 +96,7 @@ impl From<CairnError> for IpcError {
 }
 
 /// Offload synchronous `cairn-store` SQLite I/O off Tokio async worker threads.
-async fn run_store_blocking<T, F>(store: Store, f: F) -> CairnResult<T>
+pub(crate) async fn run_store_blocking<T, F>(store: Store, f: F) -> CairnResult<T>
 where
     T: Send + 'static,
     F: FnOnce(&Store) -> CairnResult<T> + Send + 'static,
@@ -147,7 +147,7 @@ impl Write for BoundedVecWriter {
     }
 }
 
-fn redacted_opt(val: &Option<String>) -> &'static str {
+pub(crate) fn redacted_opt(val: &Option<String>) -> &'static str {
     if val.as_deref().is_some_and(|s| !s.is_empty()) {
         "[REDACTED]"
     } else {
@@ -1111,7 +1111,7 @@ async fn resolve_effective_read_only(
     Ok((effective_ro, policy))
 }
 
-async fn resolve_effective_security_policy_async(
+pub(crate) async fn resolve_effective_security_policy_async(
     state: &AppState,
 ) -> CairnResult<EffectiveSecurityPolicy> {
     let store = state.store.clone();
@@ -2106,7 +2106,7 @@ async fn evaluate_and_audit_relational_policy(
     }
 }
 
-async fn lookup_connection(
+pub(crate) async fn lookup_connection(
     state: &AppState,
     connection_id: Uuid,
 ) -> CairnResult<(Arc<dyn DataSourceDriver>, Uuid, EnvironmentTag, bool)> {

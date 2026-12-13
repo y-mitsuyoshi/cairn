@@ -983,6 +983,284 @@ export interface UpdateInstallResult {
   restartRequired: boolean;
 }
 
+export type AiProviderId =
+  | "anthropic"
+  | "openai"
+  | "gemini"
+  | "bedrock"
+  | "openai_compatible";
+
+export type AiTaskKind =
+  | "chat"
+  | "generate_query"
+  | "fix_error"
+  | "explain_query"
+  | "optimize_plan"
+  | "inspect_schema";
+
+export type AiQuerySafety = "read" | "write" | "ddl" | "destructive" | "unknown";
+
+export interface AiProviderPresetView {
+  id: AiProviderId;
+  label: string;
+  defaultModel: string;
+  models: string[];
+  requiresAwsCredentials: boolean;
+  supportsCustomBaseUrl: boolean;
+}
+
+export interface AiProviderCredentialStatus {
+  hasApiKey: boolean;
+  hasAwsSecretKey: boolean;
+  hasAwsSessionToken: boolean;
+}
+
+export interface AiConfigView {
+  provider: AiProviderId;
+  model: string;
+  effectiveModel: string;
+  baseUrl: string | null;
+  awsRegion: string;
+  awsAccessKeyId: string | null;
+  maxTokens: number;
+  includeSchemaContext: boolean;
+  hasApiKey: boolean;
+  hasAwsSecretKey: boolean;
+  hasAwsSessionToken: boolean;
+  airGapped: boolean;
+  blockedByAirGap: boolean;
+  providerPresets: AiProviderPresetView[];
+  providerCredentials?: Partial<Record<AiProviderId, AiProviderCredentialStatus>> | undefined;
+}
+
+export interface SaveAiConfigRequest {
+  provider: AiProviderId;
+  model?: string | undefined;
+  baseUrl?: string | null | undefined;
+  awsRegion?: string | undefined;
+  awsAccessKeyId?: string | null | undefined;
+  maxTokens?: number | undefined;
+  includeSchemaContext?: boolean | undefined;
+  apiKey?: string | undefined;
+  awsSecretAccessKey?: string | undefined;
+  awsSessionToken?: string | undefined;
+  clearSecrets?: boolean | undefined;
+}
+
+export interface TestAiConnectionRequest {
+  provider?: AiProviderId | undefined;
+  model?: string | undefined;
+  baseUrl?: string | null | undefined;
+  awsRegion?: string | undefined;
+  awsAccessKeyId?: string | null | undefined;
+  apiKey?: string | undefined;
+  awsSecretAccessKey?: string | undefined;
+  awsSessionToken?: string | undefined;
+}
+
+export interface AiConnectionTestResult {
+  ok: boolean;
+  provider: AiProviderId;
+  model: string;
+  latencyMs: number;
+  detail: string;
+}
+
+export interface AiChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface AiSuggestedQuery {
+  language: string;
+  query: string;
+  safety: AiQuerySafety;
+  canAutoRunReadOnly: boolean;
+  summary?: string | null | undefined;
+}
+
+export interface AiUsage {
+  inputTokens?: number | null | undefined;
+  outputTokens?: number | null | undefined;
+}
+
+export interface AiContextSummary {
+  tablesIncluded: number;
+  columnsIncluded: number;
+  rowsSent: number;
+}
+
+export interface AiAssistRequest {
+  sessionId?: string | null | undefined;
+  taskKind: AiTaskKind;
+  prompt: string;
+  history: AiChatMessage[];
+  currentSql?: string | null | undefined;
+  errorMessage?: string | null | undefined;
+  explainPlanSummary?: string | null | undefined;
+  locale?: string | null | undefined;
+  includeSchemaContext?: boolean | undefined;
+}
+
+export interface AiAssistResponse {
+  reply: string;
+  suggestedQueries: AiSuggestedQuery[];
+  provider: AiProviderId;
+  model: string;
+  usage?: AiUsage | null | undefined;
+  contextSummary?: AiContextSummary | null | undefined;
+}
+
+export interface AiChatEntry {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  taskKind?: AiTaskKind | undefined;
+  suggestedQueries?: AiSuggestedQuery[] | undefined;
+  provider?: AiProviderId | undefined;
+  model?: string | undefined;
+  usage?: AiUsage | null | undefined;
+  contextSummary?: AiContextSummary | null | undefined;
+  timestampMs: number;
+}
+
+export const DEFAULT_AI_PROVIDER_PRESETS: AiProviderPresetView[] = [
+  {
+    id: "anthropic",
+    label: "Anthropic Claude",
+    defaultModel: "claude-sonnet-4-20250514",
+    models: [
+      "claude-sonnet-4-20250514",
+      "claude-3-7-sonnet-latest",
+      "claude-3-5-haiku-latest",
+    ],
+    requiresAwsCredentials: false,
+    supportsCustomBaseUrl: false,
+  },
+  {
+    id: "openai",
+    label: "OpenAI",
+    defaultModel: "gpt-4.1-mini",
+    models: ["gpt-4.1-mini", "gpt-4.1", "o4-mini"],
+    requiresAwsCredentials: false,
+    supportsCustomBaseUrl: false,
+  },
+  {
+    id: "gemini",
+    label: "Google Gemini",
+    defaultModel: "gemini-2.5-flash",
+    models: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+    requiresAwsCredentials: false,
+    supportsCustomBaseUrl: false,
+  },
+  {
+    id: "bedrock",
+    label: "Amazon Bedrock",
+    defaultModel: "us.anthropic.claude-sonnet-4-20250514-v1:0",
+    models: [
+      "us.anthropic.claude-sonnet-4-20250514-v1:0",
+      "anthropic.claude-3-5-sonnet-20241022-v2:0",
+      "amazon.nova-pro-v1:0",
+      "amazon.nova-lite-v1:0",
+    ],
+    requiresAwsCredentials: true,
+    supportsCustomBaseUrl: false,
+  },
+  {
+    id: "openai_compatible",
+    label: "OpenAI-Compatible",
+    defaultModel: "llama3.2",
+    models: ["llama3.2", "qwen2.5-coder", "deepseek-coder-v2"],
+    requiresAwsCredentials: false,
+    supportsCustomBaseUrl: true,
+  },
+];
+
+function isLoopbackBaseUrl(baseUrl: string | null | undefined): boolean {
+  if (!baseUrl) return false;
+  try {
+    const parsed = new URL(baseUrl);
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+export function isAiProviderConfigured(config: AiConfigView | null | undefined): boolean {
+  if (!config) return false;
+  if (config.provider === "bedrock") {
+    return Boolean(config.awsAccessKeyId?.trim() && config.hasAwsSecretKey);
+  }
+  if (config.provider === "openai_compatible") {
+    return Boolean(config.hasApiKey || isLoopbackBaseUrl(config.baseUrl));
+  }
+  return config.hasApiKey;
+}
+
+const previewAiSecretsByProvider = new Map<
+  AiProviderId,
+  { hasApiKey: boolean; hasAwsSecretKey: boolean; hasAwsSessionToken: boolean }
+>();
+
+let previewAiState: {
+  provider: AiProviderId;
+  model: string;
+  baseUrl: string | null;
+  awsRegion: string;
+  awsAccessKeyId: string | null;
+  maxTokens: number;
+  includeSchemaContext: boolean;
+} = {
+  provider: "anthropic",
+  model: "",
+  baseUrl: null,
+  awsRegion: "us-east-1",
+  awsAccessKeyId: null,
+  maxTokens: 2048,
+  includeSchemaContext: true,
+};
+
+export function buildPreviewAiConfig(airGapped = false): AiConfigView {
+  const preset =
+    DEFAULT_AI_PROVIDER_PRESETS.find((p) => p.id === previewAiState.provider) ??
+    DEFAULT_AI_PROVIDER_PRESETS[0]!;
+  const secretFlags = previewAiSecretsByProvider.get(previewAiState.provider) ?? {
+    hasApiKey: false,
+    hasAwsSecretKey: false,
+    hasAwsSessionToken: false,
+  };
+  const effectiveModel = previewAiState.model.trim() || preset.defaultModel;
+  const loopbackOk =
+    previewAiState.provider === "openai_compatible" && isLoopbackBaseUrl(previewAiState.baseUrl);
+  const providerCredentials: Partial<Record<AiProviderId, AiProviderCredentialStatus>> = {};
+  for (const p of DEFAULT_AI_PROVIDER_PRESETS) {
+    const flags = previewAiSecretsByProvider.get(p.id) ?? {
+      hasApiKey: false,
+      hasAwsSecretKey: false,
+      hasAwsSessionToken: false,
+    };
+    providerCredentials[p.id] = { ...flags };
+  }
+  return {
+    provider: previewAiState.provider,
+    model: previewAiState.model,
+    effectiveModel,
+    baseUrl: previewAiState.baseUrl,
+    awsRegion: previewAiState.awsRegion,
+    awsAccessKeyId: previewAiState.awsAccessKeyId,
+    maxTokens: previewAiState.maxTokens,
+    includeSchemaContext: previewAiState.includeSchemaContext,
+    hasApiKey: secretFlags.hasApiKey,
+    hasAwsSecretKey: secretFlags.hasAwsSecretKey,
+    hasAwsSessionToken: secretFlags.hasAwsSessionToken,
+    airGapped,
+    blockedByAirGap: airGapped && !loopbackOk,
+    providerPresets: DEFAULT_AI_PROVIDER_PRESETS,
+    providerCredentials,
+  };
+}
+
 /** True only when executing inside a live Tauri v2 desktop webview (false in browser/jsdom). */
 export function isTauriRuntime(): boolean {
   return (
@@ -1169,6 +1447,11 @@ export interface CairnIpcClient {
   installAvailableUpdate?(): Promise<UpdateInstallResult>;
   relaunchApp?(): Promise<void>;
   listenUpdateProgress?(handler: (event: UpdateProgressEvent) => void): Promise<() => void>;
+  getAiConfig?(): Promise<AiConfigView>;
+  saveAiConfig?(request: SaveAiConfigRequest): Promise<AiConfigView>;
+  clearAiCredentials?(provider: AiProviderId): Promise<AiConfigView>;
+  testAiConnection?(request?: TestAiConnectionRequest | null): Promise<AiConnectionTestResult>;
+  aiAssist?(request: AiAssistRequest): Promise<AiAssistResponse>;
 }
 
 export const tauriIpcClient: CairnIpcClient = {
@@ -1658,5 +1941,95 @@ export const tauriIpcClient: CairnIpcClient = {
   },
   listenUpdateProgress(handler) {
     return listenUpdateProgress(handler);
+  },
+  async getAiConfig() {
+    if (!isTauriRuntime()) {
+      return buildPreviewAiConfig(false);
+    }
+    return invoke<AiConfigView>("get_ai_config");
+  },
+  async saveAiConfig(request) {
+    if (!isTauriRuntime()) {
+      const prev = previewAiSecretsByProvider.get(request.provider) ?? {
+        hasApiKey: false,
+        hasAwsSecretKey: false,
+        hasAwsSessionToken: false,
+      };
+      previewAiState = {
+        provider: request.provider,
+        model: request.model?.trim() ?? "",
+        baseUrl: request.baseUrl?.trim() ? request.baseUrl.trim() : null,
+        awsRegion: request.awsRegion?.trim() || "us-east-1",
+        awsAccessKeyId: request.awsAccessKeyId?.trim() ? request.awsAccessKeyId.trim() : null,
+        maxTokens: request.maxTokens ?? previewAiState.maxTokens,
+        includeSchemaContext:
+          request.includeSchemaContext ?? previewAiState.includeSchemaContext,
+      };
+      if (request.clearSecrets) {
+        previewAiSecretsByProvider.set(request.provider, {
+          hasApiKey: false,
+          hasAwsSecretKey: false,
+          hasAwsSessionToken: false,
+        });
+      } else {
+        previewAiSecretsByProvider.set(request.provider, {
+          hasApiKey: prev.hasApiKey || Boolean(request.apiKey?.trim()),
+          hasAwsSecretKey: prev.hasAwsSecretKey || Boolean(request.awsSecretAccessKey?.trim()),
+          hasAwsSessionToken:
+            prev.hasAwsSessionToken || Boolean(request.awsSessionToken?.trim()),
+        });
+      }
+      return buildPreviewAiConfig(false);
+    }
+    return invoke<AiConfigView>("save_ai_config", { request });
+  },
+  async clearAiCredentials(provider) {
+    if (!isTauriRuntime()) {
+      previewAiSecretsByProvider.set(provider, {
+        hasApiKey: false,
+        hasAwsSecretKey: false,
+        hasAwsSessionToken: false,
+      });
+      return buildPreviewAiConfig(false);
+    }
+    return invoke<AiConfigView>("clear_ai_credentials", { provider });
+  },
+  async testAiConnection(request) {
+    if (!isTauriRuntime()) {
+      const cfg = buildPreviewAiConfig(false);
+      const provider = request?.provider ?? cfg.provider;
+      const preset =
+        DEFAULT_AI_PROVIDER_PRESETS.find((p) => p.id === provider) ??
+        DEFAULT_AI_PROVIDER_PRESETS[0]!;
+      const model = request?.model?.trim() || cfg.effectiveModel || preset.defaultModel;
+      return {
+        ok: false,
+        provider,
+        model,
+        latencyMs: 1,
+        detail:
+          "Browser preview mode — run inside the cairn desktop app to test live provider connections via OS Keychain.",
+      };
+    }
+    return invoke<AiConnectionTestResult>("test_ai_connection", { request: request ?? null });
+  },
+  async aiAssist(request) {
+    if (!isTauriRuntime()) {
+      const cfg = buildPreviewAiConfig(false);
+      return {
+        reply:
+          "Browser preview mode is active. Launch the cairn desktop app with your BYOK provider credentials to run live AI queries against your schema.",
+        suggestedQueries: [],
+        provider: cfg.provider,
+        model: cfg.effectiveModel,
+        usage: null,
+        contextSummary: {
+          tablesIncluded: 0,
+          columnsIncluded: 0,
+          rowsSent: 0,
+        },
+      };
+    }
+    return invoke<AiAssistResponse>("ai_assist", { request });
   },
 };

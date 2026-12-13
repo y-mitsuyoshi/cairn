@@ -5,10 +5,16 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use cairn_core::{
-    CairnError, CairnResult, CollectionMeta, ConnectionConfig, CredentialKind, DataSourceDriver,
-    DocumentDriver, DocumentExecutionOutcome, DocumentQuerySpec, EngineId, EnvironmentTag,
-    ExecutionContext, HealthStatus, NdjsonPageWriter, Paradigm, ParamBindValue, Redactor,
+    AiChatMessage, AiProviderId, AiTaskKind, CairnError, CairnResult, CollectionMeta,
+    ConnectionConfig, CredentialKind, DataSourceDriver, DefaultSafetyPolicy, DocumentDriver,
+    DocumentExecutionOutcome, DocumentQuerySpec, EngineId, EnvironmentTag, ExecutionContext,
+    HealthStatus, MemoryCredentialProvider, NdjsonPageWriter, Paradigm, ParamBindValue, Redactor,
     RelationalDriver, RelationalExecutionOutcome, RelationalSchema, SecretString, SqlDialect,
+};
+use cairn_desktop_lib::ai_commands::{
+    ai_assist_impl, ai_provider_keychain_id, clear_ai_credentials_impl, get_ai_config_impl,
+    save_ai_config_impl, test_ai_connection_impl, AiAssistRequest, SaveAiConfigRequest,
+    TestAiConnectionRequest,
 };
 use cairn_desktop_lib::commands::{
     check_for_updates_preflight_impl, connect_memcached_impl, connect_mongodb_impl,
@@ -38,7 +44,7 @@ use cairn_desktop_lib::updater::{
     EffectiveSecurityPolicy, EnterprisePolicy, MAX_ENTERPRISE_POLICY_BYTES,
 };
 use cairn_drivers_nosql::RedisTopologyConfig;
-use cairn_store::{AppSettings, Store};
+use cairn_store::{AppSettings, Store, StoreAuditSink};
 use serde_json::Value;
 use tempfile::tempdir;
 
@@ -2212,4 +2218,298 @@ async fn round5_p0_p1_p2_security_and_hardening_invariants() {
     assert!(kh_audit.iter().any(|h| h
         .redacted_sql
         .contains("REMOVE_KNOWN_HOST [2001:db8::1]:2222")));
+}
+
+#[tokio::test]
+async fn byok_ai_credentials_are_isolated_from_sqlite_store_and_redacted_in_debug() {
+    let dir = tempdir().unwrap();
+    let sqlite_path = dir.path().join("cairn.sqlite");
+    let store = Store::open(&sqlite_path).unwrap();
+    let audit = Arc::new(StoreAuditSink::new(store.clone()));
+    let state = AppState::new(
+        store,
+        dir.path().join("spill"),
+        Arc::new(MemoryCredentialProvider::new()),
+        Arc::new(DefaultSafetyPolicy::new()),
+        audit,
+    )
+    .with_enterprise_policy_path(dir.path().join("absent-policy.json"));
+
+    let anthropic_secret = "sk-ant-BYOK_ANTHROPIC_SECRET_NEVER_IN_SQLITE_111";
+    let aws_secret = "AWS_BEDROCK_SECRET_KEY_NEVER_IN_SQLITE_222";
+    let aws_session = "AWS_BEDROCK_SESSION_TOKEN_NEVER_IN_SQLITE_333";
+
+    let save_anthropic = SaveAiConfigRequest {
+        provider: "anthropic".to_string(),
+        model: Some("claude-sonnet-4-20250514".to_string()),
+        base_url: None,
+        aws_region: None,
+        aws_access_key_id: None,
+        max_tokens: Some(2048),
+        include_schema_context: Some(true),
+        api_key: Some(anthropic_secret.to_string()),
+        aws_secret_access_key: None,
+        aws_session_token: None,
+        clear_secrets: None,
+    };
+    let save_anthropic_dbg = format!("{save_anthropic:?}");
+    assert!(!save_anthropic_dbg.contains(anthropic_secret));
+
+    let cfg_anthropic = save_ai_config_impl(&state, save_anthropic).await.unwrap();
+    assert_eq!(cfg_anthropic.provider, "anthropic");
+    assert!(cfg_anthropic.has_api_key);
+    assert!(!cfg_anthropic.has_aws_secret_key);
+    assert!(!cfg_anthropic.has_aws_session_token);
+    let cfg_anthropic_json = serde_json::to_string(&cfg_anthropic).unwrap();
+    assert!(!cfg_anthropic_json.contains(anthropic_secret));
+
+    let save_bedrock = SaveAiConfigRequest {
+        provider: "bedrock".to_string(),
+        model: Some("us.anthropic.claude-sonnet-4-20250514-v1:0".to_string()),
+        base_url: None,
+        aws_region: Some("ap-northeast-1".to_string()),
+        aws_access_key_id: Some("AKIATESTACCESSKEY001".to_string()),
+        max_tokens: Some(4096),
+        include_schema_context: Some(true),
+        api_key: None,
+        aws_secret_access_key: Some(aws_secret.to_string()),
+        aws_session_token: Some(aws_session.to_string()),
+        clear_secrets: None,
+    };
+    let save_bedrock_dbg = format!("{save_bedrock:?}");
+    assert!(!save_bedrock_dbg.contains("AKIATESTACCESSKEY001"));
+    assert!(!save_bedrock_dbg.contains(aws_secret));
+    assert!(!save_bedrock_dbg.contains(aws_session));
+
+    let test_req = TestAiConnectionRequest {
+        provider: Some("bedrock".to_string()),
+        model: None,
+        base_url: Some("https://user:INLINE_URL_PASS@proxy.example.com".to_string()),
+        aws_region: Some("ap-northeast-1".to_string()),
+        aws_access_key_id: Some("AKIATESTACCESSKEY001".to_string()),
+        api_key: Some(anthropic_secret.to_string()),
+        aws_secret_access_key: Some(aws_secret.to_string()),
+        aws_session_token: Some(aws_session.to_string()),
+    };
+    let test_req_dbg = format!("{test_req:?}");
+    assert!(!test_req_dbg.contains("INLINE_URL_PASS"));
+    assert!(!test_req_dbg.contains("AKIATESTACCESSKEY001"));
+    assert!(!test_req_dbg.contains(anthropic_secret));
+    assert!(!test_req_dbg.contains(aws_secret));
+    assert!(!test_req_dbg.contains(aws_session));
+
+    let cfg_bedrock = save_ai_config_impl(&state, save_bedrock).await.unwrap();
+    assert_eq!(cfg_bedrock.provider, "bedrock");
+    assert_eq!(cfg_bedrock.aws_region, "ap-northeast-1");
+    assert_eq!(
+        cfg_bedrock.aws_access_key_id.as_deref(),
+        Some("AKIATESTACCESSKEY001")
+    );
+    assert!(!cfg_bedrock.has_api_key);
+    assert!(cfg_bedrock.has_aws_secret_key);
+    assert!(cfg_bedrock.has_aws_session_token);
+
+    // 1. Secrets MUST exist in CredentialProvider (Keychain) under deterministic per-provider UUIDs
+    assert_eq!(
+        state
+            .credentials
+            .resolve_secret(
+                ai_provider_keychain_id(AiProviderId::Anthropic),
+                CredentialKind::AiApiKey
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        anthropic_secret
+    );
+    assert_eq!(
+        state
+            .credentials
+            .resolve_secret(
+                ai_provider_keychain_id(AiProviderId::Bedrock),
+                CredentialKind::AiAwsSecretKey
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        aws_secret
+    );
+    assert_eq!(
+        state
+            .credentials
+            .resolve_secret(
+                ai_provider_keychain_id(AiProviderId::Bedrock),
+                CredentialKind::AiAwsSessionToken
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .expose(),
+        aws_session
+    );
+
+    // 2. get_ai_config returns boolean flags ONLY, never raw secrets
+    let fetched = get_ai_config_impl(&state).await.unwrap();
+    let fetched_json = serde_json::to_string(&fetched).unwrap();
+    assert!(!fetched_json.contains(anthropic_secret));
+    assert!(!fetched_json.contains(aws_secret));
+    assert!(!fetched_json.contains(aws_session));
+    assert_eq!(fetched.provider_presets.len(), 5);
+
+    // 3. Raw SQLite file bytes (+ WAL/SHM if present) MUST contain ZERO occurrences of any secret
+    let mut combined_db_bytes = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let p = dir.path().join(format!("cairn.sqlite{suffix}"));
+        if p.exists() {
+            combined_db_bytes.extend_from_slice(&std::fs::read(&p).unwrap());
+        }
+    }
+    let db_lossy = String::from_utf8_lossy(&combined_db_bytes);
+    assert!(!db_lossy.contains(anthropic_secret));
+    assert!(!db_lossy.contains(aws_secret));
+    assert!(!db_lossy.contains(aws_session));
+
+    // 4. clear_ai_credentials removes all 3 Bedrock secrets and flips flags to false
+    let cleared = clear_ai_credentials_impl(&state, "bedrock".to_string())
+        .await
+        .unwrap();
+    assert!(!cleared.has_aws_secret_key);
+    assert!(!cleared.has_aws_session_token);
+    assert!(state
+        .credentials
+        .resolve_secret(
+            ai_provider_keychain_id(AiProviderId::Bedrock),
+            CredentialKind::AiAwsSecretKey
+        )
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn byok_ai_air_gap_blocks_all_external_providers_fail_closed() {
+    let dir = tempdir().unwrap();
+    let state = AppState::in_memory_for_test(dir.path().join("spill")).unwrap();
+
+    // Enable user Air-Gapped mode
+    update_app_settings_impl(
+        &state,
+        AppSettings {
+            air_gapped: true,
+            ..AppSettings::default()
+        },
+    )
+    .unwrap();
+
+    for (provider, base_url) in [
+        ("bedrock", None),
+        ("anthropic", None),
+        ("openai", None),
+        ("gemini", None),
+        (
+            "openai_compatible",
+            Some("https://remote-llm.example.com/v1"),
+        ),
+    ] {
+        let cfg = save_ai_config_impl(
+            &state,
+            SaveAiConfigRequest {
+                provider: provider.to_string(),
+                model: None,
+                base_url: base_url.map(str::to_string),
+                aws_region: Some("us-east-1".to_string()),
+                aws_access_key_id: Some("AKIATEST".to_string()),
+                max_tokens: None,
+                include_schema_context: Some(true),
+                api_key: Some("sk-dummy-test-key".to_string()),
+                aws_secret_access_key: Some("aws-dummy-secret".to_string()),
+                aws_session_token: None,
+                clear_secrets: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(cfg.air_gapped);
+        assert!(
+            cfg.blocked_by_air_gap,
+            "expected blocked_by_air_gap=true for `{provider}`"
+        );
+
+        let test_err = test_ai_connection_impl(&state, None).await.unwrap_err();
+        assert!(
+            matches!(test_err, CairnError::PolicyDenied(_)),
+            "expected PolicyDenied in test_ai_connection for `{provider}`, got {test_err:?}"
+        );
+
+        let assist_err = ai_assist_impl(
+            &state,
+            AiAssistRequest {
+                session_id: None,
+                task_kind: AiTaskKind::Chat,
+                prompt: "Show all tables".to_string(),
+                history: vec![AiChatMessage::user("hi")],
+                current_sql: None,
+                error_message: None,
+                explain_plan_summary: None,
+                locale: Some("en".to_string()),
+                include_schema_context: Some(true),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(assist_err, CairnError::PolicyDenied(_)),
+            "expected PolicyDenied in ai_assist for `{provider}`, got {assist_err:?}"
+        );
+    }
+
+    // Enterprise forceAirGapped overrides user air_gapped=false as well!
+    let ent_path = dir.path().join("ent-airgap.json");
+    std::fs::write(&ent_path, r#"{"forceAirGapped": true}"#).unwrap();
+    let ent_state = AppState::in_memory_for_test(dir.path().join("spill-ent"))
+        .unwrap()
+        .with_enterprise_policy_path(ent_path);
+    save_ai_config_impl(
+        &ent_state,
+        SaveAiConfigRequest {
+            provider: "anthropic".to_string(),
+            model: None,
+            base_url: None,
+            aws_region: None,
+            aws_access_key_id: None,
+            max_tokens: None,
+            include_schema_context: None,
+            api_key: Some("sk-ent-test".to_string()),
+            aws_secret_access_key: None,
+            aws_session_token: None,
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        test_ai_connection_impl(&ent_state, None).await.unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
+    assert!(matches!(
+        ai_assist_impl(
+            &ent_state,
+            AiAssistRequest {
+                session_id: None,
+                task_kind: AiTaskKind::GenerateQuery,
+                prompt: "List recent orders".to_string(),
+                history: Vec::new(),
+                current_sql: None,
+                error_message: None,
+                explain_plan_summary: None,
+                locale: None,
+                include_schema_context: Some(false),
+            },
+        )
+        .await
+        .unwrap_err(),
+        CairnError::PolicyDenied(_)
+    ));
 }

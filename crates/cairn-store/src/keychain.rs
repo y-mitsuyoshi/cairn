@@ -252,6 +252,9 @@ impl KeyringCredentialProvider {
             CredentialKind::SshPrivateKey => "ssh_private_key",
             CredentialKind::SshPassphrase => "ssh_passphrase",
             CredentialKind::CloudCredential => "cloud_credential",
+            CredentialKind::AiApiKey => "ai_api_key",
+            CredentialKind::AiAwsSecretKey => "ai_aws_secret_key",
+            CredentialKind::AiAwsSessionToken => "ai_aws_session_token",
         };
         format!("{profile_id}:{kind_slug}")
     }

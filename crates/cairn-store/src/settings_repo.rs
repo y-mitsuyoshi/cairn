@@ -1,6 +1,7 @@
 //! Repository for local application settings (including Air-Gapped offline mode, UI locale,
-//! and in-app updater preferences).
+//! in-app updater preferences, and non-secret BYOK AI configuration).
 
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use cairn_core::{CairnError, CairnResult};
@@ -13,12 +14,31 @@ const SETTINGS_KEY: &str = "app_settings_v1";
 const LOCALE_KEY: &str = "locale";
 const MAX_UPDATE_FEED_URL_BYTES: usize = 512;
 const MAX_SKIPPED_VERSION_BYTES: usize = 64;
+const MAX_AI_MODEL_CHARS: usize = 128;
+const MAX_AI_BASE_URL_BYTES: usize = 512;
+const MAX_AI_AWS_REGION_BYTES: usize = 32;
+const MAX_AI_AWS_ACCESS_KEY_ID_BYTES: usize = 128;
 
 /// Supported UI locales persisted in `cairn-store`.
 pub const SUPPORTED_LOCALES: &[&str] = &["en", "ja", "zh-CN", "es"];
 
 /// Supported in-app release update channels persisted in `cairn-store`.
 pub const SUPPORTED_UPDATE_CHANNELS: &[&str] = &["stable", "beta"];
+
+/// Supported BYOK AI providers persisted in `cairn-store`.
+pub const SUPPORTED_AI_PROVIDERS: &[&str] = &[
+    "anthropic",
+    "openai",
+    "gemini",
+    "bedrock",
+    "openai_compatible",
+];
+
+pub const DEFAULT_AI_PROVIDER: &str = "anthropic";
+pub const DEFAULT_AI_AWS_REGION: &str = "us-east-1";
+pub const DEFAULT_AI_MAX_TOKENS: u32 = 2048;
+pub const MIN_AI_MAX_TOKENS: u32 = 256;
+pub const MAX_AI_MAX_TOKENS: u32 = 8192;
 
 fn default_locale() -> String {
     "en".to_string()
@@ -30,6 +50,22 @@ fn default_auto_check_updates() -> bool {
 
 fn default_update_channel() -> String {
     "stable".to_string()
+}
+
+fn default_ai_provider() -> String {
+    DEFAULT_AI_PROVIDER.to_string()
+}
+
+fn default_ai_aws_region() -> String {
+    DEFAULT_AI_AWS_REGION.to_string()
+}
+
+fn default_ai_max_tokens() -> u32 {
+    DEFAULT_AI_MAX_TOKENS
+}
+
+fn default_include_schema_context() -> bool {
+    true
 }
 
 /// Validate and canonicalize a locale tag against `SUPPORTED_LOCALES` (`en`, `ja`, `zh-CN`, `es`).
@@ -109,7 +145,7 @@ pub fn validate_update_feed_url(raw: &str) -> CairnResult<String> {
             "update feed URL must have a valid host without embedded userinfo credentials",
         ));
     }
-    validate_feed_authority(authority)?;
+    let _ = validate_authority_host(authority, "update feed URL")?;
     if path_part.split('/').any(|seg| seg == "..") {
         return Err(CairnError::invalid_input(
             "update feed URL path must not contain `..` traversal segments",
@@ -120,47 +156,54 @@ pub fn validate_update_feed_url(raw: &str) -> CairnResult<String> {
     Ok(format!("https://{authority}{normalized_path}"))
 }
 
-fn validate_feed_authority(authority: &str) -> CairnResult<()> {
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_authority_host<'a>(authority: &'a str, label: &str) -> CairnResult<&'a str> {
     if let Some(after_open) = authority.strip_prefix('[') {
         let Some(close) = after_open.find(']') else {
-            return Err(CairnError::invalid_input(
-                "unclosed IPv6 bracket in update feed URL",
-            ));
+            return Err(CairnError::invalid_input(format!(
+                "unclosed IPv6 bracket in {label}"
+            )));
         };
         let host = &after_open[..close];
         if host.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(CairnError::invalid_input(
-                "invalid IPv6 host in update feed URL",
-            ));
+            return Err(CairnError::invalid_input(format!(
+                "invalid IPv6 host in {label}"
+            )));
         }
         let rem = &after_open[close + 1..];
         if !rem.is_empty() {
             let Some(port_str) = rem.strip_prefix(':') else {
-                return Err(CairnError::invalid_input(
-                    "invalid port syntax after IPv6 host in update feed URL",
-                ));
+                return Err(CairnError::invalid_input(format!(
+                    "invalid port syntax after IPv6 host in {label}"
+                )));
             };
             let port = port_str
                 .parse::<u16>()
-                .map_err(|_| CairnError::invalid_input("invalid port in update feed URL"))?;
+                .map_err(|_| CairnError::invalid_input(format!("invalid port in {label}")))?;
             if port == 0 {
-                return Err(CairnError::invalid_input(
-                    "update feed URL port must be non-zero",
-                ));
+                return Err(CairnError::invalid_input(format!(
+                    "{label} port must be non-zero"
+                )));
             }
         }
-        return Ok(());
+        return Ok(host);
     }
 
     let host = match authority.rsplit_once(':') {
         Some((h, port_str)) => {
             let port = port_str
                 .parse::<u16>()
-                .map_err(|_| CairnError::invalid_input("invalid port in update feed URL"))?;
+                .map_err(|_| CairnError::invalid_input(format!("invalid port in {label}")))?;
             if port == 0 {
-                return Err(CairnError::invalid_input(
-                    "update feed URL port must be non-zero",
-                ));
+                return Err(CairnError::invalid_input(format!(
+                    "{label} port must be non-zero"
+                )));
             }
             h
         }
@@ -176,11 +219,202 @@ fn validate_feed_authority(authority: &str) -> CairnResult<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
     {
+        return Err(CairnError::invalid_input(format!(
+            "invalid hostname in {label}"
+        )));
+    }
+    Ok(host)
+}
+
+/// Validate and canonicalize an AI provider identifier against `SUPPORTED_AI_PROVIDERS`.
+pub fn normalize_ai_provider(raw: &str) -> CairnResult<String> {
+    let trimmed = raw.trim();
+    for &supported in SUPPORTED_AI_PROVIDERS {
+        if trimmed.eq_ignore_ascii_case(supported) {
+            return Ok(supported.to_string());
+        }
+    }
+    Err(CairnError::invalid_input(format!(
+        "unsupported AI provider `{trimmed}`; expected one of: {}",
+        SUPPORTED_AI_PROVIDERS.join(", ")
+    )))
+}
+
+/// Validate an optional custom AI endpoint base URL (for `openai_compatible` or HTTPS gateways).
+///
+/// Allows `https://` for remote hosts and `http://` strictly for loopback hosts
+/// (`localhost`, `127.0.0.1` / `127.0.0.0/8`, `[::1]`). Rejects embedded `user:pass@`
+/// userinfo, control characters, whitespace, query/fragment delimiters, `..` path traversal,
+/// and URLs exceeding 512 bytes. Strips trailing `/` characters.
+pub fn validate_ai_base_url(raw: &str) -> CairnResult<String> {
+    if raw.chars().any(char::is_control) {
         return Err(CairnError::invalid_input(
-            "invalid hostname in update feed URL",
+            "AI base URL must not contain control characters",
         ));
     }
-    Ok(())
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_AI_BASE_URL_BYTES {
+        return Err(CairnError::invalid_input(format!(
+            "AI base URL must be 1..={MAX_AI_BASE_URL_BYTES} bytes"
+        )));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(CairnError::invalid_input(
+            "AI base URL must not contain whitespace",
+        ));
+    }
+
+    let (scheme_prefix, is_http, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https://", false, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http://", true, r)
+    } else {
+        return Err(CairnError::invalid_input(
+            "AI base URL must use https:// (or http:// strictly for loopback hosts)",
+        ));
+    };
+
+    if rest.contains('?') || rest.contains('#') {
+        return Err(CairnError::invalid_input(
+            "AI base URL must not contain query or fragment delimiters",
+        ));
+    }
+    let (authority, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(CairnError::invalid_input(
+            "AI base URL must have a valid host without embedded userinfo credentials",
+        ));
+    }
+    let host = validate_authority_host(authority, "AI base URL")?;
+    if is_http && !is_loopback_host(host) {
+        return Err(CairnError::invalid_input(
+            "AI base URL must use https:// for remote hosts (http:// is allowed only for localhost, 127.0.0.1, or [::1])",
+        ));
+    }
+    if path_part.split('/').any(|seg| seg == "..") {
+        return Err(CairnError::invalid_input(
+            "AI base URL path must not contain `..` traversal segments",
+        ));
+    }
+
+    let normalized_path = path_part.trim_end_matches('/');
+    Ok(format!("{scheme_prefix}{authority}{normalized_path}"))
+}
+
+/// Validate an AWS region identifier (`^[a-z0-9-]+$`, 1..=32 chars, no leading/trailing `-`).
+pub fn normalize_ai_aws_region(raw: &str) -> CairnResult<String> {
+    if raw.chars().any(char::is_control) {
+        return Err(CairnError::invalid_input(
+            "AWS region must not contain control characters",
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_AI_AWS_REGION_BYTES {
+        return Err(CairnError::invalid_input(format!(
+            "AWS region must be 1..={MAX_AI_AWS_REGION_BYTES} characters"
+        )));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.ends_with('-')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(CairnError::invalid_input(format!(
+            "invalid AWS region `{trimmed}`; expected lowercase alphanumeric and `-` (e.g. `us-east-1`)"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_ai_model(raw: &str) -> CairnResult<String> {
+    if raw.chars().any(char::is_control) {
+        return Err(CairnError::invalid_input(
+            "AI model identifier must not contain control characters",
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > MAX_AI_MODEL_CHARS {
+        return Err(CairnError::invalid_input(format!(
+            "AI model identifier exceeds {MAX_AI_MODEL_CHARS} characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn normalize_ai_aws_access_key_id(raw: Option<&str>) -> CairnResult<Option<String>> {
+    let Some(raw_str) = raw else {
+        return Ok(None);
+    };
+    if raw_str.chars().any(char::is_control) {
+        return Err(CairnError::invalid_input(
+            "AWS access key ID must not contain control characters",
+        ));
+    }
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_AI_AWS_ACCESS_KEY_ID_BYTES {
+        return Err(CairnError::invalid_input(format!(
+            "AWS access key ID exceeds {MAX_AI_AWS_ACCESS_KEY_ID_BYTES} bytes"
+        )));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(CairnError::invalid_input(
+            "AWS access key ID must not contain whitespace",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn validate_and_normalize_ai_settings(ai: &AiSettings) -> CairnResult<AiSettings> {
+    let provider = normalize_ai_provider(&ai.provider)?;
+    let model = normalize_ai_model(&ai.model)?;
+    let base_url = match ai
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => Some(validate_ai_base_url(url)?),
+        None => None,
+    };
+    let aws_region = normalize_ai_aws_region(&ai.aws_region)?;
+    let aws_access_key_id = normalize_ai_aws_access_key_id(ai.aws_access_key_id.as_deref())?;
+    let max_tokens = ai.max_tokens.clamp(MIN_AI_MAX_TOKENS, MAX_AI_MAX_TOKENS);
+    Ok(AiSettings {
+        provider,
+        model,
+        base_url,
+        aws_region,
+        aws_access_key_id,
+        max_tokens,
+        include_schema_context: ai.include_schema_context,
+    })
+}
+
+fn sanitize_ai_settings_on_read(ai: &AiSettings) -> AiSettings {
+    AiSettings {
+        provider: normalize_ai_provider(&ai.provider).unwrap_or_else(|_| default_ai_provider()),
+        model: normalize_ai_model(&ai.model).unwrap_or_default(),
+        base_url: ai
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| validate_ai_base_url(s).ok()),
+        aws_region: normalize_ai_aws_region(&ai.aws_region)
+            .unwrap_or_else(|_| default_ai_aws_region()),
+        aws_access_key_id: normalize_ai_aws_access_key_id(ai.aws_access_key_id.as_deref())
+            .ok()
+            .flatten(),
+        max_tokens: ai.max_tokens.clamp(MIN_AI_MAX_TOKENS, MAX_AI_MAX_TOKENS),
+        include_schema_context: ai.include_schema_context,
+    }
 }
 
 fn normalize_skipped_version(raw: Option<&str>) -> CairnResult<Option<String>> {
@@ -209,6 +443,43 @@ fn normalize_skipped_version(raw: Option<&str>) -> CairnResult<Option<String>> {
     Ok(Some(val.to_string()))
 }
 
+/// Non-secret BYOK AI assistant settings persisted in `cairn-store`.
+///
+/// Secrets (`api_key`, `aws_secret_access_key`, `aws_session_token`) MUST NEVER be
+/// added to this struct; they live exclusively in OS Keychain via `CredentialProvider`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSettings {
+    #[serde(default = "default_ai_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default = "default_ai_aws_region")]
+    pub aws_region: String,
+    #[serde(default)]
+    pub aws_access_key_id: Option<String>,
+    #[serde(default = "default_ai_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default = "default_include_schema_context")]
+    pub include_schema_context: bool,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            provider: default_ai_provider(),
+            model: String::new(),
+            base_url: None,
+            aws_region: default_ai_aws_region(),
+            aws_access_key_id: None,
+            max_tokens: default_ai_max_tokens(),
+            include_schema_context: default_include_schema_context(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     /// When `true`, all non-target external network traffic (including auto-updater) is blocked.
@@ -227,6 +498,9 @@ pub struct AppSettings {
     pub update_feed_url: Option<String>,
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    /// Non-secret BYOK AI provider preferences (keys remain strictly in OS Keychain).
+    #[serde(default)]
+    pub ai: AiSettings,
 }
 
 impl Default for AppSettings {
@@ -240,6 +514,7 @@ impl Default for AppSettings {
             update_channel: default_update_channel(),
             update_feed_url: None,
             skipped_update_version: None,
+            ai: AiSettings::default(),
         }
     }
 }
@@ -301,6 +576,7 @@ impl SettingsRepo {
             normalize_skipped_version(settings.skipped_update_version.as_deref())
                 .ok()
                 .flatten();
+        settings.ai = sanitize_ai_settings_on_read(&settings.ai);
         Ok(settings)
     }
 
@@ -318,12 +594,14 @@ impl SettingsRepo {
         };
         let normalized_skipped =
             normalize_skipped_version(settings.skipped_update_version.as_deref())?;
+        let normalized_ai = validate_and_normalize_ai_settings(&settings.ai)?;
 
         let mut normalized = settings.clone();
         normalized.locale = normalized_locale.clone();
         normalized.update_channel = normalized_channel;
         normalized.update_feed_url = normalized_feed_url;
         normalized.skipped_update_version = normalized_skipped;
+        normalized.ai = normalized_ai;
 
         let guard = self
             .conn

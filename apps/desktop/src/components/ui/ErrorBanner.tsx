@@ -8,9 +8,15 @@ export interface ErrorBannerProps {
   message: string;
   onDismiss?: (() => void) | undefined;
   onRecoveryAction?: ((action: ErrorRecoveryAction) => void) | undefined;
+  onFixWithAi?: (() => void) | undefined;
 }
 
-export function ErrorBanner({ message, onDismiss, onRecoveryAction }: ErrorBannerProps) {
+export function ErrorBanner({
+  message,
+  onDismiss,
+  onRecoveryAction,
+  onFixWithAi,
+}: ErrorBannerProps) {
   const { t } = useI18n();
   const [showRaw, setShowRaw] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -66,6 +72,15 @@ export function ErrorBanner({ message, onDismiss, onRecoveryAction }: ErrorBanne
               className="rounded-md border border-[var(--env-prod)]/40 bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--env-prod)] hover:bg-[var(--bg-hover)]"
             >
               {actionLabel}
+            </button>
+          )}
+          {onFixWithAi && (
+            <button
+              type="button"
+              onClick={onFixWithAi}
+              className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              {t("ai.fixWithAi")}
             </button>
           )}
           <button

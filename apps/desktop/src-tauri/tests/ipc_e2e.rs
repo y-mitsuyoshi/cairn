@@ -8,13 +8,17 @@ use arrow_array::{Int64Array, StringArray};
 use arrow_ipc::reader::StreamReader;
 use async_trait::async_trait;
 use cairn_core::{
-    all_credential_kinds, CairnError, CairnResult, CollectionMeta, ConnectionConfig,
-    CredentialKind, DataSourceDriver, DocumentDriver, DocumentExecutionOutcome, DocumentQuerySpec,
-    EngineId, EnvironmentTag, ExecutionContext, ExecutionIntent, ExportFormat, HealthStatus,
-    ImportFormat, KeyValueDriver, KvCommandOutcome, KvKeySummary, KvScanPage, KvTopology,
-    KvValueEntry, KvValueType, NdjsonPageWriter, Paradigm, ParamBindValue, ParamStyle,
+    all_credential_kinds, AiQuerySafety, AiTaskKind, CairnError, CairnResult, CollectionMeta,
+    ConnectionConfig, CredentialKind, DataSourceDriver, DocumentDriver, DocumentExecutionOutcome,
+    DocumentQuerySpec, EngineId, EnvironmentTag, ExecutionContext, ExecutionIntent, ExportFormat,
+    HealthStatus, ImportFormat, KeyValueDriver, KvCommandOutcome, KvKeySummary, KvScanPage,
+    KvTopology, KvValueEntry, KvValueType, NdjsonPageWriter, Paradigm, ParamBindValue, ParamStyle,
     PolicyDecision, PreExecutionPolicy, ServerMetricItem, ServerMetricsSnapshot,
     ServerProcessEntry,
+};
+use cairn_desktop_lib::ai_commands::{
+    ai_assist_impl, get_ai_config_impl, save_ai_config_impl, test_ai_connection_impl,
+    AiAssistRequest, SaveAiConfigRequest,
 };
 use cairn_desktop_lib::commands::{
     build_ddl_sql_impl, bundled_spanner_target_triples, clear_query_history_impl,
@@ -379,6 +383,7 @@ async fn tauri_ipc_app_settings_and_effective_security_policy() {
             update_channel: "beta".to_string(),
             update_feed_url: Some("https://cairn.example.workers.dev/".to_string()),
             skipped_update_version: Some("0.2.0".to_string()),
+            ..AppSettings::default()
         },
     )
     .unwrap();
@@ -3250,4 +3255,270 @@ async fn tauri_ipc_round4_table_info_cursor_ddl_diff_profiles_json_and_locale() 
         state.connections.read().await.is_empty(),
         "test_connection MUST NOT register or mutate state.connections"
     );
+}
+
+async fn spawn_mock_openai_compat_server(
+    captured_bodies: Arc<Mutex<Vec<String>>>,
+    reply_content: String,
+) -> u16 {
+    use tokio::io::AsyncReadExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let bodies = Arc::clone(&captured_bodies);
+            let reply = reply_content.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+
+                while let Ok(n) = stream.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            let content_len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + content_len);
+                        }
+                    }
+                    if let Some(total) = expected_total {
+                        if buf.len() >= total {
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(start) = header_end {
+                    let body = String::from_utf8_lossy(&buf[start..]).into_owned();
+                    if let Ok(mut guard) = bodies.lock() {
+                        guard.push(body);
+                    }
+                }
+
+                let response_json = serde_json::json!({
+                    "id": "chatcmpl-mock-1",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": reply
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 42,
+                        "completion_tokens": 18
+                    }
+                })
+                .to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_json.len(),
+                    response_json
+                );
+                let _ = stream.write_all(http_resp.as_bytes()).await;
+            });
+        }
+    });
+
+    port
+}
+
+#[tokio::test]
+async fn tauri_ipc_ai_assist_sends_schema_only_zero_rows_and_classifies_queries() {
+    let dir = tempdir().unwrap();
+    let state = AppState::in_memory_for_test(dir.path().join("spill")).unwrap();
+
+    // 1. Create active SQLite session containing sensitive row data that MUST NEVER be transmitted
+    let conn = connect_sqlite_impl(
+        &state,
+        ConnectSqliteRequest {
+            file_path: Some(":memory:".to_string()),
+            profile_id: None,
+            environment: Some(EnvironmentTag::Development),
+            read_only: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+
+    execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL, tier TEXT); \
+                  CREATE TABLE invoices (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, total_cents INTEGER); \
+                  INSERT INTO accounts (id, email, tier) VALUES (1, 'TOP_SECRET_ROW_PII_DO_NOT_SEND_42@corp.internal', 'enterprise'); \
+                  INSERT INTO invoices (id, account_id, total_cents) VALUES (10, 1, 999999);"
+                .to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 2. Spin up local loopback mock OpenAI-compatible AI server
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mock_reply = "Read active accounts:\n```sql\nSELECT id, email FROM accounts LIMIT 10;\n```\nDangerous cleanup:\n```sql\nDROP TABLE accounts;\n```".to_string();
+    let port = spawn_mock_openai_compat_server(Arc::clone(&captured), mock_reply).await;
+
+    let saved = save_ai_config_impl(
+        &state,
+        SaveAiConfigRequest {
+            provider: "openai_compatible".to_string(),
+            model: Some("llama3.2".to_string()),
+            base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+            aws_region: None,
+            aws_access_key_id: None,
+            max_tokens: Some(1024),
+            include_schema_context: Some(true),
+            api_key: None,
+            aws_secret_access_key: None,
+            aws_session_token: None,
+            clear_secrets: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.provider, "openai_compatible");
+    assert_eq!(saved.effective_model, "llama3.2");
+
+    // 3. Even when air_gapped = true, strictly loopback openai_compatible remains allowed!
+    update_app_settings_impl(
+        &state,
+        AppSettings {
+            air_gapped: true,
+            ..get_app_settings_impl(&state).unwrap()
+        },
+    )
+    .unwrap();
+    let cfg_ag = get_ai_config_impl(&state).await.unwrap();
+    assert!(cfg_ag.air_gapped);
+    assert!(!cfg_ag.blocked_by_air_gap);
+
+    // 4. Test AI connection probe against loopback server
+    let probe = test_ai_connection_impl(&state, None).await.unwrap();
+    assert!(probe.ok, "probe failed: {}", probe.detail);
+    assert_eq!(probe.provider, "openai_compatible");
+    assert_eq!(probe.model, "llama3.2");
+
+    // 5. Run ai_assist against active SQLite session -> Schema-ONLY, 0 rows sent!
+    let assist = ai_assist_impl(
+        &state,
+        AiAssistRequest {
+            session_id: Some(conn.connection_id.to_string()),
+            task_kind: AiTaskKind::GenerateQuery,
+            prompt: "Show top accounts".to_string(),
+            history: Vec::new(),
+            current_sql: None,
+            error_message: None,
+            explain_plan_summary: None,
+            locale: Some("en".to_string()),
+            include_schema_context: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(assist.provider, "openai_compatible");
+    assert_eq!(assist.model, "llama3.2");
+    assert_eq!(assist.context_summary.rows_sent, 0);
+    assert_eq!(assist.context_summary.tables_included, 2);
+    assert_eq!(assist.context_summary.columns_included, 6);
+    assert_eq!(assist.suggested_queries.len(), 2);
+    assert_eq!(assist.suggested_queries[0].safety, AiQuerySafety::Read);
+    assert!(assist.suggested_queries[0].can_auto_run_read_only);
+    assert_eq!(
+        assist.suggested_queries[1].safety,
+        AiQuerySafety::Destructive
+    );
+    assert!(!assist.suggested_queries[1].can_auto_run_read_only);
+
+    // Verify captured wire payload contains schema metadata and ZERO row values!
+    let sent_bodies = captured.lock().unwrap().clone();
+    assert_eq!(sent_bodies.len(), 2);
+    assert!(sent_bodies[0].contains("Reply with OK"));
+    let assist_body = &sent_bodies[1];
+    assert!(assist_body.contains("accounts"));
+    assert!(assist_body.contains("invoices"));
+    assert!(assist_body.contains("total_cents"));
+    assert!(
+        !assist_body.contains("TOP_SECRET_ROW_PII_DO_NOT_SEND_42"),
+        "ai_assist MUST NEVER send table row values to AI provider"
+    );
+    assert!(
+        !assist_body.contains("999999"),
+        "ai_assist MUST NEVER send numeric row values to AI provider"
+    );
+
+    // Verify ai_assist NEVER executed the suggested DROP TABLE query!
+    let verify_rows = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "SELECT COUNT(*) FROM accounts".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(verify_rows.result.total_rows, 1);
+
+    // Verify redacted AI_ASSIST audit log entry exists
+    let hist = list_query_history_impl(&state, None, None, Some(50))
+        .await
+        .unwrap();
+    assert!(hist.iter().any(|h| h
+        .redacted_sql
+        .contains("AI_ASSIST provider=openai_compatible")));
+    assert!(hist.iter().any(|h| h
+        .redacted_sql
+        .contains("AI_TEST_CONNECTION provider=openai_compatible")));
+
+    // Verify empty / oversized prompts are rejected cleanly
+    assert!(matches!(
+        ai_assist_impl(
+            &state,
+            AiAssistRequest {
+                session_id: None,
+                task_kind: AiTaskKind::Chat,
+                prompt: "   ".to_string(),
+                history: Vec::new(),
+                current_sql: None,
+                error_message: None,
+                explain_plan_summary: None,
+                locale: None,
+                include_schema_context: Some(false),
+            },
+        )
+        .await
+        .unwrap_err(),
+        CairnError::InvalidInput(_)
+    ));
+
+    disconnect_source_impl(&state, conn.connection_id)
+        .await
+        .unwrap();
 }

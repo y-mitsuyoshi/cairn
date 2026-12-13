@@ -15,6 +15,7 @@ export interface ExplainPlanModalProps {
   open: boolean;
   plan: ExplainPlanResult | null;
   onClose: () => void;
+  onAnalyzeWithAi?: ((planSummary: string) => void) | undefined;
 }
 
 function isSeqScanNode(nodeType: string): boolean {
@@ -248,7 +249,12 @@ function PlanTreeNode({
   );
 }
 
-export function ExplainPlanModal({ open, plan, onClose }: ExplainPlanModalProps) {
+export function ExplainPlanModal({
+  open,
+  plan,
+  onClose,
+  onAnalyzeWithAi,
+}: ExplainPlanModalProps) {
   const { t } = useI18n();
   const [viewMode, setViewMode] = useState<"tree" | "raw">("tree");
 
@@ -308,6 +314,34 @@ export function ExplainPlanModal({ open, plan, onClose }: ExplainPlanModalProps)
             <span className="rounded-md bg-[var(--env-dev-soft)] px-2 py-0.5 font-mono text-[10px] font-semibold text-[var(--env-dev)]">
               ANALYZE
             </span>
+          ) : null}
+          {onAnalyzeWithAi ? (
+            <button
+              type="button"
+              onClick={() => {
+                const lines: string[] = [
+                  `Engine: ${engineLabel} (${plan.analyzed ? "EXPLAIN ANALYZE" : "EXPLAIN"})`,
+                ];
+                if (plan.planningTimeMs !== null && plan.planningTimeMs !== undefined) {
+                  lines.push(`Planning Time: ${plan.planningTimeMs.toFixed(2)} ms`);
+                }
+                if (plan.executionTimeMs !== null && plan.executionTimeMs !== undefined) {
+                  lines.push(`Execution Time: ${plan.executionTimeMs.toFixed(2)} ms`);
+                }
+                if (plan.warnings.length > 0) {
+                  lines.push(
+                    `Warnings: ${plan.warnings.map((w) => `[${w.severity}] ${w.message}`).join("; ")}`,
+                  );
+                }
+                if (plan.rawPlan) {
+                  lines.push("", plan.rawPlan.slice(0, 8000));
+                }
+                onAnalyzeWithAi(lines.join("\n"));
+              }}
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+            >
+              {t("ai.analyzeWithAi")}
+            </button>
           ) : null}
           <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
             <button

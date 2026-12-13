@@ -6,12 +6,14 @@ use cairn_core::{
     RelationalSchema, SchemaNamespace, SecretString, TableMeta,
 };
 use cairn_store::{
-    chunk_account_key, delete_secret_chunked, normalize_locale, normalize_update_channel,
-    resolve_secret_chunked, split_secret_utf8_chunks, store_secret_chunked,
-    validate_profile_has_no_secrets, validate_update_feed_url, AppSettings, HostKeyCheckResult,
+    chunk_account_key, delete_secret_chunked, normalize_ai_aws_region, normalize_ai_provider,
+    normalize_locale, normalize_update_channel, resolve_secret_chunked, split_secret_utf8_chunks,
+    store_secret_chunked, validate_ai_base_url, validate_profile_has_no_secrets,
+    validate_update_feed_url, AiSettings, AppSettings, HostKeyCheckResult,
     KeyringCredentialProvider, KeyringSlotStore, SavedQuery, Store, StoreAuditSink,
     MAX_HISTORY_SQL_BYTES, MAX_KEYRING_SECRET_BYTES, MAX_PROFILES_IMPORT_BYTES,
-    MAX_PROFILE_EXTRA_OPTIONS_BYTES, MAX_SAVED_QUERY_TEXT_BYTES, WINDOWS_KEYRING_CHUNK_BYTES,
+    MAX_PROFILE_EXTRA_OPTIONS_BYTES, MAX_SAVED_QUERY_TEXT_BYTES, SUPPORTED_AI_PROVIDERS,
+    WINDOWS_KEYRING_CHUNK_BYTES,
 };
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -1061,5 +1063,193 @@ fn round5_app_settings_updater_fields_backwards_compat_and_validation() {
     assert_eq!(
         store.settings().set(&bad_skip).unwrap_err().code(),
         "INVALID_INPUT"
+    );
+}
+
+#[test]
+fn round6_ai_settings_backwards_compat_validation_and_keychain_slots() {
+    // 1. Backwards-compatible deserialization of legacy app_settings_v1 JSON without `"ai"`
+    let legacy: AppSettings = serde_json::from_str(
+        r#"{"air_gapped":false,"default_page_size":200,"theme":"dark","locale":"en","auto_check_updates":true,"update_channel":"stable"}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.ai, AiSettings::default());
+    assert_eq!(legacy.ai.provider, "anthropic");
+    assert_eq!(legacy.ai.model, "");
+    assert_eq!(legacy.ai.base_url, None);
+    assert_eq!(legacy.ai.aws_region, "us-east-1");
+    assert_eq!(legacy.ai.aws_access_key_id, None);
+    assert_eq!(legacy.ai.max_tokens, 2048);
+    assert!(legacy.ai.include_schema_context);
+
+    // 2. Provider normalization & validation
+    assert_eq!(
+        SUPPORTED_AI_PROVIDERS,
+        &[
+            "anthropic",
+            "openai",
+            "gemini",
+            "bedrock",
+            "openai_compatible"
+        ]
+    );
+    for (input, expected) in [
+        ("anthropic", "anthropic"),
+        (" OpenAI ", "openai"),
+        ("GEMINI", "gemini"),
+        ("Bedrock", "bedrock"),
+        ("openai_compatible", "openai_compatible"),
+    ] {
+        assert_eq!(normalize_ai_provider(input).unwrap(), expected);
+    }
+    assert_eq!(
+        normalize_ai_provider("unknown-llm").unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+
+    // 3. AI base URL validation: HTTPS remote ok, HTTP loopback ok, HTTP remote / creds / query / control rejected
+    assert_eq!(
+        validate_ai_base_url("https://openrouter.ai/api/v1/").unwrap(),
+        "https://openrouter.ai/api/v1"
+    );
+    assert_eq!(
+        validate_ai_base_url("http://127.0.0.1:11434/v1/").unwrap(),
+        "http://127.0.0.1:11434/v1"
+    );
+    assert_eq!(
+        validate_ai_base_url("http://localhost:11434/v1").unwrap(),
+        "http://localhost:11434/v1"
+    );
+    assert_eq!(
+        validate_ai_base_url("http://[::1]:11434/v1///").unwrap(),
+        "http://[::1]:11434/v1"
+    );
+    for bad_url in [
+        "http://api.openai.com/v1",
+        "http://192.168.1.10:11434/v1",
+        "http://0.0.0.0:11434/v1",
+        "https://user:pass@api.openai.com/v1",
+        "http://user:pass@127.0.0.1:11434/v1",
+        "https://api.openai.com/v1?api_key=leak",
+        "https://api.openai.com/v1#frag",
+        "https://api.openai.com/v1\r\n",
+        "https://api.openai.com/v1/../admin",
+        "ftp://127.0.0.1:11434/v1",
+        &format!("https://gateway.example.com/{}", "a".repeat(500)),
+    ] {
+        assert_eq!(
+            validate_ai_base_url(bad_url).unwrap_err().code(),
+            "INVALID_INPUT",
+            "expected rejection for `{bad_url}`"
+        );
+    }
+
+    // 4. AWS region validation
+    assert_eq!(normalize_ai_aws_region("us-east-1").unwrap(), "us-east-1");
+    assert_eq!(
+        normalize_ai_aws_region(" ap-northeast-1 ").unwrap(),
+        "ap-northeast-1"
+    );
+    for bad_region in [
+        "",
+        "US-EAST-1",
+        "us_east_1",
+        "-us-east-1",
+        "us-east-1-",
+        "us-east-1/evil",
+        &"a".repeat(33),
+    ] {
+        assert_eq!(
+            normalize_ai_aws_region(bad_region).unwrap_err().code(),
+            "INVALID_INPUT",
+            "expected region rejection for `{bad_region}`"
+        );
+    }
+
+    // 5. SettingsRepo persistence, camelCase serialization, clamping & rejection of invalid fields
+    let store = Store::open_in_memory().unwrap();
+    let custom = AppSettings {
+        ai: AiSettings {
+            provider: "BEDROCK".to_string(),
+            model: "  us.anthropic.claude-sonnet-4-20250514-v1:0  ".to_string(),
+            base_url: Some("https://vpce.bedrock.internal:8443/".to_string()),
+            aws_region: "ap-northeast-1".to_string(),
+            aws_access_key_id: Some(" AKIAIOSFODNN7EXAMPLE ".to_string()),
+            max_tokens: 99_999,
+            include_schema_context: false,
+        },
+        ..AppSettings::default()
+    };
+    store.settings().set(&custom).unwrap();
+    let loaded = store.settings().get().unwrap();
+    assert_eq!(loaded.ai.provider, "bedrock");
+    assert_eq!(
+        loaded.ai.model,
+        "us.anthropic.claude-sonnet-4-20250514-v1:0"
+    );
+    assert_eq!(
+        loaded.ai.base_url.as_deref(),
+        Some("https://vpce.bedrock.internal:8443")
+    );
+    assert_eq!(loaded.ai.aws_region, "ap-northeast-1");
+    assert_eq!(
+        loaded.ai.aws_access_key_id.as_deref(),
+        Some("AKIAIOSFODNN7EXAMPLE")
+    );
+    assert_eq!(loaded.ai.max_tokens, 8192);
+    assert!(!loaded.ai.include_schema_context);
+
+    // Lower clamp check
+    let mut low_tokens = loaded.clone();
+    low_tokens.ai.max_tokens = 10;
+    store.settings().set(&low_tokens).unwrap();
+    assert_eq!(store.settings().get().unwrap().ai.max_tokens, 256);
+
+    // Verify camelCase keys in serialized AiSettings JSON and absence of any secret fields
+    let ai_json = serde_json::to_string(&loaded.ai).unwrap();
+    assert!(ai_json.contains("\"baseUrl\""), "{ai_json}");
+    assert!(ai_json.contains("\"awsRegion\""), "{ai_json}");
+    assert!(ai_json.contains("\"awsAccessKeyId\""), "{ai_json}");
+    assert!(ai_json.contains("\"maxTokens\""), "{ai_json}");
+    assert!(ai_json.contains("\"includeSchemaContext\""), "{ai_json}");
+    assert!(!ai_json.contains("apiKey"), "{ai_json}");
+    assert!(!ai_json.contains("awsSecretAccessKey"), "{ai_json}");
+    assert!(!ai_json.contains("awsSessionToken"), "{ai_json}");
+
+    // Invalid model / access key / remote HTTP rejected on set()
+    let mut bad_http = AppSettings::default();
+    bad_http.ai.base_url = Some("http://remote.example.com/v1".to_string());
+    assert_eq!(
+        store.settings().set(&bad_http).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+
+    let mut bad_key_id = AppSettings::default();
+    bad_key_id.ai.aws_access_key_id = Some("AKIA WITH SPACE".to_string());
+    assert_eq!(
+        store.settings().set(&bad_key_id).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+
+    let mut bad_model = AppSettings::default();
+    bad_model.ai.model = "m".repeat(129);
+    assert_eq!(
+        store.settings().set(&bad_model).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+
+    // 6. Keyring account keys for all 3 AI CredentialKind slots
+    let pid = Uuid::new_v4();
+    assert_eq!(
+        KeyringCredentialProvider::account_key(pid, CredentialKind::AiApiKey),
+        format!("{pid}:ai_api_key")
+    );
+    assert_eq!(
+        KeyringCredentialProvider::account_key(pid, CredentialKind::AiAwsSecretKey),
+        format!("{pid}:ai_aws_secret_key")
+    );
+    assert_eq!(
+        KeyringCredentialProvider::account_key(pid, CredentialKind::AiAwsSessionToken),
+        format!("{pid}:ai_aws_session_token")
     );
 }

@@ -2,6 +2,15 @@ import { create } from "zustand";
 
 import { type LocaleId, normalizeLocaleId, useI18nStore } from "../i18n";
 import {
+  type AiAssistRequest,
+  type AiAssistResponse,
+  type AiChatEntry,
+  type AiChatMessage,
+  type AiConfigView,
+  type AiConnectionTestResult,
+  type AiProviderId,
+  type AiSuggestedQuery,
+  type AiTaskKind,
   type AppSettings,
   type CairnIpcClient,
   type CollectionMeta,
@@ -43,6 +52,7 @@ import {
   type QueryResultMeta,
   type RedisTopologyConfig,
   type RelationalSchema,
+  type SaveAiConfigRequest,
   type SaveProfileRequest,
   type SaveQuerySnippetInput,
   type SavedQuery,
@@ -53,11 +63,13 @@ import {
   type StatementResultMeta,
   type TableInfoSummary,
   type TableMeta,
+  type TestAiConnectionRequest,
   type TestConnectionRequest,
   type TlsConfig,
   type UpdateChannel,
   type UpdateCheckStatus,
   type UpdateProgressEvent,
+  buildPreviewAiConfig,
   decodeArrowIpcBytesLazy,
   isIpcError,
   isTauriRuntime,
@@ -111,6 +123,18 @@ export const MAX_PINNED_ROWS = 2000;
 export const MAX_ACTIVITY_CONSOLE_ENTRIES = 500;
 export const MAX_KV_CLI_LINES = 500;
 export const MAX_FK_HISTORY = 10;
+export const MAX_AI_MESSAGES_PER_TAB = 24;
+
+export type AiDrawerMode = "assistant" | "settings";
+
+export interface SendAiAssistInput {
+  taskKind: AiTaskKind;
+  prompt: string;
+  currentSql?: string | null | undefined;
+  errorMessage?: string | null | undefined;
+  explainPlanSummary?: string | null | undefined;
+  includeSchemaContext?: boolean | undefined;
+}
 
 export type ActiveParadigm = "relational" | "document" | "key_value";
 export type WorkspaceMode = "content" | "structure" | "relations" | "info" | "er" | "query";
@@ -540,6 +564,19 @@ export interface SessionState {
   isKvLoading: boolean;
   pendingKvConfirmation: PendingKvConfirmation | null;
 
+  // BYOK AI Assistant state
+  aiDrawerOpen: boolean;
+  aiDrawerMode: AiDrawerMode;
+  aiDraftPrompt: string;
+  aiConfig: AiConfigView | null;
+  aiMessagesByTab: Record<string, AiChatEntry[]>;
+  aiLoading: boolean;
+  aiError: string | null;
+  aiAutoRunReadOnly: boolean;
+  aiIncludeSchema: boolean;
+  aiTestResult: AiConnectionTestResult | null;
+  aiTestingConnection: boolean;
+
   // Tab management
   addTab(paradigm?: ActiveParadigm, title?: string): string;
   closeTab(tabId: string): Promise<void>;
@@ -746,6 +783,21 @@ export interface SessionState {
   ): Promise<boolean>;
   deleteKvKeys(keys: string[], confirmedDangerous?: boolean): Promise<boolean>;
   confirmPendingKvAction(): Promise<void>;
+
+  // BYOK AI Assistant actions
+  openAiDrawer(mode?: AiDrawerMode, presetPrompt?: string): void;
+  closeAiDrawer(): void;
+  setAiDrawerMode(mode: AiDrawerMode): void;
+  setAiDraftPrompt(draft: string): void;
+  setAiAutoRunReadOnly(enabled: boolean): void;
+  setAiIncludeSchema(enabled: boolean): void;
+  loadAiConfig(): Promise<AiConfigView | null>;
+  saveAiConfig(request: SaveAiConfigRequest): Promise<AiConfigView | null>;
+  clearAiCredentials(provider: AiProviderId): Promise<AiConfigView | null>;
+  testAiConnection(request?: TestAiConnectionRequest): Promise<AiConnectionTestResult | null>;
+  sendAiAssist(req: SendAiAssistInput): Promise<AiAssistResponse | null>;
+  clearAiHistory(tabIdOverride?: string): void;
+  applyAiQueryToEditor(query: AiSuggestedQuery, autoRun?: boolean): Promise<void>;
 }
 
 const DEFAULT_SQL = "SELECT 1 AS id, 'cairn ready' AS status, 9007199254740993 AS big_int;";
@@ -2005,6 +2057,18 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       isKvLoading: false,
       pendingKvConfirmation: null,
 
+      aiDrawerOpen: false,
+      aiDrawerMode: "assistant",
+      aiDraftPrompt: "",
+      aiConfig: null,
+      aiMessagesByTab: {},
+      aiLoading: false,
+      aiError: null,
+      aiAutoRunReadOnly: false,
+      aiIncludeSchema: true,
+      aiTestResult: null,
+      aiTestingConnection: false,
+
       addTab(paradigm, title) {
         const state = get();
         const savedCurrent = snapshotActiveTabFromState(state);
@@ -2119,12 +2183,17 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           }
         }
 
+        // Prune closed tab AI conversation history so closed tabs never leak memory
+        const nextAiMessagesByTab = { ...fresh.aiMessagesByTab };
+        delete nextAiMessagesByTab[tabId];
+
         if (fresh.activeTabId === tabId) {
           const nextActive = remaining[Math.max(0, closedIdx - 1)] ?? remaining[0];
           if (nextActive) {
             useStagingStore.getState().loadSnapshot(nextActive.staging);
             set({
               tabs: remaining,
+              aiMessagesByTab: nextAiMessagesByTab,
               ...hydrateStateFromTab(nextActive),
             });
             persistTabsLayoutSafe(remaining, nextActive.id);
@@ -2132,7 +2201,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           }
         }
 
-        set({ tabs: remaining });
+        set({ tabs: remaining, aiMessagesByTab: nextAiMessagesByTab });
         persistTabsLayoutSafe(remaining, fresh.activeTabId);
       },
 
@@ -4342,10 +4411,13 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         };
         if (!canInvokeNativeIpc()) {
           writePreviewSettings(nextSettings);
-          set({
+          set((state) => ({
             appSettings: nextSettings,
             securityPolicy: buildLocalPreviewSecurityPolicy(nextSettings),
-          });
+            ...(state.aiConfig
+              ? { aiConfig: buildPreviewAiConfig(enabled) }
+              : {}),
+          }));
           useToastStore
             .getState()
             .pushToast(enabled ? "Air-Gapped mode enabled" : "Air-Gapped mode disabled", "info");
@@ -4361,6 +4433,9 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           if (ipc.getEffectiveSecurityPolicy) {
             const policy = await ipc.getEffectiveSecurityPolicy();
             set({ securityPolicy: policy });
+          }
+          if (get().aiConfig) {
+            void get().loadAiConfig();
           }
           useToastStore
             .getState()
@@ -6390,6 +6465,373 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           await get().deleteKvKeys(pending.keys, true);
         } else {
           await get().runKvCommand(pending.command, true);
+        }
+      },
+
+      openAiDrawer(mode, presetPrompt) {
+        set((state) => ({
+          aiDrawerOpen: true,
+          aiDrawerMode: mode ?? state.aiDrawerMode,
+          aiError: null,
+          ...(presetPrompt !== undefined ? { aiDraftPrompt: presetPrompt } : {}),
+        }));
+        void get().loadAiConfig();
+      },
+
+      closeAiDrawer() {
+        set({ aiDrawerOpen: false });
+      },
+
+      setAiDrawerMode(mode) {
+        set({ aiDrawerMode: mode, aiError: null });
+      },
+
+      setAiDraftPrompt(draft) {
+        set({ aiDraftPrompt: draft });
+      },
+
+      setAiAutoRunReadOnly(enabled) {
+        set({ aiAutoRunReadOnly: enabled });
+      },
+
+      setAiIncludeSchema(enabled) {
+        set({ aiIncludeSchema: enabled });
+      },
+
+      async loadAiConfig() {
+        const effectiveAirGapped = Boolean(
+          get().securityPolicy?.airGapped || get().appSettings.air_gapped,
+        );
+        if (!canInvokeNativeIpc() || !ipc.getAiConfig) {
+          const preview = buildPreviewAiConfig(effectiveAirGapped);
+          set((state) => ({
+            aiConfig: preview,
+            aiIncludeSchema:
+              state.aiConfig === null ? preview.includeSchemaContext : state.aiIncludeSchema,
+          }));
+          return preview;
+        }
+        try {
+          const cfg = await ipc.getAiConfig();
+          set((state) => ({
+            aiConfig: cfg,
+            aiIncludeSchema:
+              state.aiConfig === null ? cfg.includeSchemaContext : state.aiIncludeSchema,
+          }));
+          return cfg;
+        } catch (err) {
+          set({ aiError: formatError(err) });
+          return null;
+        }
+      },
+
+      async saveAiConfig(request) {
+        const effectiveAirGapped = Boolean(
+          get().securityPolicy?.airGapped || get().appSettings.air_gapped,
+        );
+        set({ aiError: null, aiTestResult: null });
+        try {
+          const updated =
+            canInvokeNativeIpc() && ipc.saveAiConfig
+              ? await ipc.saveAiConfig(request)
+              : await tauriIpcClient.saveAiConfig!(request).then((cfg) => ({
+                  ...cfg,
+                  airGapped: effectiveAirGapped,
+                  blockedByAirGap:
+                    effectiveAirGapped &&
+                    !(
+                      cfg.provider === "openai_compatible" &&
+                      Boolean(cfg.baseUrl?.match(/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i))
+                    ),
+                }));
+          set({
+            aiConfig: updated,
+            aiIncludeSchema: updated.includeSchemaContext,
+          });
+          return updated;
+        } catch (err) {
+          set({ aiError: formatError(err) });
+          return null;
+        }
+      },
+
+      async clearAiCredentials(provider) {
+        const effectiveAirGapped = Boolean(
+          get().securityPolicy?.airGapped || get().appSettings.air_gapped,
+        );
+        set({ aiError: null, aiTestResult: null });
+        try {
+          const updated =
+            canInvokeNativeIpc() && ipc.clearAiCredentials
+              ? await ipc.clearAiCredentials(provider)
+              : await tauriIpcClient.clearAiCredentials!(provider).then((cfg) => ({
+                  ...cfg,
+                  airGapped: effectiveAirGapped,
+                  blockedByAirGap:
+                    effectiveAirGapped &&
+                    !(
+                      cfg.provider === "openai_compatible" &&
+                      Boolean(cfg.baseUrl?.match(/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/i))
+                    ),
+                }));
+          set({ aiConfig: updated });
+          return updated;
+        } catch (err) {
+          set({ aiError: formatError(err) });
+          return null;
+        }
+      },
+
+      async testAiConnection(request) {
+        const state = get();
+        const effectiveAirGapped = Boolean(
+          state.securityPolicy?.airGapped || state.appSettings.air_gapped || state.aiConfig?.airGapped,
+        );
+        set({ aiTestingConnection: true, aiError: null, aiTestResult: null });
+        try {
+          const result =
+            canInvokeNativeIpc() && ipc.testAiConnection
+              ? await ipc.testAiConnection(request ?? null)
+              : effectiveAirGapped
+                ? {
+                    ok: false,
+                    provider: request?.provider ?? state.aiConfig?.provider ?? "anthropic",
+                    model: request?.model ?? state.aiConfig?.effectiveModel ?? "",
+                    latencyMs: 0,
+                    detail: "AI requests to external providers are blocked in Air-Gapped offline mode.",
+                  }
+                : await tauriIpcClient.testAiConnection!(request ?? null);
+          set({ aiTestResult: result, aiTestingConnection: false });
+          return result;
+        } catch (err) {
+          const msg = formatError(err);
+          set({
+            aiTestingConnection: false,
+            aiError: msg,
+            aiTestResult: {
+              ok: false,
+              provider: request?.provider ?? state.aiConfig?.provider ?? "anthropic",
+              model: request?.model ?? state.aiConfig?.effectiveModel ?? "",
+              latencyMs: 0,
+              detail: msg,
+            },
+          });
+          return null;
+        }
+      },
+
+      async sendAiAssist(req) {
+        const trimmedPrompt = req.prompt.trim();
+        if (!trimmedPrompt) {
+          return null;
+        }
+
+        const state = get();
+        const originTabId = state.activeTabId;
+        const originTab = getTabById(originTabId);
+        const effectiveAirGapped = Boolean(
+          state.securityPolicy?.airGapped ||
+            state.appSettings.air_gapped ||
+            state.aiConfig?.airGapped,
+        );
+        const blockedByAirGap =
+          effectiveAirGapped && (state.aiConfig ? state.aiConfig.blockedByAirGap : true);
+        if (blockedByAirGap) {
+          set({
+            aiError: "AI requests to external providers are blocked in Air-Gapped offline mode.",
+          });
+          return null;
+        }
+
+        const existingMessages = state.aiMessagesByTab[originTabId] ?? [];
+        const history: AiChatMessage[] = existingMessages.slice(-12).map((m) => ({
+          role: m.role,
+          content: m.content,
+        }));
+
+        const userEntry: AiChatEntry = {
+          id: `ai-u-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+          role: "user",
+          content: trimmedPrompt,
+          taskKind: req.taskKind,
+          timestampMs: Date.now(),
+        };
+
+        set((prev) => ({
+          aiLoading: true,
+          aiError: null,
+          aiMessagesByTab: {
+            ...prev.aiMessagesByTab,
+            [originTabId]: [...(prev.aiMessagesByTab[originTabId] ?? []), userEntry].slice(
+              -MAX_AI_MESSAGES_PER_TAB,
+            ),
+          },
+        }));
+
+        const activeSqlContext =
+          req.currentSql !== undefined
+            ? req.currentSql
+            : originTab?.paradigm === "document"
+              ? originTab.docMode === "aggregate"
+                ? originTab.docPipelineJson
+                : originTab.docFilterJson
+              : originTab?.sql ?? null;
+
+        const payload: AiAssistRequest = {
+          sessionId: originTab?.connection?.connectionId ?? null,
+          taskKind: req.taskKind,
+          prompt: trimmedPrompt,
+          history,
+          currentSql: activeSqlContext,
+          errorMessage: req.errorMessage ?? null,
+          explainPlanSummary: req.explainPlanSummary ?? null,
+          locale: useI18nStore.getState().locale,
+          includeSchemaContext: req.includeSchemaContext ?? state.aiIncludeSchema,
+        };
+
+        try {
+          const resp =
+            canInvokeNativeIpc() && ipc.aiAssist
+              ? await ipc.aiAssist(payload)
+              : await tauriIpcClient.aiAssist!(payload);
+
+          const assistantEntry: AiChatEntry = {
+            id: `ai-a-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+            role: "assistant",
+            content: resp.reply,
+            taskKind: req.taskKind,
+            suggestedQueries: resp.suggestedQueries,
+            provider: resp.provider,
+            model: resp.model,
+            usage: resp.usage ?? null,
+            contextSummary: resp.contextSummary ?? null,
+            timestampMs: Date.now(),
+          };
+
+          set((prev) => {
+            const tabStillExists = prev.tabs.some((t) => t.id === originTabId);
+            if (!tabStillExists) {
+              return { aiLoading: false };
+            }
+            return {
+              aiLoading: false,
+              aiMessagesByTab: {
+                ...prev.aiMessagesByTab,
+                [originTabId]: [...(prev.aiMessagesByTab[originTabId] ?? []), assistantEntry].slice(
+                  -MAX_AI_MESSAGES_PER_TAB,
+                ),
+              },
+            };
+          });
+
+          // Safe auto-run: ONLY when explicitly enabled by user, task is generate_query,
+          // exactly ONE suggested query is strictly read-only (safety === "read" && canAutoRunReadOnly),
+          // and routed through applyAiQueryToEditor(..., true) so PreExecutionPolicy ALWAYS applies!
+          const fresh = get();
+          if (
+            fresh.aiAutoRunReadOnly &&
+            req.taskKind === "generate_query" &&
+            resp.suggestedQueries.length === 1
+          ) {
+            const onlyQuery = resp.suggestedQueries[0];
+            if (
+              onlyQuery &&
+              onlyQuery.safety === "read" &&
+              onlyQuery.canAutoRunReadOnly === true &&
+              fresh.activeTabId === originTabId &&
+              Boolean(fresh.connection)
+            ) {
+              await fresh.applyAiQueryToEditor(onlyQuery, true);
+            }
+          }
+
+          return resp;
+        } catch (err) {
+          set({
+            aiLoading: false,
+            aiError: formatError(err),
+          });
+          return null;
+        }
+      },
+
+      clearAiHistory(tabIdOverride) {
+        const targetId = tabIdOverride ?? get().activeTabId;
+        set((state) => {
+          const next = { ...state.aiMessagesByTab };
+          delete next[targetId];
+          return { aiMessagesByTab: next, aiError: null };
+        });
+      },
+
+      async applyAiQueryToEditor(suggested, autoRun = false) {
+        const state = get();
+        const lang = (suggested.language || "").trim().toLowerCase();
+        const queryText = suggested.query.trim();
+        if (!queryText) return;
+
+        const isDocLang =
+          lang === "json" ||
+          lang === "mongodb" ||
+          lang === "mql" ||
+          (state.activeParadigm === "document" && lang !== "sql" && lang !== "redis");
+        const isKvLang =
+          lang === "redis" ||
+          lang === "valkey" ||
+          lang === "memcached" ||
+          (state.activeParadigm === "key_value" && lang !== "sql" && lang !== "json");
+
+        if (isDocLang) {
+          state.setActiveParadigm("document");
+          if (queryText.startsWith("[")) {
+            state.setDocMode("aggregate");
+            state.setDocPipelineJson(queryText);
+            if (autoRun) {
+              await get().executeDocumentAggregate(false);
+            }
+          } else {
+            state.setDocMode("find");
+            state.setDocFilterJson(queryText);
+            if (autoRun) {
+              await get().executeDocumentFind(false);
+            }
+          }
+          return;
+        }
+
+        if (isKvLang) {
+          state.setActiveParadigm("key_value");
+          const tokens: string[] = [];
+          const regex = /"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|(\S+)/g;
+          let match: RegExpExecArray | null;
+          while ((match = regex.exec(queryText)) !== null) {
+            const tok = match[1] ?? match[2] ?? match[3];
+            if (tok !== undefined) {
+              tokens.push(tok);
+            }
+          }
+          if (tokens.length > 0 && tokens[0]?.toUpperCase() === "SCAN") {
+            const matchIdx = tokens.findIndex((t) => t.toUpperCase() === "MATCH");
+            if (matchIdx !== -1 && tokens[matchIdx + 1]) {
+              state.setKvPattern(tokens[matchIdx + 1]!);
+            }
+          }
+          if (autoRun && tokens.length > 0) {
+            await get().runKvCommand(tokens, false);
+          }
+          return;
+        }
+
+        // Default Relational SQL path: always go through executeSqlText with confirmedDangerous=false
+        // so Read-Only mode, Production tag, and PreExecutionPolicy confirmation dialog ALWAYS apply.
+        state.setActiveParadigm("relational");
+        state.setWorkspaceMode("query");
+        state.setSql(queryText);
+        if (autoRun) {
+          await get().executeSqlText(queryText, {
+            confirmedDangerous: false,
+            updateEditor: true,
+          });
         }
       },
     };

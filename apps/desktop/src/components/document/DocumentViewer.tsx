@@ -81,6 +81,7 @@ export interface DocumentViewerProps {
     | undefined;
   onOpenImport?: (() => void) | undefined;
   onClearError?: (() => void) | undefined;
+  onFixWithAi?: (() => void) | undefined;
 }
 
 const EMPTY_FLAT: FlattenedDocumentTable = { columns: [], rows: [] };
@@ -274,6 +275,7 @@ export function DocumentViewer({
   onExportToFile,
   onOpenImport,
   onClearError,
+  onFixWithAi,
 }: DocumentViewerProps) {
   const { t } = useI18n();
   const engineLabel = getEngineMeta(engine).label;
@@ -801,16 +803,27 @@ export function DocumentViewer({
         {errorMessage ? (
           <div className="flex items-center justify-between gap-2 border-b border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] px-4 py-2 font-mono text-xs text-[var(--env-prod)]">
             <span className="break-all">{errorMessage}</span>
-            {onClearError ? (
-              <button
-                type="button"
-                aria-label="Dismiss error"
-                onClick={onClearError}
-                className="shrink-0 rounded px-1.5 py-0.5 hover:bg-[var(--env-prod)]/20"
-              >
-                ✕
-              </button>
-            ) : null}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {onFixWithAi ? (
+                <button
+                  type="button"
+                  onClick={onFixWithAi}
+                  className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 font-sans text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  {t("ai.fixWithAi")}
+                </button>
+              ) : null}
+              {onClearError ? (
+                <button
+                  type="button"
+                  aria-label="Dismiss error"
+                  onClick={onClearError}
+                  className="shrink-0 rounded px-1.5 py-0.5 hover:bg-[var(--env-prod)]/20"
+                >
+                  ✕
+                </button>
+              ) : null}
+            </div>
           </div>
         ) : null}
 

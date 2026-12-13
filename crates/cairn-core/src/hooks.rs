@@ -1,6 +1,8 @@
 //! Open-core Dependency Injection (DI) hooks for credentials, execution policy, and audit logging.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
 use std::sync::RwLock;
 
 use async_trait::async_trait;
@@ -23,6 +25,9 @@ pub enum CredentialKind {
     SshPrivateKey,
     SshPassphrase,
     CloudCredential,
+    AiApiKey,
+    AiAwsSecretKey,
+    AiAwsSessionToken,
 }
 
 impl CredentialKind {
@@ -34,7 +39,57 @@ impl CredentialKind {
         Self::SshPrivateKey,
         Self::SshPassphrase,
         Self::CloudCredential,
+        Self::AiApiKey,
+        Self::AiAwsSecretKey,
+        Self::AiAwsSessionToken,
     ];
+
+    /// Stable snake_case identifier for this credential slot.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DatabasePassword => "database_password",
+            Self::ApiToken => "api_token",
+            Self::SshPassword => "ssh_password",
+            Self::SshPrivateKey => "ssh_private_key",
+            Self::SshPassphrase => "ssh_passphrase",
+            Self::CloudCredential => "cloud_credential",
+            Self::AiApiKey => "ai_api_key",
+            Self::AiAwsSecretKey => "ai_aws_secret_key",
+            Self::AiAwsSessionToken => "ai_aws_session_token",
+        }
+    }
+
+    /// Parse a snake_case credential slot identifier.
+    pub fn parse_str(raw: &str) -> CairnResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "database_password" => Ok(Self::DatabasePassword),
+            "api_token" => Ok(Self::ApiToken),
+            "ssh_password" => Ok(Self::SshPassword),
+            "ssh_private_key" => Ok(Self::SshPrivateKey),
+            "ssh_passphrase" => Ok(Self::SshPassphrase),
+            "cloud_credential" => Ok(Self::CloudCredential),
+            "ai_api_key" => Ok(Self::AiApiKey),
+            "ai_aws_secret_key" => Ok(Self::AiAwsSecretKey),
+            "ai_aws_session_token" => Ok(Self::AiAwsSessionToken),
+            other => Err(CairnError::invalid_input(format!(
+                "unsupported credential kind `{other}`"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for CredentialKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CredentialKind {
+    type Err = CairnError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_str(s)
+    }
 }
 
 /// Return all `CredentialKind` variants (for profile secret save/delete cleanup).
