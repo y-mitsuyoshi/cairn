@@ -25,6 +25,7 @@ export interface DownloadsManifest {
   readonly repository: string;
   readonly releaseNotesUrl: string;
   readonly checksumsUrl: string;
+  readonly microsoftStoreUrl?: string | undefined;
   readonly signed: {
     readonly windowsAuthenticode: boolean;
     readonly macosNotarized: boolean;
@@ -130,6 +131,20 @@ export const FALLBACK_MANIFEST: DownloadsManifest = {
 };
 
 const SHA256_REGEX = /^[0-9a-f]{64}$/i;
+
+export function getSafeMicrosoftStoreUrl(manifest: DownloadsManifest): string | null {
+  const raw = manifest.microsoftStoreUrl?.trim();
+  if (!raw || raw.length > 256 || /\s/.test(raw)) {
+    return null;
+  }
+  if (
+    raw.startsWith("https://apps.microsoft.com/") ||
+    raw.startsWith("https://www.microsoft.com/")
+  ) {
+    return raw;
+  }
+  return null;
+}
 
 export function isValidSha256(hash: string | undefined): boolean {
   return typeof hash === "string" && SHA256_REGEX.test(hash.trim());

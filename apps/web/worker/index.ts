@@ -354,11 +354,25 @@ function extractFilenameFromUrl(rawUrl: string): string | null {
   }
 }
 
+function sanitizeMicrosoftStoreUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256 || /\s/.test(trimmed)) return undefined;
+  if (
+    trimmed.startsWith("https://apps.microsoft.com/") ||
+    trimmed.startsWith("https://www.microsoft.com/")
+  ) {
+    return trimmed;
+  }
+  return undefined;
+}
+
 function rewriteDownloadsManifest(
   manifest: DownloadsManifestRecord,
   origin: string,
   channel: ReleaseChannel,
   source: ReleaseSource,
+  envStoreUrl?: string,
 ): DownloadsManifestRecord {
   const channelQuery = channel === "beta" && source === "r2" ? "?channel=beta" : "";
   const rewrittenPlatforms: Record<string, DownloadsPlatformRecord> = {};
@@ -379,11 +393,21 @@ function rewriteDownloadsManifest(
     }
   }
 
-  return {
+  const microsoftStoreUrl =
+    sanitizeMicrosoftStoreUrl(envStoreUrl) ??
+    sanitizeMicrosoftStoreUrl(manifest["microsoftStoreUrl"]);
+
+  const next: DownloadsManifestRecord = {
     ...manifest,
     checksumsUrl: `${origin}/SHA256SUMS.txt${channelQuery}`,
     platforms: rewrittenPlatforms,
   };
+  if (microsoftStoreUrl) {
+    next["microsoftStoreUrl"] = microsoftStoreUrl;
+  } else {
+    delete next["microsoftStoreUrl"];
+  }
+  return next;
 }
 
 function isValidLatestManifest(value: unknown): value is TauriLatestManifest {
@@ -608,6 +632,7 @@ async function handleDownloadsJson(request: Request, env: Env, url: URL): Promis
     url.origin,
     channel,
     loaded.source,
+    env.MICROSOFT_STORE_URL,
   );
 
   const headers = new Headers({

@@ -600,6 +600,23 @@ jobs:
             cp "${APPIMAGE_FILES[0]}.sig" release-assets/cairn-linux-x64.AppImage.sig
           fi
           ls -lh release-assets/
+      - name: Build Microsoft Store MSIX package (when MSIX variables are configured)
+        if: runner.os == 'Windows' && vars.MSIX_IDENTITY_NAME != '' && vars.MSIX_PUBLISHER != ''
+        shell: pwsh
+        run: |
+          .\scripts\build-msix.ps1 `
+            -IdentityName "${{ vars.MSIX_IDENTITY_NAME }}" `
+            -Publisher "${{ vars.MSIX_PUBLISHER }}" `
+            -PublisherDisplayName "${{ vars.MSIX_PUBLISHER_DISPLAY_NAME || 'cairn' }}" `
+            -Version "${{ needs.verify.outputs.version }}" `
+            -OutFile "msix-store/cairn-windows-x64.msix"
+      - name: Upload Microsoft Store MSIX artifact
+        if: runner.os == 'Windows' && vars.MSIX_IDENTITY_NAME != '' && vars.MSIX_PUBLISHER != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: cairn-msix-store-${{ needs.verify.outputs.tag }}
+          if-no-files-found: error
+          path: msix-store/cairn-windows-x64.msix
       - name: Upload normalized OS release assets
         uses: actions/upload-artifact@v4
         with:
@@ -627,6 +644,7 @@ jobs:
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
           HAS_WIN_SIGN: ${{ secrets.WINDOWS_AUTHENTICODE_ENABLED || secrets.SIGNPATH_API_TOKEN }}
           HAS_MAC_NOTARIZE: ${{ secrets.APPLE_ID }}
+          MS_STORE_URL: ${{ vars.MICROSOFT_STORE_URL }}
         run: |
           for f in \
             cairn-windows-x64-setup.exe \
@@ -643,6 +661,9 @@ jobs:
           fi
           if [ -n "${HAS_MAC_NOTARIZE:-}" ]; then
             EXTRA_FLAGS+=(--macos-notarized)
+          fi
+          if [ -n "${MS_STORE_URL:-}" ]; then
+            EXTRA_FLAGS+=(--microsoft-store-url "$MS_STORE_URL")
           fi
 
           python3 scripts/generate-release-manifest.py \

@@ -22,6 +22,8 @@ export const ja: Messages = {
   "hero.subtitle":
     "PostgreSQL・MySQL・SQLite から MongoDB・Redis・Cloud Spanner まで。Rust 製で起動が速く、本番の誤操作を防ぐ設計です。",
   "hero.downloadFor": "{os} 版をダウンロード (.{format})",
+  "hero.getFromMicrosoftStore": "Microsoft Store から入手",
+  "hero.directDownloadExe": "直接 .exe を落とす",
   "hero.viewAllPlatforms": "他のOS・形式を見る",
   "hero.recommended": "お使いのOS向け",
   "hero.versionLabel": "バージョン {version}",
@@ -32,6 +34,9 @@ export const ja: Messages = {
   "hero.checksumsPending": "SHA256SUMS.txt で検証できます",
   "hero.allPlatformsTitle": "ダウンロード",
   "hero.downloadsSubtitle": "Windows・macOS・Linux 向けインストーラと SHA-256 チェックサム。",
+  "hero.platform.winStore": "Windows（Microsoft Store）",
+  "hero.platform.winStoreSub": "Windows 10 / 11 · Microsoft 署名済み・自動更新対応",
+  "hero.platform.winStoreAction": "Store を開く",
   "hero.platform.winExe": "Windows インストーラ (.exe)",
   "hero.platform.winMsi": "Windows 法人配布向け (.msi)",
   "hero.platform.macDmg": "macOS Apple Silicon (.dmg)",

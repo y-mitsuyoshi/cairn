@@ -136,6 +136,22 @@ def resolve_release_notes(
     return None
 
 
+def normalize_microsoft_store_url(raw: str | None) -> str | None:
+    if raw is None or not raw.strip():
+        return None
+    cleaned = raw.strip()
+    if not (
+        cleaned.startswith("https://apps.microsoft.com/")
+        or cleaned.startswith("https://www.microsoft.com/")
+    ):
+        raise ValueError(
+            f"invalid --microsoft-store-url `{raw}`: must start with https://apps.microsoft.com/ or https://www.microsoft.com/"
+        )
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("invalid --microsoft-store-url: must not contain whitespace")
+    return cleaned
+
+
 def generate_manifests(
     assets_dir: pathlib.Path,
     out_dir: pathlib.Path,
@@ -149,6 +165,7 @@ def generate_manifests(
     notes: str | None = None,
     notes_file: pathlib.Path | None = None,
     channel: str = "stable",
+    microsoft_store_url: str | None = None,
 ) -> dict[str, Any]:
     clean_tag = tag.strip()
     if not clean_tag:
@@ -260,6 +277,9 @@ def generate_manifests(
     }
     if resolved_notes is not None:
         downloads_manifest["releaseNotes"] = resolved_notes
+    resolved_store_url = normalize_microsoft_store_url(microsoft_store_url)
+    if resolved_store_url is not None:
+        downloads_manifest["microsoftStoreUrl"] = resolved_store_url
 
     downloads_path = out_dir / "downloads.json"
     downloads_path.write_text(
@@ -322,6 +342,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--windows-authenticode", action="store_true")
     parser.add_argument("--macos-notarized", action="store_true")
     parser.add_argument(
+        "--microsoft-store-url",
+        default=None,
+        help="Optional Microsoft Store product URL (https://apps.microsoft.com/detail/...)",
+    )
+    parser.add_argument(
         "--allow-partial",
         action="store_true",
         help="Allow generating manifests when only a subset of OS installers is present",
@@ -345,6 +370,7 @@ def main(argv: list[str] | None = None) -> int:
         notes=args.notes,
         notes_file=args.notes_file,
         channel=args.channel,
+        microsoft_store_url=args.microsoft_store_url,
     )
     print(
         f"Generated SHA256SUMS.txt and downloads.json for {manifest['tag']} "

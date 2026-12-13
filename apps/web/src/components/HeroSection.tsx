@@ -3,6 +3,7 @@ import type { MessageKey } from "../i18n";
 import {
   copyToClipboard,
   formatBytes,
+  getSafeMicrosoftStoreUrl,
   isValidSha256,
   selectPrimaryPlatform,
   type DownloadsManifest,
@@ -24,6 +25,8 @@ export function HeroSection({ manifest, detectedOs, t }: HeroSectionProps) {
   const primaryOsName = osDisplayName(primary.os);
   const primarySize = formatBytes(primary.sizeBytes);
   const primaryHasHash = isValidSha256(primary.sha256);
+  const microsoftStoreUrl = getSafeMicrosoftStoreUrl(manifest);
+  const showStorePrimary = detectedOs === "windows" && microsoftStoreUrl !== null;
 
   async function handleCopyPrimaryHash() {
     const ok = await copyToClipboard(primary.sha256);
@@ -55,21 +58,47 @@ export function HeroSection({ manifest, detectedOs, t }: HeroSectionProps) {
 
         {/* Clean Primary CTA + Quiet Secondary Link */}
         <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
-          <a
-            href={primary.url}
-            download={primary.filename}
-            data-testid="primary-download-cta"
-            className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-6 py-3 text-sm font-medium text-[var(--accent-fg)] transition-all hover:bg-[var(--accent-hover)]"
-            style={{ boxShadow: "var(--shadow-cta)" }}
-          >
-            <IconDownload size={16} />
-            <span>
-              {t("hero.downloadFor", {
-                os: primaryOsName,
-                format: primary.format,
-              })}
-            </span>
-          </a>
+          {showStorePrimary ? (
+            <>
+              <a
+                href={microsoftStoreUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="primary-store-cta"
+                className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-6 py-3 text-sm font-medium text-[var(--accent-fg)] transition-all hover:bg-[var(--accent-hover)]"
+                style={{ boxShadow: "var(--shadow-cta)" }}
+              >
+                <IconDownload size={16} />
+                <span>{t("hero.getFromMicrosoftStore")}</span>
+              </a>
+
+              <a
+                href={primary.url}
+                download={primary.filename}
+                data-testid="primary-download-cta"
+                className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3 text-sm font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+              >
+                <IconDownload size={15} />
+                <span>{t("hero.directDownloadExe")}</span>
+              </a>
+            </>
+          ) : (
+            <a
+              href={primary.url}
+              download={primary.filename}
+              data-testid="primary-download-cta"
+              className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-6 py-3 text-sm font-medium text-[var(--accent-fg)] transition-all hover:bg-[var(--accent-hover)]"
+              style={{ boxShadow: "var(--shadow-cta)" }}
+            >
+              <IconDownload size={16} />
+              <span>
+                {t("hero.downloadFor", {
+                  os: primaryOsName,
+                  format: primary.format,
+                })}
+              </span>
+            </a>
+          )}
 
           <a
             href="#downloads"

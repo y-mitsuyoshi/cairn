@@ -179,4 +179,59 @@ describe("cairn Landing Page (App.tsx)", () => {
     expect(container.textContent).toContain("Redis");
     expect(container.textContent).toContain("Memcached");
   });
+
+  it("shows Microsoft Store CTA alongside direct .exe for Windows when microsoftStoreUrl is valid and rejects unsafe URLs", () => {
+    const storeManifest: DownloadsManifest = {
+      ...SIGNED_MANIFEST,
+      microsoftStoreUrl: "https://apps.microsoft.com/detail/9NTESTCAIRN0",
+    };
+
+    act(() => {
+      root.render(
+        <App
+          key="store-valid"
+          initialLocale="ja"
+          initialTheme="light"
+          initialOs="windows"
+          initialManifest={storeManifest}
+          skipManifestFetch
+        />,
+      );
+    });
+
+    const storeCta = container.querySelector<HTMLAnchorElement>('[data-testid="primary-store-cta"]');
+    expect(storeCta).not.toBeNull();
+    expect(storeCta?.getAttribute("href")).toBe("https://apps.microsoft.com/detail/9NTESTCAIRN0");
+    expect(storeCta?.textContent).toContain("Microsoft Store から入手");
+
+    const directCta = container.querySelector<HTMLAnchorElement>(
+      '[data-testid="primary-download-cta"]',
+    );
+    expect(directCta).not.toBeNull();
+    expect(directCta?.getAttribute("href")).toBe("/download/cairn-windows-x64-setup.exe");
+    expect(directCta?.textContent).toContain("直接 .exe を落とす");
+    expect(container.textContent).toContain("Windows（Microsoft Store）");
+
+    // Unsafe non-Microsoft URL must be ignored (falls back to direct .exe primary CTA)
+    const unsafeManifest: DownloadsManifest = {
+      ...SIGNED_MANIFEST,
+      microsoftStoreUrl: "javascript:alert(1)",
+    };
+    act(() => {
+      root.render(
+        <App
+          key="store-unsafe"
+          initialLocale="en"
+          initialTheme="light"
+          initialOs="windows"
+          initialManifest={unsafeManifest}
+          skipManifestFetch
+        />,
+      );
+    });
+    expect(container.querySelector('[data-testid="primary-store-cta"]')).toBeNull();
+    expect(
+      container.querySelector('[data-testid="primary-download-cta"]')?.textContent,
+    ).toContain("Download for Windows (.exe)");
+  });
 });

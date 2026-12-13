@@ -48,5 +48,6 @@ interface Env {
   readonly ASSETS: Fetcher;
   readonly GITHUB_REPO?: string | undefined;
   readonly GITHUB_TOKEN?: string | undefined;
+  readonly MICROSOFT_STORE_URL?: string | undefined;
   readonly RELEASES_BUCKET?: R2Bucket | undefined;
 }

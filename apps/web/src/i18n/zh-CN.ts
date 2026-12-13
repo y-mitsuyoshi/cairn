@@ -22,6 +22,8 @@ export const zhCN: Messages = {
   "hero.subtitle":
     "支持 PostgreSQL、MySQL、SQLite、MongoDB、Redis、Cloud Spanner 等 20 种引擎。Rust 原生内核，零遥测，专为生产安全设计。",
   "hero.downloadFor": "下载 {os} 版本 (.{format})",
+  "hero.getFromMicrosoftStore": "从 Microsoft Store 获取",
+  "hero.directDownloadExe": "直接下载 .exe",
   "hero.viewAllPlatforms": "全部平台",
   "hero.recommended": "推荐版本",
   "hero.versionLabel": "版本 {version}",
@@ -32,6 +34,9 @@ export const zhCN: Messages = {
   "hero.checksumsPending": "可通过 SHA256SUMS.txt 校验",
   "hero.allPlatformsTitle": "下载安装",
   "hero.downloadsSubtitle": "提供 Windows、macOS、Linux 安装包与完整 SHA-256 校验值。",
+  "hero.platform.winStore": "Windows（Microsoft Store）",
+  "hero.platform.winStoreSub": "Windows 10 / 11 · Microsoft 官方签名与自动更新",
+  "hero.platform.winStoreAction": "打开商店",
   "hero.platform.winExe": "Windows 安装程序 (.exe)",
   "hero.platform.winMsi": "Windows 企业包 (.msi)",
   "hero.platform.macDmg": "macOS Apple Silicon (.dmg)",

@@ -22,6 +22,8 @@ export const en: Messages = {
   "hero.subtitle":
     "PostgreSQL, MySQL, SQLite, MongoDB, Redis, Cloud Spanner, and 14 more. Built in Rust, zero telemetry, safe for production.",
   "hero.downloadFor": "Download for {os} (.{format})",
+  "hero.getFromMicrosoftStore": "Get from Microsoft Store",
+  "hero.directDownloadExe": "Direct .exe",
   "hero.viewAllPlatforms": "All platforms",
   "hero.recommended": "For your OS",
   "hero.versionLabel": "Version {version}",
@@ -32,6 +34,9 @@ export const en: Messages = {
   "hero.checksumsPending": "Verified via SHA256SUMS.txt",
   "hero.allPlatformsTitle": "Downloads",
   "hero.downloadsSubtitle": "Direct installers for Windows, macOS, and Linux with SHA-256 checksums.",
+  "hero.platform.winStore": "Windows (Microsoft Store)",
+  "hero.platform.winStoreSub": "Windows 10 / 11 · Signed by Microsoft, automatic updates",
+  "hero.platform.winStoreAction": "Open Store",
   "hero.platform.winExe": "Windows Installer (.exe)",
   "hero.platform.winMsi": "Windows Enterprise (.msi)",
   "hero.platform.macDmg": "macOS Apple Silicon (.dmg)",

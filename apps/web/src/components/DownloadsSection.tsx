@@ -3,6 +3,7 @@ import type { MessageKey } from "../i18n";
 import {
   copyToClipboard,
   formatBytes,
+  getSafeMicrosoftStoreUrl,
   isValidSha256,
   selectPrimaryPlatform,
   type DownloadsManifest,
@@ -26,11 +27,13 @@ interface DownloadRowItem {
   readonly sha256: string;
   readonly isRecommended: boolean;
   readonly isChecksumFile?: boolean | undefined;
+  readonly isExternalStore?: boolean | undefined;
 }
 
 export function DownloadsSection({ manifest, detectedOs, t }: DownloadsSectionProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const primary = selectPrimaryPlatform(manifest, detectedOs);
+  const microsoftStoreUrl = getSafeMicrosoftStoreUrl(manifest);
 
   async function handleCopyHash(key: string, sha256: string) {
     const ok = await copyToClipboard(sha256);
@@ -80,10 +83,26 @@ export function DownloadsSection({ manifest, detectedOs, t }: DownloadsSectionPr
     },
   ];
 
-  const rows: DownloadRowItem[] = platformOrder.map((spec) => {
+  const rows: DownloadRowItem[] = [];
+
+  if (microsoftStoreUrl) {
+    rows.push({
+      key: "windows-microsoft-store",
+      labelKey: "hero.platform.winStore",
+      subKey: "hero.platform.winStoreSub",
+      href: microsoftStoreUrl,
+      filename: "",
+      sizeText: null,
+      sha256: "",
+      isRecommended: detectedOs === "windows",
+      isExternalStore: true,
+    });
+  }
+
+  for (const spec of platformOrder) {
     const entry = manifest.platforms[spec.key];
     const filename = entry?.filename ?? spec.fallbackFilename;
-    return {
+    rows.push({
       key: spec.key,
       labelKey: spec.labelKey,
       subKey: spec.subKey,
@@ -91,9 +110,9 @@ export function DownloadsSection({ manifest, detectedOs, t }: DownloadsSectionPr
       filename,
       sizeText: entry ? formatBytes(entry.sizeBytes) : null,
       sha256: entry?.sha256 ?? "",
-      isRecommended: primary.filename === filename,
-    };
-  });
+      isRecommended: !microsoftStoreUrl && primary.filename === filename,
+    });
+  }
 
   rows.push({
     key: "checksums",
@@ -139,7 +158,11 @@ export function DownloadsSection({ manifest, detectedOs, t }: DownloadsSectionPr
                   <div className="flex flex-wrap items-center gap-2">
                     <a
                       href={item.href}
-                      {...(item.isChecksumFile ? {} : { download: item.filename })}
+                      {...(item.isExternalStore
+                        ? { target: "_blank", rel: "noopener noreferrer" }
+                        : item.isChecksumFile
+                          ? {}
+                          : { download: item.filename })}
                       className="text-sm font-medium text-[var(--text-primary)] hover:text-[var(--accent)]"
                     >
                       {t(item.labelKey)}
@@ -171,7 +194,11 @@ export function DownloadsSection({ manifest, detectedOs, t }: DownloadsSectionPr
 
                   <a
                     href={item.href}
-                    {...(item.isChecksumFile ? {} : { download: item.filename })}
+                    {...(item.isExternalStore
+                      ? { target: "_blank", rel: "noopener noreferrer" }
+                      : item.isChecksumFile
+                        ? {}
+                        : { download: item.filename })}
                     aria-label={t(item.labelKey)}
                     className={
                       item.isRecommended
@@ -180,7 +207,13 @@ export function DownloadsSection({ manifest, detectedOs, t }: DownloadsSectionPr
                     }
                   >
                     <IconDownload size={13} />
-                    <span>{item.isChecksumFile ? "SHA256SUMS.txt" : item.filename}</span>
+                    <span>
+                      {item.isExternalStore
+                        ? t("hero.platform.winStoreAction")
+                        : item.isChecksumFile
+                          ? "SHA256SUMS.txt"
+                          : item.filename}
+                    </span>
                   </a>
                 </div>
               </div>

@@ -23,6 +23,8 @@ export interface Messages {
   readonly "hero.headline": string;
   readonly "hero.subtitle": string;
   readonly "hero.downloadFor": string;
+  readonly "hero.getFromMicrosoftStore": string;
+  readonly "hero.directDownloadExe": string;
   readonly "hero.viewAllPlatforms": string;
   readonly "hero.recommended": string;
   readonly "hero.versionLabel": string;
@@ -33,6 +35,9 @@ export interface Messages {
   readonly "hero.checksumsPending": string;
   readonly "hero.allPlatformsTitle": string;
   readonly "hero.downloadsSubtitle": string;
+  readonly "hero.platform.winStore": string;
+  readonly "hero.platform.winStoreSub": string;
+  readonly "hero.platform.winStoreAction": string;
   readonly "hero.platform.winExe": string;
   readonly "hero.platform.winMsi": string;
   readonly "hero.platform.macDmg": string;

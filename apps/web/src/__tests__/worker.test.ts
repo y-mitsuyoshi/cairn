@@ -350,4 +350,42 @@ describe("Cloudflare Worker release download & auto-updater feed", () => {
     expect(resp.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(resp.headers.get("X-Frame-Options")).toBe("DENY");
   });
+
+  it("injects validated MICROSOFT_STORE_URL into /api/downloads.json and strips untrusted values", async () => {
+    const validEnv: CairnWorkerEnv = {
+      ASSETS: createMockAssets({}),
+      RELEASES_BUCKET: createMockR2({
+        "releases/latest/downloads.json": SAMPLE_DOWNLOADS_JSON,
+      }),
+      GITHUB_REPO: "y-mitsuyoshi/cairn",
+      MICROSOFT_STORE_URL: "https://apps.microsoft.com/detail/9NTESTCAIRN0",
+    };
+
+    const validResp = await worker.fetch!(
+      new Request("https://cairn.example.com/api/downloads.json"),
+      validEnv,
+      createMockCtx(),
+    );
+    expect(validResp.status).toBe(200);
+    const validPayload = (await validResp.json()) as { microsoftStoreUrl?: string };
+    expect(validPayload.microsoftStoreUrl).toBe("https://apps.microsoft.com/detail/9NTESTCAIRN0");
+
+    const unsafeEnv: CairnWorkerEnv = {
+      ASSETS: createMockAssets({}),
+      RELEASES_BUCKET: createMockR2({
+        "releases/latest/downloads.json": SAMPLE_DOWNLOADS_JSON,
+      }),
+      GITHUB_REPO: "y-mitsuyoshi/cairn",
+      MICROSOFT_STORE_URL: "https://evil.example.com/fake-store",
+    };
+
+    const unsafeResp = await worker.fetch!(
+      new Request("https://cairn.example.com/api/downloads.json"),
+      unsafeEnv,
+      createMockCtx(),
+    );
+    expect(unsafeResp.status).toBe(200);
+    const unsafePayload = (await unsafeResp.json()) as { microsoftStoreUrl?: string };
+    expect(unsafePayload.microsoftStoreUrl).toBeUndefined();
+  });
 });

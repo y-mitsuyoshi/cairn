@@ -28,6 +28,8 @@
   },
   "vars": {
     "GITHUB_REPO": "y-mitsuyoshi/cairn"
+    // Optional: once published on Microsoft Store, uncomment to show the recommended Store CTA for Windows visitors:
+    // "MICROSOFT_STORE_URL": "https://apps.microsoft.com/detail/9NXXXXXXXXXX"
   }
   // Optional: bind a Cloudflare R2 bucket for zero-GitHub-rate-limit CDN installer delivery
   // and private-repository releases. Create once with:

@@ -241,4 +241,41 @@ After your project is approved by [SignPath Foundation](https://signpath.org/) (
 
 When those secrets are unset, `.github/workflows/release.yml` continues to succeed with unsigned OSS builds.
 
+---
+
+## 9. Free Microsoft Store Publishing (MSIX — Zero Cost, Smart App Control Verified)
+
+Individual developers can register for the Microsoft Store for **\$0** (no credit card required, government ID verification only) at https://storedeveloper.microsoft.com/. Microsoft automatically re-signs uploaded MSIX packages with its trusted Store certificate so Windows 11 Smart App Control allows installation with zero warnings and automatic updates.
+
+### 1. Reserve Your App in Partner Center
+1. Create a new app (e.g. `cairn`) in Partner Center.
+2. Open **Product management -> Product Identity** and copy:
+   - **Store ID** (used to form `https://apps.microsoft.com/detail/<STORE_ID>`)
+   - **Package/Identity/Name** (`MSIX_IDENTITY_NAME`)
+   - **Package/Identity/Publisher** (`MSIX_PUBLISHER`, e.g. `CN=XXXXXXXX-...`)
+   - **Package/Properties/PublisherDisplayName** (`MSIX_PUBLISHER_DISPLAY_NAME`)
+
+### 2. Build the MSIX Package (CI or Local Windows)
+Configure these repository **Variables** (Settings -> Secrets and variables -> Actions -> Variables) so `.github/workflows/release.yml` automatically emits the Store-ready `cairn-msix-store-<tag>` artifact (`cairn-windows-x64.msix`) on every release:
+- `MSIX_IDENTITY_NAME`
+- `MSIX_PUBLISHER`
+- `MSIX_PUBLISHER_DISPLAY_NAME`
+- `MICROSOFT_STORE_URL` (e.g. `https://apps.microsoft.com/detail/9NXXXXXXXXXX`)
+
+Or build locally on Windows after `.\scripts\build-windows.ps1`:
+```powershell
+.\scripts\build-msix.ps1 `
+  -IdentityName "YOUR_IDENTITY_NAME" `
+  -Publisher "CN=YOUR_PUBLISHER_GUID" `
+  -PublisherDisplayName "Your Name" `
+  -Version "0.2.0"
+```
+
+### 3. Activate the Microsoft Store Button on the Cloudflare LP (`apps/web`)
+Set `MICROSOFT_STORE_URL` in `apps/web/wrangler.jsonc` (`vars.MICROSOFT_STORE_URL`) or pass `--microsoft-store-url` to `scripts/generate-release-manifest.py`. Once set, Windows visitors automatically see **Get from Microsoft Store (Recommended)** alongside direct `.exe` / `.msi` links.
+
+### 4. Partner Center `runFullTrust` Review Note (Copy-Paste Ready)
+> `cairn` is an open-source (Apache-2.0) multi-paradigm database client for developers (https://github.com/y-mitsuyoshi/cairn). It requires `runFullTrust` to connect directly to user-configured local and remote database servers over TCP/TLS/SSH, open local SQLite files selected by the user, store database credentials in Windows Credential Manager, and launch its bundled first-party Cloud Spanner sidecar executable (`cairn-plugin-spanner.exe`).
+
+
 
