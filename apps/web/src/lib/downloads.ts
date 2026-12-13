@@ -1,5 +1,8 @@
 import type { DetectedOs } from "./platform";
 
+export const HOMEBREW_INSTALL_CMD =
+  "brew install --cask --no-quarantine y-mitsuyoshi/cairn/cairn";
+
 export interface PlatformDownload {
   readonly os: DetectedOs;
   readonly arch: string;

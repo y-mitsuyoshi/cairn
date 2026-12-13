@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { MessageKey } from "../i18n";
 import {
+  HOMEBREW_INSTALL_CMD,
   copyToClipboard,
   formatBytes,
   getSafeMicrosoftStoreUrl,
@@ -9,7 +10,7 @@ import {
   type DownloadsManifest,
 } from "../lib/downloads";
 import { osDisplayName, type DetectedOs } from "../lib/platform";
-import { IconCheck, IconCopy, IconDownload } from "./Icons";
+import { IconCheck, IconCopy, IconDownload, IconTerminal } from "./Icons";
 import { WorkspacePreview } from "./WorkspacePreview";
 
 export interface HeroSectionProps {
@@ -20,6 +21,7 @@ export interface HeroSectionProps {
 
 export function HeroSection({ manifest, detectedOs, t }: HeroSectionProps) {
   const [copiedPrimary, setCopiedPrimary] = useState(false);
+  const [copiedHomebrew, setCopiedHomebrew] = useState(false);
 
   const primary = selectPrimaryPlatform(manifest, detectedOs);
   const primaryOsName = osDisplayName(primary.os);
@@ -27,12 +29,21 @@ export function HeroSection({ manifest, detectedOs, t }: HeroSectionProps) {
   const primaryHasHash = isValidSha256(primary.sha256);
   const microsoftStoreUrl = getSafeMicrosoftStoreUrl(manifest);
   const showStorePrimary = detectedOs === "windows" && microsoftStoreUrl !== null;
+  const showMacHomebrew = detectedOs === "macos";
 
   async function handleCopyPrimaryHash() {
     const ok = await copyToClipboard(primary.sha256);
     if (ok) {
       setCopiedPrimary(true);
       window.setTimeout(() => setCopiedPrimary(false), 2000);
+    }
+  }
+
+  async function handleCopyHomebrew() {
+    const ok = await copyToClipboard(HOMEBREW_INSTALL_CMD);
+    if (ok) {
+      setCopiedHomebrew(true);
+      window.setTimeout(() => setCopiedHomebrew(false), 2000);
     }
   }
 
@@ -107,6 +118,38 @@ export function HeroSection({ manifest, detectedOs, t }: HeroSectionProps) {
             {t("hero.viewAllPlatforms")}
           </a>
         </div>
+
+        {/* macOS Homebrew 1-click install pill */}
+        {showMacHomebrew ? (
+          <div className="mx-auto mt-5 max-w-2xl text-left">
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                  <IconTerminal size={13} className="shrink-0 text-[var(--accent)]" />
+                  <span>{t("hero.homebrew.label")}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyHomebrew()}
+                  data-testid="hero-homebrew-copy"
+                  aria-label={`${t("hero.homebrew.copy")} ${HOMEBREW_INSTALL_CMD}`}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                >
+                  {copiedHomebrew ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                  <span>
+                    {copiedHomebrew ? t("hero.homebrew.copied") : t("hero.homebrew.copy")}
+                  </span>
+                </button>
+              </div>
+              <pre className="m-0 mt-2 overflow-x-auto whitespace-nowrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)]">
+                <code>{HOMEBREW_INSTALL_CMD}</code>
+              </pre>
+            </div>
+            <p className="mt-2 text-center text-xs leading-relaxed text-[var(--text-muted)]">
+              {t("hero.homebrew.macUnsignedTip")}
+            </p>
+          </div>
+        ) : null}
 
         {/* Minimal 1-line release meta + SHA-256 copy */}
         <div className="mt-5 flex flex-wrap items-center justify-center gap-x-3 gap-y-2 font-mono text-xs tabular-nums text-[var(--text-muted)]">

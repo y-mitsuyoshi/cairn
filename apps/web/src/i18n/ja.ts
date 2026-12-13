@@ -25,6 +25,11 @@ export const ja: Messages = {
   "hero.getFromMicrosoftStore": "Microsoft Store から入手",
   "hero.directDownloadExe": "直接 .exe を落とす",
   "hero.viewAllPlatforms": "他のOS・形式を見る",
+  "hero.homebrew.label": "Homebrew で入れる",
+  "hero.homebrew.copy": "コピー",
+  "hero.homebrew.copied": "コピー済み",
+  "hero.homebrew.macUnsignedTip":
+    "未署名の OSS ビルドです。Homebrew 経由なら警告なしでそのまま起動できます（.dmg の場合は初回のみ「システム設定 → このまま開く」）。",
   "hero.recommended": "お使いのOS向け",
   "hero.versionLabel": "バージョン {version}",
   "hero.sizePending": "リリース時に配信",

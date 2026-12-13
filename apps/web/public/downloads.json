@@ -4,7 +4,7 @@
   "version": "0.2.0",
   "tag": "v0.2.0",
   "channel": "stable",
-  "releaseDate": "2026-12-13T06:10:46Z",
+  "releaseDate": "2026-12-13T12:55:36Z",
   "repository": "y-mitsuyoshi/cairn",
   "releaseNotesUrl": "https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.2.0",
   "checksumsUrl": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/SHA256SUMS.txt",
@@ -26,6 +26,20 @@
       "sizeBytes": 13264417,
       "sha256": "0aaa25b75124f2863afd7234e6d1dad0c46c4505254602aa24ec55be4c80f5a6",
       "osRequirement": "Windows 10 / 11 (64-bit)",
+      "recommended": true
+    },
+    "macos-arm64-dmg": {
+      "os": "macos",
+      "arch": "arm64",
+      "format": "dmg",
+      "installerType": "dmg",
+      "label": "macOS (Apple Silicon)",
+      "filename": "cairn-macos-arm64.dmg",
+      "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-macos-arm64.dmg",
+      "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-macos-arm64.dmg",
+      "sizeBytes": 16613512,
+      "sha256": "672deda40fb28ba7fb16963191403307678a60e053e61b2db3e80743052ce573",
+      "osRequirement": "macOS 12.0+ (Apple Silicon)",
       "recommended": true
     },
     "linux-x64-deb": {

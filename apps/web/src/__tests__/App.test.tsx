@@ -1,9 +1,13 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { DATABASE_GROUPS, TOTAL_SUPPORTED_DATABASES } from "../data/databases";
-import { FALLBACK_MANIFEST, type DownloadsManifest } from "../lib/downloads";
+import {
+  FALLBACK_MANIFEST,
+  HOMEBREW_INSTALL_CMD,
+  type DownloadsManifest,
+} from "../lib/downloads";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -233,5 +237,115 @@ describe("cairn Landing Page (App.tsx)", () => {
     expect(
       container.querySelector('[data-testid="primary-download-cta"]')?.textContent,
     ).toContain("Download for Windows (.exe)");
+  });
+
+  it("renders macOS Homebrew command pill in Hero and copies exact command via clipboard", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    try {
+      act(() => {
+        root.render(
+          <App
+            initialLocale="en"
+            initialTheme="light"
+            initialOs="macos"
+            initialManifest={FALLBACK_MANIFEST}
+            skipManifestFetch
+          />,
+        );
+      });
+
+      const heroCopyBtn = container.querySelector<HTMLButtonElement>(
+        '[data-testid="hero-homebrew-copy"]',
+      );
+      expect(heroCopyBtn).not.toBeNull();
+      expect(heroCopyBtn?.textContent).toContain("Copy");
+
+      const heroSection = container.querySelector("#top");
+      expect(heroSection?.textContent).toContain(HOMEBREW_INSTALL_CMD);
+      expect(heroSection?.textContent).toContain("Install via Homebrew");
+
+      await act(async () => {
+        heroCopyBtn!.click();
+      });
+
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText).toHaveBeenCalledWith(
+        "brew install --cask --no-quarantine y-mitsuyoshi/cairn/cairn",
+      );
+      expect(heroCopyBtn?.textContent).toContain("Copied");
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  it("renders Homebrew install bar in Downloads across locales even for non-macOS visitors", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    try {
+      act(() => {
+        root.render(
+          <App
+            key="downloads-brew-en"
+            initialLocale="en"
+            initialTheme="light"
+            initialOs="windows"
+            initialManifest={FALLBACK_MANIFEST}
+            skipManifestFetch
+          />,
+        );
+      });
+
+      // Hero pill is macOS-only, while Downloads bar is always shown
+      expect(container.querySelector('[data-testid="hero-homebrew-copy"]')).toBeNull();
+      const downloadsSection = container.querySelector("#downloads");
+      expect(downloadsSection?.textContent).toContain(HOMEBREW_INSTALL_CMD);
+      expect(downloadsSection?.textContent).toContain("Install via Homebrew");
+
+      const enCopyBtn = container.querySelector<HTMLButtonElement>(
+        '[data-testid="downloads-homebrew-copy"]',
+      );
+      expect(enCopyBtn).not.toBeNull();
+      expect(enCopyBtn?.textContent).toContain("Copy");
+
+      await act(async () => {
+        enCopyBtn!.click();
+      });
+      expect(writeText).toHaveBeenCalledWith(HOMEBREW_INSTALL_CMD);
+      expect(enCopyBtn?.textContent).toContain("Copied");
+
+      // Switch locale to ja and verify localized Homebrew copy and command
+      const select = container.querySelector<HTMLSelectElement>("#cairn-lang-select");
+      expect(select).not.toBeNull();
+      act(() => {
+        setSelectValue(select!, "ja");
+      });
+
+      expect(downloadsSection?.textContent).toContain("Homebrew で入れる");
+      expect(downloadsSection?.textContent).toContain(HOMEBREW_INSTALL_CMD);
+      expect(
+        container.querySelector('[data-testid="downloads-homebrew-copy"]')?.textContent,
+      ).toContain("コピー済み");
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
   });
 });

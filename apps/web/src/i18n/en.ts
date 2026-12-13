@@ -25,6 +25,11 @@ export const en: Messages = {
   "hero.getFromMicrosoftStore": "Get from Microsoft Store",
   "hero.directDownloadExe": "Direct .exe",
   "hero.viewAllPlatforms": "All platforms",
+  "hero.homebrew.label": "Install via Homebrew",
+  "hero.homebrew.copy": "Copy",
+  "hero.homebrew.copied": "Copied",
+  "hero.homebrew.macUnsignedTip":
+    "Unsigned OSS build — Homebrew launches directly without Gatekeeper prompts, or use System Settings → Open Anyway after opening the .dmg.",
   "hero.recommended": "For your OS",
   "hero.versionLabel": "Version {version}",
   "hero.sizePending": "Installer ready at release",

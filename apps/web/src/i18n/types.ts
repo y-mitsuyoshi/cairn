@@ -26,6 +26,10 @@ export interface Messages {
   readonly "hero.getFromMicrosoftStore": string;
   readonly "hero.directDownloadExe": string;
   readonly "hero.viewAllPlatforms": string;
+  readonly "hero.homebrew.label": string;
+  readonly "hero.homebrew.copy": string;
+  readonly "hero.homebrew.copied": string;
+  readonly "hero.homebrew.macUnsignedTip": string;
   readonly "hero.recommended": string;
   readonly "hero.versionLabel": string;
   readonly "hero.sizePending": string;

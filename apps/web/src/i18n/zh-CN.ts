@@ -25,6 +25,11 @@ export const zhCN: Messages = {
   "hero.getFromMicrosoftStore": "从 Microsoft Store 获取",
   "hero.directDownloadExe": "直接下载 .exe",
   "hero.viewAllPlatforms": "全部平台",
+  "hero.homebrew.label": "通过 Homebrew 安装",
+  "hero.homebrew.copy": "复制",
+  "hero.homebrew.copied": "已复制",
+  "hero.homebrew.macUnsignedTip":
+    "未签名开源构建：通过 Homebrew 安装可直接启动，无需 Gatekeeper 提示；使用 .dmg 首次打开后可在「系统设置 → 仍要打开」中放行。",
   "hero.recommended": "推荐版本",
   "hero.versionLabel": "版本 {version}",
   "hero.sizePending": "发布后提供安装包",
