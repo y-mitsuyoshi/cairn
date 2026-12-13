@@ -93,8 +93,8 @@ export function FeaturesSection({ t }: FeaturesSectionProps) {
           </article>
         </div>
 
-        {/* 3 open typographic columns — no repetitive icon boxes */}
-        <div className="mt-10 grid grid-cols-1 gap-8 border-t border-[var(--border-subtle)] pt-8 md:grid-cols-3">
+        {/* 4 open typographic items (2x2) — understated, no repetitive icon boxes */}
+        <div className="mt-10 grid grid-cols-1 gap-x-10 gap-y-8 border-t border-[var(--border-subtle)] pt-8 md:grid-cols-2">
           <div>
             <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
               {t("features.multiTab.title")}
@@ -110,6 +110,15 @@ export function FeaturesSection({ t }: FeaturesSectionProps) {
             </h3>
             <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
               {t("features.nosql.body")}
+            </p>
+          </div>
+
+          <div>
+            <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+              {t("features.aiByok.title")}
+            </h3>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
+              {t("features.aiByok.body")}
             </p>
           </div>
 

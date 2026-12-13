@@ -1,8 +1,6 @@
 # Code Signing Policy — cairn
 
-> **Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).**
-
-This document describes the code signing policy, governance roles, scope, and verification guarantees for official **`cairn`** open-source binary releases.
+This document describes the code signing policy, governance roles, scope, and verification guarantees for official **`cairn`** open-source binary releases. Windows Authenticode release signing is currently pending enrollment; until enabled, official releases are distributed as unsigned open-source builds accompanied by `SHA256SUMS.txt`.
 
 ---
 

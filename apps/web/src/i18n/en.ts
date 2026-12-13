@@ -79,6 +79,9 @@ export const en: Messages = {
   "features.updates.title": "Quiet in-app updates & offline mode",
   "features.updates.body":
     "Get notified right inside the app when a new version ships with Ed25519 signature checks, or cut all external traffic in one click with Air-Gapped mode.",
+  "features.aiByok.title": "Optional BYOK AI assistant",
+  "features.aiByok.body":
+    "Bring your own Bedrock, Claude, OpenAI, Gemini, or local LLM key to draft queries, fix errors, and inspect schema structure. Only schema metadata is sent; keys stay in your OS keychain.",
 
   "databases.title": "20 databases, native Rust drivers.",
   "databases.subtitle":

@@ -62,27 +62,6 @@ export function Footer({ repoUrl, releaseNotesUrl, checksumsUrl, t }: FooterProp
           </a>
         </div>
       </div>
-      <div className="mx-auto mt-4 max-w-5xl border-t border-[var(--border-subtle)] px-4 pt-4 text-[11px] text-[var(--text-muted)] sm:px-6">
-        Free code signing provided by{" "}
-        <a
-          href="https://signpath.io/"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="underline decoration-[var(--border-strong)] underline-offset-2 hover:text-[var(--text-primary)]"
-        >
-          SignPath.io
-        </a>
-        , certificate by{" "}
-        <a
-          href="https://signpath.org/"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="underline decoration-[var(--border-strong)] underline-offset-2 hover:text-[var(--text-primary)]"
-        >
-          SignPath Foundation
-        </a>
-        .
-      </div>
     </footer>
   );
 }

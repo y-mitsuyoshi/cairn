@@ -76,6 +76,8 @@ export interface Messages {
   readonly "features.nosql.body": string;
   readonly "features.updates.title": string;
   readonly "features.updates.body": string;
+  readonly "features.aiByok.title": string;
+  readonly "features.aiByok.body": string;
 
   // Supported Databases (20 engines + filter)
   readonly "databases.title": string;

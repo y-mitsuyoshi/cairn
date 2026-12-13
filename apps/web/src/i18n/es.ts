@@ -79,6 +79,9 @@ export const es: Messages = {
   "features.updates.title": "Actualizaciones integradas y modo offline",
   "features.updates.body":
     "Recibe avisos discretos dentro de la app con verificación Ed25519, o corta todo tráfico externo en un clic con el modo Air-Gapped.",
+  "features.aiByok.title": "Asistente AI opcional (BYOK)",
+  "features.aiByok.body":
+    "Usa tu propia clave de Bedrock, Claude, OpenAI, Gemini o LLM local para redactar consultas, corregir errores y revisar esquemas. Solo se envían metadatos de esquema y las claves quedan en el llavero del sistema.",
 
   "databases.title": "20 bases de datos, controladores nativos en Rust.",
   "databases.subtitle":

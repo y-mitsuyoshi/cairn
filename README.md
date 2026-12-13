@@ -32,7 +32,7 @@ Cross-platform (Windows / macOS / Linux), high-performance, high-security **Apac
 - **Pure Rust TLS**: Standardized on `rustls` (`brotli` disabled); C `openssl` and `sqlx` are strictly prohibited via `deny.toml`.
 - **Secret Isolation & Zero Telemetry**: Secrets live exclusively in OS Keychain (`keyring` v3) via `SecretString` (zeroized on drop); logs, errors, and local query history pass through `Redactor`. See [`PRIVACY.md`](PRIVACY.md).
 - **Production Guardrails**: Environment tags (`Production` / `Staging` / `Development`), True Read-Only DB sessions, `PreExecutionPolicy` confirmation gates, SSH `known_hosts` MITM fingerprint verification (`russh >= 0.65`), strict CSP, minimal Tauri Capabilities (`["core:default"]`), and fail-closed Air-Gapped enterprise policy support.
-- **Code Signing**: Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).
+- **Code Signing Policy**: Release signing governance and verification rules are documented in [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).
 
 ## Repository Layout
 

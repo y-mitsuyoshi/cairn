@@ -78,6 +78,9 @@ export const zhCN: Messages = {
   "features.updates.title": "应用内更新提醒与离线模式",
   "features.updates.body":
     "新版本发布时在应用内轻提示并支持 Ed25519 签名验证，也可一键切换至零外联的 Air-Gapped 模式。",
+  "features.aiByok.title": "可选 BYOK AI 助手",
+  "features.aiByok.body":
+    "接入自己的 Bedrock、Claude、OpenAI、Gemini 或本地模型密钥，用于生成查询、修复报错与理解表结构。仅发送表结构元数据，密钥仅保存在系统钥匙串。",
 
   "databases.title": "内置 20 种数据库原生驱动。",
   "databases.subtitle": "无需安装 Java 运行时或手动寻找 JDBC 驱动；Cloud Spanner 通过隔离 Sidecar 运行。",

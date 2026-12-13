@@ -79,6 +79,9 @@ export const ja: Messages = {
   "features.updates.title": "アプリ内アップデートと完全オフライン",
   "features.updates.body":
     "新バージョンが出るとアプリ内で控えめに通知。通信を一切遮断する Air-Gapped モードにもワンクリックで切り替えられます。",
+  "features.aiByok.title": "BYOK AI アシスタント（任意）",
+  "features.aiByok.body":
+    "手持ちの Bedrock・Claude・OpenAI・Gemini やローカル LLM のキーを設定すれば、クエリ作成・エラー修正・DB構造の確認に使えます。送信するのはスキーマ構造のみで、キーは OS キーチェーンに保存されます。",
 
   "databases.title": "20種類のデータベースに対応。",
   "databases.subtitle":
