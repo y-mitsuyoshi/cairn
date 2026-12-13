@@ -54,13 +54,11 @@ export const en = {
   "engineGroup.keyValue": "Key-Value",
 
   // Welcome Workspace
-  "welcome.headline": "Connect to any database in seconds.",
-  "welcome.subtitle":
-    "A calm, local-first workspace for SQL, cloud warehouses, documents, and key-value stores.",
-  "welcome.demoBadge": "Zero Setup",
-  "welcome.demoTitle": "Try Interactive Demo Database",
-  "welcome.demoDesc":
-    "Explore pre-seeded e-commerce tables, foreign keys, saved queries, and ER diagrams on local SQLite.",
+  "welcome.headline": "Connect to a database",
+  "welcome.subtitle": "SQL, cloud warehouses, documents, and key-value stores in one local workspace.",
+  "welcome.demoBadge": "Sample DB",
+  "welcome.demoTitle": "Try Demo Database",
+  "welcome.demoDesc": "Sample e-commerce tables, foreign keys, and starter queries on local SQLite.",
   "welcome.launchDemo": "Launch Interactive Demo Database (SQLite)",
   "welcome.resetDemo": "Reset Demo DB",
   "welcome.sqliteQuickTitle": "Open Local SQLite File",
@@ -113,9 +111,9 @@ export const en = {
   "conn.tlsSection": "TLS / Certificates",
   "conn.sshSection": "SSH Tunnel",
   "conn.advancedSection": "Advanced Options",
-  "conn.enableTls": "Enable TLS (rustls)",
+  "conn.enableTls": "Enable TLS",
   "conn.enableSsh": "Connect via SSH Tunnel",
-  "conn.savedNotice": "Saved connection profile (secrets stored in OS keychain).",
+  "conn.savedNotice": "Saved connection profile.",
   "conn.exportNotice": "Exported non-secret profiles JSON.",
   "conn.importNotice": "Imported {count} connection profiles.",
   "conn.connectedNotice": "Connected to {name}",
@@ -125,7 +123,7 @@ export const en = {
   "schema.filter": "Filter tables…",
   "schema.refresh": "Refresh",
   "schema.newTable": "+ Table",
-  "schema.empty": "Connect to a SQL database to browse tables, columns, and relations.",
+  "schema.empty": "Connect to a database to browse tables.",
   "schema.tryDemo": "Try Sample Database",
   "schema.tablesCount": "{count} tables",
   "schema.columns": "Columns",
@@ -246,7 +244,7 @@ export const en = {
   // Activity Console & Status Bar
   "console.title": "Activity Console",
   "console.clear": "Clear",
-  "console.empty": "Executed queries and connection events appear here (secrets redacted).",
+  "console.empty": "No activity yet.",
   "console.load": "Load",
   "console.copy": "Copy",
   "status.disconnected": "Disconnected",
@@ -272,6 +270,15 @@ export const en = {
   "error.openConnections": "Open Connections",
   "error.openKnownHosts": "Open SSH Known Hosts",
   "error.openSecurity": "Open Security Settings",
+
+  // Query Plan
+  "explain.title": "Query Plan",
+  "explain.tree": "Tree",
+  "explain.raw": "Raw",
+  "explain.planning": "Planning",
+  "explain.execution": "Execution",
+  "explain.totalCost": "Cost",
+  "explain.issuesCount": "{count} issue(s)",
 
   // Common
   "common.close": "Close",

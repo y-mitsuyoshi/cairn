@@ -163,7 +163,6 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
       open={open}
       onClose={onClose}
       title={t("conn.title")}
-      subtitle={t("app.tagline")}
       maxWidthClass="max-w-5xl"
       heightClass="max-h-[86vh]"
       ariaLabel="Connections"

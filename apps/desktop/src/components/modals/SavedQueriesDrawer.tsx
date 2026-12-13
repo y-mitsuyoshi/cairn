@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { EngineId, SaveQuerySnippetInput, SavedQuery } from "../../ipc/tauriClient";
 import type { ActiveParadigm } from "../../store/sessionStore";
+import { getEngineMeta } from "../../utils/engineCatalog";
 
 export interface SavedQueriesDrawerProps {
   open: boolean;
@@ -399,8 +400,8 @@ export function SavedQueriesDrawer({
                         </span>
                       ) : null}
                       {q.engine ? (
-                        <span className="rounded bg-sky-500/15 px-1 text-[10px] uppercase text-sky-700 dark:text-sky-300">
-                          {q.engine}
+                        <span className="rounded bg-sky-500/15 px-1.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                          {getEngineMeta(q.engine).shortLabel}
                         </span>
                       ) : null}
                       {q.tags.map((t) => (
@@ -486,8 +487,8 @@ export function SavedQueriesDrawer({
                       <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-700 dark:text-violet-300">
                         Built-in
                       </span>
-                      <span className="rounded bg-sky-500/15 px-1 text-[10px] uppercase text-sky-700 dark:text-sky-300">
-                        {b.engine}
+                      <span className="rounded bg-sky-500/15 px-1.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                        {getEngineMeta(b.engine).shortLabel}
                       </span>
                     </div>
                     <div className="flex items-center gap-1">

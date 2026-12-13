@@ -121,7 +121,7 @@ export function KnownHostsModal({
               SSH Known Hosts ({hosts.length})
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Pinned bastion SHA-256 host keys verified on every russh tunnel handshake.
+              Trusted SSH host fingerprints.
             </p>
           </div>
           <button

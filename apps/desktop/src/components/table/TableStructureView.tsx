@@ -339,7 +339,6 @@ export function TableStructureView({
         open={Boolean(pendingDdl)}
         onClose={() => setPendingDdl(null)}
         title={pendingDdl?.title ?? t("table.ddlPreview")}
-        subtitle="Review generated SQL before applying to database"
         maxWidthClass="max-w-xl"
         footer={
           <>

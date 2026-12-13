@@ -300,7 +300,7 @@ export function DataImportModal({
         <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
           <div className="flex items-center gap-2">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Data Import Wizard ({mode === "document" ? "MongoDB Documents" : "Relational Table"})
+              Import Data ({mode === "document" ? "Documents" : "Table"})
             </h2>
             <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
               Step {step} / 3
@@ -323,7 +323,7 @@ export function DataImportModal({
 
         {isProd ? (
           <div className="border-b border-red-500/40 bg-red-50 px-4 py-1.5 text-xs font-medium text-red-800 dark:bg-red-950/35 dark:text-red-200">
-            Production environment active — PreExecutionPolicy confirmation will be enforced.
+            Production target — confirmation required before importing.
           </div>
         ) : null}
 

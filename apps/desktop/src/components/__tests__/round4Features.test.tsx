@@ -16,6 +16,7 @@ import { ActivityConsoleDrawer } from "../console/ActivityConsoleDrawer";
 import { PendingChangesBar } from "../grid/PendingChangesBar";
 import { CreateTableModal } from "../modals/CreateTableModal";
 import { DataDiffModal } from "../modals/DataDiffModal";
+import { ExplainPlanModal } from "../modals/ExplainPlanModal";
 import { SchemaDiffModal } from "../modals/SchemaDiffModal";
 import { ShortcutsModal } from "../modals/ShortcutsModal";
 import { CommandPalette, type PaletteCommand } from "../palette/CommandPalette";
@@ -554,5 +555,63 @@ describe("Round-4 Sequel Ace + TablePlus + DataGrip Pro UX Suite", () => {
       recoverBtn!.click();
     });
     expect(onRecovery).toHaveBeenCalledWith("open_known_hosts");
+  });
+
+  it("ExplainPlanModal: deduplicates warnings, uses human engine names, and omits [WARNING] / orphan bullet / redundant pills", async () => {
+    const duplicatedWarning = {
+      severity: "warning",
+      code: "FULL_SCAN",
+      message: "Full table scan on customers without index",
+      nodeId: "n0",
+    };
+
+    await act(async () => {
+      root.render(
+        <ExplainPlanModal
+          open={true}
+          plan={{
+            engine: "sqlite",
+            analyzed: false,
+            planningTimeMs: null,
+            executionTimeMs: null,
+            rootNodes: [
+              {
+                id: "n0",
+                nodeType: "Full Table Scan",
+                relation: "customers",
+                warnings: [duplicatedWarning],
+                children: [],
+              },
+            ],
+            warnings: [
+              duplicatedWarning,
+              {
+                severity: "info",
+                code: "PLAN_NOTE",
+                message: "Query optimizer used covering scan fallback",
+                nodeId: null,
+              },
+            ],
+            rawPlan: "SCAN customers",
+          }}
+          onClose={() => undefined}
+        />,
+      );
+    });
+
+    const text = container.textContent ?? "";
+    expect(text).toContain("Query Plan");
+    expect(text).toContain("SQLite");
+    expect(text).not.toContain("Visual EXPLAIN Plan");
+    expect(text).not.toContain("[WARNING]");
+    expect(text).not.toContain("Full / Seq Scan");
+    expect(text).not.toContain("•");
+    // Exact warning text appears ONCE (never duplicated in both banner and node)
+    const occurrences = text.split("Full table scan on customers without index").length - 1;
+    expect(occurrences).toBe(1);
+    // Unmatched plan-level info warning still renders once
+    expect(text).toContain("Query optimizer used covering scan fallback");
+    // Semantic full-scan border severity still attached cleanly
+    expect(container.querySelector('[data-scan-severity="full-scan"]')).not.toBeNull();
   });
 });

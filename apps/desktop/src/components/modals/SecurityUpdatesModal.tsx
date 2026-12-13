@@ -39,10 +39,9 @@ export function SecurityUpdatesModal({
     <ModalShell
       open={open}
       onClose={onClose}
-      title="Security Posture & Signed Updates"
-      subtitle="Zero Telemetry, offline Air-Gapped controls, and cryptographic signature verification"
+      title="Security & Updates"
       maxWidthClass="max-w-xl"
-      ariaLabel="Security Posture and Signed Updates"
+      ariaLabel="Security and Updates"
     >
       <div className="space-y-4 p-4 text-xs">
         {errorMessage ? (
@@ -61,27 +60,27 @@ export function SecurityUpdatesModal({
         ) : (
           <div className="grid grid-cols-2 gap-2.5">
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
-              <div className="text-[10px] text-[var(--text-muted)]">Air-Gapped Offline Mode</div>
+              <div className="text-[10px] text-[var(--text-muted)]">Air-Gapped Mode</div>
               <div className="mt-1 font-semibold text-[var(--text-primary)]">
-                {policy.airGapped ? "Enabled (Zero Outbound)" : "Disabled"}
+                {policy.airGapped ? "Enabled (Offline)" : "Disabled"}
               </div>
             </div>
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
-              <div className="text-[10px] text-[var(--text-muted)]">Enterprise Policy Lock</div>
+              <div className="text-[10px] text-[var(--text-muted)]">Policy</div>
               <div className="mt-1 font-semibold text-[var(--text-primary)]">
-                {policy.managedByEnterprisePolicy ? "Managed (Locked)" : "Local User Control"}
+                {policy.managedByEnterprisePolicy ? "Organization Managed" : "Local"}
               </div>
             </div>
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
-              <div className="text-[10px] text-[var(--text-muted)]">Signed Release Verification</div>
+              <div className="text-[10px] text-[var(--text-muted)]">Release Signatures</div>
               <div className="mt-1 font-semibold text-[var(--env-dev)]">
-                {policy.requireSignedVersion ? "Cryptographically Enforced" : "Relaxed"}
+                {policy.requireSignedVersion ? "Required" : "Optional"}
               </div>
             </div>
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
-              <div className="text-[10px] text-[var(--text-muted)]">Telemetry &amp; Analytics</div>
+              <div className="text-[10px] text-[var(--text-muted)]">Telemetry</div>
               <div className="mt-1 font-semibold text-[var(--env-dev)]">
-                {policy.telemetryEnabled ? "Enabled" : "Zero Telemetry (Hard Disabled)"}
+                {policy.telemetryEnabled ? "Enabled" : "Zero Telemetry"}
               </div>
             </div>
           </div>
@@ -123,8 +122,7 @@ export function SecurityUpdatesModal({
             </div>
           ) : (
             <p className="text-[var(--text-muted)]">
-              Click &quot;Check for Updates&quot; to verify signed release status via the offline-safe
-              updater policy.
+              Check for signed updates when online.
             </p>
           )}
         </div>

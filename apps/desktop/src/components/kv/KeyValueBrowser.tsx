@@ -890,7 +890,7 @@ export function KeyValueBrowser({
           {/* Interactive CLI with Quoted Arg Parser + Hints */}
           <div className="border-t border-slate-200 bg-slate-50 p-2 font-mono text-xs dark:border-slate-800 dark:bg-slate-950">
             <div className="mb-1 flex items-center justify-between text-[10px] text-slate-500">
-              <span>Interactive CLI (quoted args supported, guarded by PreExecutionPolicy)</span>
+              <span>CLI</span>
               {cliOutput.length > 0 && onClearCliOutput ? (
                 <button
                   type="button"

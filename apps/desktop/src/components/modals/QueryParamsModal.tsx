@@ -308,7 +308,7 @@ export function QueryParamsModal({
 
             <div>
               <div className="mb-1 text-[10px] font-semibold uppercase text-slate-500">
-                Safely Bound SQL Preview (Dialect-Escaped)
+                SQL Preview
               </div>
               <pre className="max-h-36 overflow-auto whitespace-pre-wrap rounded border border-slate-200 bg-slate-100 p-2.5 font-mono text-[11px] text-slate-900 dark:border-slate-800 dark:bg-slate-950 dark:text-emerald-300">
                 {previewSql}

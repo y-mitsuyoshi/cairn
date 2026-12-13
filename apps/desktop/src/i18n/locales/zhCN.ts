@@ -56,11 +56,11 @@ export const zhCN: Record<TranslationKey, string> = {
   "engineGroup.keyValue": "键值存储",
 
   // Welcome Workspace
-  "welcome.headline": "几秒内连接任意数据库。",
-  "welcome.subtitle": "宁静、本地优先的工作台，统一驾驭 SQL、云数仓、文档与键值数据库。",
-  "welcome.demoBadge": "零配置",
-  "welcome.demoTitle": "体验交互式示例数据库",
-  "welcome.demoDesc": "在本地 SQLite 上即时浏览预置电商表、外键关系、收藏查询和 ER 图。",
+  "welcome.headline": "连接数据库",
+  "welcome.subtitle": "在一个本地工作台中统一管理 SQL、云数仓、文档与键值数据库。",
+  "welcome.demoBadge": "示例库",
+  "welcome.demoTitle": "体验示例数据库",
+  "welcome.demoDesc": "本地 SQLite 电商示例表、外键关系与常用查询。",
   "welcome.launchDemo": "启动示例数据库 (SQLite)",
   "welcome.resetDemo": "重置示例库",
   "welcome.sqliteQuickTitle": "打开本地 SQLite 文件",
@@ -113,9 +113,9 @@ export const zhCN: Record<TranslationKey, string> = {
   "conn.tlsSection": "TLS / 证书",
   "conn.sshSection": "SSH 隧道",
   "conn.advancedSection": "高级选项",
-  "conn.enableTls": "启用 TLS (rustls)",
+  "conn.enableTls": "启用 TLS",
   "conn.enableSsh": "通过 SSH 隧道连接",
-  "conn.savedNotice": "连接配置已保存（敏感凭据已存入系统钥匙串）。",
+  "conn.savedNotice": "连接配置已保存。",
   "conn.exportNotice": "已导出不含密钥的连接配置 JSON。",
   "conn.importNotice": "已导入 {count} 个连接配置。",
   "conn.connectedNotice": "已连接到 {name}",
@@ -125,7 +125,7 @@ export const zhCN: Record<TranslationKey, string> = {
   "schema.filter": "筛选表名…",
   "schema.refresh": "刷新",
   "schema.newTable": "+ 新建表",
-  "schema.empty": "连接 SQL 数据库后即可浏览表、字段与外键关系。",
+  "schema.empty": "连接数据库以浏览数据表。",
   "schema.tryDemo": "体验示例库",
   "schema.tablesCount": "{count} 张表",
   "schema.columns": "字段",
@@ -246,7 +246,7 @@ export const zhCN: Record<TranslationKey, string> = {
   // Activity Console & Status Bar
   "console.title": "活动控制台",
   "console.clear": "清空",
-  "console.empty": "已执行的查询与连接事件将在此显示（敏感信息已脱敏）。",
+  "console.empty": "暂无活动记录。",
   "console.load": "加载",
   "console.copy": "复制",
   "status.disconnected": "未连接",
@@ -272,6 +272,15 @@ export const zhCN: Record<TranslationKey, string> = {
   "error.openConnections": "打开连接设置",
   "error.openKnownHosts": "打开 SSH 已知主机",
   "error.openSecurity": "打开安全设置",
+
+  // Query Plan
+  "explain.title": "查询计划",
+  "explain.tree": "树形",
+  "explain.raw": "原始",
+  "explain.planning": "规划",
+  "explain.execution": "执行",
+  "explain.totalCost": "开销",
+  "explain.issuesCount": "{count} 项提示",
 
   // Common
   "common.close": "关闭",

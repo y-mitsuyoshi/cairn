@@ -92,7 +92,6 @@ export function SchemaDiffModal({
       open={open}
       onClose={onClose}
       title={t("diff.schemaTitle")}
-      subtitle="Compare table structures across any open tabs and preview migration DDL (never auto-executed)"
       maxWidthClass="max-w-4xl"
       ariaLabel="Compare Table Schemas"
     >

@@ -18,7 +18,6 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
       open={open}
       onClose={onClose}
       title={t("shortcuts.title")}
-      subtitle="Platform-aware keyboard shortcuts for fast navigation"
       maxWidthClass="max-w-2xl"
       ariaLabel="Keyboard Shortcuts"
     >

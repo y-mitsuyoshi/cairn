@@ -56,13 +56,11 @@ export const ja: Record<TranslationKey, string> = {
   "engineGroup.keyValue": "キーバリュー",
 
   // Welcome Workspace
-  "welcome.headline": "あらゆるデータベースへ、数秒で接続。",
-  "welcome.subtitle":
-    "SQL・クラウド分析・ドキュメント・キーバリューを穏やかに扱うローカルファースト環境。",
-  "welcome.demoBadge": "設定不要",
-  "welcome.demoTitle": "インタラクティブ デモ DB を試す",
-  "welcome.demoDesc":
-    "ローカル SQLite 上のサンプル EC データ、外部キー、保存クエリ、ER 図をすぐに体験できます。",
+  "welcome.headline": "データベースに接続",
+  "welcome.subtitle": "SQL・クラウド分析・ドキュメント・キーバリューをひとつのローカル環境で。",
+  "welcome.demoBadge": "サンプル",
+  "welcome.demoTitle": "デモ DB を試す",
+  "welcome.demoDesc": "ローカル SQLite 上のサンプル EC テーブル、外部キー、サンプルクエリ。",
   "welcome.launchDemo": "デモデータベースを起動 (SQLite)",
   "welcome.resetDemo": "デモ DB を初期化",
   "welcome.sqliteQuickTitle": "ローカル SQLite ファイルを開く",
@@ -115,9 +113,9 @@ export const ja: Record<TranslationKey, string> = {
   "conn.tlsSection": "TLS / 証明書",
   "conn.sshSection": "SSH トンネル",
   "conn.advancedSection": "詳細設定",
-  "conn.enableTls": "TLS を有効化 (rustls)",
+  "conn.enableTls": "TLS を有効化",
   "conn.enableSsh": "SSH トンネル経由で接続",
-  "conn.savedNotice": "接続プロファイルを保存しました（機密情報は OS キーチェーンに保管）。",
+  "conn.savedNotice": "接続プロファイルを保存しました。",
   "conn.exportNotice": "非機密プロファイル JSON をエクスポートしました。",
   "conn.importNotice": "{count} 件の接続プロファイルをインポートしました。",
   "conn.connectedNotice": "{name} に接続しました",
@@ -127,7 +125,7 @@ export const ja: Record<TranslationKey, string> = {
   "schema.filter": "テーブルを検索…",
   "schema.refresh": "更新",
   "schema.newTable": "+ 作成",
-  "schema.empty": "SQL データベースに接続するとテーブル・カラム・リレーションを表示します。",
+  "schema.empty": "データベースに接続するとテーブルが表示されます。",
   "schema.tryDemo": "サンプル DB を試す",
   "schema.tablesCount": "{count} テーブル",
   "schema.columns": "カラム",
@@ -248,7 +246,7 @@ export const ja: Record<TranslationKey, string> = {
   // Activity Console & Status Bar
   "console.title": "実行コンソール",
   "console.clear": "クリア",
-  "console.empty": "実行したクエリと接続イベントが表示されます（機密情報はマスク済）。",
+  "console.empty": "履歴はまだありません。",
   "console.load": "読込",
   "console.copy": "コピー",
   "status.disconnected": "未接続",
@@ -274,6 +272,15 @@ export const ja: Record<TranslationKey, string> = {
   "error.openConnections": "接続設定を開く",
   "error.openKnownHosts": "SSH 信頼ホストを開く",
   "error.openSecurity": "セキュリティ設定を開く",
+
+  // Query Plan
+  "explain.title": "実行計画",
+  "explain.tree": "ツリー",
+  "explain.raw": "生テキスト",
+  "explain.planning": "計画",
+  "explain.execution": "実行",
+  "explain.totalCost": "コスト",
+  "explain.issuesCount": "{count} 件の注意",
 
   // Common
   "common.close": "閉じる",

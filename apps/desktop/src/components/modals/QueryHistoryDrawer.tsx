@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { EngineId, QueryHistoryEntry } from "../../ipc/tauriClient";
-import { engineToParadigm } from "../../utils/engineCatalog";
+import { engineToParadigm, getEngineMeta } from "../../utils/engineCatalog";
 
 export interface QueryHistoryDrawerProps {
   open: boolean;
@@ -208,8 +208,8 @@ export function QueryHistoryDrawer({
                   >
                     <div className="mb-1 flex items-center justify-between text-[10px] text-slate-500">
                       <div className="flex items-center gap-1.5">
-                        <span className="rounded bg-slate-200 px-1 py-0.5 font-mono uppercase text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                          {entry.engine}
+                        <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                          {getEngineMeta(entry.engine).shortLabel}
                         </span>
                         <span
                           className={

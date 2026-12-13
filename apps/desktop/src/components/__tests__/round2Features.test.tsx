@@ -489,7 +489,9 @@ describe("Round 2 Pro UI/UX Components & P0 Regression Suite", () => {
     await act(async () => {
       root.render(<ExplainPlanModal open={true} plan={plan} onClose={() => undefined} />);
     });
-    expect(container.textContent).toContain("Full / Seq Scan");
+    expect(container.textContent).toContain("PostgreSQL");
+    expect(container.textContent).toContain("Seq Scan");
+    expect(container.querySelector('[data-scan-severity="full-scan"]')).not.toBeNull();
     expect(container.textContent).toContain("Row Estimate Drift");
 
     // 3. Saved Queries Drawer

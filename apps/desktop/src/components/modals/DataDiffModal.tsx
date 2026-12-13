@@ -114,7 +114,6 @@ export function DataDiffModal({
       open={open}
       onClose={onClose}
       title={t("diff.dataTitle")}
-      subtitle="Pin any query result tab and compare up to 2,000 rows side-by-side"
       maxWidthClass="max-w-5xl"
       ariaLabel="Compare Result Sets"
     >

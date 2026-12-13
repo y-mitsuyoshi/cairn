@@ -56,13 +56,11 @@ export const es: Record<TranslationKey, string> = {
   "engineGroup.keyValue": "Clave-Valor",
 
   // Welcome Workspace
-  "welcome.headline": "Conéctate a cualquier base de datos en segundos.",
-  "welcome.subtitle":
-    "Un espacio sereno y local-first para SQL, almacenes analíticos, documentos y clave-valor.",
-  "welcome.demoBadge": "Sin config.",
+  "welcome.headline": "Conectar a una base de datos",
+  "welcome.subtitle": "SQL, almacenes analíticos, documentos y clave-valor en un entorno local.",
+  "welcome.demoBadge": "Ejemplo",
   "welcome.demoTitle": "Probar base de datos demo",
-  "welcome.demoDesc":
-    "Explora tablas de comercio, claves foráneas, consultas guardadas y diagramas ER en SQLite local.",
+  "welcome.demoDesc": "Tablas de ejemplo, claves foráneas y consultas iniciales en SQLite local.",
   "welcome.launchDemo": "Iniciar base de datos demo (SQLite)",
   "welcome.resetDemo": "Reiniciar demo",
   "welcome.sqliteQuickTitle": "Abrir archivo SQLite local",
@@ -115,9 +113,9 @@ export const es: Record<TranslationKey, string> = {
   "conn.tlsSection": "TLS / Certificados",
   "conn.sshSection": "Túnel SSH",
   "conn.advancedSection": "Opciones avanzadas",
-  "conn.enableTls": "Activar TLS (rustls)",
+  "conn.enableTls": "Activar TLS",
   "conn.enableSsh": "Conectar mediante túnel SSH",
-  "conn.savedNotice": "Perfil guardado (credenciales almacenadas en el llavero del SO).",
+  "conn.savedNotice": "Perfil guardado.",
   "conn.exportNotice": "Perfiles sin secretos exportados a JSON.",
   "conn.importNotice": "Se importaron {count} perfiles de conexión.",
   "conn.connectedNotice": "Conectado a {name}",
@@ -127,7 +125,7 @@ export const es: Record<TranslationKey, string> = {
   "schema.filter": "Filtrar tablas…",
   "schema.refresh": "Actualizar",
   "schema.newTable": "+ Tabla",
-  "schema.empty": "Conéctate a una base SQL para explorar tablas, columnas y relaciones.",
+  "schema.empty": "Conéctate a una base de datos para ver sus tablas.",
   "schema.tryDemo": "Probar BD de ejemplo",
   "schema.tablesCount": "{count} tablas",
   "schema.columns": "Columnas",
@@ -248,7 +246,7 @@ export const es: Record<TranslationKey, string> = {
   // Activity Console & Status Bar
   "console.title": "Consola de actividad",
   "console.clear": "Limpiar",
-  "console.empty": "Las consultas y eventos de conexión aparecen aquí (sin secretos).",
+  "console.empty": "Sin actividad todavía.",
   "console.load": "Cargar",
   "console.copy": "Copiar",
   "status.disconnected": "Desconectado",
@@ -274,6 +272,15 @@ export const es: Record<TranslationKey, string> = {
   "error.openConnections": "Abrir conexiones",
   "error.openKnownHosts": "Abrir hosts SSH",
   "error.openSecurity": "Abrir seguridad",
+
+  // Query Plan
+  "explain.title": "Plan de consulta",
+  "explain.tree": "Árbol",
+  "explain.raw": "Sin formato",
+  "explain.planning": "Planificación",
+  "explain.execution": "Ejecución",
+  "explain.totalCost": "Costo",
+  "explain.issuesCount": "{count} aviso(s)",
 
   // Common
   "common.close": "Cerrar",

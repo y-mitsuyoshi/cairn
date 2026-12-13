@@ -78,8 +78,7 @@ export function StagingDiffModal({
     <ModalShell
       open={open}
       onClose={handleClose}
-      title={`Staged Changes & SQL Diff Preview (${totalChanges})`}
-      subtitle="Executes atomically without overwriting your active SQL editor. Staged edits are preserved if commit fails or requires confirmation."
+      title={`Staged SQL Diff (${totalChanges})`}
       maxWidthClass="max-w-2xl"
       ariaLabel="Staged SQL Diff Preview"
       footer={

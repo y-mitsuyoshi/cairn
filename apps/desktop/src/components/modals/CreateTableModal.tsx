@@ -83,7 +83,6 @@ export function CreateTableModal({
       open={open}
       onClose={onClose}
       title={t("table.createTitle")}
-      subtitle="Visual column designer with dialect-safe DDL preview"
       maxWidthClass="max-w-3xl"
       ariaLabel="Create Table"
       footer={
