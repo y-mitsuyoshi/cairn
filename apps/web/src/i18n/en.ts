@@ -99,9 +99,9 @@ export const en: Messages = {
   "features.updates.title": "Quiet in-app updates & offline mode",
   "features.updates.body":
     "Get notified right inside the app when a new version ships with Ed25519 signature checks, or cut all external traffic in one click with Air-Gapped mode.",
-  "features.aiByok.title": "Optional BYOK AI with permission guardrails",
+  "features.aiByok.title": "Built-in MCP Server & optional BYOK AI",
   "features.aiByok.body":
-    "Bring your own Bedrock, Claude, OpenAI, Gemini, or local LLM key for inline diff editing (Cmd/Ctrl+I), Index Advisor, and Migration Review under explicit permission guardrails. Schema-only context (0 rows sent); keys stay in your OS keychain.",
+    "Connect Antigravity, Gemini, Claude, ChatGPT, or any standard MCP client via stdio or 127.0.0.1 Streamable HTTP (Read-Only enforced by default, zero telemetry). Also includes optional BYOK inline diff editing (Cmd/Ctrl+I), Index Advisor, and Migration Review under permission guardrails (0 rows sent; keys stay in OS keychain).",
 
   "databases.title": "SQL, NoSQL, and cloud — native Rust drivers.",
   "databases.subtitle":

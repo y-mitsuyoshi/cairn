@@ -220,6 +220,11 @@ const LazyActivityMonitorModal = lazy(() =>
     default: m.ActivityMonitorModal,
   })),
 );
+const LazyMcpServerModal = lazy(() =>
+  import("./components/modals/McpServerModal").then((m) => ({
+    default: m.McpServerModal,
+  })),
+);
 
 export interface AppProps {
   store?: typeof useSessionStore | undefined;
@@ -2486,6 +2491,7 @@ export function App({ store = useSessionStore }: AppProps) {
   const [importWizardOpen, setImportWizardOpen] = useState(false);
   const [mockDataOpen, setMockDataOpen] = useState(false);
   const [activityMonitorOpen, setActivityMonitorOpen] = useState(false);
+  const [mcpServerOpen, setMcpServerOpen] = useState(false);
   const [inlineAiOpen, setInlineAiOpen] = useState(false);
   const [inlineAiSelection, setInlineAiSelection] = useState<SqlInlineAiSelection | null>(null);
   const [aiAdvisor, setAiAdvisor] = useState<{
@@ -2636,6 +2642,7 @@ export function App({ store = useSessionStore }: AppProps) {
     importWizardOpen ||
     mockDataOpen ||
     activityMonitorOpen ||
+    mcpServerOpen ||
     aiAdvisor.open ||
     importModal.open ||
     paramPrompt.open ||
@@ -3205,6 +3212,14 @@ export function App({ store = useSessionStore }: AppProps) {
     }
 
     base.push(
+      {
+        id: "open-mcp-server",
+        category: "AI",
+        scope: "actions",
+        label: t("tools.mcpServer"),
+        detail: "Built-in Read-Only MCP server (Antigravity / Gemini / Claude / ChatGPT)",
+        action: () => setMcpServerOpen(true),
+      },
       {
         id: "open-ai-assistant",
         category: "AI",
@@ -3904,6 +3919,7 @@ export function App({ store = useSessionStore }: AppProps) {
     () => handleOpenInlineAi(null),
     [handleOpenInlineAi],
   );
+  const openMcpServerModal = useCallback(() => setMcpServerOpen(true), []);
   const openServerMonitorModal = useCallback(() => setServerMonitorOpen(true), []);
   const toggleConsoleDrawer = useCallback(() => setConsoleOpen((v) => !v), []);
   const openSecurityModal = useCallback(() => setSecurityModalOpen(true), []);
@@ -3971,6 +3987,7 @@ export function App({ store = useSessionStore }: AppProps) {
         onOpenActivityMonitor={handleOpenActivityMonitor}
         onOpenIndexAdvisor={openIndexAdvisorFromTools}
         onOpenInlineAi={openInlineAiFromTools}
+        onOpenMcpServer={openMcpServerModal}
         onSaveWorkspace={handleSaveWorkspace}
         onRestoreWorkspace={handleRestoreWorkspace}
         onDeleteWorkspace={handleDeleteWorkspace}
@@ -4719,6 +4736,16 @@ export function App({ store = useSessionStore }: AppProps) {
               setSql(recommendedSql);
               setAiAdvisor((prev) => ({ ...prev, open: false }));
             }}
+          />
+        </Suspense>
+      ) : null}
+
+      {mcpServerOpen ? (
+        <Suspense fallback={null}>
+          <LazyMcpServerModal
+            open={mcpServerOpen}
+            profiles={profiles}
+            onClose={() => setMcpServerOpen(false)}
           />
         </Suspense>
       ) : null}

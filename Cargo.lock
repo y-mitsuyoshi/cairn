@@ -713,6 +713,7 @@ dependencies = [
  "cairn-core",
  "cairn-drivers-nosql",
  "cairn-drivers-sql",
+ "cairn-mcp",
  "cairn-plugin-host",
  "cairn-store",
  "rustls",
@@ -778,6 +779,25 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "zeroize",
+]
+
+[[package]]
+name = "cairn-mcp"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "cairn-core",
+ "cairn-drivers-sql",
+ "cairn-store",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]

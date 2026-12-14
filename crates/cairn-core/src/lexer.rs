@@ -665,7 +665,7 @@ pub fn split_statements(sql: &str, dialect: SqlDialect) -> Vec<SqlStatement> {
 
 /// Locate the 0-based statement index and classified `SqlStatement` at `byte_offset`.
 ///
-/// Supports DataGrip-style "Execute Current Statement (`Cmd/Ctrl + Enter`)" cleanly across
+/// Supports IDE-style "Execute Current Statement (`Cmd/Ctrl + Enter`)" cleanly across
 /// multi-statement scripts, inline comments, and trailing semicolons. Returns `None` for
 /// empty or comment-only scripts.
 pub fn statement_at_cursor(

@@ -42,9 +42,11 @@ pub use saved_queries_repo::{SavedQuery, SavedQueryRepo, MAX_SAVED_QUERY_TEXT_BY
 pub use schema_cache_repo::{SchemaCacheRepo, DEFAULT_SCHEMA_CACHE_TTL_SECS};
 pub use settings_repo::{
     normalize_ai_aws_region, normalize_ai_provider, normalize_locale, normalize_update_channel,
-    validate_ai_base_url, validate_update_feed_url, AiSettings, AppSettings, SettingsRepo,
-    DEFAULT_AI_AWS_REGION, DEFAULT_AI_MAX_TOKENS, DEFAULT_AI_PROVIDER, MAX_AI_MAX_TOKENS,
-    MIN_AI_MAX_TOKENS, SUPPORTED_AI_PROVIDERS, SUPPORTED_LOCALES, SUPPORTED_UPDATE_CHANNELS,
+    validate_ai_base_url, validate_update_feed_url, AiSettings, AppSettings, McpSettings,
+    SettingsRepo, DEFAULT_AI_AWS_REGION, DEFAULT_AI_MAX_TOKENS, DEFAULT_AI_PROVIDER,
+    DEFAULT_MCP_MAX_ROWS, DEFAULT_MCP_PORT, MAX_AI_MAX_TOKENS, MAX_MCP_ALLOWED_PROFILES,
+    MAX_MCP_MAX_ROWS, MIN_AI_MAX_TOKENS, MIN_MCP_MAX_ROWS, MIN_MCP_PORT, SUPPORTED_AI_PROVIDERS,
+    SUPPORTED_LOCALES, SUPPORTED_UPDATE_CHANNELS,
 };
 
 /// Thread-safe handle to the local `cairn-store` SQLite database.

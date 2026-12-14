@@ -99,9 +99,9 @@ export const ja: Messages = {
   "features.updates.title": "アプリ内アップデートと完全オフライン",
   "features.updates.body":
     "新バージョンが出るとアプリ内で控えめに通知。通信を一切遮断する Air-Gapped モードにもワンクリックで切り替えられます。",
-  "features.aiByok.title": "権限ガード付き BYOK AI アシスタント（任意）",
+  "features.aiByok.title": "内蔵 MCP サーバーと権限ガード付き BYOK AI",
   "features.aiByok.body":
-    "手持ちの Bedrock・Claude・OpenAI・Gemini やローカル LLM のキーで、インライン差分編集（Cmd/Ctrl+I）、Index Advisor、Migration Review を明示的な権限ガードのもと利用可能。送信はスキーマ構造のみ（データ行は 0 件送信）、キーは OS キーチェーンに保存されます。",
+    "Antigravity・Gemini・Claude・ChatGPT など標準 MCP クライアントに stdio および 127.0.0.1 Streamable HTTP で接続（既定で読み取り専用を強制・テレメトリゼロ）。任意の BYOK インライン差分編集（Cmd/Ctrl+I）、Index Advisor、Migration Review も権限ガード付きで利用でき、送信はスキーマ構造のみ（データ行は 0 件送信）、キーは OS キーチェーンに保存されます。",
 
   "databases.title": "SQL から NoSQL まで、ネイティブ駆動。",
   "databases.subtitle":

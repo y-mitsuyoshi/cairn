@@ -99,9 +99,9 @@ export const es: Messages = {
   "features.updates.title": "Actualizaciones integradas y modo offline",
   "features.updates.body":
     "Recibe avisos discretos dentro de la app con verificación Ed25519, o corta todo tráfico externo en un clic con el modo Air-Gapped.",
-  "features.aiByok.title": "Asistente AI opcional (BYOK) con controles de permiso",
+  "features.aiByok.title": "Servidor MCP integrado e IA BYOK opcional",
   "features.aiByok.body":
-    "Usa tu propia clave de Bedrock, Claude, OpenAI, Gemini o LLM local para edición diff en línea (Cmd/Ctrl+I), Index Advisor y Migration Review bajo controles explícitos de permiso. Solo envía metadatos de esquema (0 filas enviadas) y guarda las claves en el llavero del sistema.",
+    "Conecta Antigravity, Gemini, Claude, ChatGPT o cualquier cliente MCP estándar vía stdio o Streamable HTTP en 127.0.0.1 (solo lectura forzada por defecto, cero telemetría). Incluye además edición diff en línea BYOK opcional (Cmd/Ctrl+I), Index Advisor y Migration Review con controles de permiso (0 filas enviadas; claves en el llavero del sistema).",
 
   "databases.title": "SQL y NoSQL con controladores nativos en Rust.",
   "databases.subtitle":

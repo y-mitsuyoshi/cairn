@@ -62,6 +62,7 @@ export interface ConnectionBarProps {
   onOpenActivityMonitor?: (() => void) | undefined;
   onOpenIndexAdvisor?: (() => void) | undefined;
   onOpenInlineAi?: (() => void) | undefined;
+  onOpenMcpServer?: (() => void) | undefined;
   onSaveWorkspace?: ((name: string) => void) | undefined;
   onRestoreWorkspace?: ((id: string) => void) | undefined;
   onDeleteWorkspace?: ((id: string) => void) | undefined;
@@ -94,6 +95,7 @@ export function ConnectionBar({
   onOpenActivityMonitor,
   onOpenIndexAdvisor,
   onOpenInlineAi,
+  onOpenMcpServer,
   onSaveWorkspace,
   onRestoreWorkspace,
   onDeleteWorkspace,
@@ -704,12 +706,31 @@ export function ConnectionBar({
                   </button>
                 )}
 
-                {(onOpenInlineAi || onOpenIndexAdvisor) && (
+                {(onOpenInlineAi || onOpenIndexAdvisor || onOpenMcpServer) && (
                   <>
                     <div className="my-1 border-t border-[var(--border-subtle)]" />
                     <div className="px-2 pt-0.5 text-[10px] font-semibold tracking-wide text-[var(--text-muted)] uppercase">
                       {t("tools.aiSection")}
                     </div>
+                    {onOpenMcpServer && (
+                      <button
+                        type="button"
+                        data-testid="tools-mcp-server-btn"
+                        onClick={() => {
+                          close();
+                          onOpenMcpServer();
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-[var(--bg-hover)]"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <IconTerminal size={13} />
+                          {t("tools.mcpServer")}
+                        </span>
+                        <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                          MCP
+                        </span>
+                      </button>
+                    )}
                     {onOpenInlineAi && (
                       <button
                         type="button"

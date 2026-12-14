@@ -98,9 +98,9 @@ export const zhCN: Messages = {
   "features.updates.title": "应用内更新提醒与离线模式",
   "features.updates.body":
     "新版本发布时在应用内轻提示并支持 Ed25519 签名验证，也可一键切换至零外联的 Air-Gapped 模式。",
-  "features.aiByok.title": "带权限护栏的可选 BYOK AI 助手",
+  "features.aiByok.title": "内置 MCP 服务器与可选 BYOK AI",
   "features.aiByok.body":
-    "使用自己的 Bedrock、Claude、OpenAI、Gemini 或本地模型密钥，在明确权限护栏下进行编辑器内联差异改写（Cmd/Ctrl+I）、Index Advisor 与 Migration Review。仅发送表结构元数据（0 行数据外发），密钥仅存于系统钥匙串。",
+    "通过 stdio 或 127.0.0.1 Streamable HTTP 连接 Antigravity、Gemini、Claude、ChatGPT 等任意标准 MCP 客户端（默认强制只读、零遥测）。同时提供带权限护栏的可选 BYOK 内联差异改写（Cmd/Ctrl+I）、Index Advisor 与 Migration Review（0 行数据外发，密钥仅存于系统钥匙串）。",
 
   "databases.title": "主流 SQL 与 NoSQL，原生 Rust 驱动。",
   "databases.subtitle": "无需安装 Java 运行时或手动寻找 JDBC 驱动；Cloud Spanner 通过隔离 Sidecar 运行。",

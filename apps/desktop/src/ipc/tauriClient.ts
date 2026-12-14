@@ -1675,6 +1675,182 @@ export function buildPreviewAiConfig(airGapped = false): AiConfigView {
   };
 }
 
+export interface McpAuditEntry {
+  id: string;
+  timestampUtc: string;
+  method: string;
+  toolName?: string | null | undefined;
+  profileId?: string | null | undefined;
+  status: "ok" | "denied" | "error";
+  durationMs: number;
+  summary: string;
+}
+
+export interface McpStatusResponse {
+  running: boolean;
+  port: number;
+  endpointUrl: string;
+  readOnlyEnforced: boolean;
+  allowedProfileIds: string[];
+  includeProductionProfiles: boolean;
+  maxRows: number;
+  binaryPath: string;
+  tokenMasked: string | null;
+  hasToken: boolean;
+  auditLog: McpAuditEntry[];
+}
+
+export interface McpConfigUpdateRequest {
+  port?: number | undefined;
+  allowedProfileIds?: string[] | undefined;
+  includeProductionProfiles?: boolean | undefined;
+  maxRows?: number | undefined;
+}
+
+export interface McpStartResponse {
+  status: McpStatusResponse;
+  bearerToken: string;
+}
+
+export interface McpClientConfigs {
+  binaryPath: string;
+  standardJsonConfig: string;
+  cliCommand: string;
+  streamableHttpConfig: string;
+}
+
+export interface McpIpcClient {
+  getMcpStatus(): Promise<McpStatusResponse>;
+  startMcpHttpServer(request?: McpConfigUpdateRequest): Promise<McpStartResponse>;
+  stopMcpHttpServer(): Promise<McpStatusResponse>;
+  regenerateMcpToken(): Promise<McpStartResponse>;
+  updateMcpConfig(request: McpConfigUpdateRequest): Promise<McpStatusResponse>;
+  getMcpClientConfigs(): Promise<McpClientConfigs>;
+}
+
+const DEFAULT_MCP_PORT = 47321;
+const DEFAULT_MCP_BINARY_PATH = "cairn";
+
+interface PreviewMcpState {
+  running: boolean;
+  port: number;
+  allowedProfileIds: string[];
+  includeProductionProfiles: boolean;
+  maxRows: number;
+  binaryPath: string;
+  bearerToken: string | null;
+  auditLog: McpAuditEntry[];
+}
+
+let previewMcpState: PreviewMcpState = {
+  running: false,
+  port: DEFAULT_MCP_PORT,
+  allowedProfileIds: [],
+  includeProductionProfiles: false,
+  maxRows: 100,
+  binaryPath: DEFAULT_MCP_BINARY_PATH,
+  bearerToken: null,
+  auditLog: [],
+};
+
+function clampMcpPort(port: number | undefined, fallback: number): number {
+  if (typeof port !== "number" || !Number.isFinite(port)) return fallback;
+  const rounded = Math.trunc(port);
+  if (rounded < 1024 || rounded > 65535) return fallback;
+  return rounded;
+}
+
+function clampMcpMaxRows(maxRows: number | undefined, fallback: number): number {
+  if (typeof maxRows !== "number" || !Number.isFinite(maxRows)) return fallback;
+  return Math.max(1, Math.min(500, Math.trunc(maxRows)));
+}
+
+function generatePreviewMcpToken(): string {
+  const bytes = new Uint8Array(32);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function maskMcpToken(token: string | null): string | null {
+  if (!token) return null;
+  if (token.length <= 8) return "••••••••";
+  return `${token.slice(0, 4)}••••••••${token.slice(-4)}`;
+}
+
+function buildPreviewMcpStatus(): McpStatusResponse {
+  return {
+    running: previewMcpState.running,
+    port: previewMcpState.port,
+    endpointUrl: `http://127.0.0.1:${previewMcpState.port}/mcp`,
+    readOnlyEnforced: true,
+    allowedProfileIds: [...previewMcpState.allowedProfileIds],
+    includeProductionProfiles: previewMcpState.includeProductionProfiles,
+    maxRows: previewMcpState.maxRows,
+    binaryPath: previewMcpState.binaryPath,
+    tokenMasked: maskMcpToken(previewMcpState.bearerToken),
+    hasToken: Boolean(previewMcpState.bearerToken),
+    auditLog: previewMcpState.auditLog.map((e) => ({ ...e })),
+  };
+}
+
+function buildPreviewMcpClientConfigs(): McpClientConfigs {
+  const endpointUrl = `http://127.0.0.1:${previewMcpState.port}/mcp`;
+  const binaryPath = previewMcpState.binaryPath;
+  const standardJsonConfig = JSON.stringify(
+    {
+      mcpServers: {
+        cairn: {
+          command: binaryPath,
+          args: ["--mcp-stdio"],
+        },
+      },
+    },
+    null,
+    2,
+  );
+  const cliCommand = `${binaryPath} --mcp-stdio`;
+  const streamableHttpConfig = JSON.stringify(
+    {
+      mcpServers: {
+        cairn: {
+          url: endpointUrl,
+          headers: {
+            Authorization: "Bearer <YOUR_CAIRN_MCP_TOKEN>",
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
+  return {
+    binaryPath,
+    standardJsonConfig,
+    cliCommand,
+    streamableHttpConfig,
+  };
+}
+
+/** Resets in-memory browser-preview MCP state (used by tests & preview resets). */
+export function resetPreviewMcpState(): void {
+  previewMcpState = {
+    running: false,
+    port: DEFAULT_MCP_PORT,
+    allowedProfileIds: [],
+    includeProductionProfiles: false,
+    maxRows: 100,
+    binaryPath: DEFAULT_MCP_BINARY_PATH,
+    bearerToken: null,
+    auditLog: [],
+  };
+}
+
 /** True only when executing inside a live Tauri v2 desktop webview (false in browser/jsdom). */
 export function isTauriRuntime(): boolean {
   return (
@@ -1881,6 +2057,12 @@ export interface CairnIpcClient {
   startAzureDeviceLogin?(req: StartAzureDeviceLoginRequest): Promise<AzureDeviceLoginChallenge>;
   pollAzureDeviceLogin?(req: PollAzureDeviceLoginRequest): Promise<PollAzureDeviceLoginResponse>;
   discoverCloudResources?(req: DiscoverCloudResourcesRequest): Promise<CloudDiscoveryReport>;
+  getMcpStatus?(): Promise<McpStatusResponse>;
+  startMcpHttpServer?(request?: McpConfigUpdateRequest): Promise<McpStartResponse>;
+  stopMcpHttpServer?(): Promise<McpStatusResponse>;
+  regenerateMcpToken?(): Promise<McpStartResponse>;
+  updateMcpConfig?(request: McpConfigUpdateRequest): Promise<McpStatusResponse>;
+  getMcpClientConfigs?(): Promise<McpClientConfigs>;
 }
 
 export const tauriIpcClient: CairnIpcClient = {
@@ -2607,6 +2789,83 @@ export const tauriIpcClient: CairnIpcClient = {
     }
     return invoke<ActiveSessionsResponse>("list_active_sessions_ipc", { request });
   },
+  async getMcpStatus() {
+    if (!isTauriRuntime()) {
+      return buildPreviewMcpStatus();
+    }
+    return invoke<McpStatusResponse>("get_mcp_status");
+  },
+  async startMcpHttpServer(request = {}) {
+    if (!isTauriRuntime()) {
+      previewMcpState.port = clampMcpPort(request.port, previewMcpState.port);
+      if (request.allowedProfileIds !== undefined) {
+        previewMcpState.allowedProfileIds = [...request.allowedProfileIds];
+      }
+      if (request.includeProductionProfiles !== undefined) {
+        previewMcpState.includeProductionProfiles = request.includeProductionProfiles;
+      }
+      previewMcpState.maxRows = clampMcpMaxRows(request.maxRows, previewMcpState.maxRows);
+      const token = generatePreviewMcpToken();
+      previewMcpState.bearerToken = token;
+      previewMcpState.running = true;
+      if (previewMcpState.auditLog.length === 0) {
+        previewMcpState.auditLog.unshift({
+          id: `preview-${Date.now()}`,
+          timestampUtc: new Date().toISOString(),
+          method: "initialize",
+          toolName: null,
+          profileId: null,
+          status: "ok",
+          durationMs: 1,
+          summary: "Preview Streamable HTTP listener ready on 127.0.0.1 (Read-Only enforced)",
+        });
+      }
+      return {
+        status: buildPreviewMcpStatus(),
+        bearerToken: token,
+      };
+    }
+    return invoke<McpStartResponse>("start_mcp_http_server", { request });
+  },
+  async stopMcpHttpServer() {
+    if (!isTauriRuntime()) {
+      previewMcpState.running = false;
+      previewMcpState.bearerToken = null;
+      return buildPreviewMcpStatus();
+    }
+    return invoke<McpStatusResponse>("stop_mcp_http_server");
+  },
+  async regenerateMcpToken() {
+    if (!isTauriRuntime()) {
+      const token = generatePreviewMcpToken();
+      previewMcpState.bearerToken = token;
+      return {
+        status: buildPreviewMcpStatus(),
+        bearerToken: token,
+      };
+    }
+    return invoke<McpStartResponse>("regenerate_mcp_token");
+  },
+  async updateMcpConfig(request) {
+    if (!isTauriRuntime()) {
+      previewMcpState.port = clampMcpPort(request.port, previewMcpState.port);
+      if (request.allowedProfileIds !== undefined) {
+        previewMcpState.allowedProfileIds = [...request.allowedProfileIds];
+      }
+      if (request.includeProductionProfiles !== undefined) {
+        previewMcpState.includeProductionProfiles = request.includeProductionProfiles;
+      }
+      previewMcpState.maxRows = clampMcpMaxRows(request.maxRows, previewMcpState.maxRows);
+      return buildPreviewMcpStatus();
+    }
+    return invoke<McpStatusResponse>("update_mcp_config", { request });
+  },
+  async getMcpClientConfigs() {
+    if (!isTauriRuntime()) {
+      return buildPreviewMcpClientConfigs();
+    }
+    return invoke<McpClientConfigs>("get_mcp_client_configs");
+  },
 };
 
 function quoteDiffIdent(ident: string, dialect: string): string {
@@ -3152,4 +3411,36 @@ export function listActiveSessionsIpc(
   request: ListActiveSessionsRequest,
 ): Promise<ActiveSessionsResponse> {
   return tauriIpcClient.listActiveSessionsIpc!(request);
+}
+
+/** Typed wrapper for Rust `get_mcp_status` with clean browser-preview fallback. */
+export function getMcpStatus(): Promise<McpStatusResponse> {
+  return tauriIpcClient.getMcpStatus!();
+}
+
+/** Typed wrapper for Rust `start_mcp_http_server` with clean browser-preview fallback. */
+export function startMcpHttpServer(
+  request: McpConfigUpdateRequest = {},
+): Promise<McpStartResponse> {
+  return tauriIpcClient.startMcpHttpServer!(request);
+}
+
+/** Typed wrapper for Rust `stop_mcp_http_server` with clean browser-preview fallback. */
+export function stopMcpHttpServer(): Promise<McpStatusResponse> {
+  return tauriIpcClient.stopMcpHttpServer!();
+}
+
+/** Typed wrapper for Rust `regenerate_mcp_token` with clean browser-preview fallback. */
+export function regenerateMcpToken(): Promise<McpStartResponse> {
+  return tauriIpcClient.regenerateMcpToken!();
+}
+
+/** Typed wrapper for Rust `update_mcp_config` with clean browser-preview fallback. */
+export function updateMcpConfig(request: McpConfigUpdateRequest): Promise<McpStatusResponse> {
+  return tauriIpcClient.updateMcpConfig!(request);
+}
+
+/** Typed wrapper for Rust `get_mcp_client_configs` with clean browser-preview fallback. */
+export function getMcpClientConfigs(): Promise<McpClientConfigs> {
+  return tauriIpcClient.getMcpClientConfigs!();
 }

@@ -24,7 +24,34 @@ Cross-platform (Windows / macOS / Linux), high-performance, high-security **Apac
 - **Multi-Connection Tabs & Workspace Modes**: Switch cleanly across `Content`, `Structure`, `Relations`, `Table Info`, **`ER Diagram`**, and `Query` views with color tags, favorites, folders, and 4 languages (`en`, `ja`, `zh-CN`, `es`) in Warm Cairn Light & Dark themes.
 - **Graphical Interactive ER Diagram**: Draggable table nodes, FK topological auto-layout, crow's-foot cardinality (`1:1`, `1:N`, `0..N`), zoom/pan + interactive minimap, 1-hop relationship focus inspector, and standalone **SVG / PNG / Mermaid (`erDiagram`)** export.
 - **High-Speed Virtual Grid & Safe Staged Editing**: 60fps Arrow-backed virtual scroll, vertical Row Form, Quick Look, inline diff staging with transactional SQL/JSON preview, Visual EXPLAIN plan tree, Schema & Data Diff, and streaming CSV/JSON/SQL export & import.
+- **Built-in Open-Standard MCP Server**: Expose read-only schema introspection, object DDL, `EXPLAIN`, schema diff, and strictly read-only SQL queries to **Antigravity**, **Gemini CLI**, **Claude Desktop / Claude Code**, **ChatGPT**, or any standard MCP client over `stdio` or `127.0.0.1` Streamable HTTP.
 - **Non-Intrusive In-App Updates & Cloudflare Landing Page**: Background update checks (strictly disabled in Air-Gapped mode), status bar badges, non-intrusive toast notifications, Ed25519 signature verification (`requireSignedVersion = true`), and a 4-language Cloudflare Workers LP & release proxy in `apps/web/`.
+
+## Built-in MCP Server (`stdio` & Streamable HTTP)
+
+`cairn` ships with a built-in, vendor-agnostic **Model Context Protocol (MCP)** server (`crates/cairn-mcp`) that works with **Antigravity, Gemini CLI, Claude Desktop, Claude Code, ChatGPT, and any standard MCP client**:
+
+- **Read-Only Enforced & Local-Only**: Every MCP tool validates read-only safety via `SqlLexer` + `PreExecutionPolicy` and opens database sessions in true Read-Only mode. Production profiles are excluded by default unless explicitly opted in. Streamable HTTP is **OFF by default**, binds strictly to `127.0.0.1`, validates `Origin`, and requires an ephemeral in-memory Bearer token.
+- **Standard `mcpServers` JSON (`stdio` — Antigravity / Gemini CLI / Claude Desktop)**:
+
+```json
+{
+  "mcpServers": {
+    "cairn": {
+      "command": "cairn",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
+```
+
+- **CLI (`--mcp-stdio` — Claude Code / Gemini CLI / terminal clients)**:
+
+```bash
+cairn --mcp-stdio
+```
+
+- **Streamable HTTP (ChatGPT / HTTP MCP clients)**: Open **Tools -> MCP Server** (or `Cmd/Ctrl + K` -> `MCP Server`), allowlist profiles, click **Start Server**, and connect to `http://127.0.0.1:47321/mcp` with `Authorization: Bearer <token>`.
 
 ## Security, Privacy & Code Signing
 
@@ -37,6 +64,7 @@ Cross-platform (Windows / macOS / Linux), high-performance, high-security **Apac
 ## Repository Layout
 
 - `crates/cairn-core` — Core traits, DI hooks, SQL Lexer, DDL/Explain/Diff engine, Arrow IPC & NDJSON spill pagers, `http-tls` (`rustls`), `SecretString` / `Redactor`
+- `crates/cairn-mcp` — Built-in open-standard MCP server (`stdio` + `127.0.0.1` Streamable HTTP, Read-Only enforced tools/resources/prompts, Bearer auth, redacted audit log)
 - `crates/cairn-drivers-sql` — Relational & analytical drivers (PostgreSQL, CockroachDB, Redshift, MySQL/MariaDB/TiDB, SQLite, LibSQL, ClickHouse, BigQuery, Cassandra, SQL Server) + `russh` SSH tunnel
 - `crates/cairn-drivers-nosql` — MongoDB, Elasticsearch/OpenSearch, DynamoDB, CouchDB, Redis/Valkey, Memcached
 - `crates/cairn-plugin-host` — Sidecar host (`CRNP` JSON-RPC 2.0 + Arrow IPC over stdio, SHA-256 verification, crash isolation)

@@ -40,6 +40,14 @@ pub const DEFAULT_AI_MAX_TOKENS: u32 = 2048;
 pub const MIN_AI_MAX_TOKENS: u32 = 256;
 pub const MAX_AI_MAX_TOKENS: u32 = 8192;
 
+pub const DEFAULT_MCP_PORT: u16 = 47321;
+pub const MIN_MCP_PORT: u16 = 1024;
+pub const DEFAULT_MCP_MAX_ROWS: u32 = 100;
+pub const MIN_MCP_MAX_ROWS: u32 = 1;
+pub const MAX_MCP_MAX_ROWS: u32 = 500;
+pub const MAX_MCP_ALLOWED_PROFILES: usize = 256;
+const MAX_MCP_PROFILE_ID_BYTES: usize = 128;
+
 fn default_locale() -> String {
     "en".to_string()
 }
@@ -66,6 +74,14 @@ fn default_ai_max_tokens() -> u32 {
 
 fn default_include_schema_context() -> bool {
     true
+}
+
+fn default_mcp_port() -> u16 {
+    DEFAULT_MCP_PORT
+}
+
+fn default_mcp_max_rows() -> u32 {
+    DEFAULT_MCP_MAX_ROWS
 }
 
 /// Validate and canonicalize a locale tag against `SUPPORTED_LOCALES` (`en`, `ja`, `zh-CN`, `es`).
@@ -417,6 +433,85 @@ fn sanitize_ai_settings_on_read(ai: &AiSettings) -> AiSettings {
     }
 }
 
+fn validate_and_normalize_mcp_settings(mcp: &McpSettings) -> CairnResult<McpSettings> {
+    if mcp.port < MIN_MCP_PORT {
+        return Err(CairnError::invalid_input(format!(
+            "MCP HTTP port must be in range {MIN_MCP_PORT}..=65535"
+        )));
+    }
+    if mcp.allowed_profile_ids.len() > MAX_MCP_ALLOWED_PROFILES {
+        return Err(CairnError::invalid_input(format!(
+            "MCP allowed_profile_ids exceeds maximum of {MAX_MCP_ALLOWED_PROFILES} entries"
+        )));
+    }
+    let mut normalized_ids = Vec::with_capacity(mcp.allowed_profile_ids.len());
+    for raw in &mcp.allowed_profile_ids {
+        if raw.chars().any(char::is_control) {
+            return Err(CairnError::invalid_input(
+                "MCP allowed profile ID must not contain control characters",
+            ));
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_MCP_PROFILE_ID_BYTES || trimmed.chars().any(char::is_whitespace) {
+            return Err(CairnError::invalid_input(
+                "MCP allowed profile ID is invalid or exceeds maximum length",
+            ));
+        }
+        if !normalized_ids
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            normalized_ids.push(trimmed.to_string());
+        }
+    }
+    Ok(McpSettings {
+        port: mcp.port,
+        allowed_profile_ids: normalized_ids,
+        include_production_profiles: mcp.include_production_profiles,
+        max_rows: mcp.max_rows.clamp(MIN_MCP_MAX_ROWS, MAX_MCP_MAX_ROWS),
+    })
+}
+
+fn sanitize_mcp_settings_on_read(mcp: &McpSettings) -> McpSettings {
+    let port = if mcp.port < MIN_MCP_PORT {
+        DEFAULT_MCP_PORT
+    } else {
+        mcp.port
+    };
+    let mut normalized_ids = Vec::new();
+    for raw in mcp
+        .allowed_profile_ids
+        .iter()
+        .take(MAX_MCP_ALLOWED_PROFILES)
+    {
+        if raw.chars().any(char::is_control) {
+            continue;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_MCP_PROFILE_ID_BYTES
+            || trimmed.chars().any(char::is_whitespace)
+        {
+            continue;
+        }
+        if !normalized_ids
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            normalized_ids.push(trimmed.to_string());
+        }
+    }
+    McpSettings {
+        port,
+        allowed_profile_ids: normalized_ids,
+        include_production_profiles: mcp.include_production_profiles,
+        max_rows: mcp.max_rows.clamp(MIN_MCP_MAX_ROWS, MAX_MCP_MAX_ROWS),
+    }
+}
+
 fn normalize_skipped_version(raw: Option<&str>) -> CairnResult<Option<String>> {
     let Some(raw_str) = raw else {
         return Ok(None);
@@ -480,6 +575,34 @@ impl Default for AiSettings {
     }
 }
 
+/// Non-secret local MCP server configuration persisted in `cairn-store`.
+///
+/// Bearer tokens MUST NEVER be added to this struct; they exist strictly as ephemeral
+/// in-memory `SecretString` values zeroized when the HTTP server stops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSettings {
+    #[serde(default = "default_mcp_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub allowed_profile_ids: Vec<String>,
+    #[serde(default)]
+    pub include_production_profiles: bool,
+    #[serde(default = "default_mcp_max_rows")]
+    pub max_rows: u32,
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self {
+            port: default_mcp_port(),
+            allowed_profile_ids: Vec::new(),
+            include_production_profiles: false,
+            max_rows: default_mcp_max_rows(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     /// When `true`, all non-target external network traffic (including auto-updater) is blocked.
@@ -501,6 +624,9 @@ pub struct AppSettings {
     /// Non-secret BYOK AI provider preferences (keys remain strictly in OS Keychain).
     #[serde(default)]
     pub ai: AiSettings,
+    /// Non-secret local MCP server preferences (Bearer tokens are ephemeral RAM-only).
+    #[serde(default)]
+    pub mcp: McpSettings,
 }
 
 impl Default for AppSettings {
@@ -515,6 +641,7 @@ impl Default for AppSettings {
             update_feed_url: None,
             skipped_update_version: None,
             ai: AiSettings::default(),
+            mcp: McpSettings::default(),
         }
     }
 }
@@ -577,6 +704,7 @@ impl SettingsRepo {
                 .ok()
                 .flatten();
         settings.ai = sanitize_ai_settings_on_read(&settings.ai);
+        settings.mcp = sanitize_mcp_settings_on_read(&settings.mcp);
         Ok(settings)
     }
 
@@ -595,6 +723,7 @@ impl SettingsRepo {
         let normalized_skipped =
             normalize_skipped_version(settings.skipped_update_version.as_deref())?;
         let normalized_ai = validate_and_normalize_ai_settings(&settings.ai)?;
+        let normalized_mcp = validate_and_normalize_mcp_settings(&settings.mcp)?;
 
         let mut normalized = settings.clone();
         normalized.locale = normalized_locale.clone();
@@ -602,6 +731,7 @@ impl SettingsRepo {
         normalized.update_feed_url = normalized_feed_url;
         normalized.skipped_update_version = normalized_skipped;
         normalized.ai = normalized_ai;
+        normalized.mcp = normalized_mcp;
 
         let guard = self
             .conn

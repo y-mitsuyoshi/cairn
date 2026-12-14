@@ -33,6 +33,7 @@ base64.workspace = true
 cairn-core = { workspace = true, features = ["http-tls"] }
 cairn-drivers-nosql.workspace = true
 cairn-drivers-sql.workspace = true
+cairn-mcp.workspace = true
 cairn-plugin-host.workspace = true
 cairn-store.workspace = true
 rustls.workspace = true

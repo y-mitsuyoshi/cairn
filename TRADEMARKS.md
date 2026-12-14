@@ -64,7 +64,8 @@ property rights):
   **Amazon Athena**, **Amazon RDS**, **Amazon Aurora**, and **Amazon Bedrock**
   are trademarks of Amazon.com, Inc. or its affiliates.
 - **Google**, **Google Cloud**, **Cloud Spanner**, **BigQuery**, **Cloud
-  Firestore**, **Cloud SQL**, and **Gemini** are trademarks of Google LLC.
+  Firestore**, **Cloud SQL**, **Gemini**, and **Google Antigravity** are
+  trademarks of Google LLC.
 
 ### Document, Search & Key-Value Databases
 
@@ -78,11 +79,15 @@ property rights):
 - **Memcached** is an open-source project name maintained by the Memcached
   community.
 
-### AI Model Providers
+### AI Model Providers & Open Protocols
 
 - **Anthropic** and **Claude** are trademarks of Anthropic, PBC.
-- **OpenAI** is a registered trademark of OpenAI OpCo, LLC.
-- *(Google Gemini and Amazon Bedrock are attributed under Cloud Platforms above.)*
+- **OpenAI** and **ChatGPT** are registered trademarks or trademarks of OpenAI
+  OpCo, LLC.
+- **Model Context Protocol (MCP)** is an open protocol standard originally
+  introduced by Anthropic, PBC and maintained by the MCP community.
+- *(Google Gemini, Google Antigravity, and Amazon Bedrock are attributed under
+  Cloud Platforms above.)*
 
 ### Developer Platforms, Packaging & Runtime Ecosystems
 

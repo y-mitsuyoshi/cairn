@@ -17,6 +17,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::mcp_commands::McpRuntimeState;
 use crate::updater::{load_effective_enterprise_policy_fail_closed, EffectiveSecurityPolicy};
 
 /// Install the Pure Rust `ring` `rustls::CryptoProvider` as the process-level default once.
@@ -123,6 +124,7 @@ pub struct AppState {
     pub data_dir: Option<PathBuf>,
     pub enterprise_policy_path: Option<PathBuf>,
     pub updater_registered: AtomicBool,
+    pub mcp_runtime: Arc<tokio::sync::Mutex<McpRuntimeState>>,
 }
 
 impl AppState {
@@ -134,6 +136,7 @@ impl AppState {
         audit: Arc<dyn AuditSink>,
     ) -> Self {
         ensure_rustls_crypto_provider();
+        let initial_mcp = store.settings().get().map(|s| s.mcp).unwrap_or_default();
         Self {
             connections: RwLock::new(HashMap::new()),
             result_sessions: RwLock::new(HashMap::new()),
@@ -152,6 +155,9 @@ impl AppState {
             data_dir: None,
             enterprise_policy_path: None,
             updater_registered: AtomicBool::new(false),
+            mcp_runtime: Arc::new(tokio::sync::Mutex::new(McpRuntimeState::from_settings(
+                &initial_mcp,
+            ))),
         }
     }
 
@@ -208,40 +214,7 @@ impl AppState {
         if let Some(dir) = &self.data_dir {
             return dir.clone();
         }
-        #[cfg(windows)]
-        {
-            if let Some(appdata) = std::env::var_os("APPDATA") {
-                return PathBuf::from(appdata).join("dev.cairn.desktop");
-            }
-            if let Some(profile) = std::env::var_os("USERPROFILE") {
-                return PathBuf::from(profile)
-                    .join("AppData")
-                    .join("Roaming")
-                    .join("dev.cairn.desktop");
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(home) = std::env::var_os("HOME") {
-                return PathBuf::from(home)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("dev.cairn.desktop");
-            }
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-                return PathBuf::from(xdg).join("dev.cairn.desktop");
-            }
-            if let Some(home) = std::env::var_os("HOME") {
-                return PathBuf::from(home)
-                    .join(".local")
-                    .join("share")
-                    .join("dev.cairn.desktop");
-            }
-        }
-        std::env::temp_dir().join("cairn-data")
+        default_app_data_dir()
     }
 
     /// Override the enterprise policy file path (for deterministic enterprise policy testing).
@@ -516,4 +489,43 @@ impl AppState {
         let key = format!("azure_session:{trimmed}");
         self.cloud_tokens.get_valid(&key)
     }
+}
+
+/// Resolve `cairn`'s standard per-user application data directory (`dev.cairn.desktop`)
+/// for both GUI and headless `--mcp-stdio` operation.
+pub fn default_app_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("dev.cairn.desktop");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Roaming")
+                .join("dev.cairn.desktop");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("dev.cairn.desktop");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("dev.cairn.desktop");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("dev.cairn.desktop");
+        }
+    }
+    std::env::temp_dir().join("cairn-data")
 }

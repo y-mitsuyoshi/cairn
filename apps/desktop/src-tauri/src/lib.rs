@@ -4,17 +4,22 @@ pub mod ai_commands;
 pub mod cloud_commands;
 pub mod commands;
 pub mod demo;
+pub mod mcp_commands;
 pub mod state;
 pub mod updater;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use cairn_core::{default_spill_dir, pid_spill_dir, sweep_orphan_spill_files};
-use cairn_store::Store;
+use cairn_core::{default_spill_dir, pid_spill_dir, sweep_orphan_spill_files, DefaultSafetyPolicy};
+use cairn_mcp::{run_stdio_server, McpServer};
+use cairn_store::{KeyringCredentialProvider, Store};
 use tauri::Manager;
+use tokio_util::sync::CancellationToken;
 
-pub use crate::state::ensure_rustls_crypto_provider;
+use crate::mcp_commands::mcp_settings_to_access_config;
 use crate::state::AppState;
+pub use crate::state::{default_app_data_dir, ensure_rustls_crypto_provider};
 use crate::updater::{
     load_effective_enterprise_policy_fail_closed, should_initialize_updater,
     EffectiveSecurityPolicy,
@@ -198,8 +203,55 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             cloud_commands::start_azure_device_login,
             cloud_commands::poll_azure_device_login,
             cloud_commands::discover_cloud_resources,
+            mcp_commands::get_mcp_status,
+            mcp_commands::start_mcp_http_server,
+            mcp_commands::stop_mcp_http_server,
+            mcp_commands::regenerate_mcp_token,
+            mcp_commands::update_mcp_config,
+            mcp_commands::get_mcp_client_configs,
         ]);
 
     builder.run(tauri::generate_context!())?;
+    Ok(())
+}
+
+/// Run `cairn` headlessly as an open-standard MCP `stdio` server (`--mcp-stdio`).
+///
+/// Loads non-secret saved profiles and MCP allowlist settings from `cairn-store`,
+/// resolves credentials exclusively via OS Keychain (`KeyringCredentialProvider`),
+/// enforces strict Read-Only mode, and serves newline-delimited JSON-RPC 2.0 over
+/// `stdin`/`stdout` (diagnostics strictly to `stderr`).
+pub fn run_mcp_stdio() -> Result<(), Box<dyn std::error::Error>> {
+    ensure_rustls_crypto_provider();
+
+    let base_spill_dir = default_spill_dir();
+    let process_spill_dir = pid_spill_dir(&base_spill_dir);
+    let data_dir = default_app_data_dir();
+
+    let store = match Store::open(data_dir.join("cairn.sqlite")) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("cairn --mcp-stdio: failed to open store, falling back to empty in-memory store: {err}");
+            Store::open_in_memory()?
+        }
+    };
+
+    let mcp_settings = store.settings().get().map(|s| s.mcp).unwrap_or_default();
+    let access_config = mcp_settings_to_access_config(&mcp_settings);
+    let credentials = Arc::new(KeyringCredentialProvider::default());
+    let policy = Arc::new(DefaultSafetyPolicy::new());
+    let server = Arc::new(McpServer::new(
+        store,
+        credentials,
+        policy,
+        access_config,
+        process_spill_dir,
+    ));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let cancel = CancellationToken::new();
+    rt.block_on(run_stdio_server(server, cancel))?;
     Ok(())
 }

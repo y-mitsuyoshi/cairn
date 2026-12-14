@@ -315,6 +315,14 @@ describe("cairn Landing Page (App.tsx)", () => {
     expect(consoleWorkflow?.textContent).toContain("Session Activity Monitor");
 
     const aiByok = container.querySelector<HTMLElement>('[data-testid="feature-ai-byok"]');
+    expect(aiByok?.textContent).toContain("MCP");
+    expect(aiByok?.textContent).toContain("Antigravity");
+    expect(aiByok?.textContent).toContain("Gemini");
+    expect(aiByok?.textContent).toContain("Claude");
+    expect(aiByok?.textContent).toContain("ChatGPT");
+    expect(aiByok?.textContent).toContain("stdio");
+    expect(aiByok?.textContent).toContain("127.0.0.1");
+    expect(aiByok?.textContent).toContain("Read-Only");
     expect(aiByok?.textContent).toContain("Cmd/Ctrl+I");
     expect(aiByok?.textContent).toContain("Index Advisor");
     expect(aiByok?.textContent).toContain("Migration Review");
@@ -345,6 +353,14 @@ describe("cairn Landing Page (App.tsx)", () => {
     expect(consoleWorkflow?.textContent).toContain("Notebook");
     expect(consoleWorkflow?.textContent).toContain("Local History");
     expect(consoleWorkflow?.textContent).toContain("Session Activity Monitor");
+    expect(aiByok?.textContent).toContain("MCP");
+    expect(aiByok?.textContent).toContain("Antigravity");
+    expect(aiByok?.textContent).toContain("Gemini");
+    expect(aiByok?.textContent).toContain("Claude");
+    expect(aiByok?.textContent).toContain("ChatGPT");
+    expect(aiByok?.textContent).toContain("stdio");
+    expect(aiByok?.textContent).toContain("127.0.0.1");
+    expect(aiByok?.textContent).toContain("読み取り専用");
     expect(aiByok?.textContent).toContain("Cmd/Ctrl+I");
     expect(aiByok?.textContent).toContain("Index Advisor");
     expect(aiByok?.textContent).toContain("Migration Review");

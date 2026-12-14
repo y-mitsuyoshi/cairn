@@ -1,0 +1,28 @@
+[package]
+name = "cairn-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Open-standard Model Context Protocol (MCP) read-only database server (stdio & 127.0.0.1 Streamable HTTP) for cairn"
+
+[dependencies]
+async-trait.workspace = true
+cairn-core = { workspace = true, features = ["http-tls"] }
+cairn-drivers-sql.workspace = true
+cairn-store.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
