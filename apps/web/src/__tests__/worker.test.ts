@@ -355,7 +355,7 @@ describe("Cloudflare Worker release download & auto-updater feed", () => {
     const validEnv: CairnWorkerEnv = {
       ASSETS: createMockAssets({}),
       RELEASES_BUCKET: createMockR2({
-        "releases/latest/downloads.json": SAMPLE_DOWNLOADS_JSON,
+        "latest/downloads.json": SAMPLE_DOWNLOADS_JSON,
       }),
       GITHUB_REPO: "y-mitsuyoshi/cairn",
       MICROSOFT_STORE_URL: "https://apps.microsoft.com/detail/9NTESTCAIRN0",
@@ -367,13 +367,14 @@ describe("Cloudflare Worker release download & auto-updater feed", () => {
       createMockCtx(),
     );
     expect(validResp.status).toBe(200);
+    expect(validResp.headers.get("X-Cairn-Release-Source")).toBe("r2");
     const validPayload = (await validResp.json()) as { microsoftStoreUrl?: string };
     expect(validPayload.microsoftStoreUrl).toBe("https://apps.microsoft.com/detail/9NTESTCAIRN0");
 
     const unsafeEnv: CairnWorkerEnv = {
       ASSETS: createMockAssets({}),
       RELEASES_BUCKET: createMockR2({
-        "releases/latest/downloads.json": SAMPLE_DOWNLOADS_JSON,
+        "latest/downloads.json": SAMPLE_DOWNLOADS_JSON,
       }),
       GITHUB_REPO: "y-mitsuyoshi/cairn",
       MICROSOFT_STORE_URL: "https://evil.example.com/fake-store",
@@ -385,6 +386,7 @@ describe("Cloudflare Worker release download & auto-updater feed", () => {
       createMockCtx(),
     );
     expect(unsafeResp.status).toBe(200);
+    expect(unsafeResp.headers.get("X-Cairn-Release-Source")).toBe("r2");
     const unsafePayload = (await unsafeResp.json()) as { microsoftStoreUrl?: string };
     expect(unsafePayload.microsoftStoreUrl).toBeUndefined();
   });
