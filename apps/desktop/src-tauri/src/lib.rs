@@ -38,6 +38,14 @@ use crate::updater::{
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     ensure_rustls_crypto_provider();
 
+    // Give Tokio worker threads an 8 MiB stack (matching macOS/Linux main stacks) so large
+    // async command futures never hit Windows STATUS_STACK_OVERFLOW (0xc00000fd).
+    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()?;
+    tauri::async_runtime::set(tokio_rt.handle().clone());
+
     let base_spill_dir = default_spill_dir();
     let process_spill_dir = pid_spill_dir(&base_spill_dir);
 
@@ -250,6 +258,7 @@ pub fn run_mcp_stdio() -> Result<(), Box<dyn std::error::Error>> {
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
         .build()?;
     let cancel = CancellationToken::new();
     rt.block_on(run_stdio_server(server, cancel))?;

@@ -2,6 +2,12 @@ name: Build Microsoft Store MSIX (Windows x64)
 
 on:
   workflow_dispatch:
+    inputs:
+      msix_version:
+        description: "4-part MSIX Identity Version (must be strictly greater than previously published Store version)"
+        required: false
+        default: "0.2.0.1"
+        type: string
 
 permissions:
   contents: read
@@ -63,14 +69,42 @@ jobs:
         run: |
           pnpm --filter @cairn/desktop exec tauri build --no-bundle --config '{"build":{"beforeBuildCommand":""}}'
 
+      - name: Verify PE64 16 MiB stack reserve & Windows launch smoke check
+        shell: pwsh
+        run: |
+          $exe = Join-Path (if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }) "release\cairn-desktop.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $peOff = [System.BitConverter]::ToInt32($bytes, 0x3C)
+          $optOff = $peOff + 24
+          $magic = [System.BitConverter]::ToUInt16($bytes, $optOff)
+          if ($magic -ne 0x20B) { throw "Expected PE32+ (0x20B), got 0x$($magic.ToString('X'))" }
+          $stackReserve = [System.BitConverter]::ToUInt64($bytes, $optOff + 72)
+          Write-Host "PE64 SizeOfStackReserve = $stackReserve bytes ($([Math]::Round($stackReserve / 1MB, 2)) MiB)"
+          if ($stackReserve -lt 16777216) {
+            throw "Stack reserve too small ($stackReserve < 16777216); risk of STATUS_STACK_OVERFLOW (0xc00000fd)"
+          }
+
+          $proc = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 5
+          $proc.Refresh()
+          if ($proc.HasExited) {
+            $hex = "0x{0:X8}" -f ($proc.ExitCode -band 0xFFFFFFFF)
+            throw "cairn-desktop.exe crashed on startup within 5s (exit code $($proc.ExitCode) / $hex)"
+          }
+          Write-Host "PASS: cairn-desktop.exe stayed alive cleanly for 5s on Windows (PID $($proc.Id))"
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+
       - name: Package unsigned Store-ready MSIX
         shell: pwsh
         run: |
+          $msixVer = "${{ inputs.msix_version || '0.2.0.1' }}"
           .\scripts\build-msix.ps1 `
             -IdentityName "${{ vars.MSIX_IDENTITY_NAME }}" `
             -Publisher "${{ vars.MSIX_PUBLISHER }}" `
             -PublisherDisplayName "${{ vars.MSIX_PUBLISHER_DISPLAY_NAME || 'Yuma Mitsuyoshi' }}" `
             -DisplayName "${{ vars.MSIX_DISPLAY_NAME || 'cairn DB' }}" `
+            -Version "$msixVer" `
             -OutFile "msix-store/cairn-windows-x64.msix"
 
       - name: Upload Microsoft Store MSIX artifact

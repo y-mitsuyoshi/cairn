@@ -38,8 +38,8 @@
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="{{DISPLAY_NAME}}"
-        Description="Fast, secure, Apache-2.0 multi-paradigm database client for 20 SQL and NoSQL engines."
-        BackgroundColor="#151412"
+        Description="Fast, secure, Apache-2.0 multi-paradigm database client for SQL, NoSQL, and cloud databases."
+        BackgroundColor="#0E131A"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />

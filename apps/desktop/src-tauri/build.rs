@@ -158,7 +158,19 @@ fn emit_bundled_spanner_sha256() {
     println!("cargo:rustc-env=CAIRN_BUNDLED_SPANNER_SHA256={digest}");
 }
 
+fn emit_windows_stack_size() {
+    let is_windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    if is_windows && is_msvc {
+        // Windows MSVC defaults the main thread stack to 1 MiB (vs 8 MiB on macOS/Linux).
+        // Reserve 16 MiB (virtual address space only; pages commit on demand) so Tauri v2
+        // IPC dispatch + WebView2 COM frames never trigger STATUS_STACK_OVERFLOW (0xc00000fd).
+        println!("cargo:rustc-link-arg-bin=cairn-desktop=/STACK:16777216");
+    }
+}
+
 fn main() {
+    emit_windows_stack_size();
     emit_bundled_spanner_sha256();
     tauri_build::build();
 }
