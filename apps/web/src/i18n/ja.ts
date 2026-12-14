@@ -29,7 +29,7 @@ export const ja: Messages = {
   "hero.homebrew.copy": "コピー",
   "hero.homebrew.copied": "コピー済み",
   "hero.homebrew.macUnsignedTip":
-    "Homebrew 経由なら検疫属性を自動解除するためそのまま起動できます。.dmg を直接ダウンロードした場合は Applications へ移動後、初回のみ xattr -cr /Applications/cairn.app を実行してください。",
+    "Homebrew 経由なら検疫属性を自動解除するためそのまま起動できます。.dmg を直接ダウンロードした場合は Applications へ移動後、xattr -dr com.apple.quarantine /Applications/cairn.app を 1 回実行するか「システム設定 → プライバシーとセキュリティ → このまま開く」を選んでください。",
   "hero.recommended": "お使いのOS向け",
   "hero.versionLabel": "バージョン {version}",
   "hero.sizePending": "リリース時に配信",
@@ -135,7 +135,7 @@ export const ja: Messages = {
   "security.verify.tabLinux": "Linux",
   "security.verify.copyCommand": "コピー",
   "security.verify.unsignedNote":
-    "未署名 OSS ビルドでは Windows SmartScreen で「詳細情報」→「実行」、macOS では Applications 移動後に xattr -cr /Applications/cairn.app を実行してください。",
+    "未署名 OSS ビルドでは Windows SmartScreen で「詳細情報」→「実行」、macOS では Applications 移動後に xattr -dr com.apple.quarantine /Applications/cairn.app を実行してください。",
 
   "footer.license": "Apache-2.0",
   "footer.github": "GitHub",

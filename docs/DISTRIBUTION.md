@@ -90,7 +90,7 @@ Until Authenticode / Apple Developer ID signing secrets are configured, `cairn` 
 2. Open the `.dmg` and drag **`cairn.app`** into `/Applications`.
 3. For unsigned OSS builds, clear the quarantine attribute before first launch:
    ```bash
-   xattr -cr /Applications/cairn.app
+   xattr -dr com.apple.quarantine /Applications/cairn.app
    ```
 
 ### Linux (`.deb` / `.AppImage`)
@@ -285,7 +285,7 @@ macOS Apple Silicon (`arm64`, macOS 12.0 Monterey+) users can install and upgrad
 
 ### 1. Install, Upgrade & Uninstall (Homebrew Cask)
 
-Until Apple Developer ID signing and notarization secrets are configured, `cairn` ships as a deep ad-hoc signed unsigned Apache-2.0 build. The Homebrew Cask automatically clears quarantine in its `postflight` hook (`xattr -cr /Applications/cairn.app`, no `sudo`) so `cairn` opens right away on Apple Silicon:
+Until Apple Developer ID signing and notarization secrets are configured, `cairn` ships as a deep ad-hoc signed unsigned Apache-2.0 build. The Homebrew Cask automatically clears quarantine in its `postflight` hook (`xattr -dr com.apple.quarantine /Applications/cairn.app`, no `sudo`) so `cairn` opens right away on Apple Silicon:
 
 ```bash
 # Install (one-liner — automatically taps y-mitsuyoshi/homebrew-cairn)
@@ -301,7 +301,7 @@ brew uninstall --cask cairn
 If you install manually from `cairn-macos-arm64.dmg` instead of Homebrew, verify its SHA-256 against `SHA256SUMS.txt` (`shasum -a 256 cairn-macos-arm64.dmg`), drag `cairn.app` into `/Applications`, and clear the quarantine attribute once before first launch:
 
 ```bash
-xattr -cr /Applications/cairn.app
+xattr -dr com.apple.quarantine /Applications/cairn.app
 ```
 
 ### 2. Dedicated macOS DMG CI Workflow (`.github/workflows/build-macos-dmg.yml`)

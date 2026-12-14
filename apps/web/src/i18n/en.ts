@@ -29,7 +29,7 @@ export const en: Messages = {
   "hero.homebrew.copy": "Copy",
   "hero.homebrew.copied": "Copied",
   "hero.homebrew.macUnsignedTip":
-    "Homebrew automatically clears quarantine so cairn opens right away. If downloading the .dmg directly, drag cairn.app to Applications and run: xattr -cr /Applications/cairn.app",
+    "Homebrew automatically removes macOS quarantine so cairn opens right away. If downloading the .dmg directly, drag cairn.app to Applications and run: xattr -dr com.apple.quarantine /Applications/cairn.app (or System Settings → Privacy & Security → Open Anyway).",
   "hero.recommended": "For your OS",
   "hero.versionLabel": "Version {version}",
   "hero.sizePending": "Installer ready at release",
@@ -135,7 +135,7 @@ export const en: Messages = {
   "security.verify.tabLinux": "Linux",
   "security.verify.copyCommand": "Copy",
   "security.verify.unsignedNote":
-    "Unsigned OSS builds: on Windows SmartScreen pick More info -> Run anyway; on macOS run xattr -cr /Applications/cairn.app after moving to Applications.",
+    "Unsigned OSS builds: on Windows SmartScreen pick More info -> Run anyway; on macOS run xattr -dr com.apple.quarantine /Applications/cairn.app after moving to Applications.",
 
   "footer.license": "Apache-2.0",
   "footer.github": "GitHub",

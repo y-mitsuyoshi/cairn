@@ -29,7 +29,7 @@ export const zhCN: Messages = {
   "hero.homebrew.copy": "复制",
   "hero.homebrew.copied": "已复制",
   "hero.homebrew.macUnsignedTip":
-    "通过 Homebrew 安装会自动清除隔离属性，安装后即可直接启动；若直接下载 .dmg，将 cairn.app 拖入应用程序后执行一次 xattr -cr /Applications/cairn.app。",
+    "通过 Homebrew 安装会自动移除隔离属性，安装后即可直接启动；若直接下载 .dmg，将 cairn.app 拖入应用程序后执行一次 xattr -dr com.apple.quarantine /Applications/cairn.app（或在「系统设置 → 隐私与安全性 → 仍要打开」中放行）。",
   "hero.recommended": "推荐版本",
   "hero.versionLabel": "版本 {version}",
   "hero.sizePending": "发布后提供安装包",
@@ -130,7 +130,7 @@ export const zhCN: Messages = {
   "security.verify.tabLinux": "Linux",
   "security.verify.copyCommand": "复制",
   "security.verify.unsignedNote":
-    "未签名开源构建：Windows SmartScreen 请点击“更多信息”→“仍要运行”；macOS 移入应用程序后请运行 xattr -cr /Applications/cairn.app。",
+    "未签名开源构建：Windows SmartScreen 请点击“更多信息”→“仍要运行”；macOS 移入应用程序后请运行 xattr -dr com.apple.quarantine /Applications/cairn.app。",
 
   "footer.license": "Apache-2.0",
   "footer.github": "GitHub",
