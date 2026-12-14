@@ -4,7 +4,7 @@
   "version": "0.2.0",
   "tag": "v0.2.0",
   "channel": "stable",
-  "releaseDate": "2026-12-13T12:55:36Z",
+  "releaseDate": "2026-12-14T01:04:41Z",
   "repository": "y-mitsuyoshi/cairn",
   "releaseNotesUrl": "https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.2.0",
   "checksumsUrl": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/SHA256SUMS.txt",
@@ -23,8 +23,8 @@
       "filename": "cairn-windows-x64-setup.exe",
       "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-windows-x64-setup.exe",
       "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-windows-x64-setup.exe",
-      "sizeBytes": 13264417,
-      "sha256": "0aaa25b75124f2863afd7234e6d1dad0c46c4505254602aa24ec55be4c80f5a6",
+      "sizeBytes": 14028915,
+      "sha256": "bea61896374107e9a7a05522d4ab881ad2ce023fd71fb6cb97664fb8488d6631",
       "osRequirement": "Windows 10 / 11 (64-bit)",
       "recommended": true
     },
@@ -37,8 +37,8 @@
       "filename": "cairn-macos-arm64.dmg",
       "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-macos-arm64.dmg",
       "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-macos-arm64.dmg",
-      "sizeBytes": 16613512,
-      "sha256": "672deda40fb28ba7fb16963191403307678a60e053e61b2db3e80743052ce573",
+      "sizeBytes": 17370539,
+      "sha256": "1fc2aebd2ae2fc49321b745865feed940ff523386c14ce274f4d76a5363a5ac8",
       "osRequirement": "macOS 12.0+ (Apple Silicon)",
       "recommended": true
     },
@@ -51,11 +51,10 @@
       "filename": "cairn-linux-x64.deb",
       "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-linux-x64.deb",
       "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-linux-x64.deb",
-      "sizeBytes": 19327880,
-      "sha256": "b53363269ba07a7834bac78f4efa6a8c880ee160724357b49bf19948e607fd80",
+      "sizeBytes": 20188744,
+      "sha256": "66e25989b5c80a7cb53136b2cc5de4e440398863a02dbb4a3d27b099878bc711",
       "osRequirement": "Ubuntu 22.04+ / Debian 12+ (x86_64)",
       "recommended": true
     }
-  },
-  "releaseNotes": "cairn v0.2.0 \u2014 Pure-Rust BYOK AI Assistant (Amazon Bedrock, Anthropic Claude, OpenAI, Google Gemini, OpenAI-Compatible), 20 RDB/NoSQL engines, Graphical Interactive ER Diagram, VS Code-style in-app updater, 4-language Warm Cairn Studio UI, and security/performance hardening."
+  }
 }
