@@ -26,6 +26,7 @@ export const DATABASE_GROUPS: readonly DatabaseGroup[] = [
       { id: "sqlite", name: "SQLite" },
       { id: "libsql", name: "LibSQL / Turso" },
       { id: "sqlserver", name: "SQL Server" },
+      { id: "oracle", name: "Oracle", detail: "ORDS" },
     ],
   },
   {
@@ -36,6 +37,9 @@ export const DATABASE_GROUPS: readonly DatabaseGroup[] = [
       { id: "bigquery", name: "BigQuery" },
       { id: "spanner", name: "Cloud Spanner", detail: "Sidecar" },
       { id: "cassandra", name: "Cassandra / ScyllaDB" },
+      { id: "duckdb", name: "DuckDB" },
+      { id: "snowflake", name: "Snowflake" },
+      { id: "athena", name: "Amazon Athena" },
     ],
   },
   {
@@ -46,6 +50,8 @@ export const DATABASE_GROUPS: readonly DatabaseGroup[] = [
       { id: "elasticsearch", name: "Elasticsearch / OpenSearch" },
       { id: "dynamodb", name: "DynamoDB" },
       { id: "couchdb", name: "CouchDB" },
+      { id: "cosmosdb", name: "Azure Cosmos DB" },
+      { id: "firestore", name: "Cloud Firestore" },
     ],
   },
   {

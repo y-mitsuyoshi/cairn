@@ -293,14 +293,18 @@ describe("M2 GUI Connection & Paradigm Wiring", () => {
     ) as HTMLSelectElement;
     expect(engineSelect).not.toBeNull();
     const engineValues = Array.from(engineSelect.options).map((o) => o.value);
-    expect(engineValues).toHaveLength(20);
+    expect(engineValues).toHaveLength(26);
     for (const expectedEngine of [
       "sqlite",
       "postgres",
       "mysql",
       "maria_db",
       "ti_db",
+      "oracle",
       "cloud_spanner",
+      "duck_db",
+      "snowflake",
+      "athena",
       "mongo_db",
       "redis",
       "valkey",
@@ -314,6 +318,8 @@ describe("M2 GUI Connection & Paradigm Wiring", () => {
       "elasticsearch",
       "dynamo_db",
       "couch_db",
+      "cosmos_db",
+      "firestore",
       "memcached",
     ]) {
       expect(engineValues).toContain(expectedEngine);

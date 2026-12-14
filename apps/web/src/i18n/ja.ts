@@ -80,6 +80,10 @@ export const ja: Messages = {
   "features.queryExplain.body":
     "テーブル間の外部キー関係をドラッグ可能な ER 図で一覧でき、SVG や Mermaid でも出力可能。EXPLAIN のフルスキャン警告もすぐ分かります。",
   "features.queryExplain.badge": "可視化",
+  "features.cloudIam.title": "クラウドネイティブ IAM 認証と Cloud Explorer",
+  "features.cloudIam.body":
+    "固定パスワードなしでクラウド上の DB インスタンスを一覧検出し、ワンクリックで接続。AWS（~/.aws/config・AWS SSO・RDS/Aurora IAM トークン）、GCP（ADC 自動更新・Cloud SQL IAM）、Azure（Microsoft Entra ID OAuth2 / Device Code）に対応し、Air-Gapped モードでは外部通信を厳格に遮断します。",
+  "features.cloudIam.badge": "Cloud IAM & Explorer",
   "features.multiTab.title": "複数DBタブとキーボード操作",
   "features.multiTab.body":
     "本番・検証・ローカル接続を色タグ付きタブで並べて操作。内蔵 SSH トンネルと Cmd/Ctrl+K でマウスなしでも素早く切り替えられます。",

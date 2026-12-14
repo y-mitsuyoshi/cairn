@@ -269,7 +269,10 @@ pub fn diff_table_schemas(
                     target_primary_key: Some(t_col.is_primary_key),
                 });
                 let col_sql = format_meta_column_def(t_col, dialect)?;
-                let stmt = if matches!(dialect, SqlDialect::TSql | SqlDialect::Cql) {
+                let stmt = if matches!(
+                    dialect,
+                    SqlDialect::TSql | SqlDialect::Cql | SqlDialect::Oracle
+                ) {
                     format!("ALTER TABLE {table_name} ADD {col_sql};")
                 } else {
                     format!("ALTER TABLE {table_name} ADD COLUMN {col_sql};")
@@ -554,6 +557,7 @@ fn build_create_table_sql(spec: &CreateTableSpec, dialect: SqlDialect) -> CairnR
                 | SqlDialect::ClickHouse
                 | SqlDialect::BigQuery
                 | SqlDialect::Cql
+                | SqlDialect::Athena
         );
 
     let mut defs = Vec::with_capacity(spec.columns.len() + 1);
@@ -574,16 +578,17 @@ fn build_create_table_sql(spec: &CreateTableSpec, dialect: SqlDialect) -> CairnR
                 "  PRIMARY KEY ({}) NOT ENFORCED",
                 quoted_pks.join(", ")
             ));
-        } else if dialect != SqlDialect::ClickHouse {
+        } else if !matches!(dialect, SqlDialect::ClickHouse | SqlDialect::Athena) {
             defs.push(format!("  PRIMARY KEY ({})", quoted_pks.join(", ")));
         }
     }
 
-    let if_not_exists = if spec.if_not_exists && dialect != SqlDialect::TSql {
-        "IF NOT EXISTS "
-    } else {
-        ""
-    };
+    let if_not_exists =
+        if spec.if_not_exists && !matches!(dialect, SqlDialect::TSql | SqlDialect::Oracle) {
+            "IF NOT EXISTS "
+        } else {
+            ""
+        };
 
     let mut sql = format!(
         "CREATE TABLE {if_not_exists}{qual_table} (\n{}\n)",
@@ -632,7 +637,16 @@ fn build_create_table_sql(spec: &CreateTableSpec, dialect: SqlDialect) -> CairnR
             }
             sql.push(';');
         }
-        SqlDialect::Postgres => {
+        SqlDialect::Snowflake => {
+            if let Some(comment) = spec.comment.as_deref().filter(|c| !c.trim().is_empty()) {
+                sql.push_str(&format!(
+                    " COMMENT = {}",
+                    format_sql_literal(Some(comment), dialect)
+                ));
+            }
+            sql.push(';');
+        }
+        SqlDialect::Postgres | SqlDialect::DuckDb | SqlDialect::Oracle => {
             sql.push(';');
             if let Some(comment) = spec.comment.as_deref().filter(|c| !c.trim().is_empty()) {
                 sql.push_str(&format!(
@@ -652,7 +666,10 @@ fn build_create_table_sql(spec: &CreateTableSpec, dialect: SqlDialect) -> CairnR
 fn build_add_column_sql(spec: &AddColumnSpec, dialect: SqlDialect) -> CairnResult<String> {
     let qual_table = format_qualified_table(spec.namespace.as_deref(), &spec.table_name, dialect)?;
     let col_def = format_column_spec(&spec.column, dialect, false)?;
-    if matches!(dialect, SqlDialect::TSql | SqlDialect::Cql) {
+    if matches!(
+        dialect,
+        SqlDialect::TSql | SqlDialect::Cql | SqlDialect::Oracle
+    ) {
         Ok(format!("ALTER TABLE {qual_table} ADD {col_def};"))
     } else {
         Ok(format!("ALTER TABLE {qual_table} ADD COLUMN {col_def};"))
@@ -668,7 +685,11 @@ fn build_drop_column_sql(spec: &DropColumnSpec, dialect: SqlDialect) -> CairnRes
     let if_exists = if spec.if_exists
         && matches!(
             dialect,
-            SqlDialect::Postgres | SqlDialect::ClickHouse | SqlDialect::BigQuery
+            SqlDialect::Postgres
+                | SqlDialect::ClickHouse
+                | SqlDialect::BigQuery
+                | SqlDialect::DuckDb
+                | SqlDialect::Snowflake
         ) {
         "IF EXISTS "
     } else {
@@ -680,7 +701,10 @@ fn build_drop_column_sql(spec: &DropColumnSpec, dialect: SqlDialect) -> CairnRes
 }
 
 fn build_create_index_sql(spec: &CreateIndexSpec, dialect: SqlDialect) -> CairnResult<String> {
-    if matches!(dialect, SqlDialect::ClickHouse | SqlDialect::BigQuery) {
+    if matches!(
+        dialect,
+        SqlDialect::ClickHouse | SqlDialect::BigQuery | SqlDialect::Athena | SqlDialect::Snowflake
+    ) {
         return Err(CairnError::unsupported(format!(
             "standard CREATE INDEX is not supported for {dialect:?}"
         )));
@@ -698,12 +722,15 @@ fn build_create_index_sql(spec: &CreateIndexSpec, dialect: SqlDialect) -> CairnR
         .map(|c| quote_ident_segment(c, dialect))
         .collect::<CairnResult<Vec<_>>>()?;
     let unique = if spec.unique { "UNIQUE " } else { "" };
-    let if_not_exists =
-        if spec.if_not_exists && !matches!(dialect, SqlDialect::TSql | SqlDialect::Mysql) {
-            "IF NOT EXISTS "
-        } else {
-            ""
-        };
+    let if_not_exists = if spec.if_not_exists
+        && !matches!(
+            dialect,
+            SqlDialect::TSql | SqlDialect::Mysql | SqlDialect::Oracle
+        ) {
+        "IF NOT EXISTS "
+    } else {
+        ""
+    };
     Ok(format!(
         "CREATE {unique}INDEX {if_not_exists}{q_idx} ON {qual_table} ({});",
         q_cols.join(", ")
@@ -711,13 +738,17 @@ fn build_create_index_sql(spec: &CreateIndexSpec, dialect: SqlDialect) -> CairnR
 }
 
 fn build_drop_index_sql(spec: &DropIndexSpec, dialect: SqlDialect) -> CairnResult<String> {
-    if matches!(dialect, SqlDialect::ClickHouse | SqlDialect::BigQuery) {
+    if matches!(
+        dialect,
+        SqlDialect::ClickHouse | SqlDialect::BigQuery | SqlDialect::Athena | SqlDialect::Snowflake
+    ) {
         return Err(CairnError::unsupported(format!(
             "standard DROP INDEX is not supported for {dialect:?}"
         )));
     }
     let q_idx = quote_ident_segment(&spec.index_name, dialect)?;
-    let if_exists = if spec.if_exists && dialect != SqlDialect::Mysql {
+    let if_exists = if spec.if_exists && !matches!(dialect, SqlDialect::Mysql | SqlDialect::Oracle)
+    {
         "IF EXISTS "
     } else {
         ""
@@ -751,13 +782,26 @@ fn build_truncate_table_sql(spec: &TruncateTableSpec, dialect: SqlDialect) -> Ca
 
 fn build_drop_table_sql(spec: &DropTableSpec, dialect: SqlDialect) -> CairnResult<String> {
     let qual_table = format_qualified_table(spec.namespace.as_deref(), &spec.table_name, dialect)?;
-    let if_exists = if spec.if_exists { "IF EXISTS " } else { "" };
-    let cascade = if spec.cascade
-        && matches!(
+    let if_exists = if spec.if_exists && dialect != SqlDialect::Oracle {
+        "IF EXISTS "
+    } else {
+        ""
+    };
+    let cascade = if spec.cascade {
+        if dialect == SqlDialect::Oracle {
+            " CASCADE CONSTRAINTS"
+        } else if matches!(
             dialect,
-            SqlDialect::Postgres | SqlDialect::Ansi | SqlDialect::ClickHouse
+            SqlDialect::Postgres
+                | SqlDialect::Ansi
+                | SqlDialect::ClickHouse
+                | SqlDialect::DuckDb
+                | SqlDialect::Snowflake
         ) {
-        " CASCADE"
+            " CASCADE"
+        } else {
+            ""
+        }
     } else {
         ""
     };
@@ -768,9 +812,14 @@ fn build_create_database_sql(
     spec: &CreateDatabaseSpec,
     dialect: SqlDialect,
 ) -> CairnResult<String> {
-    if dialect == SqlDialect::Sqlite {
+    if matches!(dialect, SqlDialect::Sqlite | SqlDialect::DuckDb) {
+        return Err(CairnError::unsupported(format!(
+            "{dialect:?} databases are file-backed; open a new database file connection instead"
+        )));
+    }
+    if dialect == SqlDialect::Oracle {
         return Err(CairnError::unsupported(
-            "SQLite databases are file-backed; open a new SQLite file connection instead",
+            "Oracle CREATE DATABASE is an instance-level operation; create a schema/user instead",
         ));
     }
     let q_db = quote_ident_segment(&spec.database_name, dialect)?;
@@ -809,19 +858,23 @@ fn format_column_spec(
         parts.push(formatted_type);
         if col.auto_increment {
             match dialect {
-                SqlDialect::Postgres => {
+                SqlDialect::Postgres | SqlDialect::Oracle => {
                     let upper = sql_type.to_ascii_uppercase();
                     if !matches!(upper.as_str(), "SERIAL" | "BIGSERIAL" | "SMALLSERIAL") {
                         parts.push("GENERATED BY DEFAULT AS IDENTITY".to_string());
                     }
                 }
                 SqlDialect::Mysql => parts.push("AUTO_INCREMENT".to_string()),
+                SqlDialect::Snowflake => parts.push("AUTOINCREMENT".to_string()),
                 SqlDialect::TSql => parts.push("IDENTITY(1,1)".to_string()),
                 _ => {}
             }
         }
         if (!col.nullable || inline_pk)
-            && !matches!(dialect, SqlDialect::Cql | SqlDialect::ClickHouse)
+            && !matches!(
+                dialect,
+                SqlDialect::Cql | SqlDialect::ClickHouse | SqlDialect::Athena
+            )
         {
             parts.push("NOT NULL".to_string());
         }
@@ -838,6 +891,7 @@ fn format_column_spec(
                 | SqlDialect::Cql
                 | SqlDialect::ClickHouse
                 | SqlDialect::BigQuery
+                | SqlDialect::Athena
         )
     {
         parts.push("UNIQUE".to_string());
@@ -932,7 +986,7 @@ fn emit_column_modification_sql(
     let sql_type = validate_sql_type(&target_col.data_type)?;
 
     match dialect {
-        SqlDialect::Postgres | SqlDialect::Ansi => {
+        SqlDialect::Postgres | SqlDialect::Ansi | SqlDialect::DuckDb => {
             if type_changed {
                 statements.push(format!(
                     "ALTER TABLE {table_name} ALTER COLUMN {q_col} TYPE {sql_type};"
@@ -1091,6 +1145,71 @@ fn emit_column_modification_sql(
                 target_col.name
             ));
         }
+        SqlDialect::Snowflake => {
+            if type_changed {
+                statements.push(format!(
+                    "ALTER TABLE {table_name} ALTER COLUMN {q_col} SET DATA TYPE {sql_type};"
+                ));
+            }
+            if null_changed {
+                if target_col.nullable {
+                    statements.push(format!(
+                        "ALTER TABLE {table_name} ALTER COLUMN {q_col} DROP NOT NULL;"
+                    ));
+                } else {
+                    statements.push(format!(
+                        "ALTER TABLE {table_name} ALTER COLUMN {q_col} SET NOT NULL;"
+                    ));
+                }
+            }
+            if default_changed {
+                match target_col.default_expr.as_deref().map(str::trim) {
+                    Some(expr) if !expr.is_empty() => {
+                        let safe = format_safe_default(expr, dialect, true);
+                        statements.push(format!(
+                            "ALTER TABLE {table_name} ALTER COLUMN {q_col} SET DEFAULT {safe};"
+                        ));
+                    }
+                    _ => {
+                        statements.push(format!(
+                            "ALTER TABLE {table_name} ALTER COLUMN {q_col} DROP DEFAULT;"
+                        ));
+                    }
+                }
+            }
+        }
+        SqlDialect::Athena => {
+            statements.push(format!(
+                "ALTER TABLE {table_name} CHANGE COLUMN {q_col} {q_col} {sql_type};"
+            ));
+            warnings.push(format!(
+                "Athena column alteration on `{}` depends on underlying Hive/Iceberg table format compatibility.",
+                target_col.name
+            ));
+        }
+        SqlDialect::Oracle => {
+            let mut clause = format!("ALTER TABLE {table_name} MODIFY ({q_col} {sql_type}");
+            if null_changed {
+                clause.push_str(if target_col.nullable {
+                    " NULL"
+                } else {
+                    " NOT NULL"
+                });
+            }
+            if default_changed {
+                match target_col.default_expr.as_deref().map(str::trim) {
+                    Some(expr) if !expr.is_empty() => {
+                        let safe = format_safe_default(expr, dialect, true);
+                        clause.push_str(&format!(" DEFAULT {safe}"));
+                    }
+                    _ => {
+                        clause.push_str(" DEFAULT NULL");
+                    }
+                }
+            }
+            clause.push_str(");");
+            statements.push(clause);
+        }
     }
 
     Ok(())
@@ -1114,7 +1233,10 @@ fn emit_create_index_diff(
     statements: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) -> CairnResult<()> {
-    if matches!(dialect, SqlDialect::ClickHouse | SqlDialect::BigQuery) {
+    if matches!(
+        dialect,
+        SqlDialect::ClickHouse | SqlDialect::BigQuery | SqlDialect::Athena | SqlDialect::Snowflake
+    ) {
         let q_idx = quote_ident_segment(&idx.name, dialect)?;
         statements.push(format!(
             "-- {dialect:?} does not support standard CREATE INDEX for {q_idx}"
@@ -1137,7 +1259,10 @@ fn emit_drop_index_diff(
     statements: &mut Vec<String>,
     warnings: &mut Vec<String>,
 ) -> CairnResult<()> {
-    if matches!(dialect, SqlDialect::ClickHouse | SqlDialect::BigQuery) {
+    if matches!(
+        dialect,
+        SqlDialect::ClickHouse | SqlDialect::BigQuery | SqlDialect::Athena | SqlDialect::Snowflake
+    ) {
         let q_idx = quote_ident_segment(index_name, dialect)?;
         statements.push(format!(
             "-- {dialect:?} does not support standard DROP INDEX for {q_idx}"
@@ -1350,7 +1475,14 @@ fn quote_ident_segment(raw: &str, dialect: SqlDialect) -> CairnResult<String> {
         | SqlDialect::ClickHouse
         | SqlDialect::BigQuery => format!("`{}`", valid.replace('`', "``")),
         SqlDialect::TSql => format!("[{}]", valid.replace(']', "]]")),
-        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::Ansi | SqlDialect::Cql => {
+        SqlDialect::Postgres
+        | SqlDialect::Sqlite
+        | SqlDialect::Ansi
+        | SqlDialect::Cql
+        | SqlDialect::DuckDb
+        | SqlDialect::Snowflake
+        | SqlDialect::Athena
+        | SqlDialect::Oracle => {
             format!("\"{}\"", valid.replace('"', "\"\""))
         }
     })

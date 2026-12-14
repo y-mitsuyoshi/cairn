@@ -1,6 +1,7 @@
 //! Tauri v2 desktop application library entrypoint for `cairn`.
 
 pub mod ai_commands;
+pub mod cloud_commands;
 pub mod commands;
 pub mod demo;
 pub mod state;
@@ -101,6 +102,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::connect_cassandra,
             commands::connect_sql_server,
             commands::connect_spanner_sidecar,
+            commands::connect_duckdb,
+            commands::connect_snowflake,
+            commands::connect_athena,
+            commands::connect_oracle,
             commands::disconnect_source,
             commands::introspect_schema,
             commands::introspect_sqlite,
@@ -150,6 +155,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::connect_elasticsearch,
             commands::connect_dynamodb,
             commands::connect_couchdb,
+            commands::connect_cosmosdb,
+            commands::connect_firestore,
             commands::connect_memcached,
             commands::list_document_databases,
             commands::list_collections,
@@ -182,6 +189,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ai_commands::clear_ai_credentials,
             ai_commands::test_ai_connection,
             ai_commands::ai_assist,
+            cloud_commands::list_aws_profiles,
+            cloud_commands::detect_gcp_adc,
+            cloud_commands::start_azure_device_login,
+            cloud_commands::poll_azure_device_login,
+            cloud_commands::discover_cloud_resources,
         ]);
 
     builder.run(tauri::generate_context!())?;

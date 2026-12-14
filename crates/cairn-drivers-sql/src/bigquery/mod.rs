@@ -30,16 +30,18 @@ use base64::Engine as _;
 use cairn_core::{
     default_spill_dir, now_epoch_ms, parse_text_explain_plan, percent_encode_path_segment,
     percent_encode_query_component, ArrowPageWriter, CairnError, CairnResult, ColumnMeta,
-    ColumnSummary, DataSourceDriver, EngineId, ExecutionContext, ExplainPlanNode,
-    ExplainPlanResult, HealthStatus, HttpClient, HttpClientConfig, HttpRequest, HttpScheme,
-    Paradigm, Redactor, RelationalDriver, RelationalExecutionOutcome, RelationalSchema,
-    SchemaNamespace, SecretString, ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry,
-    SqlDialect, TableInfoSummary, TableMeta, DEFAULT_HTTP_IO_TIMEOUT,
+    ColumnSummary, ConnectionConfig, CredentialProvider, DataSourceDriver, EngineId,
+    ExecutionContext, ExplainPlanNode, ExplainPlanResult, HealthStatus, HttpClient,
+    HttpClientConfig, HttpRequest, HttpScheme, Paradigm, Redactor, RelationalDriver,
+    RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, SecretString, ServerMetricItem,
+    ServerMetricsSnapshot, ServerProcessEntry, SqlDialect, TableInfoSummary, TableMeta,
+    DEFAULT_HTTP_IO_TIMEOUT,
 };
 use futures_util::stream::{self, StreamExt};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::cloud_iam::{resolve_sql_cloud_iam_secret, CloudIamRuntimeOptions};
 use crate::ssh::DEFAULT_CONNECT_TIMEOUT;
 use crate::tls::{ensure_rustls_ring_provider, TlsConfig};
 
@@ -85,6 +87,25 @@ impl fmt::Debug for BigQueryConnectOptions {
             .field("connect_timeout", &self.connect_timeout)
             .field("io_timeout", &self.io_timeout)
             .finish()
+    }
+}
+
+impl BigQueryConnectOptions {
+    /// Resolve a GCP ADC / Service Account OAuth2 Bearer token via Cloud IAM and inject it into
+    /// `self.access_token`.
+    pub async fn apply_cloud_iam(
+        &mut self,
+        config: &ConnectionConfig,
+        creds: &dyn CredentialProvider,
+        runtime: &CloudIamRuntimeOptions,
+        cancel: &CancellationToken,
+    ) -> CairnResult<bool> {
+        if let Some(resolved) = resolve_sql_cloud_iam_secret(config, creds, runtime, cancel).await?
+        {
+            self.access_token = Some(resolved.secret);
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -527,6 +548,18 @@ impl BigQueryDriver {
         let _ = driver.rest_json("GET", &probe_path, None, &cancel).await?;
 
         Ok(driver)
+    }
+
+    /// Resolve GCP ADC / Service Account OAuth2 token via Cloud IAM into `opts` and connect to BigQuery.
+    pub async fn connect_with_cloud_iam(
+        mut opts: BigQueryConnectOptions,
+        config: &ConnectionConfig,
+        creds: &dyn CredentialProvider,
+        runtime: &CloudIamRuntimeOptions,
+        cancel: &CancellationToken,
+    ) -> CairnResult<Self> {
+        let _ = opts.apply_cloud_iam(config, creds, runtime, cancel).await?;
+        Self::connect(opts).await
     }
 
     pub fn is_read_only(&self) -> bool {

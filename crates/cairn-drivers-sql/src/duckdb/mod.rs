@@ -1,0 +1,1096 @@
+//! Pure-Rust DuckDB driver supporting both local DuckDB CLI execution and HTTP/HTTPS endpoints.
+//!
+//! Features:
+//! - Local CLI mode: invokes `duckdb` safely via `tokio::process::Command` with zero shell
+//!   interpolation, passing `-readonly` on file-backed databases for true DB-level Read-Only
+//!   enforcement, `-json` output mapped into typed Arrow `RecordBatch` (`Int64`, `Float64`,
+//!   `Boolean`, `Utf8`), and immediate child-process kill on `CancellationToken` / `cancel_query`.
+//! - HTTP endpoint mode: when `endpoint_url` (or `file_path`) starts with `http://` or `https://`,
+//!   posts SQL via `cairn-core::HttpClient` (`rustls` + `ring`), enforcing Air-Gap policy for
+//!   non-loopback hosts and refusing Bearer auth over plaintext HTTP to non-loopback hosts.
+//! - Schema introspection via `information_schema.{tables,columns}` with `PRAGMA show_tables` /
+//!   `DESCRIBE` fallback, plus structured `EXPLAIN (FORMAT JSON)` via `parse_duckdb_explain_json`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use arrow_array::builder::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder};
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::{DataType, Field, Schema};
+use async_trait::async_trait;
+use cairn_core::{
+    default_spill_dir, enforce_air_gap_policy, explain_sql_template, parse_duckdb_explain_json,
+    parse_text_explain_plan, split_statements, ArrowPageWriter, CairnError, CairnResult,
+    ColumnMeta, ColumnSummary, DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult,
+    HealthStatus, HttpClient, HttpClientConfig, HttpRequest, HttpScheme, Paradigm, Redactor,
+    RelationalDriver, RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, SecretString,
+    SqlDialect, StatementKind, TableMeta, DEFAULT_HTTP_IO_TIMEOUT,
+};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::ssh::DEFAULT_CONNECT_TIMEOUT;
+use crate::strip_leading_explain_prefix;
+use crate::tls::{ensure_rustls_ring_provider, TlsConfig};
+
+const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
+const STREAM_BATCH_ROWS: usize = 4_096;
+const MAX_CLI_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Connection parameters for DuckDB (local CLI or HTTP/HTTPS endpoint).
+#[derive(Clone)]
+pub struct DuckDbConnectOptions {
+    /// Local `.duckdb` file path or `":memory:"` (defaults to `":memory:"` when omitted).
+    /// May also be an `http://` or `https://` URL when `endpoint_url` is unset.
+    pub file_path: Option<String>,
+    /// Optional DuckDB HTTP/HTTPS endpoint URL (overrides local CLI mode when set).
+    pub endpoint_url: Option<String>,
+    /// Optional Bearer auth token for HTTP/HTTPS DuckDB proxy endpoints.
+    pub auth_token: Option<SecretString>,
+    /// Optional explicit path to the `duckdb` CLI binary (defaults to `"duckdb"` on `PATH`).
+    pub cli_path: Option<String>,
+    pub read_only: bool,
+    /// When `true`, blocks outbound non-loopback HTTP/HTTPS DuckDB endpoints.
+    pub air_gapped: bool,
+    pub tls: TlsConfig,
+    pub spill_dir: Option<PathBuf>,
+    pub connect_timeout: Option<Duration>,
+    pub io_timeout: Option<Duration>,
+}
+
+impl Default for DuckDbConnectOptions {
+    fn default() -> Self {
+        Self {
+            file_path: Some(":memory:".to_string()),
+            endpoint_url: None,
+            auth_token: None,
+            cli_path: None,
+            read_only: false,
+            air_gapped: false,
+            tls: TlsConfig::default(),
+            spill_dir: None,
+            connect_timeout: None,
+            io_timeout: None,
+        }
+    }
+}
+
+impl fmt::Debug for DuckDbConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DuckDbConnectOptions")
+            .field("file_path", &self.file_path)
+            .field("endpoint_url", &self.endpoint_url)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("cli_path", &self.cli_path)
+            .field("read_only", &self.read_only)
+            .field("air_gapped", &self.air_gapped)
+            .field("tls", &self.tls)
+            .field("spill_dir", &self.spill_dir)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("io_timeout", &self.io_timeout)
+            .finish()
+    }
+}
+
+fn is_http_endpoint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("http://") || trimmed.starts_with("https://")
+}
+
+/// Returns `true` when `target` denotes an in-memory DuckDB database.
+pub fn is_duckdb_memory_target(target: &str) -> bool {
+    let t = target.trim();
+    t.is_empty() || t.eq_ignore_ascii_case(":memory:")
+}
+
+/// Build safe, shell-free CLI arguments for invoking `duckdb`.
+///
+/// - Rejects NUL bytes in `db_target` or `sql`, and rejects `db_target` starting with `'-'` to
+///   prevent CLI option injection.
+/// - Passes `-readonly` for file-backed databases whenever `read_only == true`.
+/// - Uses `-json` output and `-c <sql>` as discrete argv elements.
+pub fn build_duckdb_cli_args(
+    db_target: &str,
+    read_only: bool,
+    sql: &str,
+) -> CairnResult<Vec<String>> {
+    let target = db_target.trim();
+    let effective_target = if target.is_empty() {
+        ":memory:"
+    } else {
+        target
+    };
+    if effective_target.contains('\0') {
+        return Err(CairnError::invalid_input(
+            "DuckDB database path cannot contain NUL bytes",
+        ));
+    }
+    if effective_target.starts_with('-') {
+        return Err(CairnError::invalid_input(
+            "DuckDB database path must not start with `-`",
+        ));
+    }
+    if sql.contains('\0') {
+        return Err(CairnError::invalid_input(
+            "DuckDB SQL statement cannot contain NUL bytes",
+        ));
+    }
+
+    let mut args = Vec::with_capacity(5);
+    if read_only && !is_duckdb_memory_target(effective_target) {
+        args.push("-readonly".to_string());
+    }
+    args.push("-json".to_string());
+    args.push(effective_target.to_string());
+    args.push("-c".to_string());
+    args.push(sql.to_string());
+    Ok(args)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuckArrowKind {
+    Unknown,
+    Bool,
+    Int64,
+    Float64,
+    Utf8,
+}
+
+impl DuckArrowKind {
+    fn merge(self, val: &serde_json::Value) -> Self {
+        match val {
+            serde_json::Value::Null => self,
+            serde_json::Value::Bool(_) => match self {
+                Self::Unknown | Self::Bool => Self::Bool,
+                _ => Self::Utf8,
+            },
+            serde_json::Value::Number(num) => {
+                let is_int = num.is_i64();
+                match (self, is_int) {
+                    (Self::Unknown, true) | (Self::Int64, true) => Self::Int64,
+                    (Self::Unknown, false) | (Self::Float64, _) | (Self::Int64, false) => {
+                        Self::Float64
+                    }
+                    _ => Self::Utf8,
+                }
+            }
+            serde_json::Value::String(_)
+            | serde_json::Value::Array(_)
+            | serde_json::Value::Object(_) => Self::Utf8,
+        }
+    }
+
+    fn arrow_type(self) -> DataType {
+        match self {
+            Self::Bool => DataType::Boolean,
+            Self::Int64 => DataType::Int64,
+            Self::Float64 => DataType::Float64,
+            Self::Unknown | Self::Utf8 => DataType::Utf8,
+        }
+    }
+
+    fn display_type(self) -> &'static str {
+        match self {
+            Self::Bool => "BOOLEAN",
+            Self::Int64 => "BIGINT",
+            Self::Float64 => "DOUBLE",
+            Self::Unknown | Self::Utf8 => "VARCHAR",
+        }
+    }
+}
+
+/// Parse DuckDB JSON output (JSON array of objects, `{"data":[...]}`, `{"rows":[...]}`, or
+/// NDJSON lines of objects) into a vector of JSON row maps.
+pub fn parse_duckdb_json_rows(
+    raw: &str,
+) -> CairnResult<Vec<serde_json::Map<String, serde_json::Value>>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return extract_rows_from_json_value(val);
+    }
+
+    // Fallback: NDJSON lines of objects (or multiple JSON arrays concatenated by DuckDB CLI).
+    let mut rows = Vec::new();
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(l)
+            .map_err(|e| CairnError::protocol(format!("invalid DuckDB JSON output: {e}")))?;
+        rows.extend(extract_rows_from_json_value(val)?);
+    }
+    Ok(rows)
+}
+
+fn extract_rows_from_json_value(
+    val: serde_json::Value,
+) -> CairnResult<Vec<serde_json::Map<String, serde_json::Value>>> {
+    match val {
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    serde_json::Value::Object(map) => out.push(map),
+                    other => {
+                        let mut m = serde_json::Map::new();
+                        m.insert("value".to_string(), other);
+                        out.push(m);
+                    }
+                }
+            }
+            Ok(out)
+        }
+        serde_json::Value::Object(mut obj) => {
+            if let Some(serde_json::Value::Array(items)) =
+                obj.remove("data").or_else(|| obj.remove("rows"))
+            {
+                return extract_rows_from_json_value(serde_json::Value::Array(items));
+            }
+            Ok(vec![obj])
+        }
+        serde_json::Value::Null => Ok(Vec::new()),
+        other => {
+            let mut m = serde_json::Map::new();
+            m.insert("value".to_string(), other);
+            Ok(vec![m])
+        }
+    }
+}
+
+/// Convert parsed DuckDB JSON row objects into an Arrow `RecordBatch`, preserving `Int64`,
+/// `Float64`, `Boolean`, and `Utf8` column types.
+pub fn duckdb_json_rows_to_arrow(
+    rows: &[serde_json::Map<String, serde_json::Value>],
+) -> CairnResult<(Arc<Schema>, Vec<ColumnSummary>, RecordBatch)> {
+    let mut col_names: Vec<String> = Vec::new();
+    let mut col_kinds: HashMap<String, DuckArrowKind> = HashMap::new();
+
+    for row in rows {
+        for (k, v) in row {
+            if !col_kinds.contains_key(k) {
+                col_names.push(k.clone());
+                col_kinds.insert(k.clone(), DuckArrowKind::Unknown);
+            }
+            if let Some(kind) = col_kinds.get_mut(k) {
+                *kind = kind.merge(v);
+            }
+        }
+    }
+
+    let mut fields = Vec::with_capacity(col_names.len());
+    let mut summaries = Vec::with_capacity(col_names.len());
+    let mut ordered_kinds = Vec::with_capacity(col_names.len());
+
+    for name in &col_names {
+        let kind = col_kinds.get(name).copied().unwrap_or(DuckArrowKind::Utf8);
+        fields.push(Field::new(name, kind.arrow_type(), true));
+        summaries.push(ColumnSummary {
+            name: name.clone(),
+            data_type: kind.display_type().to_string(),
+            nullable: true,
+        });
+        ordered_kinds.push(kind);
+    }
+
+    let schema = Arc::new(Schema::new(fields));
+    let n = rows.len();
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(col_names.len());
+
+    for (name, &kind) in col_names.iter().zip(ordered_kinds.iter()) {
+        let array: ArrayRef = match kind {
+            DuckArrowKind::Bool => {
+                let mut b = BooleanBuilder::with_capacity(n);
+                for row in rows {
+                    match row.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::Bool(v)) => b.append_value(*v),
+                        Some(other) => {
+                            return Err(CairnError::protocol(format!(
+                                "unexpected DuckDB BOOLEAN value for `{name}`: {other}"
+                            )));
+                        }
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            DuckArrowKind::Int64 => {
+                let mut b = Int64Builder::with_capacity(n);
+                for row in rows {
+                    match row.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::Number(num)) => {
+                            let v = num.as_i64().ok_or_else(|| {
+                                CairnError::protocol(format!(
+                                    "DuckDB INT64 overflow for `{name}`: {num}"
+                                ))
+                            })?;
+                            b.append_value(v);
+                        }
+                        Some(other) => {
+                            return Err(CairnError::protocol(format!(
+                                "unexpected DuckDB INT64 value for `{name}`: {other}"
+                            )));
+                        }
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            DuckArrowKind::Float64 => {
+                let mut b = Float64Builder::with_capacity(n);
+                for row in rows {
+                    match row.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::Number(num)) => {
+                            let v = num.as_f64().ok_or_else(|| {
+                                CairnError::protocol(format!(
+                                    "DuckDB FLOAT64 invalid value for `{name}`: {num}"
+                                ))
+                            })?;
+                            b.append_value(v);
+                        }
+                        Some(other) => {
+                            return Err(CairnError::protocol(format!(
+                                "unexpected DuckDB FLOAT64 value for `{name}`: {other}"
+                            )));
+                        }
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            DuckArrowKind::Unknown | DuckArrowKind::Utf8 => {
+                let mut b = StringBuilder::with_capacity(n, n * 16);
+                for row in rows {
+                    match row.get(name) {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::String(s)) => b.append_value(s),
+                        Some(other) => b.append_value(other.to_string()),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+        };
+        arrays.push(array);
+    }
+
+    let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
+    Ok((schema, summaries, batch))
+}
+
+fn quote_duckdb_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn escape_sql_literal(val: &str) -> String {
+    val.replace('\'', "''")
+}
+
+fn map_duckdb_error(raw: &str, status: Option<u16>) -> CairnError {
+    let clean = Redactor::redact(raw.trim());
+    let lower = clean.to_ascii_lowercase();
+    if lower.contains("read-only")
+        || lower.contains("readonly")
+        || lower.contains("cannot execute statement of type")
+    {
+        return CairnError::read_only_violation(clean);
+    }
+    if matches!(status, Some(401 | 403)) {
+        return CairnError::auth_failed(format!("DuckDB HTTP {}: {clean}", status.unwrap_or(401)));
+    }
+    if let Some(code) = status {
+        return CairnError::protocol(format!("DuckDB HTTP {code}: {clean}"));
+    }
+    CairnError::protocol(format!("DuckDB query error: {clean}"))
+}
+
+enum DuckDbBackend {
+    LocalCli {
+        cli_path: String,
+        db_target: String,
+        io_timeout: Duration,
+    },
+    HttpEndpoint {
+        client: HttpClient,
+        base_path: String,
+        endpoint_url: String,
+        auth_token: Option<SecretString>,
+    },
+}
+
+/// Pure-Rust DuckDB driver supporting local `duckdb` CLI and HTTP/HTTPS endpoints.
+pub struct DuckDbDriver {
+    backend: DuckDbBackend,
+    spill_dir: PathBuf,
+    read_only: Arc<AtomicBool>,
+    active_cancels: Arc<Mutex<HashMap<Uuid, CancellationToken>>>,
+}
+
+impl DuckDbDriver {
+    /// Connect to a local DuckDB database via CLI or to a DuckDB HTTP/HTTPS endpoint.
+    pub async fn connect(opts: DuckDbConnectOptions) -> CairnResult<Self> {
+        ensure_rustls_ring_provider();
+
+        let explicit_endpoint = opts
+            .endpoint_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let file_as_endpoint = opts
+            .file_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_http_endpoint(s));
+
+        let backend = if let Some(endpoint) = explicit_endpoint.or(file_as_endpoint) {
+            enforce_air_gap_policy(opts.air_gapped, endpoint)?;
+            let (mut cfg, base_path) = HttpClientConfig::from_url(endpoint)?;
+
+            let has_token = opts
+                .auth_token
+                .as_ref()
+                .is_some_and(|t| !t.expose().trim().is_empty());
+            if has_token && matches!(cfg.scheme, HttpScheme::Http) && !cfg.is_loopback_host() {
+                return Err(CairnError::tls(
+                    "DuckDB Bearer token cannot be sent over plaintext HTTP to non-loopback hosts",
+                ));
+            }
+
+            cfg.tls = TlsConfig {
+                enabled: matches!(cfg.scheme, HttpScheme::Https),
+                ..opts.tls.clone()
+            };
+            cfg.connect_timeout = opts
+                .connect_timeout
+                .filter(|d| !d.is_zero())
+                .unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+            cfg.io_timeout = opts
+                .io_timeout
+                .filter(|d| !d.is_zero())
+                .unwrap_or(DEFAULT_HTTP_IO_TIMEOUT);
+
+            let client = HttpClient::new(cfg)?;
+            DuckDbBackend::HttpEndpoint {
+                client,
+                base_path,
+                endpoint_url: endpoint.to_string(),
+                auth_token: opts.auth_token,
+            }
+        } else {
+            let db_target = opts
+                .file_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(":memory:")
+                .to_string();
+            // Validate target up front.
+            let _ = build_duckdb_cli_args(&db_target, opts.read_only, "SELECT 1")?;
+            let cli_path = opts
+                .cli_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("duckdb")
+                .to_string();
+            let io_timeout = opts
+                .io_timeout
+                .filter(|d| !d.is_zero())
+                .unwrap_or(DEFAULT_CLI_TIMEOUT);
+            DuckDbBackend::LocalCli {
+                cli_path,
+                db_target,
+                io_timeout,
+            }
+        };
+
+        let driver = Self {
+            backend,
+            spill_dir: opts.spill_dir.unwrap_or_else(default_spill_dir),
+            read_only: Arc::new(AtomicBool::new(opts.read_only)),
+            active_cancels: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        // Lightweight connectivity probe
+        let cancel = CancellationToken::new();
+        let _ = driver
+            .run_sql_raw("SELECT version() AS version", true, &cancel)
+            .await?;
+
+        Ok(driver)
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::SeqCst)
+    }
+
+    fn enforce_read_only_sql(sql: &str) -> CairnResult<()> {
+        let stmts = split_statements(sql, SqlDialect::DuckDb);
+        for stmt in &stmts {
+            if stmt.kind != StatementKind::Read {
+                return Err(CairnError::read_only_violation(format!(
+                    "DuckDB read-only mode blocks {:?} statement (`{}`)",
+                    stmt.kind,
+                    stmt.first_keyword.as_deref().unwrap_or("UNKNOWN")
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_sql_raw(
+        &self,
+        sql: &str,
+        enforce_ro: bool,
+        cancel: &CancellationToken,
+    ) -> CairnResult<String> {
+        if cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        if enforce_ro {
+            Self::enforce_read_only_sql(sql)?;
+        }
+
+        match &self.backend {
+            DuckDbBackend::LocalCli {
+                cli_path,
+                db_target,
+                io_timeout,
+            } => {
+                let args = build_duckdb_cli_args(db_target, enforce_ro, sql)?;
+                let mut cmd = Command::new(cli_path);
+                cmd.args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+
+                let mut child = cmd.spawn().map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        CairnError::unsupported(format!(
+                            "DuckDB CLI (`{cli_path}`) was not found on PATH. Install DuckDB CLI (https://duckdb.org/docs/installation/) or connect via a DuckDB HTTP endpoint URL (`http://` or `https://`)."
+                        ))
+                    } else {
+                        CairnError::io(err)
+                    }
+                })?;
+
+                let mut stdout_pipe = child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| CairnError::internal("DuckDB CLI stdout pipe unavailable"))?;
+                let mut stderr_pipe = child
+                    .stderr
+                    .take()
+                    .ok_or_else(|| CairnError::internal("DuckDB CLI stderr pipe unavailable"))?;
+
+                let read_out = async {
+                    let mut out = Vec::new();
+                    let mut limited = (&mut stdout_pipe).take((MAX_CLI_OUTPUT_BYTES + 1) as u64);
+                    limited
+                        .read_to_end(&mut out)
+                        .await
+                        .map_err(CairnError::io)?;
+                    if out.len() > MAX_CLI_OUTPUT_BYTES {
+                        return Err(CairnError::protocol(format!(
+                            "DuckDB CLI output exceeded {} MiB safety limit",
+                            MAX_CLI_OUTPUT_BYTES / (1024 * 1024)
+                        )));
+                    }
+                    Ok::<Vec<u8>, CairnError>(out)
+                };
+                let read_err = async {
+                    let mut err_buf = Vec::new();
+                    let mut limited = (&mut stderr_pipe).take(256 * 1024);
+                    let _ = limited.read_to_end(&mut err_buf).await;
+                    Ok::<Vec<u8>, CairnError>(err_buf)
+                };
+
+                let io_fut = async {
+                    let (stdout_bytes, stderr_bytes) = tokio::try_join!(read_out, read_err)?;
+                    let status = child.wait().await.map_err(CairnError::io)?;
+                    Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), CairnError>((
+                        status,
+                        stdout_bytes,
+                        stderr_bytes,
+                    ))
+                };
+
+                let (status, stdout_bytes, stderr_bytes) = tokio::select! {
+                    () = cancel.cancelled() => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(CairnError::Cancelled);
+                    }
+                    res = tokio::time::timeout(*io_timeout, io_fut) => match res {
+                        Ok(inner) => inner?,
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            return Err(CairnError::timeout(format!(
+                                "DuckDB CLI query timed out after {}s",
+                                io_timeout.as_secs()
+                            )));
+                        }
+                    }
+                };
+
+                if !status.success() {
+                    let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+                    let stdout_text = String::from_utf8_lossy(&stdout_bytes);
+                    let msg = if !stderr_text.trim().is_empty() {
+                        stderr_text.as_ref()
+                    } else {
+                        stdout_text.as_ref()
+                    };
+                    return Err(map_duckdb_error(msg, None));
+                }
+
+                Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+            }
+            DuckDbBackend::HttpEndpoint {
+                client,
+                base_path,
+                auth_token,
+                ..
+            } => {
+                let path = if base_path.is_empty() {
+                    "/".to_string()
+                } else {
+                    base_path.clone()
+                };
+                let mut req = HttpRequest::post(path)
+                    .header("Content-Type", "text/plain; charset=utf-8")
+                    .header("Accept", "application/json")
+                    .body(sql.as_bytes().to_vec());
+                if enforce_ro {
+                    req = req.header("X-DuckDB-Read-Only", "true");
+                }
+                if let Some(tok) = auth_token
+                    .as_ref()
+                    .map(SecretString::expose)
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    if matches!(client.config().scheme, HttpScheme::Https)
+                        || client.config().is_loopback_host()
+                    {
+                        req = req.header("Authorization", format!("Bearer {tok}"));
+                    }
+                }
+
+                let resp = client.send(&req, cancel).await?;
+                let text = resp.body_string_lossy();
+                if !resp.is_success() {
+                    return Err(map_duckdb_error(&text, Some(resp.status)));
+                }
+                Ok(text)
+            }
+        }
+    }
+
+    async fn query_rows(
+        &self,
+        sql: &str,
+        enforce_ro: bool,
+        cancel: &CancellationToken,
+    ) -> CairnResult<Vec<serde_json::Map<String, serde_json::Value>>> {
+        let raw = self.run_sql_raw(sql, enforce_ro, cancel).await?;
+        parse_duckdb_json_rows(&raw)
+    }
+
+    fn json_row_str(
+        row: &serde_json::Map<String, serde_json::Value>,
+        keys: &[&str],
+    ) -> Option<String> {
+        for key in keys {
+            if let Some(val) = row.get(*key) {
+                match val {
+                    serde_json::Value::Null => {}
+                    serde_json::Value::String(s) if !s.is_empty() => return Some(s.clone()),
+                    other => return Some(other.to_string()),
+                }
+            }
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl DataSourceDriver for DuckDbDriver {
+    fn engine_id(&self) -> EngineId {
+        EngineId::DuckDb
+    }
+
+    fn supported_paradigms(&self) -> &'static [Paradigm] {
+        SUPPORTED_PARADIGMS
+    }
+
+    async fn ping(&self, ctx: &ExecutionContext) -> CairnResult<HealthStatus> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let started = Instant::now();
+        let rows = self
+            .query_rows("SELECT version() AS version", true, &ctx.cancel)
+            .await?;
+        let ver = rows
+            .first()
+            .and_then(|r| Self::json_row_str(r, &["version", "VERSION"]))
+            .unwrap_or_else(|| "unknown".to_string());
+        let mode_label = match &self.backend {
+            DuckDbBackend::LocalCli { db_target, .. } => format!("local CLI ({db_target})"),
+            DuckDbBackend::HttpEndpoint { endpoint_url, .. } => {
+                format!("HTTP ({endpoint_url})")
+            }
+        };
+        Ok(HealthStatus {
+            ok: true,
+            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            server_version: Some(format!("DuckDB {ver}")),
+            detail: Some(if self.is_read_only() {
+                format!("{mode_label}, read-only")
+            } else {
+                format!("{mode_label}, read-write")
+            }),
+        })
+    }
+
+    async fn disconnect(&self) -> CairnResult<()> {
+        let cancels: Vec<CancellationToken> = self
+            .active_cancels
+            .lock()
+            .map(|mut g| g.drain().map(|(_, t)| t).collect())
+            .unwrap_or_default();
+        for tok in cancels {
+            tok.cancel();
+        }
+        Ok(())
+    }
+
+    fn relational(&self) -> Option<&dyn RelationalDriver> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl RelationalDriver for DuckDbDriver {
+    fn dialect(&self) -> SqlDialect {
+        SqlDialect::DuckDb
+    }
+
+    async fn introspect_schema(&self, ctx: &ExecutionContext) -> CairnResult<RelationalSchema> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+
+        let tables_sql = "SELECT table_schema, table_name, table_type \
+                          FROM information_schema.tables \
+                          WHERE table_schema NOT IN ('information_schema', 'pg_catalog') \
+                          ORDER BY table_schema, table_name";
+        let cols_sql =
+            "SELECT table_schema, table_name, column_name, data_type, is_nullable, column_default \
+                        FROM information_schema.columns \
+                        WHERE table_schema NOT IN ('information_schema', 'pg_catalog') \
+                        ORDER BY table_schema, table_name, ordinal_position";
+
+        if let (Ok(table_rows), Ok(col_rows)) = (
+            self.query_rows(tables_sql, true, &ctx.cancel).await,
+            self.query_rows(cols_sql, true, &ctx.cancel).await,
+        ) {
+            if !table_rows.is_empty() {
+                let mut cols_by_table: HashMap<(String, String), Vec<ColumnMeta>> = HashMap::new();
+                for r in col_rows {
+                    let schema_name = Self::json_row_str(&r, &["table_schema", "TABLE_SCHEMA"])
+                        .unwrap_or_else(|| "main".to_string());
+                    let Some(table_name) = Self::json_row_str(&r, &["table_name", "TABLE_NAME"])
+                    else {
+                        continue;
+                    };
+                    let Some(col_name) = Self::json_row_str(&r, &["column_name", "COLUMN_NAME"])
+                    else {
+                        continue;
+                    };
+                    let data_type = Self::json_row_str(&r, &["data_type", "DATA_TYPE"])
+                        .unwrap_or_else(|| "VARCHAR".to_string());
+                    let nullable = Self::json_row_str(&r, &["is_nullable", "IS_NULLABLE"])
+                        .map(|s| !s.eq_ignore_ascii_case("NO") && !s.eq_ignore_ascii_case("FALSE"))
+                        .unwrap_or(true);
+                    let default_expr =
+                        Self::json_row_str(&r, &["column_default", "COLUMN_DEFAULT"]);
+                    cols_by_table
+                        .entry((schema_name, table_name))
+                        .or_default()
+                        .push(ColumnMeta {
+                            name: col_name,
+                            data_type,
+                            nullable,
+                            is_primary_key: false,
+                            default_expr,
+                        });
+                }
+
+                let mut ns_map: BTreeMap<String, Vec<TableMeta>> = BTreeMap::new();
+                for r in table_rows {
+                    let schema_name = Self::json_row_str(&r, &["table_schema", "TABLE_SCHEMA"])
+                        .unwrap_or_else(|| "main".to_string());
+                    let Some(table_name) = Self::json_row_str(&r, &["table_name", "TABLE_NAME"])
+                    else {
+                        continue;
+                    };
+                    let raw_type = Self::json_row_str(&r, &["table_type", "TABLE_TYPE"])
+                        .unwrap_or_default()
+                        .to_ascii_uppercase();
+                    let kind = if raw_type.contains("VIEW") {
+                        "view".to_string()
+                    } else {
+                        "table".to_string()
+                    };
+                    let columns = cols_by_table
+                        .remove(&(schema_name.clone(), table_name.clone()))
+                        .unwrap_or_default();
+                    ns_map.entry(schema_name).or_default().push(TableMeta {
+                        name: table_name,
+                        kind,
+                        columns,
+                        indexes: Vec::new(),
+                        foreign_keys: Vec::new(),
+                        parent_table: None,
+                    });
+                }
+
+                let namespaces = ns_map
+                    .into_iter()
+                    .map(|(name, tables)| SchemaNamespace { name, tables })
+                    .collect();
+                return Ok(RelationalSchema { namespaces });
+            }
+        }
+
+        // Fallback: PRAGMA show_tables + DESCRIBE <table>
+        let show_rows = self
+            .query_rows("PRAGMA show_tables", true, &ctx.cancel)
+            .await?;
+        let mut tables = Vec::with_capacity(show_rows.len());
+        for row in show_rows {
+            let Some(table_name) = Self::json_row_str(&row, &["name", "table_name"]) else {
+                continue;
+            };
+            let desc_sql = format!("DESCRIBE {}", quote_duckdb_ident(&table_name));
+            let desc_rows = self
+                .query_rows(&desc_sql, true, &ctx.cancel)
+                .await
+                .unwrap_or_default();
+            let mut columns = Vec::with_capacity(desc_rows.len());
+            for c in desc_rows {
+                let Some(cname) = Self::json_row_str(&c, &["column_name", "Field", "name"]) else {
+                    continue;
+                };
+                let dtype = Self::json_row_str(&c, &["column_type", "Type", "type"])
+                    .unwrap_or_else(|| "VARCHAR".to_string());
+                let nullable = Self::json_row_str(&c, &["null", "Null"])
+                    .map(|s| !s.eq_ignore_ascii_case("NO") && !s.eq_ignore_ascii_case("FALSE"))
+                    .unwrap_or(true);
+                let is_pk = Self::json_row_str(&c, &["key", "Key"])
+                    .is_some_and(|k| k.eq_ignore_ascii_case("PRI"));
+                let default_expr = Self::json_row_str(&c, &["default", "Default"]);
+                columns.push(ColumnMeta {
+                    name: cname,
+                    data_type: dtype,
+                    nullable,
+                    is_primary_key: is_pk,
+                    default_expr,
+                });
+            }
+            tables.push(TableMeta {
+                name: table_name,
+                kind: "table".to_string(),
+                columns,
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+                parent_table: None,
+            });
+        }
+
+        let namespaces = if tables.is_empty() {
+            Vec::new()
+        } else {
+            vec![SchemaNamespace {
+                name: "main".to_string(),
+                tables,
+            }]
+        };
+        Ok(RelationalSchema { namespaces })
+    }
+
+    async fn execute_query(
+        &self,
+        ctx: &ExecutionContext,
+        sql: &str,
+    ) -> CairnResult<RelationalExecutionOutcome> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let effective_ro = self.is_read_only() || ctx.read_only;
+        if effective_ro {
+            Self::enforce_read_only_sql(sql)?;
+        }
+
+        let req_cancel = ctx.cancel.child_token();
+        if let Ok(mut guard) = self.active_cancels.lock() {
+            guard.insert(ctx.request_id, req_cancel.clone());
+        }
+
+        let started = Instant::now();
+        let raw_result = self.run_sql_raw(sql, effective_ro, &req_cancel).await;
+
+        if let Ok(mut guard) = self.active_cancels.lock() {
+            guard.remove(&ctx.request_id);
+        }
+
+        let raw = raw_result?;
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let stmts = split_statements(sql, SqlDialect::DuckDb);
+        let is_read = stmts.is_empty() || stmts.iter().all(|s| s.kind == StatementKind::Read);
+
+        let rows = parse_duckdb_json_rows(&raw)?;
+        if rows.is_empty() && !is_read {
+            return Ok(RelationalExecutionOutcome::Affected {
+                rows_affected: 0,
+                elapsed_ms,
+            });
+        }
+
+        if !is_read && rows.len() == 1 {
+            if let Some(count_val) = rows[0]
+                .get("Count")
+                .or_else(|| rows[0].get("count"))
+                .and_then(serde_json::Value::as_u64)
+            {
+                if rows[0].len() == 1 {
+                    return Ok(RelationalExecutionOutcome::Affected {
+                        rows_affected: count_val,
+                        elapsed_ms,
+                    });
+                }
+            }
+        }
+
+        let (schema, columns, full_batch) = duckdb_json_rows_to_arrow(&rows)?;
+        let mut writer = ArrowPageWriter::create(&self.spill_dir, Arc::clone(&schema))?;
+        let total = full_batch.num_rows();
+        let mut offset = 0usize;
+        while offset < total {
+            let len = (total - offset).min(STREAM_BATCH_ROWS);
+            writer.write_batch(&full_batch.slice(offset, len))?;
+            offset += len;
+        }
+        let handle = writer.finish()?;
+
+        Ok(RelationalExecutionOutcome::ResultSet {
+            handle,
+            columns,
+            elapsed_ms,
+        })
+    }
+
+    async fn cancel_query(&self, request_id: Uuid) -> CairnResult<()> {
+        let tok = self
+            .active_cancels
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&request_id));
+        if let Some(t) = tok {
+            t.cancel();
+        }
+        Ok(())
+    }
+
+    async fn set_read_only(&self, read_only: bool) -> CairnResult<()> {
+        self.read_only.store(read_only, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn list_databases(&self, ctx: &ExecutionContext) -> CairnResult<Vec<String>> {
+        let rows = self.query_rows("SHOW DATABASES", true, &ctx.cancel).await?;
+        let mut dbs = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some(name) = Self::json_row_str(&row, &["database_name", "name", "database"]) {
+                dbs.push(name);
+            }
+        }
+        Ok(dbs)
+    }
+
+    async fn get_table_ddl(
+        &self,
+        ctx: &ExecutionContext,
+        namespace: Option<&str>,
+        table: &str,
+    ) -> CairnResult<String> {
+        let schema_filter = namespace
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" AND schema_name = '{}'", escape_sql_literal(s)))
+            .unwrap_or_default();
+        let sql = format!(
+            "SELECT sql FROM duckdb_tables() WHERE table_name = '{}'{} LIMIT 1",
+            escape_sql_literal(table),
+            schema_filter
+        );
+        let rows = self.query_rows(&sql, true, &ctx.cancel).await?;
+        rows.first()
+            .and_then(|r| Self::json_row_str(r, &["sql", "SQL"]))
+            .ok_or_else(|| {
+                CairnError::not_found(format!("DuckDB DDL not found for table `{table}`"))
+            })
+    }
+
+    async fn explain_structured(
+        &self,
+        ctx: &ExecutionContext,
+        sql: &str,
+        analyze: bool,
+    ) -> CairnResult<ExplainPlanResult> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        let clean = strip_leading_explain_prefix(sql);
+        if (self.is_read_only() || ctx.read_only) && analyze {
+            Self::enforce_read_only_sql(clean)?;
+        }
+        let explain_sql = explain_sql_template(SqlDialect::DuckDb, clean, analyze);
+        let rows = self.query_rows(&explain_sql, false, &ctx.cancel).await?;
+        let plan_text = rows
+            .iter()
+            .filter_map(|r| {
+                Self::json_row_str(r, &["explain_value", "plan", "physical_plan", "value"])
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        if let Ok(parsed) = parse_duckdb_explain_json(&plan_text, analyze) {
+            return Ok(parsed);
+        }
+        Ok(parse_text_explain_plan(
+            &plan_text,
+            EngineId::DuckDb,
+            SqlDialect::DuckDb,
+            analyze,
+        ))
+    }
+}

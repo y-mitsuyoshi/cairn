@@ -28,6 +28,14 @@ pub enum CredentialKind {
     AiApiKey,
     AiAwsSecretKey,
     AiAwsSessionToken,
+    AwsAccessKeyId,
+    AwsSecretAccessKey,
+    AwsSessionToken,
+    GcpServiceAccountJson,
+    AzureClientSecret,
+    AzureRefreshToken,
+    SnowflakePrivateKeyPem,
+    CosmosMasterKey,
 }
 
 impl CredentialKind {
@@ -42,6 +50,14 @@ impl CredentialKind {
         Self::AiApiKey,
         Self::AiAwsSecretKey,
         Self::AiAwsSessionToken,
+        Self::AwsAccessKeyId,
+        Self::AwsSecretAccessKey,
+        Self::AwsSessionToken,
+        Self::GcpServiceAccountJson,
+        Self::AzureClientSecret,
+        Self::AzureRefreshToken,
+        Self::SnowflakePrivateKeyPem,
+        Self::CosmosMasterKey,
     ];
 
     /// Stable snake_case identifier for this credential slot.
@@ -56,6 +72,14 @@ impl CredentialKind {
             Self::AiApiKey => "ai_api_key",
             Self::AiAwsSecretKey => "ai_aws_secret_key",
             Self::AiAwsSessionToken => "ai_aws_session_token",
+            Self::AwsAccessKeyId => "aws_access_key_id",
+            Self::AwsSecretAccessKey => "aws_secret_access_key",
+            Self::AwsSessionToken => "aws_session_token",
+            Self::GcpServiceAccountJson => "gcp_service_account_json",
+            Self::AzureClientSecret => "azure_client_secret",
+            Self::AzureRefreshToken => "azure_refresh_token",
+            Self::SnowflakePrivateKeyPem => "snowflake_private_key_pem",
+            Self::CosmosMasterKey => "cosmos_master_key",
         }
     }
 
@@ -71,6 +95,14 @@ impl CredentialKind {
             "ai_api_key" => Ok(Self::AiApiKey),
             "ai_aws_secret_key" => Ok(Self::AiAwsSecretKey),
             "ai_aws_session_token" => Ok(Self::AiAwsSessionToken),
+            "aws_access_key_id" => Ok(Self::AwsAccessKeyId),
+            "aws_secret_access_key" => Ok(Self::AwsSecretAccessKey),
+            "aws_session_token" => Ok(Self::AwsSessionToken),
+            "gcp_service_account_json" => Ok(Self::GcpServiceAccountJson),
+            "azure_client_secret" => Ok(Self::AzureClientSecret),
+            "azure_refresh_token" => Ok(Self::AzureRefreshToken),
+            "snowflake_private_key_pem" => Ok(Self::SnowflakePrivateKeyPem),
+            "cosmos_master_key" => Ok(Self::CosmosMasterKey),
             other => Err(CairnError::invalid_input(format!(
                 "unsupported credential kind `{other}`"
             ))),

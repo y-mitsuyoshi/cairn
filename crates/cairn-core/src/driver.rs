@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::cloud_auth::CloudAuthConfig;
 use crate::context::{EnvironmentTag, ExecutionContext};
 use crate::error::{CairnError, CairnResult};
 use crate::explain::ExplainPlanResult;
@@ -33,6 +34,12 @@ pub enum EngineId {
     DynamoDb,
     CouchDb,
     Memcached,
+    DuckDb,
+    Snowflake,
+    Athena,
+    Oracle,
+    CosmosDb,
+    Firestore,
 }
 
 impl EngineId {
@@ -46,13 +53,48 @@ impl EngineId {
             Self::BigQuery => Some(SqlDialect::BigQuery),
             Self::Cassandra => Some(SqlDialect::Cql),
             Self::SqlServer => Some(SqlDialect::TSql),
+            Self::DuckDb => Some(SqlDialect::DuckDb),
+            Self::Snowflake => Some(SqlDialect::Snowflake),
+            Self::Athena => Some(SqlDialect::Athena),
+            Self::Oracle => Some(SqlDialect::Oracle),
             Self::MongoDb
             | Self::Elasticsearch
             | Self::DynamoDb
             | Self::CouchDb
+            | Self::CosmosDb
+            | Self::Firestore
             | Self::Redis
             | Self::Valkey
             | Self::Memcached => None,
+        }
+    }
+
+    /// Default TCP port for network engines, or `None` for local file-backed engines (`Sqlite`, `DuckDb`).
+    pub fn default_port(self) -> Option<u16> {
+        match self {
+            Self::Sqlite | Self::DuckDb => None,
+            Self::Postgres => Some(5432),
+            Self::Mysql | Self::MariaDb => Some(3306),
+            Self::TiDb => Some(4000),
+            Self::CockroachDb => Some(26257),
+            Self::Redshift => Some(5439),
+            Self::ClickHouse => Some(8123),
+            Self::Cassandra => Some(9042),
+            Self::SqlServer => Some(1433),
+            Self::MongoDb => Some(27017),
+            Self::Elasticsearch => Some(9200),
+            Self::CouchDb => Some(5984),
+            Self::Redis | Self::Valkey => Some(6379),
+            Self::Memcached => Some(11211),
+            Self::CloudSpanner
+            | Self::BigQuery
+            | Self::Libsql
+            | Self::DynamoDb
+            | Self::Snowflake
+            | Self::Athena
+            | Self::Oracle
+            | Self::CosmosDb
+            | Self::Firestore => Some(443),
         }
     }
 
@@ -71,10 +113,17 @@ impl EngineId {
             | Self::BigQuery
             | Self::Libsql
             | Self::Cassandra
-            | Self::SqlServer => Paradigm::Relational,
-            Self::MongoDb | Self::Elasticsearch | Self::DynamoDb | Self::CouchDb => {
-                Paradigm::Document
-            }
+            | Self::SqlServer
+            | Self::DuckDb
+            | Self::Snowflake
+            | Self::Athena
+            | Self::Oracle => Paradigm::Relational,
+            Self::MongoDb
+            | Self::Elasticsearch
+            | Self::DynamoDb
+            | Self::CouchDb
+            | Self::CosmosDb
+            | Self::Firestore => Paradigm::Document,
             Self::Redis | Self::Valkey | Self::Memcached => Paradigm::KeyValue,
         }
     }
@@ -103,6 +152,10 @@ pub enum SqlDialect {
     BigQuery,
     Cql,
     TSql,
+    DuckDb,
+    Snowflake,
+    Athena,
+    Oracle,
 }
 
 /// Non-secret connection profile metadata persisted in `cairn-store`.
@@ -125,6 +178,8 @@ pub struct ConnectionConfig {
     pub ssh_enabled: bool,
     #[serde(default)]
     pub extra_options_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_auth: Option<CloudAuthConfig>,
 }
 
 /// Result of a driver connectivity / health check.

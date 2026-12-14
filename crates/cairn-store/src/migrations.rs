@@ -144,6 +144,17 @@ CREATE INDEX IF NOT EXISTS idx_saved_queries_profile_updated
     ON saved_queries(profile_id, updated_at_ms DESC);
 "#;
 
+fn apply_migration_v5(conn: &Connection) -> CairnResult<()> {
+    if !table_has_column(conn, "connection_profiles", "cloud_auth_json")? {
+        conn.execute(
+            "ALTER TABLE connection_profiles ADD COLUMN cloud_auth_json TEXT",
+            [],
+        )
+        .map_err(map_store_err)?;
+    }
+    record_version_if_missing(conn, 5)
+}
+
 pub fn run_migrations(conn: &Connection) -> CairnResult<()> {
     conn.execute_batch("BEGIN IMMEDIATE")
         .map_err(map_store_err)?;
@@ -153,6 +164,7 @@ pub fn run_migrations(conn: &Connection) -> CairnResult<()> {
         apply_version(conn, 2, MIGRATION_V2)?;
         apply_migration_v3(conn)?;
         apply_version(conn, 4, MIGRATION_V4)?;
+        apply_migration_v5(conn)?;
         Ok(())
     })();
 

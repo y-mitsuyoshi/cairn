@@ -265,6 +265,7 @@ async fn tauri_ipc_isolates_credentials_from_profile_store_and_caches_schema() {
                 tls_enabled: true,
                 ssh_enabled: false,
                 extra_options_json: None,
+                cloud_auth: None,
             },
             password: Some("vault-only-secret".to_string()),
             secrets: None,
@@ -305,6 +306,7 @@ async fn tauri_ipc_isolates_credentials_from_profile_store_and_caches_schema() {
                 tls_enabled: false,
                 ssh_enabled: false,
                 extra_options_json: None,
+                cloud_auth: None,
             },
             password: None,
             secrets: None,
@@ -562,6 +564,8 @@ async fn tauri_ipc_spanner_sidecar_resolution_and_connect() {
             emulator_host: Some("mock://local".to_string()),
             access_token: None,
             read_timestamp_rfc3339: None,
+            cloud_auth: None,
+            gcp_service_account_json: None,
         },
     )
     .await
@@ -737,6 +741,7 @@ async fn tauri_ipc_kv_saved_profile_auth_scan_get_and_execute() {
                 tls_enabled: false,
                 ssh_enabled: false,
                 extra_options_json: None,
+                cloud_auth: None,
             },
             password: Some("p@ss:valkey/1".to_string()),
             secrets: None,
@@ -872,6 +877,7 @@ async fn tauri_ipc_saved_profile_percent_encoded_userinfo_is_not_double_encoded(
                 tls_enabled: false,
                 ssh_enabled: false,
                 extra_options_json: None,
+                cloud_auth: None,
             },
             password: Some("s3cr@t".to_string()),
             secrets: None,
@@ -1203,6 +1209,7 @@ async fn tauri_ipc_format_explain_ddl_ping_ro_toggle_export_history_and_known_ho
                 tls_enabled: true,
                 ssh_enabled: true,
                 extra_options_json: Some(r#"{"sshHost":"bastion.staging"}"#.to_string()),
+                cloud_auth: None,
             },
             password: None,
             secrets: Some(secrets),
@@ -1666,6 +1673,7 @@ async fn tauri_ipc_clear_secrets_disk_export_and_explain_guards() {
         tls_enabled: true,
         ssh_enabled: true,
         extra_options_json: None,
+        cloud_auth: None,
     };
 
     save_profile_impl(
@@ -3209,6 +3217,7 @@ async fn tauri_ipc_round4_table_info_cursor_ddl_diff_profiles_json_and_locale() 
                 extra_options_json: Some(
                     r##"{"color":"#C25934","folder":"Analytics","favorite":true}"##.to_string(),
                 ),
+                cloud_auth: None,
             },
             password: Some("NEVER_EXPORT_THIS_SECRET_999".to_string()),
             secrets: None,

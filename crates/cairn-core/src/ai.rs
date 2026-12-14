@@ -467,6 +467,12 @@ fn engine_display_name(engine: EngineId) -> &'static str {
         EngineId::DynamoDb => "Amazon DynamoDB",
         EngineId::CouchDb => "Apache CouchDB",
         EngineId::Memcached => "Memcached",
+        EngineId::DuckDb => "DuckDB",
+        EngineId::Snowflake => "Snowflake",
+        EngineId::Athena => "Amazon Athena",
+        EngineId::Oracle => "Oracle Database",
+        EngineId::CosmosDb => "Azure Cosmos DB",
+        EngineId::Firestore => "Google Cloud Firestore",
     }
 }
 
@@ -481,6 +487,10 @@ fn dialect_display_name(dialect: SqlDialect) -> &'static str {
         SqlDialect::BigQuery => "BigQuery GoogleSQL",
         SqlDialect::Cql => "Cassandra CQL",
         SqlDialect::TSql => "SQL Server T-SQL",
+        SqlDialect::DuckDb => "DuckDB SQL",
+        SqlDialect::Snowflake => "Snowflake SQL",
+        SqlDialect::Athena => "Amazon Athena (Trino SQL)",
+        SqlDialect::Oracle => "Oracle SQL",
     }
 }
 
@@ -753,6 +763,12 @@ fn recognize_fence_language(raw_lang: &str) -> Option<(&'static str, RecognizedB
             "sql",
             RecognizedBlockKind::Sql(Some(SqlDialect::SpannerGoogleSql)),
         )),
+        "duckdb" => Some(("sql", RecognizedBlockKind::Sql(Some(SqlDialect::DuckDb)))),
+        "snowflake" => Some(("sql", RecognizedBlockKind::Sql(Some(SqlDialect::Snowflake)))),
+        "athena" | "trino" | "presto" => {
+            Some(("sql", RecognizedBlockKind::Sql(Some(SqlDialect::Athena))))
+        }
+        "oracle" | "plsql" => Some(("sql", RecognizedBlockKind::Sql(Some(SqlDialect::Oracle)))),
         "cql" | "cassandra" => Some(("cql", RecognizedBlockKind::Cql)),
         "json" => Some(("json", RecognizedBlockKind::Json)),
         "mongodb" | "mongo" | "mql" => Some(("mongodb", RecognizedBlockKind::MongoDb)),

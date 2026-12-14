@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use cairn_core::{
-    now_epoch_ms, CairnError, CairnResult, ConnectionConfig, EngineId, EnvironmentTag, Redactor,
+    now_epoch_ms, CairnError, CairnResult, CloudAuthConfig, ConnectionConfig, EngineId,
+    EnvironmentTag, Redactor,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,78 @@ pub fn validate_profile_has_no_secrets(cfg: &ConnectionConfig) -> CairnResult<()
         }
     }
 
+    if let Some(cloud_auth) = cfg.cloud_auth.as_ref() {
+        for (field, val) in [
+            ("cloud_auth.aws_profile", cloud_auth.aws_profile.as_deref()),
+            ("cloud_auth.aws_region", cloud_auth.aws_region.as_deref()),
+            (
+                "cloud_auth.aws_role_arn",
+                cloud_auth.aws_role_arn.as_deref(),
+            ),
+            (
+                "cloud_auth.gcp_project_id",
+                cloud_auth.gcp_project_id.as_deref(),
+            ),
+            (
+                "cloud_auth.gcp_cloud_sql_instance",
+                cloud_auth.gcp_cloud_sql_instance.as_deref(),
+            ),
+            (
+                "cloud_auth.azure_tenant_id",
+                cloud_auth.azure_tenant_id.as_deref(),
+            ),
+            (
+                "cloud_auth.azure_client_id",
+                cloud_auth.azure_client_id.as_deref(),
+            ),
+            (
+                "cloud_auth.azure_subscription_id",
+                cloud_auth.azure_subscription_id.as_deref(),
+            ),
+            ("cloud_auth.azure_scope", cloud_auth.azure_scope.as_deref()),
+            (
+                "cloud_auth.snowflake_account",
+                cloud_auth.snowflake_account.as_deref(),
+            ),
+            (
+                "cloud_auth.snowflake_warehouse",
+                cloud_auth.snowflake_warehouse.as_deref(),
+            ),
+            (
+                "cloud_auth.snowflake_role",
+                cloud_auth.snowflake_role.as_deref(),
+            ),
+            (
+                "cloud_auth.athena_workgroup",
+                cloud_auth.athena_workgroup.as_deref(),
+            ),
+            (
+                "cloud_auth.athena_output_location",
+                cloud_auth.athena_output_location.as_deref(),
+            ),
+            (
+                "cloud_auth.athena_catalog",
+                cloud_auth.athena_catalog.as_deref(),
+            ),
+            (
+                "cloud_auth.cosmos_database",
+                cloud_auth.cosmos_database.as_deref(),
+            ),
+            (
+                "cloud_auth.firestore_database",
+                cloud_auth.firestore_database.as_deref(),
+            ),
+            (
+                "cloud_auth.oracle_ords_schema",
+                cloud_auth.oracle_ords_schema.as_deref(),
+            ),
+        ] {
+            if let Some(v) = val {
+                validate_text_field_no_secrets(field, v)?;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -95,7 +168,7 @@ fn validate_text_field_no_secrets(field_name: &str, value: &str) -> CairnResult<
             "profile field `{field_name}` must not contain a PEM private key; store keys in OS Keychain"
         )));
     }
-    if looks_like_auth_header_value(value) {
+    if looks_like_auth_header_value(value) || Redactor::contains_bare_jwt(value) {
         return Err(CairnError::invalid_input(format!(
             "profile field `{field_name}` must not contain authorization credentials"
         )));
@@ -158,7 +231,7 @@ fn validate_json_value_no_secrets(val: &Value, depth: usize) -> CairnResult<()> 
                     "profile JSON value must not contain a PEM private key",
                 ));
             }
-            if looks_like_auth_header_value(s) {
+            if looks_like_auth_header_value(s) || Redactor::contains_bare_jwt(s) {
                 return Err(CairnError::invalid_input(
                     "profile JSON value must not contain authorization header credentials",
                 ));
@@ -199,7 +272,7 @@ impl ProfileRepo {
             .query_row(
                 "SELECT profile_id, name, engine, environment, read_only,
                         host, port, database_name, username, file_path,
-                        tls_enabled, ssh_enabled, extra_options_json
+                        tls_enabled, ssh_enabled, extra_options_json, cloud_auth_json
                  FROM connection_profiles WHERE profile_id = ?1",
                 params![profile_id.to_string()],
                 row_to_raw_profile,
@@ -220,7 +293,7 @@ impl ProfileRepo {
             .prepare(
                 "SELECT profile_id, name, engine, environment, read_only,
                         host, port, database_name, username, file_path,
-                        tls_enabled, ssh_enabled, extra_options_json
+                        tls_enabled, ssh_enabled, extra_options_json, cloud_auth_json
                  FROM connection_profiles ORDER BY updated_at_ms DESC",
             )
             .map_err(map_store_err)?;
@@ -397,14 +470,19 @@ impl ProfileRepo {
 fn upsert_profile_locked(conn: &Connection, cfg: &ConnectionConfig) -> CairnResult<()> {
     let engine_json = serde_json::to_string(&cfg.engine)?;
     let env_json = serde_json::to_string(&cfg.environment)?;
+    let cloud_auth_json = cfg
+        .cloud_auth
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let now = now_epoch_ms() as i64;
 
     conn.execute(
         "INSERT INTO connection_profiles (
             profile_id, name, engine, environment, read_only,
             host, port, database_name, username, file_path,
-            tls_enabled, ssh_enabled, extra_options_json, updated_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            tls_enabled, ssh_enabled, extra_options_json, cloud_auth_json, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(profile_id) DO UPDATE SET
             name = excluded.name,
             engine = excluded.engine,
@@ -418,6 +496,7 @@ fn upsert_profile_locked(conn: &Connection, cfg: &ConnectionConfig) -> CairnResu
             tls_enabled = excluded.tls_enabled,
             ssh_enabled = excluded.ssh_enabled,
             extra_options_json = excluded.extra_options_json,
+            cloud_auth_json = excluded.cloud_auth_json,
             updated_at_ms = excluded.updated_at_ms",
         params![
             cfg.profile_id.to_string(),
@@ -433,6 +512,7 @@ fn upsert_profile_locked(conn: &Connection, cfg: &ConnectionConfig) -> CairnResu
             i64::from(cfg.tls_enabled),
             i64::from(cfg.ssh_enabled),
             cfg.extra_options_json,
+            cloud_auth_json,
             now,
         ],
     )
@@ -614,6 +694,27 @@ fn is_allowed_non_secret_engine_option(canonical_key: &str) -> bool {
             | "replicaset"
             | "authsource"
             | "engineflavor"
+            | "cloudprovider"
+            | "cloudauthmode"
+            | "awsprofile"
+            | "awsregion"
+            | "awsrolearn"
+            | "gcpprojectid"
+            | "gcpcloudsqlinstance"
+            | "azuretenantid"
+            | "azureclientid"
+            | "azuresubscriptionid"
+            | "azurescope"
+            | "snowflakeaccount"
+            | "snowflakewarehouse"
+            | "snowflakerole"
+            | "athenaworkgroup"
+            | "athenaoutputlocation"
+            | "athenacatalog"
+            | "cosmosdatabase"
+            | "firestoredatabase"
+            | "oracleordsschema"
+            | "ordsbasepath"
     )
 }
 
@@ -631,6 +732,7 @@ struct RawProfileRow {
     tls_enabled: i64,
     ssh_enabled: i64,
     extra_options_json: Option<String>,
+    cloud_auth_json: Option<String>,
 }
 
 fn row_to_raw_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawProfileRow> {
@@ -648,6 +750,7 @@ fn row_to_raw_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawProfileRow
         tls_enabled: row.get(10)?,
         ssh_enabled: row.get(11)?,
         extra_options_json: row.get(12)?,
+        cloud_auth_json: row.get(13)?,
     })
 }
 
@@ -659,6 +762,13 @@ fn parse_raw_profile(raw: RawProfileRow) -> CairnResult<ConnectionConfig> {
     let port = raw
         .port
         .map(|p| u16::try_from(p).map_err(|_| CairnError::storage("port out of range")))
+        .transpose()?;
+    let cloud_auth: Option<CloudAuthConfig> = raw
+        .cloud_auth_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(serde_json::from_str)
         .transpose()?;
 
     Ok(ConnectionConfig {
@@ -675,5 +785,6 @@ fn parse_raw_profile(raw: RawProfileRow) -> CairnResult<ConnectionConfig> {
         tls_enabled: raw.tls_enabled != 0,
         ssh_enabled: raw.ssh_enabled != 0,
         extra_options_json: raw.extra_options_json,
+        cloud_auth,
     })
 }

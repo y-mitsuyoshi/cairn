@@ -136,8 +136,9 @@ describe("cairn Landing Page (App.tsx)", () => {
     expect(window.localStorage.getItem("cairn-web-theme")).toBe("light");
   });
 
-  it("lists all 20 supported databases cleanly across 4 categories", () => {
-    expect(TOTAL_SUPPORTED_DATABASES).toBe(20);
+  it("lists all 26 supported databases cleanly across 4 categories", () => {
+    expect(TOTAL_SUPPORTED_DATABASES).toBe(26);
+    expect(DATABASE_GROUPS).toHaveLength(4);
 
     act(() => {
       root.render(
@@ -152,9 +153,20 @@ describe("cairn Landing Page (App.tsx)", () => {
     });
 
     const allEngines = DATABASE_GROUPS.flatMap((group) => group.engines);
-    expect(allEngines).toHaveLength(20);
+    expect(allEngines).toHaveLength(26);
     for (const engine of allEngines) {
       expect(container.textContent, `missing database ${engine.name}`).toContain(engine.name);
+    }
+
+    for (const newEngine of [
+      "Oracle",
+      "DuckDB",
+      "Snowflake",
+      "Amazon Athena",
+      "Azure Cosmos DB",
+      "Cloud Firestore",
+    ]) {
+      expect(container.textContent, `missing v0.2.0 database ${newEngine}`).toContain(newEngine);
     }
 
     // Verify interactive workspace preview tabs (SQL -> ER Diagram -> Document & KV)
@@ -174,7 +186,28 @@ describe("cairn Landing Page (App.tsx)", () => {
     expect(container.textContent).toContain("Extended JSON");
     expect(container.textContent).toContain("session:usr_4192");
 
-    // Verify database category filter narrows list cleanly
+    // Verify database category filters narrow list cleanly across categories
+    const analyticalFilter = container.querySelector<HTMLButtonElement>(
+      '[data-testid="db-filter-analytical"]',
+    );
+    expect(analyticalFilter).not.toBeNull();
+    act(() => {
+      analyticalFilter!.click();
+    });
+    expect(container.textContent).toContain("DuckDB");
+    expect(container.textContent).toContain("Snowflake");
+    expect(container.textContent).toContain("Amazon Athena");
+
+    const documentFilter = container.querySelector<HTMLButtonElement>(
+      '[data-testid="db-filter-document"]',
+    );
+    expect(documentFilter).not.toBeNull();
+    act(() => {
+      documentFilter!.click();
+    });
+    expect(container.textContent).toContain("Azure Cosmos DB");
+    expect(container.textContent).toContain("Cloud Firestore");
+
     const kvFilter = container.querySelector<HTMLButtonElement>('[data-testid="db-filter-keyValue"]');
     expect(kvFilter).not.toBeNull();
     act(() => {
@@ -182,6 +215,54 @@ describe("cairn Landing Page (App.tsx)", () => {
     });
     expect(container.textContent).toContain("Redis");
     expect(container.textContent).toContain("Memcached");
+  });
+
+  it("renders Cloud Native IAM & Cloud Explorer in en and ja without hardcoded DB counts in headlines", () => {
+    act(() => {
+      root.render(
+        <App
+          initialLocale="en"
+          initialTheme="light"
+          initialOs="windows"
+          initialManifest={FALLBACK_MANIFEST}
+          skipManifestFetch
+        />,
+      );
+    });
+
+    const cloudCard = container.querySelector<HTMLElement>('[data-testid="feature-cloud-iam"]');
+    expect(cloudCard).not.toBeNull();
+    expect(cloudCard?.textContent).toContain("Cloud Native IAM & Cloud Explorer");
+    expect(cloudCard?.textContent).toContain("~/.aws/config");
+    expect(cloudCard?.textContent).toContain("AWS SSO");
+    expect(cloudCard?.textContent).toContain("ADC");
+    expect(cloudCard?.textContent).toContain("Entra ID");
+    expect(cloudCard?.textContent).toContain("Air-Gapped");
+
+    for (const heading of Array.from(container.querySelectorAll("h1, h2, h3"))) {
+      expect(heading.textContent, `hardcoded DB count in en heading: ${heading.textContent}`).not.toMatch(
+        /\b(20|26)\b/,
+      );
+    }
+
+    const select = container.querySelector<HTMLSelectElement>("#cairn-lang-select");
+    expect(select).not.toBeNull();
+    act(() => {
+      setSelectValue(select!, "ja");
+    });
+
+    expect(cloudCard?.textContent).toContain("クラウドネイティブ IAM 認証と Cloud Explorer");
+    expect(cloudCard?.textContent).toContain("~/.aws/config");
+    expect(cloudCard?.textContent).toContain("AWS SSO");
+    expect(cloudCard?.textContent).toContain("ADC");
+    expect(cloudCard?.textContent).toContain("Entra ID");
+    expect(cloudCard?.textContent).toContain("Air-Gapped");
+
+    for (const heading of Array.from(container.querySelectorAll("h1, h2, h3"))) {
+      expect(heading.textContent, `hardcoded DB count in ja heading: ${heading.textContent}`).not.toMatch(
+        /\b(20|26)\b/,
+      );
+    }
   });
 
   it("shows Microsoft Store CTA alongside direct .exe for Windows when microsoftStoreUrl is valid and rejects unsafe URLs", () => {

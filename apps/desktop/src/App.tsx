@@ -5,14 +5,17 @@ import { SchemaExplorer } from "./components/SchemaExplorer";
 import type { SqlEditorHandle } from "./components/SqlEditor";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { WelcomeWorkspace } from "./components/WelcomeWorkspace";
+import { ScriptStructurePopover } from "./components/editor/ScriptStructurePopover";
 import { PendingChangesBar } from "./components/grid/PendingChangesBar";
 import type { PaletteCommand } from "./components/palette/CommandPalette";
 import { ErrorBanner } from "./components/ui/ErrorBanner";
 import {
+  IconChevronDown,
   IconClose,
   IconColumns,
   IconCopy,
   IconGitCompare,
+  IconHistory,
   IconMessageSquare,
   IconPin,
   IconPlay,
@@ -20,10 +23,12 @@ import {
   IconSearch,
 } from "./components/ui/Icons";
 import { Kbd } from "./components/ui/Kbd";
+import { PopoverMenu } from "./components/ui/PopoverMenu";
 import { StatusBar } from "./components/ui/StatusBar";
 import { ToastContainer } from "./components/ui/ToastContainer";
 import { SUPPORTED_LOCALES, useI18n } from "./i18n";
 import {
+  type CloudDiscoveredResource,
   type EngineId,
   type EnvironmentTag,
   type ParamBindValue,
@@ -48,6 +53,11 @@ import {
 } from "./utils/engineCatalog";
 import type { ErrorRecoveryAction } from "./utils/errorDiagnosis";
 import { quoteQualifiedTableName, quoteSqlIdentifier } from "./utils/exportData";
+import { recordLocalHistorySnapshot } from "./utils/localHistory";
+import {
+  type SqlExecutionMode,
+  extractExecutionTarget,
+} from "./utils/sqlExecutionScope";
 import { buildSelectLimitSql, findTableMeta } from "./utils/sqlUtils";
 
 const LazySqlEditor = lazy(() =>
@@ -133,14 +143,31 @@ const LazyCreateTableModal = lazy(() =>
 const LazySchemaDiffModal = lazy(() =>
   import("./components/modals/SchemaDiffModal").then((m) => ({ default: m.SchemaDiffModal })),
 );
-const LazyDataDiffModal = lazy(() =>
-  import("./components/modals/DataDiffModal").then((m) => ({ default: m.DataDiffModal })),
+const LazyResultCompareModal = lazy(() =>
+  import("./components/results/ResultCompareModal").then((m) => ({
+    default: m.ResultCompareModal,
+  })),
+);
+const LazyLocalHistoryModal = lazy(() =>
+  import("./components/editor/LocalHistoryModal").then((m) => ({
+    default: m.LocalHistoryModal,
+  })),
+);
+const LazyNotebookConsoleView = lazy(() =>
+  import("./components/editor/NotebookConsoleView").then((m) => ({
+    default: m.NotebookConsoleView,
+  })),
 );
 const LazyShortcutsModal = lazy(() =>
   import("./components/modals/ShortcutsModal").then((m) => ({ default: m.ShortcutsModal })),
 );
 const LazyAiAssistantDrawer = lazy(() =>
   import("./components/ai/AiAssistantDrawer").then((m) => ({ default: m.AiAssistantDrawer })),
+);
+const LazyCloudExplorerModal = lazy(() =>
+  import("./components/cloud/CloudExplorerModal").then((m) => ({
+    default: m.CloudExplorerModal,
+  })),
 );
 
 export interface AppProps {
@@ -374,12 +401,14 @@ const SqlEditorSection = memo(function SqlEditorSection({
   store,
   heightPx,
   onOpenSavedQueries,
+  onOpenLocalHistory,
   onPromptParams,
   onCursorOffsetChange,
 }: {
   store: typeof useSessionStore;
   heightPx: number;
   onOpenSavedQueries: () => void;
+  onOpenLocalHistory: () => void;
   onPromptParams: (
     sql: string,
     specs: QueryParamSpec[],
@@ -389,7 +418,11 @@ const SqlEditorSection = memo(function SqlEditorSection({
 }) {
   const { t } = useI18n();
   const editorRef = useRef<SqlEditorHandle | null>(null);
+  const lastRecordedEditSqlRef = useRef<string>("");
   const activeTabId = store((s) => s.activeTabId);
+  const activeTabTitle = store(
+    (s) => s.tabs.find((tab) => tab.id === s.activeTabId)?.title ?? "Query",
+  );
   const activeTabIdsKey = store((s) => s.tabs.map((tab) => tab.id).join("\u0000"));
   const activeTabIds = useMemo(
     () => activeTabIdsKey.split("\u0000").filter(Boolean),
@@ -400,11 +433,20 @@ const SqlEditorSection = memo(function SqlEditorSection({
   const spannerDialect = store((s) => s.spannerDialect);
   const schema = store((s) => s.schema);
   const sql = store((s) => s.sql);
+  const sqlViewMode = store((s) => s.sqlViewMode);
+  const sqlExecutionMode = store((s) => s.sqlExecutionMode);
+  const txMode = store((s) => s.txMode);
+  const inManualTx = store((s) => s.inManualTx);
   const theme = store((s) => s.appSettings.theme);
   const environment = store((s) => s.environment);
   const isExecuting = store((s) => s.isExecuting);
 
   const setSql = store((s) => s.setSql);
+  const setSqlViewMode = store((s) => s.setSqlViewMode);
+  const setSqlExecutionMode = store((s) => s.setSqlExecutionMode);
+  const setTxMode = store((s) => s.setTxMode);
+  const commitManualTx = store((s) => s.commitManualTx);
+  const rollbackManualTx = store((s) => s.rollbackManualTx);
   const extractSqlParams = store((s) => s.extractSqlParams);
   const executeQuery = store((s) => s.executeQuery);
   const executeSqlText = store((s) => s.executeSqlText);
@@ -417,15 +459,50 @@ const SqlEditorSection = memo(function SqlEditorSection({
 
   const isProd = (connection?.environment ?? environment) === "production";
 
-  const handleRun = useCallback(
-    (selectedSql?: string) => {
+  // Automatically capture significant edits in Local History (debounced, deduplicated, redacted)
+  useEffect(() => {
+    const trimmed = sql.trim();
+    if (!trimmed) return;
+    const prev = lastRecordedEditSqlRef.current;
+    if (Math.abs(trimmed.length - prev.length) < 20) return;
+    const timer = setTimeout(() => {
+      recordLocalHistorySnapshot(activeTabId, sql, "edit", { tabTitle: activeTabTitle });
+      lastRecordedEditSqlRef.current = trimmed;
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [activeTabId, activeTabTitle, sql]);
+
+  const executeWithMode = useCallback(
+    (mode: SqlExecutionMode, selectedSqlOverride?: string) => {
       const cur = store.getState();
       if (!cur.connection || cur.isExecuting) {
         return;
       }
-      const sel = selectedSql ?? editorRef.current?.getSelectedSql() ?? "";
-      const isSelection = sel.trim().length > 0;
-      const sqlToRun = isSelection ? sel : cur.sql;
+      const offsets = editorRef.current?.getSelectionOffsets() ?? { cursor: 0, start: 0, end: 0 };
+      const selText = selectedSqlOverride ?? editorRef.current?.getSelectedSql() ?? "";
+      const hasSel = selText.trim().length > 0;
+
+      let sqlToRun: string;
+      let isFullActiveEditor = false;
+      if (selectedSqlOverride !== undefined && hasSel) {
+        sqlToRun = selectedSqlOverride;
+      } else if (mode === "full_script" && hasSel) {
+        sqlToRun = selText;
+      } else if (mode === "full_script") {
+        sqlToRun = cur.sql;
+        isFullActiveEditor = true;
+      } else {
+        const target = extractExecutionTarget(
+          cur.sql,
+          offsets.cursor,
+          offsets.start,
+          offsets.end,
+          mode,
+        );
+        sqlToRun = target.sql;
+        isFullActiveEditor = false;
+      }
+
       if (!sqlToRun.trim()) {
         return;
       }
@@ -433,14 +510,21 @@ const SqlEditorSection = memo(function SqlEditorSection({
       void extractSqlParams(sqlToRun).then((specs) => {
         if (specs.length > 0) {
           onPromptParams(sqlToRun, specs, "execute");
-        } else if (isSelection) {
-          void executeSqlText(sel);
-        } else {
+        } else if (isFullActiveEditor) {
           void executeQuery(false);
+        } else {
+          void executeSqlText(sqlToRun);
         }
       });
     },
     [executeQuery, executeSqlText, extractSqlParams, onPromptParams, store],
+  );
+
+  const handleRun = useCallback(
+    (selectedSql?: string) => {
+      executeWithMode(store.getState().sqlExecutionMode, selectedSql);
+    },
+    [executeWithMode, store],
   );
 
   const handleRunCurrent = useCallback(
@@ -485,29 +569,70 @@ const SqlEditorSection = memo(function SqlEditorSection({
     });
   }, [openAiDrawer, sendAiAssist, store, t]);
 
+  const runScopeOptions: ReadonlyArray<{ mode: SqlExecutionMode; label: string }> = [
+    { mode: "cursor_statement", label: t("editor.runScopeCursor") },
+    { mode: "smallest_statement", label: t("editor.runScopeSmallest") },
+    { mode: "largest_statement", label: t("editor.runScopeLargest") },
+    { mode: "selection", label: t("editor.runScopeSelection") },
+    { mode: "full_script", label: t("editor.runScopeScript") },
+  ];
+
   return (
     <>
       <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5">
-        <button
-          type="button"
-          disabled={!connection || isExecuting}
-          onClick={() => handleRun()}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-solid)] px-3 py-1 text-xs font-semibold text-[var(--accent-fg)] transition hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
-        >
-          <IconPlay size={11} />
-          <span>{isExecuting ? t("editor.running") : t("editor.run")}</span>
-          <Kbd shortcut="Mod+Enter" className="hidden border-white/25 bg-white/15 text-white sm:inline-flex" />
-        </button>
-        <button
-          type="button"
-          disabled={!connection || !sql.trim() || isExecuting}
-          onClick={() => handleRunCurrent()}
-          title="Execute only the SQL statement under the cursor (Cmd/Ctrl+R)"
-          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
-        >
-          <span>{t("editor.runCurrent")}</span>
-          <Kbd shortcut="Mod+R" className="hidden md:inline-flex" />
-        </button>
+        {/* Smart Run Split-Button */}
+        <div className="inline-flex items-stretch">
+          <button
+            type="button"
+            disabled={!connection || isExecuting}
+            onClick={() => handleRun()}
+            className="inline-flex items-center gap-1.5 rounded-l-lg bg-[var(--accent-solid)] px-3 py-1 text-xs font-semibold text-[var(--accent-fg)] transition hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
+          >
+            <IconPlay size={11} />
+            <span>{isExecuting ? t("editor.running") : t("editor.run")}</span>
+            <Kbd shortcut="Mod+Enter" className="hidden border-white/25 bg-white/15 text-white sm:inline-flex" />
+          </button>
+          <PopoverMenu
+            align="left"
+            widthClass="w-52"
+            trigger={({ toggle }) => (
+              <button
+                type="button"
+                disabled={!connection || isExecuting}
+                onClick={toggle}
+                aria-label="Execution scope options"
+                data-testid="smart-run-dropdown"
+                className="inline-flex items-center justify-center rounded-r-lg border-l border-white/20 bg-[var(--accent-solid)] px-1.5 text-[var(--accent-fg)] transition hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
+              >
+                <IconChevronDown size={11} />
+              </button>
+            )}
+          >
+            {({ close }) => (
+              <div data-testid="smart-run-menu" className="px-1 text-xs">
+                {runScopeOptions.map((opt) => (
+                  <button
+                    key={opt.mode}
+                    type="button"
+                    onClick={() => {
+                      setSqlExecutionMode(opt.mode);
+                      close();
+                      executeWithMode(opt.mode);
+                    }}
+                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left ${
+                      sqlExecutionMode === opt.mode
+                        ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent)]"
+                        : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </PopoverMenu>
+        </div>
+
         <button
           type="button"
           disabled={!sql.trim() || isExecuting}
@@ -535,14 +660,16 @@ const SqlEditorSection = memo(function SqlEditorSection({
         >
           {t("editor.explainAnalyze")}
         </button>
-        <button
-          type="button"
-          onClick={() => editorRef.current?.openFind()}
-          title="Find & Replace in SQL (Cmd/Ctrl+F)"
-          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          {t("editor.find")}
-        </button>
+        {sqlViewMode === "editor" ? (
+          <button
+            type="button"
+            onClick={() => editorRef.current?.openFind()}
+            title="Find & Replace in SQL (Cmd/Ctrl+F)"
+            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            {t("editor.find")}
+          </button>
+        ) : null}
         <button
           type="button"
           disabled={!sql.trim()}
@@ -552,6 +679,50 @@ const SqlEditorSection = memo(function SqlEditorSection({
         >
           {t("ai.explainAction")}
         </button>
+
+        {/* Compact Transaction Control (Auto / Manual + progressive Commit/Rollback) */}
+        <div className="inline-flex items-center gap-1">
+          <button
+            type="button"
+            data-testid="tx-mode-toggle"
+            disabled={!connection || isExecuting}
+            onClick={() => void setTxMode(txMode === "auto" ? "manual" : "auto")}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition disabled:opacity-40 ${
+              txMode === "manual"
+                ? "border-[var(--env-staging)]/50 bg-[var(--env-staging-soft)] text-[var(--env-staging)]"
+                : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            {inManualTx ? (
+              <span
+                data-testid="tx-active-dot"
+                className="inline-block h-1.5 w-1.5 rounded-full bg-[var(--env-staging)]"
+              />
+            ) : null}
+            <span>{txMode === "manual" ? t("editor.txManual") : t("editor.txAuto")}</span>
+          </button>
+          {txMode === "manual" ? (
+            <>
+              <button
+                type="button"
+                disabled={!connection || isExecuting}
+                onClick={() => void commitManualTx()}
+                className="rounded-lg border border-[var(--env-dev)]/45 bg-[var(--env-dev-soft)] px-2 py-1 text-[11px] font-semibold text-[var(--env-dev)] hover:opacity-90 disabled:opacity-40"
+              >
+                {t("editor.txCommit")}
+              </button>
+              <button
+                type="button"
+                disabled={!connection || isExecuting}
+                onClick={() => void rollbackManualTx()}
+                className="rounded-lg border border-[var(--env-prod)]/45 bg-[var(--env-prod-soft)] px-2 py-1 text-[11px] font-semibold text-[var(--env-prod)] hover:opacity-90 disabled:opacity-40"
+              >
+                {t("editor.txRollback")}
+              </button>
+            </>
+          ) : null}
+        </div>
+
         {isExecuting ? (
           <button
             type="button"
@@ -561,36 +732,117 @@ const SqlEditorSection = memo(function SqlEditorSection({
             {t("editor.cancel")}
           </button>
         ) : null}
+
+        {/* Right-aligned progressive power tools: Editor|Notebook, Outline, Local History */}
+        <div className="ml-auto flex items-center gap-1.5">
+          <div
+            role="tablist"
+            aria-label="SQL view mode"
+            className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sqlViewMode === "editor"}
+              onClick={() => setSqlViewMode("editor")}
+              className={`rounded-md px-2 py-0.5 font-medium transition ${
+                sqlViewMode === "editor"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {t("editor.modeEditor")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sqlViewMode === "notebook"}
+              onClick={() => setSqlViewMode("notebook")}
+              className={`rounded-md px-2 py-0.5 font-medium transition ${
+                sqlViewMode === "notebook"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {t("editor.modeNotebook")}
+            </button>
+          </div>
+
+          {sqlViewMode === "editor" ? (
+            <ScriptStructurePopover
+              sql={sql}
+              disabled={!connection || isExecuting}
+              onJumpTo={(item) => {
+                editorRef.current?.selectRange(item.startOffset, item.endOffset);
+              }}
+              onRunItem={(item) => {
+                const slice = sql.slice(item.startOffset, item.endOffset).trim();
+                if (slice) {
+                  void executeSqlText(slice);
+                }
+              }}
+            />
+          ) : null}
+
+          <button
+            type="button"
+            onClick={onOpenLocalHistory}
+            title={t("editor.localHistory")}
+            aria-label={t("editor.localHistory")}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <IconHistory size={12} />
+            <span className="hidden xl:inline">{t("editor.localHistory")}</span>
+          </button>
+        </div>
       </div>
 
-      <Suspense
-        fallback={
-          <div
-            style={{ height: `${heightPx}px` }}
-            className="flex shrink-0 items-center justify-center border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--text-muted)]"
-          >
-            {t("common.loading")}
-          </div>
-        }
-      >
-        <LazySqlEditor
-          editorRef={editorRef}
-          tabId={activeTabId}
-          activeTabIds={activeTabIds}
-          value={sql}
-          engine={connection?.engine ?? engine}
-          spannerDialect={spannerDialect}
-          schema={schema}
-          theme={theme}
-          isProduction={isProd}
-          heightPx={heightPx}
-          onChange={setSql}
-          onExecute={handleRun}
-          onRunCurrent={handleRunCurrent}
-          onCursorOffsetChange={onCursorOffsetChange}
-          onSaveSnippet={onOpenSavedQueries}
-        />
-      </Suspense>
+      {sqlViewMode === "notebook" ? (
+        <Suspense
+          fallback={
+            <div className="flex flex-1 items-center justify-center bg-[var(--bg-canvas)] text-xs text-[var(--text-muted)]">
+              {t("common.loading")}
+            </div>
+          }
+        >
+          <LazyNotebookConsoleView
+            sql={sql}
+            connected={Boolean(connection)}
+            isExecuting={isExecuting}
+            onChangeSql={setSql}
+            onExecuteCell={(cellSql) => executeSqlText(cellSql)}
+          />
+        </Suspense>
+      ) : (
+        <Suspense
+          fallback={
+            <div
+              style={{ height: `${heightPx}px` }}
+              className="flex shrink-0 items-center justify-center border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--text-muted)]"
+            >
+              {t("common.loading")}
+            </div>
+          }
+        >
+          <LazySqlEditor
+            editorRef={editorRef}
+            tabId={activeTabId}
+            activeTabIds={activeTabIds}
+            value={sql}
+            engine={connection?.engine ?? engine}
+            spannerDialect={spannerDialect}
+            schema={schema}
+            theme={theme}
+            isProduction={isProd}
+            heightPx={heightPx}
+            onChange={setSql}
+            onExecute={handleRun}
+            onRunCurrent={handleRunCurrent}
+            onCursorOffsetChange={onCursorOffsetChange}
+            onSaveSnippet={onOpenSavedQueries}
+          />
+        </Suspense>
+      )}
     </>
   );
 });
@@ -603,6 +855,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   onOpenDataDiff,
   onImportTable,
   onOpenSavedQueries,
+  onOpenLocalHistory,
   onPromptParams,
   onCursorOffsetChange,
   onLaunchDemo,
@@ -615,6 +868,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   onOpenDataDiff: () => void;
   onImportTable: (namespace: string, table: string) => void;
   onOpenSavedQueries: () => void;
+  onOpenLocalHistory: () => void;
   onPromptParams: (
     sql: string,
     specs: QueryParamSpec[],
@@ -644,11 +898,13 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   const pendingConfirmation = store((s) => s.pendingConfirmation);
   const errorMessage = store((s) => s.errorMessage);
   const workspaceMode = store((s) => s.workspaceMode);
+  const sqlViewMode = store((s) => s.sqlViewMode);
   const activeTable = store((s) => s.activeTable);
   const tableInfo = store((s) => s.tableInfo);
   const isLoadingTableInfo = store((s) => s.isLoadingTableInfo);
   const fkNavHistory = store((s) => s.fkNavHistory);
   const pinnedResults = store((s) => s.pinnedResults);
+  const resultSnapshots = store((s) => s.resultSnapshots);
 
   const refreshSchema = store((s) => s.refreshSchema);
   const setSql = store((s) => s.setSql);
@@ -660,6 +916,8 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   const popFkHistory = store((s) => s.popFkHistory);
   const pinCurrentResult = store((s) => s.pinCurrentResult);
   const unpinResult = store((s) => s.unpinResult);
+  const renameResultSnapshot = store((s) => s.renameResultSnapshot);
+  const removeResultSnapshot = store((s) => s.removeResultSnapshot);
   const buildDdlSql = store((s) => s.buildDdlSql);
   const exportSqlDumpToFile = store((s) => s.exportSqlDumpToFile);
   const executeQuery = store((s) => s.executeQuery);
@@ -681,6 +939,9 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   const [sidebarWidthPx, setSidebarWidthPx] = useState(252);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activePinId, setActivePinId] = useState<string | null>(null);
+  const [activeSnapshotId, setActiveSnapshotId] = useState<string | null>(null);
+  const [renamingSnapId, setRenamingSnapId] = useState<string | null>(null);
+  const [renameSnapDraft, setRenameSnapDraft] = useState("");
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -690,12 +951,18 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
     };
   }, []);
 
-  // Reset active pinned view if the pin is removed or tab changes
+  // Reset active pinned/snapshot view if removed or tab changes
   useEffect(() => {
     if (activePinId && !pinnedResults.some((p) => p.id === activePinId)) {
       setActivePinId(null);
     }
   }, [activePinId, pinnedResults]);
+
+  useEffect(() => {
+    if (activeSnapshotId && !resultSnapshots.some((s) => s.id === activeSnapshotId)) {
+      setActiveSnapshotId(null);
+    }
+  }, [activeSnapshotId, resultSnapshots]);
 
   const activeEngine = connection?.engine ?? engine;
   const effectiveRo = connection?.readOnly ?? readOnly;
@@ -900,25 +1167,43 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   const activePinned = activePinId
     ? pinnedResults.find((p) => p.id === activePinId) ?? null
     : null;
+  const activeSnapshot = !activePinned && activeSnapshotId
+    ? resultSnapshots.find((s) => s.id === activeSnapshotId) ?? null
+    : null;
+  const viewingSnapshot = activePinned ?? activeSnapshot;
 
   const pinnedMeta = useMemo<QueryResultMeta | null>(() => {
-    if (!activePinned) return null;
+    if (!viewingSnapshot) return null;
     return {
       session_id: null,
-      columns: activePinned.pageData.columns.map((c) => ({
+      columns: viewingSnapshot.pageData.columns.map((c) => ({
         name: c.name,
         data_type: c.typeLabel,
         nullable: true,
       })),
-      total_rows: activePinned.pageData.rowCount,
+      total_rows: viewingSnapshot.pageData.rowCount,
       rows_affected: null,
-      elapsed_ms: 0,
+      elapsed_ms:
+        "elapsedMs" in viewingSnapshot && typeof viewingSnapshot.elapsedMs === "number"
+          ? viewingSnapshot.elapsedMs
+          : 0,
       is_result_set: true,
     };
-  }, [activePinned]);
+  }, [viewingSnapshot]);
 
   const showModeBar = Boolean(connection);
   const showSqlEditor = !showModeBar || workspaceMode === "query";
+  const isNotebookActive = showSqlEditor && sqlViewMode === "notebook";
+  const canCompareResults = resultSnapshots.length >= 2 || pinnedResults.length > 0;
+
+  const commitSnapRename = () => {
+    if (renamingSnapId) {
+      if (renameSnapDraft.trim()) {
+        renameResultSnapshot(renamingSnapId, renameSnapDraft.trim());
+      }
+      setRenamingSnapId(null);
+    }
+  };
 
   return (
     <div className="flex min-h-0 flex-1">
@@ -1144,26 +1429,32 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                   store={store}
                   heightPx={editorHeightPx}
                   onOpenSavedQueries={onOpenSavedQueries}
+                  onOpenLocalHistory={onOpenLocalHistory}
                   onPromptParams={onPromptParams}
                   onCursorOffsetChange={onCursorOffsetChange}
                 />
 
-                {/* Draggable vertical split handle */}
-                <div
-                  role="separator"
-                  aria-orientation="horizontal"
-                  aria-label="Resize SQL editor"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    handleStartSplitDrag(e.clientY);
-                  }}
-                  className="h-1.5 shrink-0 cursor-row-resize bg-[var(--border-subtle)] transition-colors hover:bg-[var(--accent)]/60"
-                />
+                {!isNotebookActive ? (
+                  <div
+                    role="separator"
+                    aria-orientation="horizontal"
+                    aria-label="Resize SQL editor"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      handleStartSplitDrag(e.clientY);
+                    }}
+                    className="h-1.5 shrink-0 cursor-row-resize bg-[var(--border-subtle)] transition-colors hover:bg-[var(--accent)]/60"
+                  />
+                ) : null}
               </>
             ) : null}
 
-            {/* Multi-Statement Result Switcher + Pinned Results Strip */}
-            {resultSets.length > 1 || pinnedResults.length > 0 || pageData ? (
+            {/* Multi-Statement / Named Result Tabs + Pinned Results Strip */}
+            {!isNotebookActive &&
+            (resultSets.length > 1 ||
+              resultSnapshots.length > 0 ||
+              pinnedResults.length > 0 ||
+              pageData) ? (
               <div
                 role="tablist"
                 aria-label="Statement results"
@@ -1176,14 +1467,15 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                         key={rs.statementIndex}
                         type="button"
                         role="tab"
-                        aria-selected={!activePinId && idx === activeResultIndex}
+                        aria-selected={!viewingSnapshot && idx === activeResultIndex}
                         onClick={() => {
                           setActivePinId(null);
+                          setActiveSnapshotId(null);
                           void selectResultSet(idx);
                         }}
                         title={rs.sqlPreview}
                         className={`rounded-md px-2 py-0.5 font-mono transition ${
-                          !activePinId && idx === activeResultIndex
+                          !viewingSnapshot && idx === activeResultIndex
                             ? "bg-[var(--accent-solid)] text-[var(--accent-fg)]"
                             : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                         }`}
@@ -1192,14 +1484,87 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                         {rs.isResultSet ? `(${rs.totalRows})` : `(${rs.rowsAffected ?? 0} aff)`}
                       </button>
                     ))
+                  ) : resultSnapshots.length > 0 ? (
+                    resultSnapshots.map((snap, idx) => {
+                      const isLatest = idx === resultSnapshots.length - 1;
+                      const selected =
+                        !activePinId &&
+                        (activeSnapshotId === snap.id || (!activeSnapshotId && isLatest));
+                      return (
+                        <div
+                          key={snap.id}
+                          data-testid="named-result-tab"
+                          className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono transition ${
+                            selected
+                              ? "border-[var(--accent)]/50 bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                              : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                          }`}
+                        >
+                          {renamingSnapId === snap.id ? (
+                            <input
+                              type="text"
+                              aria-label="Rename result tab"
+                              autoFocus
+                              value={renameSnapDraft}
+                              onChange={(e) => setRenameSnapDraft(e.target.value)}
+                              onBlur={commitSnapRename}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  commitSnapRename();
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  setRenamingSnapId(null);
+                                }
+                              }}
+                              className="w-24 rounded border border-[var(--accent)] bg-[var(--bg-canvas)] px-1 py-0 text-[11px] text-[var(--text-primary)] focus:outline-none"
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={selected}
+                              title={`${snap.label} — ${snap.sqlPreview} (double-click to rename)`}
+                              onClick={() => {
+                                setActivePinId(null);
+                                setActiveSnapshotId(isLatest ? null : snap.id);
+                              }}
+                              onDoubleClick={() => {
+                                setRenamingSnapId(snap.id);
+                                setRenameSnapDraft(snap.label);
+                              }}
+                              className="max-w-36 truncate"
+                            >
+                              {snap.label} ({snap.totalRows.toLocaleString()})
+                            </button>
+                          )}
+                          {resultSnapshots.length > 1 ? (
+                            <button
+                              type="button"
+                              aria-label={`Close result ${snap.label}`}
+                              onClick={() => {
+                                if (activeSnapshotId === snap.id) setActiveSnapshotId(null);
+                                removeResultSnapshot(snap.id);
+                              }}
+                              className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--env-prod)]"
+                            >
+                              <IconClose size={9} />
+                            </button>
+                          ) : null}
+                        </div>
+                      );
+                    })
                   ) : pageData ? (
                     <button
                       type="button"
                       role="tab"
-                      aria-selected={!activePinId}
-                      onClick={() => setActivePinId(null)}
+                      aria-selected={!viewingSnapshot}
+                      onClick={() => {
+                        setActivePinId(null);
+                        setActiveSnapshotId(null);
+                      }}
                       className={`rounded-md px-2 py-0.5 font-mono transition ${
-                        !activePinId
+                        !viewingSnapshot
                           ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                       }`}
@@ -1222,7 +1587,10 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                       >
                         <button
                           type="button"
-                          onClick={() => setActivePinId(pin.id)}
+                          onClick={() => {
+                            setActiveSnapshotId(null);
+                            setActivePinId(pin.id);
+                          }}
                           title={pin.sqlPreview}
                           className="inline-flex items-center gap-1"
                         >
@@ -1248,7 +1616,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
-                  {pageData && !activePinId ? (
+                  {pageData && !viewingSnapshot ? (
                     <button
                       type="button"
                       onClick={() => pinCurrentResult()}
@@ -1259,9 +1627,10 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                       <span>{t("editor.pinResult")}</span>
                     </button>
                   ) : null}
-                  {pinnedResults.length > 0 ? (
+                  {canCompareResults ? (
                     <button
                       type="button"
+                      data-testid="compare-results-btn"
                       onClick={onOpenDataDiff}
                       className="inline-flex items-center gap-1 rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:opacity-90"
                     >
@@ -1273,66 +1642,73 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
               </div>
             ) : null}
 
-            <Suspense
-              fallback={
-                <div className="flex flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
-                  {t("common.loading")}
-                </div>
-              }
-            >
-              <LazyVirtualResultGrid
-                meta={activePinned ? pinnedMeta : resultMeta}
-                pageData={activePinned ? activePinned.pageData : pageData}
-                pageCache={activePinned ? undefined : pageCache}
-                pageOffset={activePinned ? 0 : pageOffset}
-                pageSize={activePinned ? Math.max(activePinned.pageData.rowCount, 1) : pageSize}
-                engine={activeEngine}
-                spannerDialect={spannerDialect}
-                schema={schema}
-                readOnly={activePinned ? true : effectiveRo}
-                isLoading={activePinned ? false : isLoadingPage}
-                fkNavHistory={activePinned ? undefined : fkNavHistory}
-                onPageChange={(offset) => {
-                  if (!activePinned) void loadPage(offset);
-                }}
-                onFetchCachePage={activePinned ? undefined : (pIdx) => fetchPageIntoCache(pIdx)}
-                onComputeColumnStats={
-                  activePinned ? undefined : (colIdx) => computeColumnStats(colIdx)
+            {!isNotebookActive ? (
+              <Suspense
+                fallback={
+                  <div className="flex flex-1 items-center justify-center text-xs text-[var(--text-muted)]">
+                    {t("common.loading")}
+                  </div>
                 }
-                onRunVisualSql={activePinned ? undefined : handleRunVisualSql}
-                onNavigateFk={activePinned ? undefined : handleNavigateFk}
-                onFkBack={activePinned ? undefined : () => void popFkHistory()}
-                onExportRequest={(fmt, scope, guard) => {
-                  if (activePinned) {
-                    void import("./utils/exportData").then(
-                      ({ downloadTextFile, exportArrowPage }) => {
-                        const content = exportArrowPage(activePinned.pageData, fmt, {
-                          engine: activeEngine,
-                          ...(spannerDialect ? { spannerDialect } : {}),
-                          tableName: activePinned.label,
-                          csvFormulaGuard: guard,
-                        });
-                        const safeName =
-                          activePinned.label.replace(/[^a-zA-Z0-9._-]+/g, "_") || "cairn-pinned";
-                        downloadTextFile(content, `${safeName}.${fmt}`);
-                        useToastStore
-                          .getState()
-                          .pushToast(`Exported pinned snapshot as ${fmt.toUpperCase()}`, "success");
-                      },
-                    );
-                    return;
+              >
+                <LazyVirtualResultGrid
+                  meta={viewingSnapshot ? pinnedMeta : resultMeta}
+                  pageData={viewingSnapshot ? viewingSnapshot.pageData : pageData}
+                  pageCache={viewingSnapshot ? undefined : pageCache}
+                  pageOffset={viewingSnapshot ? 0 : pageOffset}
+                  pageSize={
+                    viewingSnapshot ? Math.max(viewingSnapshot.pageData.rowCount, 1) : pageSize
                   }
-                  void exportCurrentResult(fmt, scope, { csvFormulaGuard: guard });
-                }}
-                onExportToFile={
-                  activePinned
-                    ? undefined
-                    : (fmt, fileName, guard) =>
-                        void exportCurrentResultToFile(fmt, fileName, { csvFormulaGuard: guard })
-                }
-                onExportSqlDump={activePinned ? undefined : handleExportActiveSqlDump}
-              />
-            </Suspense>
+                  engine={activeEngine}
+                  spannerDialect={spannerDialect}
+                  schema={schema}
+                  readOnly={viewingSnapshot ? true : effectiveRo}
+                  isLoading={viewingSnapshot ? false : isLoadingPage}
+                  fkNavHistory={viewingSnapshot ? undefined : fkNavHistory}
+                  onPageChange={(offset) => {
+                    if (!viewingSnapshot) void loadPage(offset);
+                  }}
+                  onFetchCachePage={
+                    viewingSnapshot ? undefined : (pIdx) => fetchPageIntoCache(pIdx)
+                  }
+                  onComputeColumnStats={
+                    viewingSnapshot ? undefined : (colIdx) => computeColumnStats(colIdx)
+                  }
+                  onRunVisualSql={viewingSnapshot ? undefined : handleRunVisualSql}
+                  onNavigateFk={viewingSnapshot ? undefined : handleNavigateFk}
+                  onFkBack={viewingSnapshot ? undefined : () => void popFkHistory()}
+                  onExportRequest={(fmt, scope, guard) => {
+                    if (viewingSnapshot) {
+                      void import("./utils/exportData").then(
+                        ({ downloadTextFile, exportArrowPage }) => {
+                          const content = exportArrowPage(viewingSnapshot.pageData, fmt, {
+                            engine: activeEngine,
+                            ...(spannerDialect ? { spannerDialect } : {}),
+                            tableName: viewingSnapshot.label,
+                            csvFormulaGuard: guard,
+                          });
+                          const safeName =
+                            viewingSnapshot.label.replace(/[^a-zA-Z0-9._-]+/g, "_") ||
+                            "cairn-snapshot";
+                          downloadTextFile(content, `${safeName}.${fmt}`);
+                          useToastStore
+                            .getState()
+                            .pushToast(`Exported snapshot as ${fmt.toUpperCase()}`, "success");
+                        },
+                      );
+                      return;
+                    }
+                    void exportCurrentResult(fmt, scope, { csvFormulaGuard: guard });
+                  }}
+                  onExportToFile={
+                    viewingSnapshot
+                      ? undefined
+                      : (fmt, fileName, guard) =>
+                          void exportCurrentResultToFile(fmt, fileName, { csvFormulaGuard: guard })
+                  }
+                  onExportSqlDump={viewingSnapshot ? undefined : handleExportActiveSqlDump}
+                />
+              </Suspense>
+            ) : null}
           </>
         )}
       </main>
@@ -1574,6 +1950,10 @@ export function App({ store = useSessionStore }: AppProps) {
   const resultMeta = store((s) => s.resultMeta);
   const pageData = store((s) => s.pageData);
   const pinnedResults = store((s) => s.pinnedResults);
+  const resultSnapshots = store((s) => s.resultSnapshots);
+  const sqlViewMode = store((s) => s.sqlViewMode);
+  const txMode = store((s) => s.txMode);
+  const inManualTx = store((s) => s.inManualTx);
   const activeTable = store((s) => s.activeTable);
   const errorMessage = store((s) => s.errorMessage);
   const profiles = store((s) => s.profiles);
@@ -1616,6 +1996,12 @@ export function App({ store = useSessionStore }: AppProps) {
   const setFilePath = store((s) => s.setFilePath);
   const setActiveParadigm = store((s) => s.setActiveParadigm);
   const setWorkspaceMode = store((s) => s.setWorkspaceMode);
+  const setSqlViewMode = store((s) => s.setSqlViewMode);
+  const setSqlExecutionMode = store((s) => s.setSqlExecutionMode);
+  const setTxMode = store((s) => s.setTxMode);
+  const commitManualTx = store((s) => s.commitManualTx);
+  const rollbackManualTx = store((s) => s.rollbackManualTx);
+  const switchSchema = store((s) => s.switchSchema);
   const setSql = store((s) => s.setSql);
   const setDocMode = store((s) => s.setDocMode);
   const setDocFilterJson = store((s) => s.setDocFilterJson);
@@ -1678,6 +2064,7 @@ export function App({ store = useSessionStore }: AppProps) {
 
   const [dismissedWelcome, setDismissedWelcome] = useState(false);
   const [connectionsOpen, setConnectionsOpen] = useState(false);
+  const [cloudExplorerOpen, setCloudExplorerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -1686,6 +2073,7 @@ export function App({ store = useSessionStore }: AppProps) {
   const [erDiagramOpen, setErDiagramOpen] = useState(false);
   const [schemaDiffOpen, setSchemaDiffOpen] = useState(false);
   const [dataDiffOpen, setDataDiffOpen] = useState(false);
+  const [localHistoryOpen, setLocalHistoryOpen] = useState(false);
   const [createTableOpen, setCreateTableOpen] = useState(false);
   const [serverMonitorOpen, setServerMonitorOpen] = useState(false);
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
@@ -1800,6 +2188,7 @@ export function App({ store = useSessionStore }: AppProps) {
     erDiagramOpen ||
     schemaDiffOpen ||
     dataDiffOpen ||
+    localHistoryOpen ||
     createTableOpen ||
     serverMonitorOpen ||
     securityModalOpen ||
@@ -2110,6 +2499,105 @@ export function App({ store = useSessionStore }: AppProps) {
           action: () => void runStatementAtCursor(cursorByteOffsetRef.current),
         },
         {
+          id: "run-smallest-sql",
+          category: "Query",
+          scope: "actions",
+          label: "Run Smallest Statement (Subquery)",
+          action: () => {
+            setSqlExecutionMode("smallest_statement");
+            const cur = store.getState();
+            const target = extractExecutionTarget(
+              cur.sql,
+              cursorByteOffsetRef.current,
+              0,
+              0,
+              "smallest_statement",
+            );
+            if (target.sql.trim()) {
+              void executeSqlText(target.sql);
+            }
+          },
+        },
+        {
+          id: "run-largest-sql",
+          category: "Query",
+          scope: "actions",
+          label: "Run Largest Statement",
+          action: () => {
+            setSqlExecutionMode("largest_statement");
+            const cur = store.getState();
+            const target = extractExecutionTarget(
+              cur.sql,
+              cursorByteOffsetRef.current,
+              0,
+              0,
+              "largest_statement",
+            );
+            if (target.sql.trim()) {
+              void executeSqlText(target.sql);
+            }
+          },
+        },
+        {
+          id: "run-full-script",
+          category: "Query",
+          scope: "actions",
+          label: "Run Full Script",
+          action: () => {
+            setSqlExecutionMode("full_script");
+            runActiveSqlWithParams();
+          },
+        },
+        {
+          id: "toggle-notebook-mode",
+          category: "Query",
+          scope: "actions",
+          label:
+            sqlViewMode === "notebook"
+              ? "Switch to Classic SQL Editor"
+              : "Switch to Interactive Notebook Console",
+          action: () => {
+            setActiveParadigm("relational");
+            setWorkspaceMode("query");
+            setSqlViewMode(sqlViewMode === "notebook" ? "editor" : "notebook");
+          },
+        },
+        {
+          id: "open-local-history",
+          category: "Query",
+          scope: "actions",
+          label: "Open Local History (Tab SQL Snapshots)",
+          action: () => setLocalHistoryOpen(true),
+        },
+        {
+          id: "toggle-tx-mode",
+          category: "Transaction",
+          scope: "actions",
+          label:
+            txMode === "manual"
+              ? "Switch Transaction Mode to Auto"
+              : "Switch Transaction Mode to Manual (BEGIN)",
+          action: () => void setTxMode(txMode === "manual" ? "auto" : "manual"),
+        },
+        ...(txMode === "manual"
+          ? [
+              {
+                id: "tx-commit",
+                category: "Transaction",
+                scope: "actions" as const,
+                label: "Commit Manual Transaction (COMMIT)",
+                action: () => void commitManualTx(),
+              },
+              {
+                id: "tx-rollback",
+                category: "Transaction",
+                scope: "actions" as const,
+                label: "Rollback Manual Transaction (ROLLBACK)",
+                action: () => void rollbackManualTx(),
+              },
+            ]
+          : []),
+        {
           id: "format-sql",
           category: "Query",
           scope: "actions",
@@ -2197,6 +2685,13 @@ export function App({ store = useSessionStore }: AppProps) {
         label: "Open Connections Manager",
         shortcut: "Mod+O",
         action: () => setConnectionsOpen(true),
+      },
+      {
+        id: "open-cloud-explorer",
+        category: "Cloud",
+        scope: "actions",
+        label: "Open Cloud Explorer (AWS / GCP / Azure)",
+        action: () => setCloudExplorerOpen(true),
       },
       {
         id: "launch-demo",
@@ -2509,6 +3004,18 @@ export function App({ store = useSessionStore }: AppProps) {
           });
         }
       }
+
+      if (schema && schema.namespaces.length > 1) {
+        for (const ns of schema.namespaces) {
+          base.push({
+            id: `switch-schema-${ns.name}`,
+            category: "Schema",
+            scope: "connections",
+            label: `Switch Active Schema: ${ns.name}`,
+            action: () => void switchSchema(ns.name),
+          });
+        }
+      }
     }
 
     // Saved Connections
@@ -2612,6 +3119,7 @@ export function App({ store = useSessionStore }: AppProps) {
     appSettings.theme,
     cancelActiveQuery,
     checkForUpdates,
+    commitManualTx,
     connect,
     connectInNewTab,
     connection,
@@ -2619,6 +3127,7 @@ export function App({ store = useSessionStore }: AppProps) {
     disconnect,
     effectiveRo,
     engine,
+    executeSqlText,
     explainActiveSqlWithParams,
     exportCurrentResult,
     exportCurrentResultToFile,
@@ -2628,6 +3137,7 @@ export function App({ store = useSessionStore }: AppProps) {
     handleLoadSnippetText,
     handleOpenActiveImport,
     handleOpenSnippetInNewTab,
+    inManualTx,
     insertIdentifierIntoSql,
     isDocumentConnected,
     isExecuting,
@@ -2637,6 +3147,7 @@ export function App({ store = useSessionStore }: AppProps) {
     profiles,
     refreshCollections,
     refreshSchema,
+    rollbackManualTx,
     runActiveSqlWithParams,
     runStatementAtCursor,
     savedQueries,
@@ -2649,13 +3160,19 @@ export function App({ store = useSessionStore }: AppProps) {
     setReadOnly,
     setLocale,
     setSql,
+    setSqlExecutionMode,
+    setSqlViewMode,
     setTheme,
+    setTxMode,
     setWorkspaceMode,
     spannerDialect,
+    sqlViewMode,
     store,
     switchDatabase,
+    switchSchema,
     t,
     toggleAirGapped,
+    txMode,
     updatesCount,
   ]);
 
@@ -2668,6 +3185,17 @@ export function App({ store = useSessionStore }: AppProps) {
   }, [closeAiDrawer, openAiDrawer, store]);
 
   const openDiffModal = useCallback(() => setDiffOpen(true), []);
+  const openCloudExplorerModal = useCallback(() => setCloudExplorerOpen(true), []);
+  const handleConnectCloudResource = useCallback(
+    (resource: CloudDiscoveredResource) => {
+      store.getState().applyCloudPreset(resource.oneClickPreset, resource);
+      setActiveParadigm(engineToParadigm(resource.oneClickPreset.engine));
+      setDismissedWelcome(true);
+      setCloudExplorerOpen(false);
+      setConnectionsOpen(true);
+    },
+    [setActiveParadigm, store],
+  );
   const openPaletteModal = useCallback(() => setPaletteOpen(true), []);
   const openHistoryDrawer = useCallback(() => setHistoryOpen(true), []);
   const openSavedQueriesDrawer = useCallback(() => setSavedQueriesOpen(true), []);
@@ -2675,6 +3203,7 @@ export function App({ store = useSessionStore }: AppProps) {
   const openErDiagramModal = useCallback(() => setErDiagramOpen(true), []);
   const openSchemaDiffModal = useCallback(() => setSchemaDiffOpen(true), []);
   const openDataDiffModal = useCallback(() => setDataDiffOpen(true), []);
+  const openLocalHistoryModal = useCallback(() => setLocalHistoryOpen(true), []);
   const openCreateTableModal = useCallback(() => setCreateTableOpen(true), []);
   const openServerMonitorModal = useCallback(() => setServerMonitorOpen(true), []);
   const toggleConsoleDrawer = useCallback(() => setConsoleOpen((v) => !v), []);
@@ -2724,6 +3253,7 @@ export function App({ store = useSessionStore }: AppProps) {
         store={store}
         connectionsOpen={connectionsOpen}
         onConnectionsOpenChange={setConnectionsOpen}
+        onOpenCloudExplorer={openCloudExplorerModal}
         onOpenPalette={openPaletteModal}
         onOpenHistory={openHistoryDrawer}
         onOpenSavedQueries={openSavedQueriesDrawer}
@@ -2764,6 +3294,7 @@ export function App({ store = useSessionStore }: AppProps) {
           }}
           onDismiss={() => setDismissedWelcome(true)}
           onOpenPalette={openPaletteModal}
+          onOpenCloudExplorer={openCloudExplorerModal}
         />
       ) : (
         <RelationalWorkspace
@@ -2774,6 +3305,7 @@ export function App({ store = useSessionStore }: AppProps) {
           onOpenDataDiff={openDataDiffModal}
           onImportTable={handleImportTable}
           onOpenSavedQueries={openSavedQueriesDrawer}
+          onOpenLocalHistory={openLocalHistoryModal}
           onPromptParams={handlePromptParams}
           onCursorOffsetChange={handleCursorOffsetChange}
           onLaunchDemo={launchDefaultDemo}
@@ -2966,11 +3498,34 @@ export function App({ store = useSessionStore }: AppProps) {
 
       {dataDiffOpen ? (
         <Suspense fallback={null}>
-          <LazyDataDiffModal
+          <LazyResultCompareModal
             open={dataDiffOpen}
             currentPage={pageData}
+            resultSnapshots={resultSnapshots}
             pinnedResults={pinnedResults}
             onClose={() => setDataDiffOpen(false)}
+          />
+        </Suspense>
+      ) : null}
+
+      {localHistoryOpen ? (
+        <Suspense fallback={null}>
+          <LazyLocalHistoryModal
+            open={localHistoryOpen}
+            tabId={activeTabId}
+            tabTitle={store.getState().tabs.find((tab) => tab.id === activeTabId)?.title ?? "Query"}
+            currentSql={store.getState().sql}
+            onClose={() => setLocalHistoryOpen(false)}
+            onRestore={(restoredSql) => {
+              setActiveParadigm("relational");
+              setWorkspaceMode("query");
+              setSql(restoredSql);
+            }}
+            onRestoreNewTab={(restoredSql, title) => {
+              addTab("relational", title);
+              setWorkspaceMode("query");
+              setSql(restoredSql);
+            }}
           />
         </Suspense>
       ) : null}
@@ -3110,6 +3665,17 @@ export function App({ store = useSessionStore }: AppProps) {
       {aiDrawerOpen ? (
         <Suspense fallback={null}>
           <LazyAiAssistantDrawer open={aiDrawerOpen} store={store} onClose={closeAiDrawer} />
+        </Suspense>
+      ) : null}
+
+      {cloudExplorerOpen ? (
+        <Suspense fallback={null}>
+          <LazyCloudExplorerModal
+            open={cloudExplorerOpen}
+            store={store}
+            onClose={() => setCloudExplorerOpen(false)}
+            onConnectResource={handleConnectCloudResource}
+          />
         </Suspense>
       ) : null}
 

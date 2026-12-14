@@ -9,22 +9,41 @@
 //! - LibSQL / Turso (`cairn-core::http_client` Hrana v2 pipeline)
 //! - Apache Cassandra / ScyllaDB (pure-Rust CQL Binary Protocol v4 + `tokio-rustls`)
 //! - Microsoft SQL Server / Azure SQL (pure-Rust TDS 7.4 / 8.0 + `tokio-rustls`)
+//! - DuckDB (local `duckdb` CLI with `-readonly` & `-json`, plus HTTP/HTTPS endpoint mode)
+//! - Snowflake (pure-Rust SQL REST API v2 with Bearer PAT/OAuth2 & RS256 Key-Pair JWT)
+//! - AWS Athena (pure-Rust JSON-RPC 1.1 + SigV4)
+//! - Oracle Database / Autonomous Database (pure-Rust ORDS REST-Enabled SQL)
+//! - Cloud IAM native token auth (AWS RDS IAM, GCP Cloud SQL IAM/ADC, Microsoft Entra ID)
 //! - SSH tunneling (`russh >= 0.65`)
 
+pub mod athena;
 pub mod bigquery;
 pub mod cassandra;
 pub mod clickhouse;
+pub mod cloud_iam;
+pub mod duckdb;
 pub mod libsql;
 pub mod mssql;
 pub mod mysql;
+pub mod oracle;
 pub mod postgres;
+pub mod snowflake;
 pub mod sqlite;
 pub mod ssh;
 pub mod tls;
 
+pub use athena::{AthenaConnectOptions, AthenaDriver};
 pub use bigquery::{BigQueryConnectOptions, BigQueryDriver};
 pub use cassandra::{is_cql_read_only_safe, CassandraConnectOptions, CassandraDriver};
 pub use clickhouse::{ClickHouseConnectOptions, ClickHouseDriver};
+pub use cloud_iam::{
+    infer_aws_region_from_rds_host, resolve_aws_credentials, resolve_sql_cloud_iam_secret,
+    CloudIamRuntimeOptions, ResolvedCloudIamSecret, ResolvedCloudSecretKind,
+};
+pub use duckdb::{
+    build_duckdb_cli_args, duckdb_json_rows_to_arrow, is_duckdb_memory_target,
+    parse_duckdb_json_rows, DuckDbConnectOptions, DuckDbDriver,
+};
 pub use libsql::{LibsqlConnectOptions, LibsqlDriver};
 pub use mssql::{is_tsql_read_only_safe, MssqlConnectOptions, MssqlDriver};
 pub use mysql::{
@@ -32,9 +51,14 @@ pub use mysql::{
     is_mysql_conn_broken, MysqlConnectOptions, MysqlDriver, TidbCapabilities, MYSQL_READ_ONLY_SQL,
     MYSQL_READ_WRITE_SQL,
 };
+pub use oracle::{OracleAuth, OracleConnectOptions, OracleDriver};
 pub use postgres::{
     decode_pg_binary_to_string, detect_pg_flavor, PgFlavor, PostgresConnectOptions, PostgresDriver,
     POSTGRES_READ_ONLY_SQL, POSTGRES_READ_WRITE_SQL,
+};
+pub use snowflake::{
+    build_snowflake_keypair_jwt, derive_rsa_public_key_fp_sha256, normalize_snowflake_jwt_account,
+    SnowflakeAuth, SnowflakeConnectOptions, SnowflakeDriver,
 };
 pub use sqlite::SqliteDriver;
 pub use ssh::{

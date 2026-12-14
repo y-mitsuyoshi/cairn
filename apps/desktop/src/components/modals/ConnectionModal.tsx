@@ -3,7 +3,17 @@ import type { StoreApi, UseBoundStore } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 
 import { useI18n } from "../../i18n";
-import type { ConnectionConfig, EngineId, EnvironmentTag, HealthStatus } from "../../ipc/tauriClient";
+import type {
+  AwsProfileSummary,
+  AzureDeviceLoginChallenge,
+  CloudAuthMode,
+  CloudProvider,
+  ConnectionConfig,
+  EngineId,
+  EnvironmentTag,
+  GcpAdcDetection,
+  HealthStatus,
+} from "../../ipc/tauriClient";
 import {
   type RedisTopologyMode,
   type SessionState,
@@ -18,13 +28,17 @@ import {
   getColorTagCssVar,
   getEngineMeta,
   parseProfileExtra,
+  supportsCloudIam,
 } from "../../utils/engineCatalog";
 import {
+  IconCheck,
   IconClose,
+  IconCloud,
   IconCopy,
   IconDownload,
   IconFolder,
   IconPlus,
+  IconRefresh,
   IconSearch,
   IconStar,
   IconTrash,
@@ -55,6 +69,7 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
       engine: st.engine,
       environment: st.environment,
       readOnly: st.readOnly,
+      appSettings: st.appSettings,
       securityPolicy: st.securityPolicy,
       profiles: st.profiles,
       selectedProfileId: st.selectedProfileId,
@@ -107,6 +122,36 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
       redisUsername: st.redisUsername,
       redisPassword: st.redisPassword,
       redisTlsEnabled: st.redisTlsEnabled,
+      snowflakeAccount: st.snowflakeAccount,
+      snowflakeWarehouse: st.snowflakeWarehouse,
+      snowflakeSchema: st.snowflakeSchema,
+      snowflakeRole: st.snowflakeRole,
+      snowflakeAuthMode: st.snowflakeAuthMode,
+      snowflakePrivateKeyPem: st.snowflakePrivateKeyPem,
+      athenaWorkgroup: st.athenaWorkgroup,
+      athenaCatalog: st.athenaCatalog,
+      athenaOutputLocation: st.athenaOutputLocation,
+      oracleOrdsSchema: st.oracleOrdsSchema,
+      oracleAuthMode: st.oracleAuthMode,
+      cosmosAuthMode: st.cosmosAuthMode,
+      cosmosMasterKey: st.cosmosMasterKey,
+      firestoreProjectId: st.firestoreProjectId,
+      firestoreDatabase: st.firestoreDatabase,
+      firestoreEmulatorUrl: st.firestoreEmulatorUrl,
+      firestoreAuthMode: st.firestoreAuthMode,
+      cloudProvider: st.cloudProvider,
+      cloudAuthMode: st.cloudAuthMode,
+      awsProfile: st.awsProfile,
+      awsRoleArn: st.awsRoleArn,
+      gcpProjectId: st.gcpProjectId,
+      gcpCloudSqlInstance: st.gcpCloudSqlInstance,
+      gcpServiceAccountJson: st.gcpServiceAccountJson,
+      azureTenantId: st.azureTenantId,
+      azureClientId: st.azureClientId,
+      azureSubscriptionId: st.azureSubscriptionId,
+      azureScope: st.azureScope,
+      azureClientSecret: st.azureClientSecret,
+      azureSessionTokenId: st.azureSessionTokenId,
       setEngine: st.setEngine,
       setEnvironment: st.setEnvironment,
       setReadOnly: st.setReadOnly,
@@ -124,6 +169,10 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
       connectInNewTab: st.connectInNewTab,
       testConnection: st.testConnection,
       clearError: st.clearError,
+      listAwsProfiles: st.listAwsProfiles,
+      detectGcpAdc: st.detectGcpAdc,
+      startAzureDeviceLogin: st.startAzureDeviceLogin,
+      pollAzureDeviceLogin: st.pollAzureDeviceLogin,
     })),
   );
 
@@ -132,6 +181,14 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [awsProfiles, setAwsProfiles] = useState<AwsProfileSummary[]>([]);
+  const [loadingAwsProfiles, setLoadingAwsProfiles] = useState(false);
+  const [gcpAdc, setGcpAdc] = useState<GcpAdcDetection | null>(null);
+  const [loadingGcpAdc, setLoadingGcpAdc] = useState(false);
+  const [azureChallenge, setAzureChallenge] = useState<AzureDeviceLoginChallenge | null>(null);
+  const [azurePollStatus, setAzurePollStatus] = useState<string | null>(null);
+  const [azureBusy, setAzureBusy] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const prevOpenRef = useRef(open);
 
@@ -140,9 +197,126 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
       s.clearError();
       setTestResult(null);
       setConfirmDeleteId(null);
+      setAzureChallenge(null);
+      setAzurePollStatus(null);
     }
     prevOpenRef.current = open;
   }, [open, s.clearError]);
+
+  const showCloudIam = supportsCloudIam(s.engine);
+  const airGapped = Boolean(s.securityPolicy?.airGapped || s.appSettings.air_gapped);
+
+  const refreshAwsProfiles = async () => {
+    setLoadingAwsProfiles(true);
+    try {
+      const list = await s.listAwsProfiles();
+      setAwsProfiles(list);
+    } finally {
+      setLoadingAwsProfiles(false);
+    }
+  };
+
+  const refreshGcpAdc = async () => {
+    setLoadingGcpAdc(true);
+    try {
+      const info = await s.detectGcpAdc();
+      setGcpAdc(info);
+    } finally {
+      setLoadingGcpAdc(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!open || !showCloudIam) return;
+    if (s.cloudProvider === "aws" || s.engine === "athena") {
+      void refreshAwsProfiles();
+    } else if (s.cloudProvider === "gcp" || s.engine === "firestore") {
+      void refreshGcpAdc();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, showCloudIam, s.cloudProvider, s.engine]);
+
+  const handleSelectCloudProvider = (next: CloudProvider | "") => {
+    setAzureChallenge(null);
+    setAzurePollStatus(null);
+    if (!next) {
+      s.updateConnectionForm({ cloudProvider: "", cloudAuthMode: "none" });
+      return;
+    }
+    if (next === "aws") {
+      const nextMode: CloudAuthMode =
+        s.engine === "postgres" || s.engine === "mysql" || s.engine === "maria_db"
+          ? "aws_rds_iam"
+          : "aws_profile";
+      s.updateConnectionForm({ cloudProvider: "aws", cloudAuthMode: nextMode });
+      void refreshAwsProfiles();
+    } else if (next === "gcp") {
+      const nextMode: CloudAuthMode =
+        s.engine === "postgres" ||
+        s.engine === "mysql" ||
+        s.engine === "maria_db" ||
+        s.engine === "sql_server"
+          ? "gcp_cloud_sql_iam"
+          : "gcp_adc";
+      s.updateConnectionForm({ cloudProvider: "gcp", cloudAuthMode: nextMode });
+      void refreshGcpAdc();
+    } else {
+      s.updateConnectionForm({
+        cloudProvider: "azure",
+        cloudAuthMode: "azure_entra_device_code",
+      });
+    }
+  };
+
+  const handleStartAzureDeviceLogin = async () => {
+    if (!s.azureTenantId.trim() || !s.azureClientId.trim()) {
+      setAzurePollStatus(t("cloud.azureMissingIds"));
+      return;
+    }
+    setAzureBusy(true);
+    setAzurePollStatus(null);
+    try {
+      const challenge = await s.startAzureDeviceLogin({
+        tenantId: s.azureTenantId.trim(),
+        clientId: s.azureClientId.trim(),
+        ...(s.azureScope.trim() ? { scope: s.azureScope.trim() } : {}),
+      });
+      setAzureChallenge(challenge);
+      setAzurePollStatus(t("cloud.azurePending"));
+    } catch (err) {
+      setAzurePollStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAzureBusy(false);
+    }
+  };
+
+  const handlePollAzureDeviceLogin = async () => {
+    if (!azureChallenge) return;
+    setAzureBusy(true);
+    try {
+      const res = await s.pollAzureDeviceLogin({
+        deviceCodeHandle: azureChallenge.deviceCodeHandle,
+        tenantId: s.azureTenantId.trim(),
+        clientId: s.azureClientId.trim(),
+        ...(s.selectedProfileId ? { profileId: s.selectedProfileId } : {}),
+        ...(s.azureScope.trim() ? { scope: s.azureScope.trim() } : {}),
+      });
+      if (res.status === "issued") {
+        s.updateConnectionForm({
+          azureSessionTokenId: res.sessionTokenId ?? azureChallenge.deviceCodeHandle,
+        });
+        setAzurePollStatus(t("cloud.azureSignedIn"));
+      } else if (res.status === "slow_down") {
+        setAzurePollStatus(t("cloud.azureSlowDown"));
+      } else {
+        setAzurePollStatus(t("cloud.azurePending"));
+      }
+    } catch (err) {
+      setAzurePollStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAzureBusy(false);
+    }
+  };
 
   const isConnected = Boolean(s.connection);
   const forcedRo = isReadOnlyForcedByPolicy(s.environment, s.securityPolicy);
@@ -624,6 +798,514 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                   placeholder=":memory: or /path/to/database.sqlite"
                   className={`${inputClass} font-mono`}
                 />
+              </div>
+            )}
+
+            {s.engine === "duck_db" && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.duckdbPath")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="DuckDB File Path"
+                    value={s.filePath}
+                    onChange={(e) => s.setFilePath(e.target.value)}
+                    placeholder=":memory: or /path/to/analytics.duckdb"
+                    className={`${inputClass} font-mono`}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.duckdbHttpUrl")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="DuckDB HTTP URL"
+                    value={s.endpointUrl}
+                    onChange={(e) => s.updateConnectionForm({ endpointUrl: e.target.value })}
+                    placeholder="Optional (e.g. http://127.0.0.1:9999)"
+                    className={`${inputClass} font-mono`}
+                  />
+                </div>
+                {s.endpointUrl.trim().length > 0 && (
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                      {t("conn.apiToken")}
+                    </label>
+                    <input
+                      type="password"
+                      value={s.cloudApiToken}
+                      onChange={(e) => s.updateConnectionForm({ cloudApiToken: e.target.value })}
+                      placeholder="Optional bearer token (OS Keychain)"
+                      className={inputClass}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {s.engine === "snowflake" && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.snowflakeAccount")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Snowflake Account Identifier"
+                    value={s.snowflakeAccount}
+                    onChange={(e) => s.updateConnectionForm({ snowflakeAccount: e.target.value })}
+                    placeholder="orgname-account_name"
+                    className={`${inputClass} font-mono`}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.snowflakeWarehouse")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Snowflake Warehouse"
+                    value={s.snowflakeWarehouse}
+                    onChange={(e) => s.updateConnectionForm({ snowflakeWarehouse: e.target.value })}
+                    placeholder="COMPUTE_WH"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.database")}
+                  </label>
+                  <input
+                    type="text"
+                    value={s.database}
+                    onChange={(e) => s.updateConnectionForm({ database: e.target.value })}
+                    placeholder="ANALYTICS"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.schema")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Snowflake Schema"
+                    value={s.snowflakeSchema}
+                    onChange={(e) => s.updateConnectionForm({ snowflakeSchema: e.target.value })}
+                    placeholder="PUBLIC"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.role")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Snowflake Role"
+                    value={s.snowflakeRole}
+                    onChange={(e) => s.updateConnectionForm({ snowflakeRole: e.target.value })}
+                    placeholder="ANALYST"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.authMethod")}
+                  </label>
+                  <select
+                    aria-label="Snowflake Auth Method"
+                    value={s.snowflakeAuthMode}
+                    onChange={(e) =>
+                      s.updateConnectionForm({
+                        snowflakeAuthMode: e.target.value as "token" | "private_key" | "password",
+                      })
+                    }
+                    className={inputClass}
+                  >
+                    <option value="token">{t("conn.snowflakeAuthToken")}</option>
+                    <option value="private_key">{t("conn.snowflakeAuthKeyPair")}</option>
+                    <option value="password">{t("conn.password")}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.username")}
+                  </label>
+                  <input
+                    type="text"
+                    value={s.username}
+                    onChange={(e) => s.updateConnectionForm({ username: e.target.value })}
+                    className={inputClass}
+                  />
+                </div>
+                {s.snowflakeAuthMode === "token" && (
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                      {t("conn.snowflakeAuthToken")}
+                    </label>
+                    <input
+                      type="password"
+                      aria-label="Snowflake Token"
+                      value={s.cloudApiToken}
+                      onChange={(e) => s.updateConnectionForm({ cloudApiToken: e.target.value })}
+                      placeholder="OS Keychain"
+                      className={inputClass}
+                    />
+                  </div>
+                )}
+                {s.snowflakeAuthMode === "password" && (
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                      {t("conn.password")}
+                    </label>
+                    <input
+                      type="password"
+                      value={s.password}
+                      onChange={(e) => s.updateConnectionForm({ password: e.target.value })}
+                      placeholder="OS Keychain"
+                      className={inputClass}
+                    />
+                  </div>
+                )}
+                {s.snowflakeAuthMode === "private_key" && (
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                      {t("conn.snowflakePrivateKey")}
+                    </label>
+                    <textarea
+                      rows={3}
+                      aria-label="Snowflake Private Key PEM"
+                      value={s.snowflakePrivateKeyPem}
+                      onChange={(e) =>
+                        s.updateConnectionForm({ snowflakePrivateKeyPem: e.target.value })
+                      }
+                      placeholder="-----BEGIN PRIVATE KEY----- (OS Keychain)"
+                      className={`${inputClass} font-mono text-[11px]`}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {s.engine === "athena" && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.region")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Athena AWS Region"
+                    value={s.awsRegion}
+                    onChange={(e) => s.updateConnectionForm({ awsRegion: e.target.value })}
+                    placeholder="us-east-1"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.athenaWorkgroup")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Athena Workgroup"
+                    value={s.athenaWorkgroup}
+                    onChange={(e) => s.updateConnectionForm({ athenaWorkgroup: e.target.value })}
+                    placeholder="primary"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.athenaCatalog")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Athena Catalog"
+                    value={s.athenaCatalog}
+                    onChange={(e) => s.updateConnectionForm({ athenaCatalog: e.target.value })}
+                    placeholder="AwsDataCatalog"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.database")}
+                  </label>
+                  <input
+                    type="text"
+                    value={s.database}
+                    onChange={(e) => s.updateConnectionForm({ database: e.target.value })}
+                    placeholder="default"
+                    className={inputClass}
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.athenaOutputLocation")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Athena S3 Output Location"
+                    value={s.athenaOutputLocation}
+                    onChange={(e) =>
+                      s.updateConnectionForm({ athenaOutputLocation: e.target.value })
+                    }
+                    placeholder="s3://my-athena-results/query-output/"
+                    className={`${inputClass} font-mono`}
+                  />
+                </div>
+              </div>
+            )}
+
+            {s.engine === "oracle" && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.oracleOrdsUrl")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Oracle ORDS Base URL"
+                    value={s.endpointUrl}
+                    onChange={(e) => s.updateConnectionForm({ endpointUrl: e.target.value })}
+                    placeholder="https://<host>/ords"
+                    className={`${inputClass} font-mono`}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.schema")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Oracle Schema"
+                    value={s.oracleOrdsSchema}
+                    onChange={(e) => s.updateConnectionForm({ oracleOrdsSchema: e.target.value })}
+                    placeholder="admin"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.authMethod")}
+                  </label>
+                  <select
+                    aria-label="Oracle Auth Method"
+                    value={s.oracleAuthMode}
+                    onChange={(e) =>
+                      s.updateConnectionForm({
+                        oracleAuthMode: e.target.value as "basic" | "bearer",
+                      })
+                    }
+                    className={inputClass}
+                  >
+                    <option value="basic">Basic</option>
+                    <option value="bearer">OAuth2 Bearer</option>
+                  </select>
+                </div>
+                {s.oracleAuthMode === "basic" ? (
+                  <>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                        {t("conn.username")}
+                      </label>
+                      <input
+                        type="text"
+                        value={s.username}
+                        onChange={(e) => s.updateConnectionForm({ username: e.target.value })}
+                        className={inputClass}
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                        {t("conn.password")}
+                      </label>
+                      <input
+                        type="password"
+                        value={s.password}
+                        onChange={(e) => s.updateConnectionForm({ password: e.target.value })}
+                        placeholder="OS Keychain"
+                        className={inputClass}
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                      {t("conn.bearerToken")}
+                    </label>
+                    <input
+                      type="password"
+                      aria-label="Oracle OAuth2 Bearer Token"
+                      value={s.cloudApiToken}
+                      onChange={(e) => s.updateConnectionForm({ cloudApiToken: e.target.value })}
+                      placeholder="OS Keychain"
+                      className={inputClass}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {s.engine === "cosmos_db" && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.cosmosEndpoint")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Cosmos DB Account Endpoint"
+                    value={s.endpointUrl}
+                    onChange={(e) => s.updateConnectionForm({ endpointUrl: e.target.value })}
+                    placeholder="https://<account>.documents.azure.com"
+                    className={`${inputClass} font-mono`}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.database")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Cosmos DB Database"
+                    value={s.database}
+                    onChange={(e) => s.updateConnectionForm({ database: e.target.value })}
+                    placeholder="appdb"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.authMethod")}
+                  </label>
+                  <select
+                    aria-label="Cosmos DB Auth Method"
+                    value={s.cosmosAuthMode}
+                    onChange={(e) => {
+                      const next = e.target.value as "master_key" | "entra_id";
+                      s.updateConnectionForm({
+                        cosmosAuthMode: next,
+                        ...(next === "entra_id"
+                          ? { cloudProvider: "azure", cloudAuthMode: "azure_entra_device_code" }
+                          : { cloudProvider: "", cloudAuthMode: "none" }),
+                      });
+                    }}
+                    className={inputClass}
+                  >
+                    <option value="master_key">{t("conn.cosmosMasterKey")}</option>
+                    <option value="entra_id">{t("cloud.providerAzure")}</option>
+                  </select>
+                </div>
+                {s.cosmosAuthMode === "master_key" && (
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                      {t("conn.cosmosMasterKey")}
+                    </label>
+                    <input
+                      type="password"
+                      aria-label="Cosmos DB Master Key"
+                      value={s.cosmosMasterKey}
+                      onChange={(e) => s.updateConnectionForm({ cosmosMasterKey: e.target.value })}
+                      placeholder="Primary / Secondary key (OS Keychain)"
+                      className={inputClass}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {s.engine === "firestore" && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.projectId")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Firestore Project ID"
+                    value={s.firestoreProjectId}
+                    onChange={(e) =>
+                      s.updateConnectionForm({
+                        firestoreProjectId: e.target.value,
+                        gcpProjectId: e.target.value,
+                      })
+                    }
+                    placeholder="my-gcp-project"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.database")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Firestore Database"
+                    value={s.firestoreDatabase}
+                    onChange={(e) => s.updateConnectionForm({ firestoreDatabase: e.target.value })}
+                    placeholder="(default)"
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.emulatorUrl")}
+                  </label>
+                  <input
+                    type="text"
+                    aria-label="Firestore Emulator URL"
+                    value={s.firestoreEmulatorUrl}
+                    onChange={(e) =>
+                      s.updateConnectionForm({ firestoreEmulatorUrl: e.target.value })
+                    }
+                    placeholder="Optional (http://127.0.0.1:8080)"
+                    className={`${inputClass} font-mono`}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                    {t("conn.authMethod")}
+                  </label>
+                  <select
+                    aria-label="Firestore Auth Method"
+                    value={s.firestoreAuthMode}
+                    onChange={(e) => {
+                      const next = e.target.value as "gcp_adc" | "service_account" | "bearer";
+                      s.updateConnectionForm({
+                        firestoreAuthMode: next,
+                        ...(next !== "bearer"
+                          ? { cloudProvider: "gcp", cloudAuthMode: "gcp_adc" }
+                          : {}),
+                      });
+                    }}
+                    className={inputClass}
+                  >
+                    <option value="gcp_adc">GCP ADC</option>
+                    <option value="service_account">{t("cloud.gcpServiceAccount")}</option>
+                    <option value="bearer">{t("conn.bearerToken")}</option>
+                  </select>
+                </div>
+                {s.firestoreAuthMode === "bearer" && (
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                      {t("conn.bearerToken")}
+                    </label>
+                    <input
+                      type="password"
+                      aria-label="Firestore Bearer Token"
+                      value={s.cloudApiToken}
+                      onChange={(e) => s.updateConnectionForm({ cloudApiToken: e.target.value })}
+                      placeholder="OS Keychain"
+                      className={inputClass}
+                    />
+                  </div>
+                )}
               </div>
             )}
 
@@ -1142,6 +1824,423 @@ export function ConnectionModal({ open, onClose, store = useSessionStore }: Conn
                   {t("conn.enableTls")}
                 </label>
               </div>
+            )}
+
+            {/* Progressive Disclosure: Cloud IAM Authentication (AWS / GCP / Azure) */}
+            {showCloudIam && (
+              <details
+                open={s.cloudAuthMode !== "none" || Boolean(s.cloudProvider)}
+                data-testid="cloud-iam-panel"
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/30 px-3 py-2 text-xs"
+              >
+                <summary className="flex cursor-pointer items-center gap-1.5 font-medium text-[var(--text-primary)] select-none">
+                  <IconCloud size={13} className="text-[var(--accent)]" />
+                  <span>{t("cloud.iamSection")}</span>
+                  {s.cloudAuthMode !== "none" && (
+                    <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
+                      {s.cloudProvider ? s.cloudProvider.toUpperCase() : s.cloudAuthMode}
+                    </span>
+                  )}
+                </summary>
+                <div className="mt-2.5 space-y-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                      {t("cloud.iamProvider")}
+                    </label>
+                    <select
+                      aria-label="Cloud IAM Provider"
+                      value={s.cloudProvider}
+                      onChange={(e) =>
+                        handleSelectCloudProvider(e.target.value as CloudProvider | "")
+                      }
+                      className={inputClass}
+                    >
+                      <option value="">{t("cloud.providerNone")}</option>
+                      <option value="aws">{t("cloud.providerAws")}</option>
+                      <option value="gcp">{t("cloud.providerGcp")}</option>
+                      <option value="azure">{t("cloud.providerAzure")}</option>
+                    </select>
+                  </div>
+
+                  {/* AWS Profile & RDS IAM */}
+                  {s.cloudProvider === "aws" && (
+                    <div className="space-y-2.5">
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <div>
+                          <div className="mb-1 flex items-center justify-between">
+                            <label className="text-[11px] font-medium text-[var(--text-secondary)]">
+                              {t("cloud.awsProfile")}
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() => void refreshAwsProfiles()}
+                              disabled={loadingAwsProfiles}
+                              className="inline-flex items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                            >
+                              <IconRefresh size={10} />
+                              {t("schema.refresh")}
+                            </button>
+                          </div>
+                          <select
+                            aria-label="AWS Profile"
+                            value={s.awsProfile}
+                            onChange={(e) => {
+                              const selected = awsProfiles.find((p) => p.name === e.target.value);
+                              s.updateConnectionForm({
+                                awsProfile: e.target.value,
+                                ...(selected?.region ? { awsRegion: selected.region } : {}),
+                              });
+                            }}
+                            className={inputClass}
+                          >
+                            <option value="">{t("cloud.awsDefaultProfile")}</option>
+                            {awsProfiles.map((p) => (
+                              <option key={p.name} value={p.name}>
+                                {p.name}
+                                {p.region ? ` (${p.region})` : ""}
+                                {p.ssoStartUrl ? " · SSO" : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                            {t("conn.region")}
+                          </label>
+                          <input
+                            type="text"
+                            aria-label="Cloud IAM AWS Region"
+                            value={s.awsRegion}
+                            onChange={(e) => s.updateConnectionForm({ awsRegion: e.target.value })}
+                            placeholder="us-east-1"
+                            className={inputClass}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="inline-flex items-center gap-1.5 text-xs text-[var(--text-primary)]">
+                          <input
+                            type="checkbox"
+                            aria-label="Use RDS / Aurora IAM Auth Token"
+                            checked={s.cloudAuthMode === "aws_rds_iam"}
+                            onChange={(e) =>
+                              s.updateConnectionForm({
+                                cloudAuthMode: e.target.checked ? "aws_rds_iam" : "aws_profile",
+                              })
+                            }
+                          />
+                          {t("cloud.awsRdsIam")}
+                        </label>
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                          {t("cloud.awsRoleArn")}
+                        </label>
+                        <input
+                          type="text"
+                          aria-label="AWS Role ARN"
+                          value={s.awsRoleArn}
+                          onChange={(e) => s.updateConnectionForm({ awsRoleArn: e.target.value })}
+                          placeholder="Optional (arn:aws:iam::123456789012:role/db-reader)"
+                          className={`${inputClass} font-mono`}
+                        />
+                      </div>
+
+                      {s.engine !== "dynamo_db" && (
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <div>
+                            <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                              {t("conn.awsAccessKey")}
+                            </label>
+                            <input
+                              type="text"
+                              aria-label="Cloud IAM AWS Access Key ID"
+                              value={s.awsAccessKeyId}
+                              onChange={(e) =>
+                                s.updateConnectionForm({ awsAccessKeyId: e.target.value })
+                              }
+                              placeholder="Optional (OS Keychain)"
+                              className={`${inputClass} font-mono`}
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                              {t("conn.awsSecretKey")}
+                            </label>
+                            <input
+                              type="password"
+                              aria-label="Cloud IAM AWS Secret Access Key"
+                              value={s.awsSecretAccessKey}
+                              onChange={(e) =>
+                                s.updateConnectionForm({ awsSecretAccessKey: e.target.value })
+                              }
+                              placeholder="Optional (OS Keychain)"
+                              className={inputClass}
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* GCP ADC & Cloud SQL IAM */}
+                  {s.cloudProvider === "gcp" && (
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5">
+                        <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${
+                              gcpAdc?.found ? "bg-[var(--env-dev)]" : "bg-[var(--text-muted)]"
+                            }`}
+                          />
+                          <span className="truncate text-[var(--text-primary)]">
+                            {gcpAdc?.found
+                              ? `${t("cloud.gcpAdcFound")} · ${gcpAdc.clientEmail || gcpAdc.source}`
+                              : t("cloud.gcpAdcMissing")}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void refreshGcpAdc()}
+                          disabled={loadingGcpAdc}
+                          className="inline-flex shrink-0 items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        >
+                          <IconRefresh size={10} />
+                          {t("schema.refresh")}
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                            {t("conn.projectId")}
+                          </label>
+                          <input
+                            type="text"
+                            aria-label="Cloud IAM GCP Project ID"
+                            value={s.gcpProjectId}
+                            onChange={(e) =>
+                              s.updateConnectionForm({ gcpProjectId: e.target.value })
+                            }
+                            placeholder={gcpAdc?.projectId || "my-gcp-project"}
+                            className={inputClass}
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                            {t("cloud.gcpCloudSqlInstance")}
+                          </label>
+                          <input
+                            type="text"
+                            aria-label="GCP Cloud SQL Instance"
+                            value={s.gcpCloudSqlInstance}
+                            onChange={(e) =>
+                              s.updateConnectionForm({ gcpCloudSqlInstance: e.target.value })
+                            }
+                            placeholder="Optional (project:region:instance)"
+                            className={`${inputClass} font-mono`}
+                          />
+                        </div>
+                      </div>
+
+                      <label className="inline-flex items-center gap-1.5 text-xs text-[var(--text-primary)]">
+                        <input
+                          type="checkbox"
+                          aria-label="Cloud SQL IAM Auth"
+                          checked={s.cloudAuthMode === "gcp_cloud_sql_iam"}
+                          onChange={(e) =>
+                            s.updateConnectionForm({
+                              cloudAuthMode: e.target.checked ? "gcp_cloud_sql_iam" : "gcp_adc",
+                            })
+                          }
+                        />
+                        {t("cloud.gcpCloudSqlIam")}
+                      </label>
+
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                          {t("cloud.gcpServiceAccount")}
+                        </label>
+                        <textarea
+                          rows={2}
+                          aria-label="GCP Service Account JSON"
+                          value={s.gcpServiceAccountJson}
+                          onChange={(e) =>
+                            s.updateConnectionForm({ gcpServiceAccountJson: e.target.value })
+                          }
+                          placeholder='Optional JSON key (saved strictly to OS Keychain)'
+                          className={`${inputClass} font-mono text-[11px]`}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Azure Microsoft Entra ID */}
+                  {s.cloudProvider === "azure" && (
+                    <div className="space-y-2.5">
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                            {t("cloud.azureTenantId")}
+                          </label>
+                          <input
+                            type="text"
+                            aria-label="Azure Tenant ID"
+                            value={s.azureTenantId}
+                            onChange={(e) =>
+                              s.updateConnectionForm({ azureTenantId: e.target.value })
+                            }
+                            placeholder="organizations or tenant GUID"
+                            className={`${inputClass} font-mono`}
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                            {t("cloud.azureClientId")}
+                          </label>
+                          <input
+                            type="text"
+                            aria-label="Azure Client ID"
+                            value={s.azureClientId}
+                            onChange={(e) =>
+                              s.updateConnectionForm({ azureClientId: e.target.value })
+                            }
+                            placeholder="Application (client) ID"
+                            className={`${inputClass} font-mono`}
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                          {t("conn.authMethod")}
+                        </label>
+                        <select
+                          aria-label="Azure Entra Auth Mode"
+                          value={
+                            s.cloudAuthMode === "azure_entra_client_secret" ||
+                            s.cloudAuthMode === "azure_cli"
+                              ? s.cloudAuthMode
+                              : "azure_entra_device_code"
+                          }
+                          onChange={(e) => {
+                            setAzureChallenge(null);
+                            setAzurePollStatus(null);
+                            s.updateConnectionForm({
+                              cloudAuthMode: e.target.value as CloudAuthMode,
+                            });
+                          }}
+                          className={inputClass}
+                        >
+                          <option value="azure_entra_device_code">
+                            {t("cloud.azureDeviceCode")}
+                          </option>
+                          <option value="azure_entra_client_secret">
+                            {t("cloud.azureClientSecretMode")}
+                          </option>
+                          <option value="azure_cli">{t("cloud.azureCliMode")}</option>
+                        </select>
+                      </div>
+
+                      {(s.cloudAuthMode === "azure_entra_device_code" ||
+                        s.cloudAuthMode === "none") && (
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={azureBusy || airGapped}
+                              onClick={() => void handleStartAzureDeviceLogin()}
+                              className="rounded-lg border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] hover:opacity-90 disabled:opacity-50"
+                            >
+                              {t("cloud.azureStartDeviceLogin")}
+                            </button>
+                            {airGapped && (
+                              <span className="text-[10px] text-[var(--text-muted)]">
+                                {t("cloud.airGapShort")}
+                              </span>
+                            )}
+                          </div>
+
+                          {azureChallenge && (
+                            <div
+                              data-testid="azure-device-code-card"
+                              className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-mono text-sm font-semibold tracking-wider text-[var(--text-primary)]">
+                                  {azureChallenge.userCode}
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (typeof navigator !== "undefined" && navigator.clipboard) {
+                                        void navigator.clipboard
+                                          .writeText(azureChallenge.userCode)
+                                          .catch(() => undefined);
+                                      }
+                                      setCopiedCode(true);
+                                      setTimeout(() => setCopiedCode(false), 1500);
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                                  >
+                                    {copiedCode ? <IconCheck size={10} /> : <IconCopy size={10} />}
+                                    {copiedCode ? t("common.copied") : t("common.copy")}
+                                  </button>
+                                  <a
+                                    href={azureChallenge.verificationUri}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="rounded border border-[var(--border-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                                  >
+                                    {t("cloud.azureOpenVerification")}
+                                  </a>
+                                  <button
+                                    type="button"
+                                    disabled={azureBusy}
+                                    onClick={() => void handlePollAzureDeviceLogin()}
+                                    className="rounded bg-[var(--accent-solid)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)] disabled:opacity-50"
+                                  >
+                                    {t("cloud.azureCheckSignIn")}
+                                  </button>
+                                </div>
+                              </div>
+                              {azurePollStatus && (
+                                <p className="text-[11px] text-[var(--text-secondary)]">
+                                  {azurePollStatus}
+                                </p>
+                              )}
+                            </div>
+                          )}
+                          {!azureChallenge && azurePollStatus && (
+                            <p className="text-[11px] text-[var(--env-prod)]">{azurePollStatus}</p>
+                          )}
+                        </div>
+                      )}
+
+                      {s.cloudAuthMode === "azure_entra_client_secret" && (
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                            {t("cloud.azureClientSecret")}
+                          </label>
+                          <input
+                            type="password"
+                            aria-label="Azure Client Secret"
+                            value={s.azureClientSecret}
+                            onChange={(e) =>
+                              s.updateConnectionForm({ azureClientSecret: e.target.value })
+                            }
+                            placeholder="Saved strictly to OS Keychain"
+                            className={inputClass}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </details>
             )}
 
             {/* Progressive Disclosure: TLS & SSH */}

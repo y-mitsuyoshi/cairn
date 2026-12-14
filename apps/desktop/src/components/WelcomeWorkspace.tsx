@@ -12,6 +12,7 @@ import {
 } from "../utils/engineCatalog";
 import {
   CairnLogoMark,
+  IconCloud,
   IconDatabase,
   IconPlay,
   IconRefresh,
@@ -31,6 +32,7 @@ export interface WelcomeWorkspaceProps {
   onSelectProfile: (profile: ConnectionConfig, inNewTab?: boolean) => void;
   onDismiss: () => void;
   onOpenPalette: () => void;
+  onOpenCloudExplorer?: (() => void) | undefined;
 }
 
 const GROUPS: readonly EngineGroupId[] = [
@@ -50,6 +52,7 @@ export function WelcomeWorkspace({
   onSelectProfile,
   onDismiss,
   onOpenPalette,
+  onOpenCloudExplorer,
 }: WelcomeWorkspaceProps) {
   const { t } = useI18n();
   const [sqliteInput, setSqliteInput] = useState(sqlitePathHints?.scratchDbPath ?? ":memory:");
@@ -115,6 +118,16 @@ export function WelcomeWorkspace({
           </div>
 
           <div className="flex items-center gap-2">
+            {onOpenCloudExplorer && (
+              <button
+                type="button"
+                onClick={onOpenCloudExplorer}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                <IconCloud size={13} className="text-[var(--accent)]" />
+                <span>{t("header.cloud")}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onOpenPalette}

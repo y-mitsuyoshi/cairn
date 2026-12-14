@@ -17,6 +17,7 @@ import {
   IconActivity,
   IconBookmark,
   IconChevronDown,
+  IconCloud,
   IconColumns,
   IconDatabase,
   IconDownload,
@@ -40,6 +41,7 @@ export interface ConnectionBarProps {
   store?: UseBoundStore<StoreApi<SessionState>> | undefined;
   connectionsOpen?: boolean | undefined;
   onConnectionsOpenChange?: ((open: boolean) => void) | undefined;
+  onOpenCloudExplorer?: (() => void) | undefined;
   onOpenPalette?: (() => void) | undefined;
   onOpenHistory?: (() => void) | undefined;
   onOpenSavedQueries?: (() => void) | undefined;
@@ -60,6 +62,7 @@ export function ConnectionBar({
   store = useSessionStore,
   connectionsOpen,
   onConnectionsOpenChange,
+  onOpenCloudExplorer,
   onOpenHistory,
   onOpenSavedQueries,
   onOpenKnownHosts,
@@ -121,6 +124,11 @@ export function ConnectionBar({
   const redisUrl = store((s) => s.redisUrl);
   const redisNodes = store((s) => s.redisNodes);
   const endpointUrl = store((s) => s.endpointUrl);
+  const snowflakeAccount = store((s) => s.snowflakeAccount);
+  const awsRegion = store((s) => s.awsRegion);
+  const athenaWorkgroup = store((s) => s.athenaWorkgroup);
+  const firestoreProjectId = store((s) => s.firestoreProjectId);
+  const firestoreDatabase = store((s) => s.firestoreDatabase);
   const spannerProjectId = store((s) => s.spannerProjectId);
   const spannerDatabaseId = store((s) => s.spannerDatabaseId);
   const environment = store((s) => s.environment);
@@ -131,12 +139,15 @@ export function ConnectionBar({
   const connectedMeta = store((s) => s.connectedMeta);
   const databases = store((s) => s.databases);
   const activeDatabase = store((s) => s.activeDatabase);
+  const schema = store((s) => s.schema);
+  const activeSchema = store((s) => s.activeSchema);
   const isConnecting = store((s) => s.isConnecting);
   const connect = store((s) => s.connect);
   const disconnect = store((s) => s.disconnect);
   const setReadOnly = store((s) => s.setReadOnly);
   const setActiveParadigm = store((s) => s.setActiveParadigm);
   const switchDatabase = store((s) => s.switchDatabase);
+  const switchSchema = store((s) => s.switchSchema);
   const toggleAirGapped = store((s) => s.toggleAirGapped);
   const setTheme = store((s) => s.setTheme);
   const setLocale = store((s) => s.setLocale);
@@ -159,6 +170,20 @@ export function ConnectionBar({
     switch (activeEngine) {
       case "sqlite":
         return filePath || ":memory:";
+      case "duck_db":
+        return endpointUrl ? sanitizeUriPassword(endpointUrl) : filePath || ":memory:";
+      case "snowflake":
+        return snowflakeAccount
+          ? `${snowflakeAccount}${database ? `/${database}` : ""}`
+          : "Snowflake";
+      case "athena":
+        return `athena:${awsRegion || "us-east-1"}${athenaWorkgroup ? `/${athenaWorkgroup}` : ""}`;
+      case "oracle":
+        return sanitizeUriPassword(endpointUrl || "https://localhost/ords");
+      case "cosmos_db":
+        return `${sanitizeUriPassword(endpointUrl || "Cosmos DB")}${database ? `/${database}` : ""}`;
+      case "firestore":
+        return `${firestoreProjectId || "project"}/${firestoreDatabase || "(default)"}`;
       case "cloud_spanner":
         return spannerProjectId
           ? `${spannerProjectId}/${spannerDatabaseId || "db"}`
@@ -319,6 +344,22 @@ export function ConnectionBar({
                 </select>
               )}
 
+              {schema && schema.namespaces.length > 1 && (
+                <select
+                  data-testid="in-place-schema-switcher"
+                  aria-label={t("header.switchSchema")}
+                  value={activeSchema ?? schema.namespaces[0]?.name ?? ""}
+                  onChange={(e) => void switchSchema(e.target.value)}
+                  className="max-w-[130px] rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)]"
+                >
+                  {schema.namespaces.map((ns) => (
+                    <option key={ns.name} value={ns.name}>
+                      {ns.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+
               {activeEnv !== "development" && (
                 <span
                   className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold tracking-wide ${
@@ -400,8 +441,21 @@ export function ConnectionBar({
           )}
         </div>
 
-        {/* Right: Saved, History, Tools ▾, Language, Theme */}
+          {/* Right: Cloud, Saved, History, Tools ▾, Language, Theme */}
         <div className="flex min-w-0 shrink-0 items-center gap-1">
+          {onOpenCloudExplorer && (
+            <button
+              type="button"
+              onClick={onOpenCloudExplorer}
+              title={t("cloud.explorerTitle")}
+              aria-label={t("header.cloud")}
+              className="inline-flex items-center gap-1 rounded-lg border border-transparent px-2 py-1 text-xs text-[var(--text-secondary)] hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <IconCloud size={13} />
+              <span className="hidden lg:inline">{t("header.cloud")}</span>
+            </button>
+          )}
+
           {onOpenSavedQueries && (
             <button
               type="button"

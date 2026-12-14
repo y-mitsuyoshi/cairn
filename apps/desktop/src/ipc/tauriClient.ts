@@ -10,19 +10,170 @@ export type EngineId =
   | "ti_db"
   | "cockroach_db"
   | "sql_server"
+  | "oracle"
   | "cloud_spanner"
   | "click_house"
   | "big_query"
   | "redshift"
   | "libsql"
   | "cassandra"
+  | "duck_db"
+  | "snowflake"
+  | "athena"
   | "mongo_db"
   | "elasticsearch"
   | "dynamo_db"
   | "couch_db"
+  | "cosmos_db"
+  | "firestore"
   | "redis"
   | "valkey"
   | "memcached";
+
+export type CloudProvider = "aws" | "gcp" | "azure";
+
+export type CloudAuthMode =
+  | "none"
+  | "aws_profile"
+  | "aws_rds_iam"
+  | "aws_sso"
+  | "gcp_adc"
+  | "gcp_cloud_sql_iam"
+  | "azure_entra_client_secret"
+  | "azure_entra_device_code"
+  | "azure_cli";
+
+/** Non-secret cloud IAM & cloud-engine metadata matching Rust `cairn_core::CloudAuthConfig`. */
+export interface CloudAuthConfig {
+  provider?: CloudProvider | null;
+  auth_mode: CloudAuthMode;
+  aws_profile?: string | null;
+  aws_region?: string | null;
+  aws_role_arn?: string | null;
+  gcp_project_id?: string | null;
+  gcp_cloud_sql_instance?: string | null;
+  azure_tenant_id?: string | null;
+  azure_client_id?: string | null;
+  azure_subscription_id?: string | null;
+  azure_scope?: string | null;
+  snowflake_account?: string | null;
+  snowflake_warehouse?: string | null;
+  snowflake_role?: string | null;
+  athena_workgroup?: string | null;
+  athena_output_location?: string | null;
+  athena_catalog?: string | null;
+  cosmos_database?: string | null;
+  firestore_database?: string | null;
+  oracle_ords_schema?: string | null;
+}
+
+export interface AwsProfileSummary {
+  name: string;
+  region?: string | null;
+  ssoStartUrl?: string | null;
+  ssoRegion?: string | null;
+  ssoAccountId?: string | null;
+  ssoRoleName?: string | null;
+  ssoSession?: string | null;
+  roleArn?: string | null;
+  sourceProfile?: string | null;
+  hasStaticCredentials: boolean;
+}
+
+export type GcpAdcKind = "authorized_user" | "service_account";
+
+export interface GcpAdcDetection {
+  found: boolean;
+  kind?: GcpAdcKind | null;
+  source: string;
+  projectId?: string | null;
+  clientEmail?: string | null;
+}
+
+export interface StartAzureDeviceLoginRequest {
+  tenantId: string;
+  clientId: string;
+  scope?: string;
+}
+
+export interface AzureDeviceLoginChallenge {
+  deviceCodeHandle: string;
+  userCode: string;
+  verificationUri: string;
+  expiresIn: number;
+  interval: number;
+  message: string;
+}
+
+export interface PollAzureDeviceLoginRequest {
+  deviceCodeHandle: string;
+  tenantId: string;
+  clientId: string;
+  profileId?: string;
+  scope?: string;
+}
+
+export interface PollAzureDeviceLoginResponse {
+  status: "pending" | "slow_down" | "issued";
+  suggestedIntervalSecs?: number | null;
+  expiresIn?: number | null;
+  scope?: string | null;
+  message?: string | null;
+  savedToKeychain?: boolean;
+  sessionTokenId?: string | null;
+}
+
+export interface CloudConnectionPreset {
+  name: string;
+  engine: EngineId;
+  host?: string | null;
+  port?: number | null;
+  database?: string | null;
+  tlsEnabled: boolean;
+  cloudAuth: CloudAuthConfig;
+  extraOptions: Record<string, string>;
+}
+
+export interface CloudDiscoveredResource {
+  provider: CloudProvider;
+  resourceKind: string;
+  engine: EngineId;
+  name: string;
+  region?: string | null;
+  host?: string | null;
+  port?: number | null;
+  database?: string | null;
+  endpointUrl?: string | null;
+  iamAuthSupported: boolean;
+  status?: string | null;
+  metadata: Record<string, string>;
+  oneClickPreset: CloudConnectionPreset;
+}
+
+export interface CloudDiscoveryReport {
+  provider: CloudProvider;
+  resources: CloudDiscoveredResource[];
+  warnings: string[];
+}
+
+export interface DiscoverCloudResourcesRequest {
+  provider: CloudProvider;
+  awsProfile?: string;
+  awsRegion?: string;
+  awsRoleArn?: string;
+  awsAccessKeyId?: string;
+  awsSecretAccessKey?: string;
+  awsSessionToken?: string;
+  gcpProjectId?: string;
+  gcpServiceAccountJson?: string;
+  azureTenantId?: string;
+  azureClientId?: string;
+  azureSubscriptionId?: string;
+  azureClientSecret?: string;
+  azureSessionTokenId?: string;
+  azureAuthMode?: "device_code" | "client_secret" | "azure_cli";
+  profileId?: string;
+}
 
 export type EnvironmentTag = "development" | "staging" | "production";
 
@@ -89,6 +240,13 @@ export interface ConnectPostgresRequest {
   readOnly?: boolean;
   tls?: TlsConfig;
   ssh?: SshConnectInput;
+  cloudAuth?: CloudAuthConfig;
+  awsAccessKeyId?: string;
+  awsSecretAccessKey?: string;
+  awsSessionToken?: string;
+  gcpServiceAccountJson?: string;
+  azureClientSecret?: string;
+  azureSessionTokenId?: string;
   connectTimeoutMs?: number;
 }
 
@@ -104,6 +262,13 @@ export interface ConnectMysqlRequest {
   readOnly?: boolean;
   tls?: TlsConfig;
   ssh?: SshConnectInput;
+  cloudAuth?: CloudAuthConfig;
+  awsAccessKeyId?: string;
+  awsSecretAccessKey?: string;
+  awsSessionToken?: string;
+  gcpServiceAccountJson?: string;
+  azureClientSecret?: string;
+  azureSessionTokenId?: string;
   connectTimeoutMs?: number;
 }
 
@@ -121,6 +286,8 @@ export interface ConnectSpannerSidecarRequest {
   readTimestampRfc3339?: string;
   accessToken?: string;
   emulatorHost?: string;
+  cloudAuth?: CloudAuthConfig;
+  gcpServiceAccountJson?: string;
 }
 
 export interface ConnectClickhouseRequest {
@@ -149,6 +316,8 @@ export interface ConnectBigqueryRequest {
   environment?: EnvironmentTag;
   readOnly?: boolean;
   tls?: TlsConfig;
+  cloudAuth?: CloudAuthConfig;
+  gcpServiceAccountJson?: string;
   connectTimeoutMs?: number;
   ioTimeoutMs?: number;
 }
@@ -192,6 +361,13 @@ export interface ConnectSqlServerRequest {
   tls?: TlsConfig;
   tlsStrictTds8?: boolean;
   ssh?: SshConnectInput;
+  cloudAuth?: CloudAuthConfig;
+  awsAccessKeyId?: string;
+  awsSecretAccessKey?: string;
+  awsSessionToken?: string;
+  gcpServiceAccountJson?: string;
+  azureClientSecret?: string;
+  azureSessionTokenId?: string;
   connectTimeoutMs?: number;
 }
 
@@ -232,6 +408,7 @@ export interface ConnectDynamodbRequest {
   environment?: EnvironmentTag;
   readOnly?: boolean;
   tls?: TlsConfig;
+  cloudAuth?: CloudAuthConfig;
   connectTimeoutMs?: number;
   ioTimeoutMs?: number;
 }
@@ -281,7 +458,102 @@ export interface ConnectMemcachedRequest {
   ioTimeoutMs?: number;
 }
 
-/** Internally tagged request accepted by Rust `test_connection({ req })` across all 20 engines. */
+export interface ConnectDuckdbRequest {
+  profileId?: string;
+  filePath?: string;
+  endpointUrl?: string;
+  authToken?: string;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  connectTimeoutMs?: number;
+}
+
+export interface ConnectSnowflakeRequest {
+  profileId?: string;
+  account: string;
+  warehouse?: string;
+  database?: string;
+  schema?: string;
+  role?: string;
+  username?: string;
+  password?: string;
+  authToken?: string;
+  privateKeyPem?: string;
+  endpointUrl?: string;
+  cloudAuth?: CloudAuthConfig;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  connectTimeoutMs?: number;
+}
+
+export interface ConnectAthenaRequest {
+  profileId?: string;
+  region: string;
+  workgroup?: string;
+  catalog?: string;
+  database?: string;
+  outputLocation?: string;
+  awsProfile?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  sessionToken?: string;
+  endpointUrl?: string;
+  cloudAuth?: CloudAuthConfig;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  connectTimeoutMs?: number;
+}
+
+export interface ConnectOracleRequest {
+  profileId?: string;
+  endpointUrl: string;
+  schema?: string;
+  authMode?: "basic" | "bearer";
+  username?: string;
+  password?: string;
+  bearerToken?: string;
+  cloudAuth?: CloudAuthConfig;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  connectTimeoutMs?: number;
+}
+
+export interface ConnectCosmosdbRequest {
+  profileId?: string;
+  endpointUrl: string;
+  database: string;
+  authMode?: "master_key" | "entra_id";
+  masterKey?: string;
+  accessToken?: string;
+  azureClientSecret?: string;
+  azureSessionTokenId?: string;
+  cloudAuth?: CloudAuthConfig;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  connectTimeoutMs?: number;
+}
+
+export interface ConnectFirestoreRequest {
+  profileId?: string;
+  projectId: string;
+  databaseId?: string;
+  emulatorUrl?: string;
+  authMode?: "gcp_adc" | "service_account" | "bearer";
+  accessToken?: string;
+  serviceAccountJson?: string;
+  cloudAuth?: CloudAuthConfig;
+  environment?: EnvironmentTag;
+  readOnly?: boolean;
+  tls?: TlsConfig;
+  connectTimeoutMs?: number;
+}
+
+/** Internally tagged request accepted by Rust `test_connection({ req })` across all 26 engines. */
 export type TestConnectionRequest = {
   engine: EngineId;
 } & Record<string, unknown>;
@@ -310,6 +582,7 @@ export interface ConnectionConfig {
   tls_enabled: boolean;
   ssh_enabled: boolean;
   extra_options_json?: string | null;
+  cloud_auth?: CloudAuthConfig | null;
 }
 
 export type CredentialKindKey =
@@ -318,7 +591,15 @@ export type CredentialKindKey =
   | "ssh_password"
   | "ssh_private_key"
   | "ssh_passphrase"
-  | "cloud_credential";
+  | "cloud_credential"
+  | "aws_access_key_id"
+  | "aws_secret_access_key"
+  | "aws_session_token"
+  | "gcp_service_account_json"
+  | "azure_client_secret"
+  | "azure_refresh_token"
+  | "snowflake_private_key_pem"
+  | "cosmos_master_key";
 
 export interface SaveProfileRequest {
   profile: ConnectionConfig;
@@ -1357,6 +1638,12 @@ export interface CairnIpcClient {
   connectCouchdb?(req: ConnectCouchdbRequest): Promise<ConnectResponse>;
   connectRedis?(req: ConnectRedisRequest): Promise<ConnectResponse>;
   connectMemcached?(req: ConnectMemcachedRequest): Promise<ConnectResponse>;
+  connectDuckdb?(req: ConnectDuckdbRequest): Promise<ConnectResponse>;
+  connectSnowflake?(req: ConnectSnowflakeRequest): Promise<ConnectResponse>;
+  connectAthena?(req: ConnectAthenaRequest): Promise<ConnectResponse>;
+  connectOracle?(req: ConnectOracleRequest): Promise<ConnectResponse>;
+  connectCosmosdb?(req: ConnectCosmosdbRequest): Promise<ConnectResponse>;
+  connectFirestore?(req: ConnectFirestoreRequest): Promise<ConnectResponse>;
   testConnection?(req: TestConnectionRequest): Promise<TestConnectionResponse>;
   disconnectSource(connectionId: string): Promise<void>;
   pingConnection?(connectionId: string): Promise<HealthStatus>;
@@ -1452,6 +1739,11 @@ export interface CairnIpcClient {
   clearAiCredentials?(provider: AiProviderId): Promise<AiConfigView>;
   testAiConnection?(request?: TestAiConnectionRequest | null): Promise<AiConnectionTestResult>;
   aiAssist?(request: AiAssistRequest): Promise<AiAssistResponse>;
+  listAwsProfiles?(): Promise<AwsProfileSummary[]>;
+  detectGcpAdc?(): Promise<GcpAdcDetection>;
+  startAzureDeviceLogin?(req: StartAzureDeviceLoginRequest): Promise<AzureDeviceLoginChallenge>;
+  pollAzureDeviceLogin?(req: PollAzureDeviceLoginRequest): Promise<PollAzureDeviceLoginResponse>;
+  discoverCloudResources?(req: DiscoverCloudResourcesRequest): Promise<CloudDiscoveryReport>;
 }
 
 export const tauriIpcClient: CairnIpcClient = {
@@ -1505,6 +1797,24 @@ export const tauriIpcClient: CairnIpcClient = {
   },
   connectMemcached(req) {
     return invoke<ConnectResponse>("connect_memcached", { req });
+  },
+  connectDuckdb(req) {
+    return invoke<ConnectResponse>("connect_duckdb", { req });
+  },
+  connectSnowflake(req) {
+    return invoke<ConnectResponse>("connect_snowflake", { req });
+  },
+  connectAthena(req) {
+    return invoke<ConnectResponse>("connect_athena", { req });
+  },
+  connectOracle(req) {
+    return invoke<ConnectResponse>("connect_oracle", { req });
+  },
+  connectCosmosdb(req) {
+    return invoke<ConnectResponse>("connect_cosmosdb", { req });
+  },
+  connectFirestore(req) {
+    return invoke<ConnectResponse>("connect_firestore", { req });
   },
   testConnection(req) {
     return invoke<TestConnectionResponse>("test_connection", { req });
@@ -2031,5 +2341,87 @@ export const tauriIpcClient: CairnIpcClient = {
       };
     }
     return invoke<AiAssistResponse>("ai_assist", { request });
+  },
+  async listAwsProfiles() {
+    if (!isTauriRuntime()) {
+      return [
+        {
+          name: "default",
+          region: "us-east-1",
+          ssoStartUrl: null,
+          ssoRegion: null,
+          ssoAccountId: null,
+          ssoRoleName: null,
+          ssoSession: null,
+          roleArn: null,
+          sourceProfile: null,
+          hasStaticCredentials: true,
+        },
+        {
+          name: "analytics-sso",
+          region: "ap-northeast-1",
+          ssoStartUrl: "https://example.awsapps.com/start",
+          ssoRegion: "ap-northeast-1",
+          ssoAccountId: "123456789012",
+          ssoRoleName: "ReadOnlyAccess",
+          ssoSession: "corp",
+          roleArn: null,
+          sourceProfile: null,
+          hasStaticCredentials: false,
+        },
+      ];
+    }
+    return invoke<AwsProfileSummary[]>("list_aws_profiles");
+  },
+  async detectGcpAdc() {
+    if (!isTauriRuntime()) {
+      return {
+        found: false,
+        kind: null,
+        source: "browser-preview",
+        projectId: null,
+        clientEmail: null,
+      };
+    }
+    return invoke<GcpAdcDetection>("detect_gcp_adc");
+  },
+  async startAzureDeviceLogin(req) {
+    if (!isTauriRuntime()) {
+      return {
+        deviceCodeHandle: `preview-flow-${Date.now()}`,
+        userCode: "PREVIEW-CODE",
+        verificationUri: "https://microsoft.com/devicelogin",
+        expiresIn: 900,
+        interval: 5,
+        message:
+          "Browser preview mode — run inside the cairn desktop app to sign in with Microsoft Entra ID.",
+      };
+    }
+    return invoke<AzureDeviceLoginChallenge>("start_azure_device_login", { request: req });
+  },
+  async pollAzureDeviceLogin(req) {
+    if (!isTauriRuntime()) {
+      return {
+        status: "pending",
+        suggestedIntervalSecs: 5,
+        expiresIn: null,
+        scope: req.scope ?? null,
+        savedToKeychain: false,
+        sessionTokenId: null,
+      };
+    }
+    return invoke<PollAzureDeviceLoginResponse>("poll_azure_device_login", { request: req });
+  },
+  async discoverCloudResources(req) {
+    if (!isTauriRuntime()) {
+      return {
+        provider: req.provider,
+        resources: [],
+        warnings: [
+          "Browser preview mode — run inside the cairn desktop app to discover live cloud resources.",
+        ],
+      };
+    }
+    return invoke<CloudDiscoveryReport>("discover_cloud_resources", { request: req });
   },
 };

@@ -503,6 +503,17 @@ describe("Round-6 BYOK AI Assistant UI & Store", () => {
       sendBtn.click();
     });
 
+    // DataGrip AI Security Layer: first schema read requires explicit inline approval
+    const schemaPermCard = container.querySelector('[data-testid="ai-permission-card"]');
+    expect(schemaPermCard).not.toBeNull();
+    expect(assistCalls).toHaveLength(0);
+    const allowSchemaBtn = Array.from(schemaPermCard!.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Allow once",
+    )!;
+    await act(async () => {
+      allowSchemaBtn.click();
+    });
+
     expect(assistCalls).toHaveLength(1);
     expect(assistCalls[0]?.includeSchemaContext).toBe(true);
     expect(assistCalls[0]?.sessionId).toBe("conn-sqlite");
@@ -527,12 +538,21 @@ describe("Round-6 BYOK AI Assistant UI & Store", () => {
     expect(store.getState().sql).toBe("SELECT id, total_cents FROM orders LIMIT 5;");
     expect(executedSqls).toHaveLength(0);
 
-    // Click Run on first card -> executes via real policy-gated executor (confirmedDangerous: false)
+    // Click Run on first card -> requires explicit inline approval, then executes via real policy-gated executor (confirmedDangerous: false)
     const runBtn = Array.from(cards[0]!.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Run",
     )!;
     await act(async () => {
       runBtn.click();
+    });
+    const execPermCard = container.querySelector('[data-testid="ai-permission-card"]');
+    expect(execPermCard).not.toBeNull();
+    expect(executedSqls).toHaveLength(0);
+    const allowExecBtn = Array.from(execPermCard!.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Allow once",
+    )!;
+    await act(async () => {
+      allowExecBtn.click();
     });
     expect(executedSqls).toHaveLength(1);
     expect(executedSqls[0]).toEqual({

@@ -73,6 +73,13 @@ const READ_ONLY_SQLITE_PRAGMAS: &[&str] = &[
     "COLLATION_LIST",
     "INTEGRITY_CHECK",
     "QUICK_CHECK",
+    "SHOW_TABLES",
+    "SHOW_TABLES_EXPANDED",
+    "VERSION",
+    "PLATFORM",
+    "STORAGE_INFO",
+    "METADATA_INFO",
+    "FUNCTIONS",
 ];
 
 /// Lex `sql` into tokens using dialect-aware rules.
@@ -93,19 +100,29 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             | SqlDialect::SpannerGoogleSql
             | SqlDialect::ClickHouse
             | SqlDialect::BigQuery
+            | SqlDialect::Snowflake
     );
     let nested_block_comments = matches!(
         dialect,
-        SqlDialect::Postgres | SqlDialect::Ansi | SqlDialect::TSql
+        SqlDialect::Postgres
+            | SqlDialect::Ansi
+            | SqlDialect::TSql
+            | SqlDialect::DuckDb
+            | SqlDialect::Snowflake
     );
     let mysql_conditional_comment = matches!(dialect, SqlDialect::Mysql);
     let dollar_quotes_enabled = matches!(
         dialect,
-        SqlDialect::Postgres | SqlDialect::Ansi | SqlDialect::Cql
+        SqlDialect::Postgres
+            | SqlDialect::Ansi
+            | SqlDialect::Cql
+            | SqlDialect::DuckDb
+            | SqlDialect::Snowflake
     );
-    let postgres_escape_strings = matches!(dialect, SqlDialect::Postgres);
+    let postgres_escape_strings = matches!(dialect, SqlDialect::Postgres | SqlDialect::DuckDb);
     let google_sql_strings = matches!(dialect, SqlDialect::SpannerGoogleSql | SqlDialect::BigQuery);
     let tsql_brackets = matches!(dialect, SqlDialect::TSql);
+    let oracle_q_quotes = matches!(dialect, SqlDialect::Oracle);
 
     let mut in_mysql_cond_comment = false;
 
@@ -249,6 +266,32 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
                 });
                 continue;
             }
+        }
+
+        // 6b. Oracle alternative quoting `q'[...]'`, `q'(...)'`, `q'{...}'`, `q'<...>'`, `q'!...!'`
+        if oracle_q_quotes && (b == b'q' || b == b'Q') && i + 2 < len && bytes[i + 1] == b'\'' {
+            let delim = bytes[i + 2];
+            let close_delim = match delim {
+                b'[' => b']',
+                b'(' => b')',
+                b'{' => b'}',
+                b'<' => b'>',
+                other => other,
+            };
+            i += 3;
+            while i < len {
+                if bytes[i] == close_delim && i + 1 < len && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(SqlToken {
+                kind: SqlTokenKind::SingleQuotedString,
+                start,
+                end: i,
+            });
+            continue;
         }
 
         // 7. PostgreSQL / ANSI / MySQL / SQLite prefixed string literals (`E'...'`, `X'...'`,
@@ -848,8 +891,8 @@ fn classify_statement(
         "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "GRANT" | "REVOKE" | "REINDEX"
         | "ANALYZE" => StatementKind::Ddl,
         "BEGIN" => {
-            // CQL `BEGIN BATCH ... APPLY BATCH` is a mutating batch write, not a SQL transaction.
-            if dialect == SqlDialect::Cql {
+            // CQL `BEGIN BATCH ... APPLY BATCH` and Oracle PL/SQL `BEGIN ... END;` can mutate state.
+            if matches!(dialect, SqlDialect::Cql | SqlDialect::Oracle) {
                 StatementKind::Write
             } else {
                 StatementKind::Transaction
@@ -880,6 +923,35 @@ fn classify_statement(
             StatementKind::Write
         }
         "BACKUP" | "RESTORE" if dialect == SqlDialect::TSql => StatementKind::Ddl,
+        "FROM" | "SUMMARIZE" | "PIVOT" | "UNPIVOT" if dialect == SqlDialect::DuckDb => {
+            StatementKind::Read
+        }
+        "COPY" | "EXPORT" | "IMPORT" | "INSTALL" | "LOAD" | "SET" | "RESET" | "CHECKPOINT"
+        | "FORCE"
+            if dialect == SqlDialect::DuckDb =>
+        {
+            StatementKind::Write
+        }
+        "LIST" | "LS" if dialect == SqlDialect::Snowflake => StatementKind::Read,
+        "COPY" | "PUT" | "GET" | "REMOVE" | "RM" | "USE" | "SET" | "UNSET" | "EXECUTE"
+        | "UNDROP"
+            if dialect == SqlDialect::Snowflake =>
+        {
+            StatementKind::Write
+        }
+        "COMMENT" | "CLONE" if dialect == SqlDialect::Snowflake => StatementKind::Ddl,
+        "UNLOAD" | "SET" | "RESET" | "EXECUTE" | "PREPARE" | "DEALLOCATE" | "MSCK"
+            if dialect == SqlDialect::Athena =>
+        {
+            StatementKind::Write
+        }
+        "OPTIMIZE" if dialect == SqlDialect::Athena => StatementKind::Ddl,
+        "EXEC" | "EXECUTE" | "DECLARE" | "LOCK" | "SET" | "PURGE" | "FLASHBACK"
+            if dialect == SqlDialect::Oracle =>
+        {
+            StatementKind::Write
+        }
+        "COMMENT" | "AUDIT" | "NOAUDIT" if dialect == SqlDialect::Oracle => StatementKind::Ddl,
         _ => StatementKind::Unknown,
     };
 
@@ -1078,6 +1150,14 @@ const EXPLAIN_OPTION_WORDS: &[&str] = &[
     "YAML",
     "TREE",
     "TRADITIONAL",
+    "USING",
+    "TABULAR",
+    "TYPE",
+    "LOGICAL",
+    "DISTRIBUTED",
+    "VALIDATE",
+    "IO",
+    "FOR",
 ];
 
 /// Classifies `EXPLAIN [QUERY PLAN | ANALYZE | (...)] <stmt>`.
@@ -1289,7 +1369,14 @@ pub fn quote_sql_identifier(ident: &str, dialect: SqlDialect) -> String {
         | SqlDialect::ClickHouse
         | SqlDialect::BigQuery => format!("`{}`", segment.replace('`', "``")),
         SqlDialect::TSql => format!("[{}]", segment.replace(']', "]]")),
-        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::Ansi | SqlDialect::Cql => {
+        SqlDialect::Postgres
+        | SqlDialect::Sqlite
+        | SqlDialect::Ansi
+        | SqlDialect::Cql
+        | SqlDialect::DuckDb
+        | SqlDialect::Snowflake
+        | SqlDialect::Athena
+        | SqlDialect::Oracle => {
             format!("\"{}\"", segment.replace('"', "\"\""))
         }
     };
@@ -1320,6 +1407,7 @@ pub fn format_sql_literal(value: Option<&str>, dialect: SqlDialect) -> String {
             | SqlDialect::SpannerGoogleSql
             | SqlDialect::ClickHouse
             | SqlDialect::BigQuery
+            | SqlDialect::Snowflake
     ) {
         stripped.replace('\\', "\\\\").replace('\'', "''")
     } else {

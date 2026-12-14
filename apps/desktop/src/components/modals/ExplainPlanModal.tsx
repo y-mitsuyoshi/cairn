@@ -249,6 +249,59 @@ function PlanTreeNode({
   );
 }
 
+interface FlattenedPlanRow {
+  step: number;
+  depth: number;
+  node: ExplainPlanNode;
+  target: string;
+  cost: number | null;
+  rows: number | null;
+  actualRows: number | null;
+  timeMs: number | null;
+  detail: string;
+  warnings: ExplainWarning[];
+}
+
+function flattenPlanNodes(nodes: ExplainPlanNode[]): FlattenedPlanRow[] {
+  const out: FlattenedPlanRow[] = [];
+  const walk = (list: ExplainPlanNode[], depth: number) => {
+    for (const node of list) {
+      const targetParts = [node.relation, node.indexName ? `[${node.indexName}]` : null].filter(
+        Boolean,
+      );
+      const detailParts: string[] = [];
+      if (node.filter) detailParts.push(`Filter: ${node.filter}`);
+      if (node.actualTimeMs !== null && node.actualTimeMs !== undefined) {
+        detailParts.push(`${node.actualTimeMs.toFixed(2)} ms`);
+      }
+      if (node.loops !== null && node.loops !== undefined && node.loops > 1) {
+        detailParts.push(`×${node.loops}`);
+      }
+      if (node.buffersSharedHit !== null && node.buffersSharedHit !== undefined) {
+        detailParts.push(`Hit ${node.buffersSharedHit.toLocaleString()}`);
+      }
+      if (node.buffersSharedRead !== null && node.buffersSharedRead !== undefined) {
+        detailParts.push(`Read ${node.buffersSharedRead.toLocaleString()}`);
+      }
+      out.push({
+        step: out.length + 1,
+        depth,
+        node,
+        target: targetParts.join(" "),
+        cost: node.totalCost ?? null,
+        rows: node.planRows ?? null,
+        actualRows: node.actualRows ?? null,
+        timeMs: node.actualTimeMs ?? null,
+        detail: detailParts.join(" · "),
+        warnings: dedupeWarnings(node.warnings),
+      });
+      walk(node.children, depth + 1);
+    }
+  };
+  walk(nodes, 0);
+  return out;
+}
+
 export function ExplainPlanModal({
   open,
   plan,
@@ -256,13 +309,47 @@ export function ExplainPlanModal({
   onAnalyzeWithAi,
 }: ExplainPlanModalProps) {
   const { t } = useI18n();
-  const [viewMode, setViewMode] = useState<"tree" | "raw">("tree");
+  const [viewMode, setViewMode] = useState<"diagram" | "table" | "raw">("diagram");
+  const [sortBy, setSortBy] = useState<"step" | "cost" | "rows">("step");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
 
   useEffect(() => {
     if (open) {
-      setViewMode("tree");
+      setViewMode("diagram");
+      setSortBy("step");
+      setSortDir("asc");
     }
   }, [open]);
+
+  const flatRows = useMemo(
+    () => (plan ? flattenPlanNodes(plan.rootNodes) : []),
+    [plan],
+  );
+
+  const sortedRows = useMemo(() => {
+    const copy = [...flatRows];
+    copy.sort((a, b) => {
+      let cmp = 0;
+      if (sortBy === "cost") {
+        cmp = (a.cost ?? -1) - (b.cost ?? -1);
+      } else if (sortBy === "rows") {
+        cmp = (a.actualRows ?? a.rows ?? -1) - (b.actualRows ?? b.rows ?? -1);
+      } else {
+        cmp = a.step - b.step;
+      }
+      return sortDir === "asc" ? cmp : -cmp;
+    });
+    return copy;
+  }, [flatRows, sortBy, sortDir]);
+
+  const toggleSort = (col: "step" | "cost" | "rows") => {
+    if (sortBy === col) {
+      setSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
+    } else {
+      setSortBy(col);
+      setSortDir(col === "step" ? "asc" : "desc");
+    }
+  };
 
   const { rootCost, unmatchedPlanWarnings, totalIssueCount } = useMemo(() => {
     if (!plan) {
@@ -343,20 +430,41 @@ export function ExplainPlanModal({
               {t("ai.analyzeWithAi")}
             </button>
           ) : null}
-          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
+          <div
+            role="tablist"
+            aria-label="Explain view modes"
+            className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]"
+          >
             <button
               type="button"
-              onClick={() => setViewMode("tree")}
+              role="tab"
+              aria-selected={viewMode === "diagram"}
+              onClick={() => setViewMode("diagram")}
               className={`rounded-md px-2.5 py-0.5 font-medium transition ${
-                viewMode === "tree"
+                viewMode === "diagram"
                   ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
                   : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               }`}
             >
-              {t("explain.tree")}
+              {t("explain.diagram")}
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={viewMode === "table"}
+              onClick={() => setViewMode("table")}
+              className={`rounded-md px-2.5 py-0.5 font-medium transition ${
+                viewMode === "table"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {t("explain.table")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === "raw"}
               onClick={() => setViewMode("raw")}
               className={`rounded-md px-2.5 py-0.5 font-medium transition ${
                 viewMode === "raw"
@@ -410,6 +518,104 @@ export function ExplainPlanModal({
             <pre className="whitespace-pre-wrap rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 font-mono text-xs text-[var(--text-primary)]">
               {plan.rawPlan}
             </pre>
+          ) : viewMode === "table" ? (
+            <div
+              data-testid="explain-table-view"
+              className="overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+            >
+              <table className="w-full border-collapse text-left text-xs">
+                <thead className="sticky top-0 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[11px] text-[var(--text-secondary)]">
+                  <tr>
+                    <th className="px-3 py-2 font-semibold">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort("step")}
+                        className="inline-flex items-center gap-1 hover:text-[var(--text-primary)]"
+                      >
+                        {t("explain.colStep")}
+                        {sortBy === "step" ? (sortDir === "asc" ? " ↑" : " ↓") : ""}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2 font-semibold">{t("explain.colOperation")}</th>
+                    <th className="px-3 py-2 font-semibold">{t("explain.colTarget")}</th>
+                    <th className="px-3 py-2 font-semibold">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort("cost")}
+                        className="inline-flex items-center gap-1 hover:text-[var(--text-primary)]"
+                      >
+                        {t("explain.colCost")}
+                        {sortBy === "cost" ? (sortDir === "asc" ? " ↑" : " ↓") : ""}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2 font-semibold">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort("rows")}
+                        className="inline-flex items-center gap-1 hover:text-[var(--text-primary)]"
+                      >
+                        {t("explain.colRows")}
+                        {sortBy === "rows" ? (sortDir === "asc" ? " ↑" : " ↓") : ""}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2 font-semibold">{t("explain.colDetail")}</th>
+                    <th className="px-3 py-2 font-semibold">{t("explain.colWarnings")}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]/70 font-mono text-[11px]">
+                  {sortedRows.map((row) => {
+                    const seq = isSeqScanNode(row.node.nodeType);
+                    const temp = isTempOrSortNode(row.node.nodeType);
+                    return (
+                      <tr
+                        key={row.node.id}
+                        className={
+                          seq
+                            ? "bg-[var(--env-prod-soft)]/30"
+                            : temp
+                              ? "bg-[var(--env-staging-soft)]/30"
+                              : "hover:bg-[var(--bg-hover)]/60"
+                        }
+                      >
+                        <td className="px-3 py-2 tabular-nums text-[var(--text-muted)]">
+                          {row.step}
+                        </td>
+                        <td className="px-3 py-2 font-semibold text-[var(--text-primary)]">
+                          <span style={{ paddingLeft: `${row.depth * 12}px` }}>
+                            {row.node.nodeType}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-[var(--text-secondary)]">
+                          {row.target || "—"}
+                        </td>
+                        <td className="px-3 py-2 tabular-nums text-[var(--text-secondary)]">
+                          {row.cost !== null ? row.cost.toFixed(2) : "—"}
+                        </td>
+                        <td className="px-3 py-2 tabular-nums text-[var(--text-secondary)]">
+                          {row.actualRows !== null
+                            ? `${row.actualRows.toLocaleString()}${row.rows !== null ? ` / ${row.rows.toLocaleString()}` : ""}`
+                            : row.rows !== null
+                              ? row.rows.toLocaleString()
+                              : "—"}
+                        </td>
+                        <td className="max-w-[220px] truncate px-3 py-2 text-[var(--text-muted)]">
+                          {row.detail || "—"}
+                        </td>
+                        <td className="px-3 py-2 font-sans text-[11px]">
+                          {row.warnings.length > 0 ? (
+                            <span className="text-[var(--env-staging)]">
+                              {row.warnings.map((w) => w.message).join("; ")}
+                            </span>
+                          ) : (
+                            <span className="text-[var(--text-muted)]">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           ) : (
             plan.rootNodes.map((rootNode) => (
               <PlanTreeNode

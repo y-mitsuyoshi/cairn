@@ -14,6 +14,8 @@
 //! - Secret protection and redaction (`SecretString`, `Redactor`)
 
 pub mod ai;
+pub mod cloud_auth;
+pub mod cloud_explorer;
 pub mod context;
 pub mod ddl;
 pub mod driver;
@@ -43,6 +45,33 @@ pub use ai::{
     ANTHROPIC_API_VERSION, DEFAULT_AI_MAX_TOKENS, DEFAULT_AI_TIMEOUT_MS, MAX_AI_REQUEST_MAX_TOKENS,
     MAX_AI_RESPONSE_BYTES, MAX_AI_TIMEOUT_MS, MIN_AI_REQUEST_MAX_TOKENS, MIN_AI_TIMEOUT_MS,
 };
+#[cfg(feature = "http-tls")]
+pub use cloud_auth::{
+    assume_aws_sts_role, build_gcp_service_account_jwt, exchange_gcp_oauth_token,
+    fetch_aws_sso_role_credentials, generate_aws_rds_iam_auth_token, poll_azure_device_code_token,
+    refresh_azure_token, request_azure_client_credentials_token, sign_rs256_jwt,
+    start_azure_device_code_flow,
+};
+pub use cloud_auth::{
+    detect_gcp_adc, enforce_air_gap_policy, is_loopback_url, list_aws_profiles,
+    load_aws_profile_credentials, load_aws_sso_cached_token, load_gcp_adc, parse_aws_ini,
+    parse_gcp_adc_json, parse_rfc3339_epoch_secs, AwsCredentials, AwsProfileSummary,
+    AwsSsoCachedToken, AzureDeviceCodeChallenge, AzureDeviceCodePollOutcome, AzureScope,
+    AzureTokenResponse, CachedCloudToken, CloudAuthConfig, CloudAuthMode, CloudProvider,
+    CloudTokenCache, GcpAdcCredentials, GcpAdcDetection, GcpAdcKind, NetworkPolicy,
+    AWS_RDS_IAM_TOKEN_EXPIRES_SECS, DEFAULT_AZURE_AUTHORITY_URL, DEFAULT_GCP_TOKEN_URI,
+    DEFAULT_TOKEN_REFRESH_MARGIN_SECS, GCP_CLOUD_PLATFORM_SCOPE, GCP_CLOUD_SQL_LOGIN_SCOPE,
+};
+#[cfg(feature = "http-tls")]
+pub use cloud_explorer::{
+    discover_aws_resources, discover_azure_resources, discover_gcp_resources,
+    parse_aws_athena_workgroups_json, parse_aws_dynamodb_tables_json, parse_aws_rds_instances_xml,
+    parse_aws_redshift_clusters_xml,
+};
+pub use cloud_explorer::{
+    AwsExplorerEndpoints, AzureExplorerEndpoints, CloudConnectionPreset, CloudDiscoveredResource,
+    CloudDiscoveryReport, GcpExplorerEndpoints,
+};
 pub use context::{now_epoch_ms, EnvironmentTag, ExecutionContext};
 pub use ddl::{
     build_ddl_sql, build_schema_migration_sql, diff_table_schemas, AddColumnSpec, ColumnDefSpec,
@@ -60,8 +89,9 @@ pub use driver::{
 };
 pub use error::{CairnError, CairnResult};
 pub use explain::{
-    parse_clickhouse_explain_json, parse_mysql_explain_json, parse_mysql_explain_tree,
-    parse_postgres_explain_json, parse_spanner_explain_json, parse_sqlite_explain_rows,
+    explain_sql_template, parse_clickhouse_explain_json, parse_duckdb_explain_json,
+    parse_mysql_explain_json, parse_mysql_explain_tree, parse_postgres_explain_json,
+    parse_snowflake_explain_json, parse_spanner_explain_json, parse_sqlite_explain_rows,
     parse_text_explain_plan, ExplainPlanNode, ExplainPlanResult, ExplainWarning,
     ExplainWarningSeverity,
 };

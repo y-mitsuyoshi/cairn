@@ -1329,6 +1329,7 @@ pub fn parse_text_explain_plan(
             || lower.contains("full scan")
             || lower.contains("table scan")
             || lower.contains("xn seq scan")
+            || lower.contains("table access full")
         {
             warnings.push(ExplainWarning {
                 severity: ExplainWarningSeverity::Warning,
@@ -1407,4 +1408,344 @@ pub fn parse_text_explain_plan(
         warnings,
         raw_plan: raw_text.to_string(),
     }
+}
+
+/// Build the canonical `EXPLAIN` SQL wrapper statement for `dialect`.
+pub fn explain_sql_template(dialect: SqlDialect, sql: &str, analyze: bool) -> String {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    match dialect {
+        SqlDialect::Postgres | SqlDialect::Ansi => {
+            if analyze {
+                format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {trimmed}")
+            } else {
+                format!("EXPLAIN (FORMAT JSON) {trimmed}")
+            }
+        }
+        SqlDialect::Mysql => {
+            if analyze {
+                format!("EXPLAIN ANALYZE {trimmed}")
+            } else {
+                format!("EXPLAIN FORMAT=JSON {trimmed}")
+            }
+        }
+        SqlDialect::Sqlite => format!("EXPLAIN QUERY PLAN {trimmed}"),
+        SqlDialect::ClickHouse => format!("EXPLAIN json = 1, indexes = 1 {trimmed}"),
+        SqlDialect::DuckDb => {
+            if analyze {
+                format!("EXPLAIN (ANALYZE, FORMAT JSON) {trimmed}")
+            } else {
+                format!("EXPLAIN (FORMAT JSON) {trimmed}")
+            }
+        }
+        SqlDialect::Snowflake => format!("EXPLAIN USING JSON {trimmed}"),
+        SqlDialect::Athena => {
+            if analyze {
+                format!("EXPLAIN ANALYZE {trimmed}")
+            } else {
+                format!("EXPLAIN (FORMAT JSON) {trimmed}")
+            }
+        }
+        SqlDialect::Oracle => format!("EXPLAIN PLAN FOR {trimmed}"),
+        SqlDialect::TSql => format!("SET SHOWPLAN_TEXT ON;\n{trimmed}"),
+        SqlDialect::BigQuery | SqlDialect::SpannerGoogleSql | SqlDialect::Cql => {
+            format!("EXPLAIN {trimmed}")
+        }
+    }
+}
+
+/// Parse DuckDB `EXPLAIN (FORMAT JSON)` / `EXPLAIN (ANALYZE, FORMAT JSON)` output into a normalized plan tree.
+pub fn parse_duckdb_explain_json(raw_json: &str, analyzed: bool) -> CairnResult<ExplainPlanResult> {
+    let parsed: Value = serde_json::from_str(raw_json.trim())
+        .map_err(|e| CairnError::protocol(format!("invalid DuckDB EXPLAIN JSON payload: {e}")))?;
+
+    let mut next_id = 1usize;
+    let mut root_nodes = Vec::new();
+    match &parsed {
+        Value::Array(items) => {
+            for item in items {
+                root_nodes.push(parse_duckdb_node(item, analyzed, &mut next_id)?);
+            }
+        }
+        Value::Object(_) => {
+            root_nodes.push(parse_duckdb_node(&parsed, analyzed, &mut next_id)?);
+        }
+        _ => {
+            return Err(CairnError::protocol(
+                "unexpected DuckDB EXPLAIN JSON root type",
+            ));
+        }
+    }
+
+    let execution_time_ms = parsed
+        .as_object()
+        .and_then(|obj| json_f64(obj.get("latency")))
+        .map(|s| s * 1_000.0);
+    let mut warnings = Vec::new();
+    collect_all_warnings(&root_nodes, &mut warnings);
+
+    Ok(ExplainPlanResult {
+        engine: EngineId::DuckDb,
+        dialect: SqlDialect::DuckDb,
+        analyzed,
+        planning_time_ms: None,
+        execution_time_ms,
+        root_nodes,
+        warnings,
+        raw_plan: raw_json.to_string(),
+    })
+}
+
+fn parse_duckdb_node(
+    val: &Value,
+    analyzed: bool,
+    next_id: &mut usize,
+) -> CairnResult<ExplainPlanNode> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| CairnError::protocol("DuckDB plan node is not a JSON object"))?;
+    let id = format!("duckdb-{}", *next_id);
+    *next_id += 1;
+
+    let node_type = json_str(obj.get("operator_type"))
+        .or_else(|| json_str(obj.get("operator_name")))
+        .or_else(|| json_str(obj.get("name")))
+        .unwrap_or_else(|| "Operator".to_string());
+
+    let extra_info = obj.get("extra_info");
+    let relation = extra_info
+        .and_then(|e| json_str(e.get("Table")))
+        .or_else(|| json_str(obj.get("table")));
+    let filter = extra_info
+        .and_then(|e| json_str(e.get("Filters")))
+        .or_else(|| json_str(obj.get("filter")));
+    let plan_rows = extra_info
+        .and_then(|e| json_f64(e.get("Estimated Cardinality")))
+        .or_else(|| json_f64(obj.get("estimated_cardinality")));
+    let actual_rows =
+        json_f64(obj.get("operator_cardinality")).or_else(|| json_f64(obj.get("cardinality")));
+    let actual_time_ms = json_f64(obj.get("operator_timing"))
+        .or_else(|| json_f64(obj.get("timing")))
+        .map(|secs| secs * 1_000.0);
+
+    let mut extra = BTreeMap::new();
+    if let Some(info_obj) = extra_info.and_then(Value::as_object) {
+        for (k, v) in info_obj {
+            let rendered = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            extra.insert(k.clone(), rendered);
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if node_type.eq_ignore_ascii_case("SEQ_SCAN") || node_type.eq_ignore_ascii_case("TABLE_SCAN") {
+        let rows_est = actual_rows.or(plan_rows).unwrap_or(0.0);
+        let severity = if rows_est >= CRITICAL_SCAN_ROWS_THRESHOLD {
+            ExplainWarningSeverity::Critical
+        } else {
+            ExplainWarningSeverity::Warning
+        };
+        warnings.push(ExplainWarning {
+            severity,
+            code: "SEQ_SCAN".to_string(),
+            message: format!(
+                "DuckDB sequential scan on `{}` (est. {rows_est:.0} rows)",
+                relation.as_deref().unwrap_or("table")
+            ),
+            node_id: Some(id.clone()),
+        });
+    }
+    if analyzed {
+        check_row_drift(&id, &node_type, plan_rows, actual_rows, &mut warnings);
+    }
+
+    let mut children = Vec::new();
+    if let Some(child_arr) = obj.get("children").and_then(Value::as_array) {
+        for child in child_arr {
+            children.push(parse_duckdb_node(child, analyzed, next_id)?);
+        }
+    }
+
+    Ok(ExplainPlanNode {
+        id,
+        node_type,
+        relation,
+        index_name: None,
+        filter,
+        startup_cost: None,
+        total_cost: None,
+        plan_rows,
+        actual_rows,
+        actual_time_ms,
+        loops: None,
+        buffers_shared_hit: None,
+        buffers_shared_read: None,
+        warnings,
+        children,
+        extra,
+    })
+}
+
+/// Parse Snowflake `EXPLAIN USING JSON <sql>` output into a normalized plan tree.
+pub fn parse_snowflake_explain_json(
+    raw_json: &str,
+    analyzed: bool,
+) -> CairnResult<ExplainPlanResult> {
+    let parsed: Value = serde_json::from_str(raw_json.trim()).map_err(|e| {
+        CairnError::protocol(format!("invalid Snowflake EXPLAIN JSON payload: {e}"))
+    })?;
+
+    let ops = parsed
+        .get("Operations")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_array)
+        .ok_or_else(|| CairnError::protocol("Snowflake EXPLAIN JSON missing `Operations` array"))?;
+
+    let mut nodes_by_id: HashMap<i64, ExplainPlanNode> = HashMap::new();
+    let mut parent_links: Vec<(i64, Vec<i64>)> = Vec::new();
+    let mut order: Vec<i64> = Vec::new();
+
+    for (idx, op) in ops.iter().enumerate() {
+        let Some(obj) = op.as_object() else {
+            continue;
+        };
+        let op_id = obj.get("id").and_then(Value::as_i64).unwrap_or(idx as i64);
+        let id = format!("sf-{op_id}");
+        let node_type = json_str(obj.get("operation")).unwrap_or_else(|| "Operator".to_string());
+        let relation = obj
+            .get("objects")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty());
+        let filter = obj
+            .get("expressions")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .filter(|s| !s.is_empty());
+
+        let mut extra = BTreeMap::new();
+        if let Some(parts_assigned) = json_u64(obj.get("partitionsAssigned")) {
+            extra.insert("partitionsAssigned".to_string(), parts_assigned.to_string());
+        }
+        if let Some(parts_total) = json_u64(obj.get("partitionsTotal")) {
+            extra.insert("partitionsTotal".to_string(), parts_total.to_string());
+        }
+        if let Some(bytes_assigned) = json_u64(obj.get("bytesAssigned")) {
+            extra.insert("bytesAssigned".to_string(), bytes_assigned.to_string());
+        }
+
+        let mut warnings = Vec::new();
+        if node_type.eq_ignore_ascii_case("TableScan") {
+            let assigned = json_u64(obj.get("partitionsAssigned")).unwrap_or(0);
+            let total = json_u64(obj.get("partitionsTotal")).unwrap_or(0);
+            if total > 0 && assigned == total {
+                warnings.push(ExplainWarning {
+                    severity: ExplainWarningSeverity::Warning,
+                    code: "FULL_TABLE_SCAN".to_string(),
+                    message: format!(
+                        "Snowflake TableScan reads all {total} micro-partitions on `{}`",
+                        relation.as_deref().unwrap_or("table")
+                    ),
+                    node_id: Some(id.clone()),
+                });
+            }
+        }
+
+        let parents: Vec<i64> = obj
+            .get("parentOperators")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_i64).collect())
+            .unwrap_or_default();
+        parent_links.push((op_id, parents));
+        order.push(op_id);
+
+        nodes_by_id.insert(
+            op_id,
+            ExplainPlanNode {
+                id,
+                node_type,
+                relation,
+                index_name: None,
+                filter,
+                startup_cost: None,
+                total_cost: None,
+                plan_rows: None,
+                actual_rows: None,
+                actual_time_ms: None,
+                loops: None,
+                buffers_shared_hit: None,
+                buffers_shared_read: None,
+                warnings,
+                children: Vec::new(),
+                extra,
+            },
+        );
+    }
+
+    let mut children_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut root_ids = Vec::new();
+    for (op_id, parents) in &parent_links {
+        if parents.is_empty() {
+            root_ids.push(*op_id);
+        } else {
+            for &p in parents {
+                children_map.entry(p).or_default().push(*op_id);
+            }
+        }
+    }
+    if root_ids.is_empty() {
+        if let Some(&first_id) = order.first() {
+            root_ids.push(first_id);
+        }
+    }
+
+    fn build_sf_tree(
+        id: i64,
+        nodes: &HashMap<i64, ExplainPlanNode>,
+        children_map: &HashMap<i64, Vec<i64>>,
+        depth: usize,
+    ) -> Option<ExplainPlanNode> {
+        if depth > 64 {
+            return None;
+        }
+        let mut node = nodes.get(&id)?.clone();
+        if let Some(child_ids) = children_map.get(&id) {
+            for &cid in child_ids {
+                if let Some(child) = build_sf_tree(cid, nodes, children_map, depth + 1) {
+                    node.children.push(child);
+                }
+            }
+        }
+        Some(node)
+    }
+
+    let root_nodes: Vec<ExplainPlanNode> = root_ids
+        .into_iter()
+        .filter_map(|id| build_sf_tree(id, &nodes_by_id, &children_map, 0))
+        .collect();
+    let mut warnings = Vec::new();
+    collect_all_warnings(&root_nodes, &mut warnings);
+
+    Ok(ExplainPlanResult {
+        engine: EngineId::Snowflake,
+        dialect: SqlDialect::Snowflake,
+        analyzed,
+        planning_time_ms: None,
+        execution_time_ms: None,
+        root_nodes,
+        warnings,
+        raw_plan: raw_json.to_string(),
+    })
 }

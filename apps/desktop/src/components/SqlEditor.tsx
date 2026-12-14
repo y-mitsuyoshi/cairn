@@ -43,6 +43,8 @@ import { IconAlertTriangle, IconCheck, IconClose } from "./ui/Icons";
 export interface SqlEditorHandle {
   getSelectedSql(): string;
   getCursorByteOffset(): number;
+  getSelectionOffsets(): { cursor: number; start: number; end: number };
+  selectRange(start: number, end?: number): void;
   focus(): void;
   openFind(): void;
 }
@@ -163,6 +165,10 @@ export function selectSqlDialect(
       return spannerDialect === "postgres" ? PostgreSQL : StandardSQL;
     case "sql_server":
     case "cassandra":
+    case "duck_db":
+    case "snowflake":
+    case "athena":
+    case "oracle":
       return StandardSQL;
     default:
       return SQLite;
@@ -413,6 +419,24 @@ export function SqlEditor({
       const view = viewRef.current;
       if (!view) return 0;
       return computeByteOffset(view);
+    },
+    getSelectionOffsets() {
+      const view = viewRef.current;
+      if (!view) return { cursor: 0, start: 0, end: 0 };
+      const sel = view.state.selection.main;
+      return { cursor: sel.head, start: sel.from, end: sel.to };
+    },
+    selectRange(start: number, end?: number) {
+      const view = viewRef.current;
+      if (!view) return;
+      const docLen = view.state.doc.length;
+      const clampedStart = Math.max(0, Math.min(start, docLen));
+      const clampedEnd = Math.max(clampedStart, Math.min(end ?? clampedStart, docLen));
+      view.dispatch({
+        selection: { anchor: clampedStart, head: clampedEnd },
+        scrollIntoView: true,
+      });
+      view.focus();
     },
     focus() {
       viewRef.current?.focus();

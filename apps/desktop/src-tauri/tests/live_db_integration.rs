@@ -56,6 +56,13 @@ async fn live_postgres_e2e_binary_types_introspection_ro_cancel_and_arrow_spill(
             read_only: Some(false),
             tls: None,
             ssh: None,
+            cloud_auth: None,
+            aws_access_key_id: None,
+            aws_secret_access_key: None,
+            aws_session_token: None,
+            gcp_service_account_json: None,
+            azure_client_secret: None,
+            azure_session_token_id: None,
             connect_timeout_ms: None,
         },
     )

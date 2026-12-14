@@ -20,7 +20,7 @@ export function FeaturesSection({ t }: FeaturesSectionProps) {
           </p>
         </div>
 
-        {/* Asymmetric 2-card visual Bento */}
+        {/* Asymmetric 3-card visual Bento (2 half-width + 1 full-width) */}
         <div className="mt-10 grid grid-cols-1 gap-5 lg:grid-cols-2">
           {/* Card 1: Staged SQL Diff Preview */}
           <article className="flex flex-col justify-between overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6">
@@ -88,6 +88,72 @@ export function FeaturesSection({ t }: FeaturesSectionProps) {
                 >
                   4.2 ms
                 </span>
+              </div>
+            </div>
+          </article>
+
+          {/* Card 3: Cloud Native IAM & Cloud Explorer (full-width span for balanced Bento) */}
+          <article
+            data-testid="feature-cloud-iam"
+            className="grid grid-cols-1 items-center gap-6 overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 lg:col-span-2 lg:grid-cols-12"
+          >
+            <div className="lg:col-span-6">
+              <span className="inline-block rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--accent)]">
+                {t("features.cloudIam.badge")}
+              </span>
+              <h3 className="mt-3.5 text-lg font-semibold tracking-tight text-[var(--text-primary)]">
+                {t("features.cloudIam.title")}
+              </h3>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
+                {t("features.cloudIam.body")}
+              </p>
+            </div>
+
+            <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-mono text-[11.5px] lg:col-span-6">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
+                <span>Cloud Explorer · 1-click connect</span>
+                <span>Air-Gapped: blocked</span>
+              </div>
+              <div className="space-y-2 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2">
+                  <span className="min-w-0 truncate text-[var(--text-primary)]">
+                    AWS · prod-orders-aurora
+                  </span>
+                  <span
+                    className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      backgroundColor: "var(--env-staging-soft)",
+                      color: "var(--env-staging)",
+                    }}
+                  >
+                    RDS IAM · SSO
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2">
+                  <span className="min-w-0 truncate text-[var(--text-primary)]">
+                    GCP · analytics-pg-primary
+                  </span>
+                  <span
+                    className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      backgroundColor: "var(--status-info-soft)",
+                      color: "var(--status-info)",
+                    }}
+                  >
+                    Cloud SQL · ADC
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2">
+                  <span className="min-w-0 truncate text-[var(--text-primary)]">
+                    Azure · billing-cosmos
+                  </span>
+                  <span
+                    className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
+                  >
+                    Entra ID · OAuth2
+                  </span>
+                </div>
               </div>
             </div>
           </article>

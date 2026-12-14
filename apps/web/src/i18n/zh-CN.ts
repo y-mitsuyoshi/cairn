@@ -79,6 +79,10 @@ export const zhCN: Messages = {
   "features.queryExplain.body":
     "在可拖拽画布上查看外键基数并导出 SVG / Mermaid，在 Visual EXPLAIN 中一眼定位全表扫描。",
   "features.queryExplain.badge": "结构与计划",
+  "features.cloudIam.title": "云原生 IAM 认证与 Cloud Explorer",
+  "features.cloudIam.body":
+    "无需静态密码，一键发现并连接云端数据库实例。支持 AWS（~/.aws/config、AWS SSO、RDS/Aurora IAM 令牌）、GCP（ADC 自动刷新、Cloud SQL IAM）与 Azure（Microsoft Entra ID OAuth2 / Device Code），并在 Air-Gapped 离线模式下严格禁止访问。",
+  "features.cloudIam.badge": "Cloud IAM 与云端浏览器",
   "features.multiTab.title": "多连接标签页与快捷键",
   "features.multiTab.body":
     "同时打开生产、预发与本地数据库，支持颜色标签、分组目录、内置 SSH 隧道与 Cmd/Ctrl+K 快速切换。",

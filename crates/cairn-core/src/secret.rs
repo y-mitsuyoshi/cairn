@@ -101,6 +101,22 @@ const SECRET_KEYS_NORMALIZED: &[&str] = &[
     "set_cookie",
     "proxy_authorization",
     "x_amz_signature",
+    "x_amz_sso_bearer_token",
+    "aws_access_key_id",
+    "gcp_service_account_json",
+    "azure_client_secret",
+    "azure_refresh_token",
+    "snowflake_private_key_pem",
+    "cosmos_master_key",
+    "master_key",
+    "account_key",
+    "primary_key",
+    "secondary_key",
+    "shared_access_key",
+    "shared_access_signature",
+    "id_token",
+    "device_code",
+    "assertion",
 ];
 
 const SECRET_KEY_SUFFIXES: &[&str] = &[
@@ -218,13 +234,28 @@ impl Redactor {
         false
     }
 
+    /// Returns `true` if `input` contains a bare three-part JWT (`eyJ... . eyJ... . ...`).
+    pub fn contains_bare_jwt(input: &str) -> bool {
+        find_next_jwt_span(input, 0).is_some()
+    }
+
     /// Redact known secret patterns from an arbitrary log, error, URI, SQL, or KV command string.
     pub fn redact(input: &str) -> String {
         let step1 = Self::redact_pem_blocks(input);
         let step2 = Self::redact_uri_credentials(&step1);
         let step3 = Self::redact_auth_headers(&step2);
         let step4 = Self::redact_sql_and_redis_secrets(&step3);
-        Self::redact_key_value_pairs(&step4)
+        let step5 = Self::redact_key_value_pairs(&step4);
+        Self::redact_cloud_tokens(&step5)
+    }
+
+    /// Redact cloud-specific token patterns that may appear outside standard headers or key=value pairs:
+    /// - Cosmos DB / Azure SAS `sig=...` and URL-encoded `sig%3D...`
+    /// - URL-encoded AWS presigned `X-Amz-Signature%3D...` / `X-Amz-Security-Token%3D...`
+    /// - Bare three-part JWTs (`eyJ... . eyJ... . ...`)
+    fn redact_cloud_tokens(input: &str) -> String {
+        let step1 = redact_encoded_or_query_params(input);
+        redact_bare_jwts(&step1)
     }
 
     fn redact_pem_blocks(input: &str) -> String {
@@ -928,4 +959,146 @@ fn redact_redis_config_set_secrets(
     }
     out.push_str(&input[cursor..scan]);
     Some((scan, out))
+}
+
+fn is_jwt_b64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// Locate the byte range `(start, end)` of the next three-part JWT (`eyJ... . eyJ... . ...`).
+fn find_next_jwt_span(input: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let mut cursor = from;
+    while cursor < bytes.len() {
+        let rel = input[cursor..].find("eyJ")?;
+        let start = cursor + rel;
+        let prev_ok = start == 0 || !is_jwt_b64url_byte(bytes[start - 1]);
+        if !prev_ok {
+            cursor = start + 3;
+            continue;
+        }
+        let mut p1 = start;
+        while p1 < bytes.len() && is_jwt_b64url_byte(bytes[p1]) {
+            p1 += 1;
+        }
+        if p1 - start < 8 || bytes.get(p1) != Some(&b'.') {
+            cursor = start + 3;
+            continue;
+        }
+        let s2 = p1 + 1;
+        if !input[s2..].starts_with("eyJ") {
+            cursor = p1 + 1;
+            continue;
+        }
+        let mut p2 = s2;
+        while p2 < bytes.len() && is_jwt_b64url_byte(bytes[p2]) {
+            p2 += 1;
+        }
+        if p2 - s2 < 8 || bytes.get(p2) != Some(&b'.') {
+            cursor = p1 + 1;
+            continue;
+        }
+        let s3 = p2 + 1;
+        let mut p3 = s3;
+        while p3 < bytes.len() && is_jwt_b64url_byte(bytes[p3]) {
+            p3 += 1;
+        }
+        if p3 - s3 >= 8 {
+            return Some((start, p3));
+        }
+        cursor = p2 + 1;
+    }
+    None
+}
+
+fn redact_bare_jwts(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some((start, end)) = find_next_jwt_span(input, cursor) {
+        out.push_str(&input[cursor..start]);
+        out.push_str(REDACTED_MARKER);
+        cursor = end;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// Redact Cosmos DB / Azure SAS `sig=...` (and percent-encoded `sig%3D...`), as well as
+/// percent-encoded `x-amz-signature%3D...` and `x-amz-security-token%3D...` tokens.
+fn redact_encoded_or_query_params(input: &str) -> String {
+    const PATTERNS: &[(&str, bool)] = &[
+        ("sig=", false),
+        ("sig%3d", true),
+        ("x-amz-signature%3d", true),
+        ("x-amz-security-token%3d", true),
+    ];
+
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let next_match = PATTERNS
+            .iter()
+            .filter_map(|&(pat, is_encoded)| {
+                lower[cursor..]
+                    .find(pat)
+                    .map(|rel| (cursor + rel, pat.len(), is_encoded))
+            })
+            .min_by_key(|&(pos, _, _)| pos);
+
+        let Some((pos, pat_len, is_encoded)) = next_match else {
+            out.push_str(&input[cursor..]);
+            break;
+        };
+
+        let boundary_ok = if pos == 0 {
+            true
+        } else {
+            let prev = bytes[pos - 1];
+            let prev_is_pct26 = pos >= 3 && lower[pos - 3..pos] == *"%26";
+            let prev_is_pct3f = pos >= 3 && lower[pos - 3..pos] == *"%3f";
+            prev_is_pct26
+                || prev_is_pct3f
+                || matches!(prev, b'?' | b'&' | b';' | b',' | b'"' | b'\'' | b'(' | b' ')
+                || prev.is_ascii_whitespace()
+        };
+
+        let val_start = pos + pat_len;
+        if !boundary_ok || val_start >= bytes.len() {
+            out.push_str(&input[cursor..val_start]);
+            cursor = val_start;
+            continue;
+        }
+
+        // Skip if already redacted
+        if input[val_start..].starts_with(REDACTED_MARKER) {
+            out.push_str(&input[cursor..val_start + REDACTED_MARKER.len()]);
+            cursor = val_start + REDACTED_MARKER.len();
+            continue;
+        }
+
+        let mut val_end = val_start;
+        while val_end < bytes.len() {
+            let b = bytes[val_end];
+            if b.is_ascii_whitespace()
+                || matches!(b, b'&' | b';' | b'"' | b'\'' | b')' | b'}' | b']' | b',')
+            {
+                break;
+            }
+            if is_encoded && val_end + 3 <= bytes.len() && lower[val_end..val_end + 3] == *"%26" {
+                break;
+            }
+            val_end += 1;
+        }
+
+        out.push_str(&input[cursor..val_start]);
+        if val_end > val_start {
+            out.push_str(REDACTED_MARKER);
+        }
+        cursor = val_end;
+    }
+
+    out
 }

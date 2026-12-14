@@ -99,6 +99,31 @@ function safetyBadgeClass(safety: AiQuerySafety): string {
   }
 }
 
+const MUTATING_SQL_RE =
+  /\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE|MERGE|GRANT|REVOKE|VACUUM|ATTACH|DETACH|EXEC|EXECUTE|CALL)\b/i;
+
+function isStrictlySafeReadOnly(sq: AiSuggestedQuery): boolean {
+  if (sq.safety !== "read") return false;
+  const cleaned = sq.query
+    .replace(/--[^\n]*/g, " ")
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/'(?:''|[^'])*'/g, "''");
+  return !MUTATING_SQL_RE.test(cleaned);
+}
+
+type PendingAiPermission =
+  | {
+      kind: "schema";
+      prompt: string;
+      taskKind: AiTaskKind;
+      fromComposer: boolean;
+    }
+  | {
+      kind: "exec";
+      query: AiSuggestedQuery;
+      strictlyReadOnly: boolean;
+    };
+
 export function AiAssistantDrawer({
   open,
   store = useSessionStore,
@@ -114,6 +139,9 @@ export function AiAssistantDrawer({
   const aiError = store((s) => s.aiError);
   const aiAutoRunReadOnly = store((s) => s.aiAutoRunReadOnly);
   const aiIncludeSchema = store((s) => s.aiIncludeSchema);
+  const aiRequireSchemaApproval = store((s) => s.aiRequireSchemaApproval);
+  const aiSchemaApprovedForSession = store((s) => s.aiSchemaApprovedForSession);
+  const aiAlwaysAllowReadOnlyExec = store((s) => s.aiAlwaysAllowReadOnlyExec);
   const aiTestResult = store((s) => s.aiTestResult);
   const aiTestingConnection = store((s) => s.aiTestingConnection);
   const activeParadigm = store((s) => s.activeParadigm);
@@ -126,6 +154,9 @@ export function AiAssistantDrawer({
   const setAiDraftPrompt = store((s) => s.setAiDraftPrompt);
   const setAiAutoRunReadOnly = store((s) => s.setAiAutoRunReadOnly);
   const setAiIncludeSchema = store((s) => s.setAiIncludeSchema);
+  const setAiRequireSchemaApproval = store((s) => s.setAiRequireSchemaApproval);
+  const approveAiSchemaForSession = store((s) => s.approveAiSchemaForSession);
+  const setAiAlwaysAllowReadOnlyExec = store((s) => s.setAiAlwaysAllowReadOnlyExec);
   const loadAiConfig = store((s) => s.loadAiConfig);
   const saveAiConfig = store((s) => s.saveAiConfig);
   const clearAiCredentials = store((s) => s.clearAiCredentials);
@@ -153,6 +184,7 @@ export function AiAssistantDrawer({
   const [savingConfig, setSavingConfig] = useState(false);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [pendingPermission, setPendingPermission] = useState<PendingAiPermission | null>(null);
 
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -353,12 +385,24 @@ export function AiAssistantDrawer({
     }
   };
 
+  const dispatchAiSend = async (
+    text: string,
+    inferredTask: AiTaskKind,
+    fromComposer: boolean,
+  ) => {
+    if (fromComposer) {
+      setAiDraftPrompt("");
+    }
+    await sendAiAssist({
+      taskKind: inferredTask,
+      prompt: text,
+      includeSchemaContext: aiIncludeSchema,
+    });
+  };
+
   const handleSend = async (promptOverride?: string, taskKindOverride?: AiTaskKind) => {
     const text = (promptOverride ?? draftPrompt).trim();
     if (!text || aiLoading || blockedByAirGap) return;
-    if (promptOverride === undefined) {
-      setAiDraftPrompt("");
-    }
     const inferredTask: AiTaskKind =
       taskKindOverride ??
       (/\b(select|query|sql|join|find|aggregate|scan|top\s+\d+|list|count|group\s+by)\b/i.test(
@@ -366,11 +410,18 @@ export function AiAssistantDrawer({
       )
         ? "generate_query"
         : "chat");
-    await sendAiAssist({
-      taskKind: inferredTask,
-      prompt: text,
-      includeSchemaContext: aiIncludeSchema,
-    });
+
+    if (aiIncludeSchema && aiRequireSchemaApproval && !aiSchemaApprovedForSession) {
+      setPendingPermission({
+        kind: "schema",
+        prompt: text,
+        taskKind: inferredTask,
+        fromComposer: promptOverride === undefined,
+      });
+      return;
+    }
+
+    await dispatchAiSend(text, inferredTask, promptOverride === undefined);
   };
 
   const handleCopyQuery = (key: string, query: string) => {
@@ -382,7 +433,40 @@ export function AiAssistantDrawer({
   };
 
   const handleInsertOrRun = async (sq: AiSuggestedQuery, run: boolean) => {
-    await applyAiQueryToEditor(sq, run);
+    if (!run) {
+      await applyAiQueryToEditor(sq, false);
+      return;
+    }
+    const safeReadOnly = isStrictlySafeReadOnly(sq);
+    // WRITE / DDL / DROP / DELETE ALWAYS require explicit click approval and can never be auto-approved.
+    if (safeReadOnly && aiAlwaysAllowReadOnlyExec) {
+      await applyAiQueryToEditor(sq, true);
+      return;
+    }
+    setPendingPermission({
+      kind: "exec",
+      query: sq,
+      strictlyReadOnly: safeReadOnly,
+    });
+  };
+
+  const handleApprovePermission = async (rememberAlways: boolean) => {
+    const pending = pendingPermission;
+    if (!pending) return;
+    setPendingPermission(null);
+    if (pending.kind === "schema") {
+      if (rememberAlways) {
+        setAiRequireSchemaApproval(false);
+      } else {
+        approveAiSchemaForSession();
+      }
+      await dispatchAiSend(pending.prompt, pending.taskKind, pending.fromComposer);
+    } else {
+      if (rememberAlways && pending.strictlyReadOnly) {
+        setAiAlwaysAllowReadOnlyExec(true);
+      }
+      await applyAiQueryToEditor(pending.query, true);
+    }
   };
 
   const modelBadgeText = configured && aiConfig
@@ -794,6 +878,34 @@ export function AiAssistantDrawer({
               </div>
             ) : null}
 
+            {/* Compact AI Security Permissions */}
+            <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3">
+              <div className="text-[11px] font-semibold tracking-wide text-[var(--text-muted)] uppercase">
+                {t("ai.permSettingsTitle")}
+              </div>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-primary)]">
+                <input
+                  type="checkbox"
+                  aria-label={t("ai.permAlwaysSchema")}
+                  checked={!aiRequireSchemaApproval}
+                  onChange={(e) => setAiRequireSchemaApproval(!e.target.checked)}
+                  className="accent-[var(--accent-solid)]"
+                />
+                <span>{t("ai.permAlwaysSchema")}</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-primary)]">
+                <input
+                  type="checkbox"
+                  aria-label={t("ai.permAlwaysReadOnly")}
+                  checked={aiAlwaysAllowReadOnlyExec}
+                  onChange={(e) => setAiAlwaysAllowReadOnlyExec(e.target.checked)}
+                  className="accent-[var(--accent-solid)]"
+                />
+                <span>{t("ai.permAlwaysReadOnly")}</span>
+              </label>
+              <p className="text-[10px] text-[var(--text-muted)]">{t("ai.permWriteNotice")}</p>
+            </div>
+
             {/* Action Buttons */}
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <button
@@ -978,6 +1090,87 @@ export function AiAssistantDrawer({
                   </div>
                 ))
               )}
+
+              {pendingPermission ? (
+                <div
+                  data-testid="ai-permission-card"
+                  data-permission-kind={pendingPermission.kind}
+                  className="rounded-xl border border-[var(--accent)]/45 bg-[var(--bg-elevated)] p-3 text-xs shadow-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                      <IconShield size={13} className="text-[var(--accent)]" />
+                      <span>
+                        {pendingPermission.kind === "schema"
+                          ? t("ai.permSchemaTitle")
+                          : t("ai.permExecTitle")}
+                      </span>
+                    </span>
+                    <span
+                      className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${
+                        pendingPermission.kind === "schema"
+                          ? "border-[var(--status-info)]/35 bg-[var(--status-info-soft)] text-[var(--status-info)]"
+                          : safetyBadgeClass(pendingPermission.query.safety)
+                      }`}
+                    >
+                      {pendingPermission.kind === "schema"
+                        ? t("ai.permBadgeSchema")
+                        : safetyLabel(pendingPermission.query.safety)}
+                    </span>
+                  </div>
+
+                  {pendingPermission.kind === "schema" ? (
+                    <p className="mt-1.5 text-[11px] text-[var(--text-secondary)]">
+                      {t("ai.permSchemaScope", { tables: tableCount })}
+                    </p>
+                  ) : (
+                    <>
+                      <pre className="mt-2 max-h-28 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)]">
+                        {pendingPermission.query.query}
+                      </pre>
+                      {!pendingPermission.strictlyReadOnly ? (
+                        <p className="mt-1.5 text-[10px] text-[var(--env-staging)]">
+                          {t("ai.permWriteNotice")}
+                        </p>
+                      ) : null}
+                    </>
+                  )}
+
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleApprovePermission(false)}
+                      className="rounded-md bg-[var(--accent-solid)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)]"
+                    >
+                      {t("ai.permAllowOnce")}
+                    </button>
+                    {pendingPermission.kind === "schema" ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleApprovePermission(true)}
+                        className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        {t("ai.permAlwaysSchema")}
+                      </button>
+                    ) : pendingPermission.strictlyReadOnly ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleApprovePermission(true)}
+                        className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        {t("ai.permAlwaysReadOnly")}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => setPendingPermission(null)}
+                      className="ml-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      {t("ai.permDeny")}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
 
               {aiLoading ? (
                 <div className="mr-6 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[11px] text-[var(--text-muted)]">

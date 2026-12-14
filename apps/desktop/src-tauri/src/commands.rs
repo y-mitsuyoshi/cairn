@@ -12,30 +12,35 @@ use arrow_array::{RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use cairn_core::{
     all_credential_kinds, bind_query_params, default_spill_dir, ensure_spill_dir,
-    extract_query_params, format_sql, format_typed_sql_literal, lex_sql,
-    parse_import_json_documents, parse_import_rows, preview_import_text, quote_sql_identifier,
-    split_statements, statement_at_cursor, ArrowPageWriter, AuditOutcome, CairnError, CairnResult,
-    CollectionMeta, ColumnStats, ColumnSummary, ConnectionConfig, CredentialKind, DataSourceDriver,
-    DdlAction, DocumentOpKind, DocumentQuerySpec, EngineId, EnvironmentTag, ExecutionContext,
-    ExecutionIntent, ExplainPlanResult, ExportFormat, ExportOptions, HealthStatus, ImportFormat,
-    ImportPreview, KvCommandOutcome, KvScanPage, KvTopology, KvValueEntry, KvValueType,
-    ParamBindValue, PolicyDecision, QueryParamSpec, QueryResultMeta, RedactedAuditEvent, Redactor,
-    RelationalExecutionOutcome, RelationalSchema, SchemaDiffResult, SecretString,
-    ServerMetricsSnapshot, ServerProcessEntry, SqlDialect, SqlStatement, SqlToken, SqlTokenKind,
-    TableInfoSummary, TableMeta, MAX_IMPORT_BYTES,
+    exchange_gcp_oauth_token, extract_query_params, format_sql, format_typed_sql_literal, lex_sql,
+    load_gcp_adc, parse_gcp_adc_json, parse_import_json_documents, parse_import_rows,
+    preview_import_text, quote_sql_identifier, split_statements, statement_at_cursor,
+    ArrowPageWriter, AuditOutcome, CairnError, CairnResult, CloudAuthConfig, CloudAuthMode,
+    CloudProvider, CollectionMeta, ColumnStats, ColumnSummary, ConnectionConfig, CredentialKind,
+    DataSourceDriver, DdlAction, DocumentOpKind, DocumentQuerySpec, EngineId, EnvironmentTag,
+    ExecutionContext, ExecutionIntent, ExplainPlanResult, ExportFormat, ExportOptions,
+    HealthStatus, ImportFormat, ImportPreview, KvCommandOutcome, KvScanPage, KvTopology,
+    KvValueEntry, KvValueType, ParamBindValue, PolicyDecision, QueryParamSpec, QueryResultMeta,
+    RedactedAuditEvent, Redactor, RelationalExecutionOutcome, RelationalSchema, SchemaDiffResult,
+    SecretString, ServerMetricsSnapshot, ServerProcessEntry, SqlDialect, SqlStatement, SqlToken,
+    SqlTokenKind, TableInfoSummary, TableMeta, GCP_CLOUD_PLATFORM_SCOPE, MAX_IMPORT_BYTES,
 };
 use cairn_drivers_nosql::{
-    build_prefix_tree, CouchDbAuth, CouchDbConnectOptions, CouchDbDriver, DynamoDbConnectOptions,
-    DynamoDbDriver, ElasticsearchAuth, ElasticsearchConnectOptions, ElasticsearchDriver,
-    MemcachedConnectOptions, MemcachedDriver, MongoConnectOptions, MongoDriver, PrefixTreeNode,
-    RedisConnectOptions, RedisDriver, RedisTopologyConfig,
+    build_prefix_tree, CosmosDbAuth, CosmosDbConnectOptions, CosmosDbDriver, CouchDbAuth,
+    CouchDbConnectOptions, CouchDbDriver, DynamoDbConnectOptions, DynamoDbDriver,
+    ElasticsearchAuth, ElasticsearchConnectOptions, ElasticsearchDriver, FirestoreAuth,
+    FirestoreConnectOptions, FirestoreDriver, MemcachedConnectOptions, MemcachedDriver,
+    MongoConnectOptions, MongoDriver, PrefixTreeNode, RedisConnectOptions, RedisDriver,
+    RedisTopologyConfig, DEFAULT_FIRESTORE_DATABASE, GCP_DATASTORE_SCOPE,
 };
 use cairn_drivers_sql::{
-    BigQueryConnectOptions, BigQueryDriver, CassandraConnectOptions, CassandraDriver,
-    ClickHouseConnectOptions, ClickHouseDriver, HostKeyVerifier, LibsqlConnectOptions,
-    LibsqlDriver, MssqlConnectOptions, MssqlDriver, MysqlConnectOptions, MysqlDriver,
-    PostgresConnectOptions, PostgresDriver, SqliteDriver, SshAuth, SshTunnelConfig,
-    SshTunnelHandle, TlsConfig,
+    resolve_aws_credentials, AthenaConnectOptions, AthenaDriver, BigQueryConnectOptions,
+    BigQueryDriver, CassandraConnectOptions, CassandraDriver, ClickHouseConnectOptions,
+    ClickHouseDriver, CloudIamRuntimeOptions, DuckDbConnectOptions, DuckDbDriver, HostKeyVerifier,
+    LibsqlConnectOptions, LibsqlDriver, MssqlConnectOptions, MssqlDriver, MysqlConnectOptions,
+    MysqlDriver, OracleAuth, OracleConnectOptions, OracleDriver, PostgresConnectOptions,
+    PostgresDriver, SnowflakeAuth, SnowflakeConnectOptions, SnowflakeDriver, SqliteDriver, SshAuth,
+    SshTunnelConfig, SshTunnelHandle, TlsConfig,
 };
 use cairn_plugin_host::{PluginManifest, SidecarDriver};
 use cairn_store::{
@@ -49,6 +54,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::cloud_commands::{redact_cairn_error, InlineOverlayCredentialProvider};
 use crate::demo::{
     connect_demo_sqlite_impl, get_sqlite_path_hints_impl, normalize_sqlite_path, user_home_dir,
     ConnectDemoSqliteRequest, ConnectDemoSqliteResponse, SqlitePathHintsResponse,
@@ -207,6 +213,20 @@ pub struct ConnectPostgresRequest {
     pub tls: Option<TlsConfig>,
     pub ssh: Option<SshConnectInput>,
     #[serde(default)]
+    pub cloud_auth: Option<CloudAuthConfig>,
+    #[serde(default)]
+    pub aws_access_key_id: Option<String>,
+    #[serde(default)]
+    pub aws_secret_access_key: Option<String>,
+    #[serde(default)]
+    pub aws_session_token: Option<String>,
+    #[serde(default)]
+    pub gcp_service_account_json: Option<String>,
+    #[serde(default)]
+    pub azure_client_secret: Option<String>,
+    #[serde(default)]
+    pub azure_session_token_id: Option<String>,
+    #[serde(default)]
     pub connect_timeout_ms: Option<u64>,
 }
 
@@ -224,6 +244,22 @@ impl fmt::Debug for ConnectPostgresRequest {
             .field("read_only", &self.read_only)
             .field("tls", &self.tls)
             .field("ssh", &self.ssh)
+            .field("cloud_auth", &self.cloud_auth)
+            .field("aws_access_key_id", &redacted_opt(&self.aws_access_key_id))
+            .field(
+                "aws_secret_access_key",
+                &redacted_opt(&self.aws_secret_access_key),
+            )
+            .field("aws_session_token", &redacted_opt(&self.aws_session_token))
+            .field(
+                "gcp_service_account_json",
+                &redacted_opt(&self.gcp_service_account_json),
+            )
+            .field(
+                "azure_client_secret",
+                &redacted_opt(&self.azure_client_secret),
+            )
+            .field("azure_session_token_id", &self.azure_session_token_id)
             .field("connect_timeout_ms", &self.connect_timeout_ms)
             .finish()
     }
@@ -244,6 +280,20 @@ pub struct ConnectMysqlRequest {
     pub tls: Option<TlsConfig>,
     pub ssh: Option<SshConnectInput>,
     #[serde(default)]
+    pub cloud_auth: Option<CloudAuthConfig>,
+    #[serde(default)]
+    pub aws_access_key_id: Option<String>,
+    #[serde(default)]
+    pub aws_secret_access_key: Option<String>,
+    #[serde(default)]
+    pub aws_session_token: Option<String>,
+    #[serde(default)]
+    pub gcp_service_account_json: Option<String>,
+    #[serde(default)]
+    pub azure_client_secret: Option<String>,
+    #[serde(default)]
+    pub azure_session_token_id: Option<String>,
+    #[serde(default)]
     pub connect_timeout_ms: Option<u64>,
 }
 
@@ -261,6 +311,22 @@ impl fmt::Debug for ConnectMysqlRequest {
             .field("read_only", &self.read_only)
             .field("tls", &self.tls)
             .field("ssh", &self.ssh)
+            .field("cloud_auth", &self.cloud_auth)
+            .field("aws_access_key_id", &redacted_opt(&self.aws_access_key_id))
+            .field(
+                "aws_secret_access_key",
+                &redacted_opt(&self.aws_secret_access_key),
+            )
+            .field("aws_session_token", &redacted_opt(&self.aws_session_token))
+            .field(
+                "gcp_service_account_json",
+                &redacted_opt(&self.gcp_service_account_json),
+            )
+            .field(
+                "azure_client_secret",
+                &redacted_opt(&self.azure_client_secret),
+            )
+            .field("azure_session_token_id", &self.azure_session_token_id)
             .field("connect_timeout_ms", &self.connect_timeout_ms)
             .finish()
     }
@@ -318,6 +384,10 @@ pub struct ConnectBigqueryRequest {
     pub read_only: Option<bool>,
     pub tls: Option<TlsConfig>,
     #[serde(default)]
+    pub cloud_auth: Option<CloudAuthConfig>,
+    #[serde(default)]
+    pub gcp_service_account_json: Option<String>,
+    #[serde(default)]
     pub connect_timeout_ms: Option<u64>,
     #[serde(default)]
     pub io_timeout_ms: Option<u64>,
@@ -339,6 +409,11 @@ impl fmt::Debug for ConnectBigqueryRequest {
             .field("environment", &self.environment)
             .field("read_only", &self.read_only)
             .field("tls", &self.tls)
+            .field("cloud_auth", &self.cloud_auth)
+            .field(
+                "gcp_service_account_json",
+                &redacted_opt(&self.gcp_service_account_json),
+            )
             .field("connect_timeout_ms", &self.connect_timeout_ms)
             .field("io_timeout_ms", &self.io_timeout_ms)
             .finish()
@@ -429,6 +504,20 @@ pub struct ConnectSqlServerRequest {
     pub tls_strict_tds8: Option<bool>,
     pub ssh: Option<SshConnectInput>,
     #[serde(default)]
+    pub cloud_auth: Option<CloudAuthConfig>,
+    #[serde(default)]
+    pub aws_access_key_id: Option<String>,
+    #[serde(default)]
+    pub aws_secret_access_key: Option<String>,
+    #[serde(default)]
+    pub aws_session_token: Option<String>,
+    #[serde(default)]
+    pub gcp_service_account_json: Option<String>,
+    #[serde(default)]
+    pub azure_client_secret: Option<String>,
+    #[serde(default)]
+    pub azure_session_token_id: Option<String>,
+    #[serde(default)]
     pub connect_timeout_ms: Option<u64>,
 }
 
@@ -447,6 +536,22 @@ impl fmt::Debug for ConnectSqlServerRequest {
             .field("tls", &self.tls)
             .field("tls_strict_tds8", &self.tls_strict_tds8)
             .field("ssh", &self.ssh)
+            .field("cloud_auth", &self.cloud_auth)
+            .field("aws_access_key_id", &redacted_opt(&self.aws_access_key_id))
+            .field(
+                "aws_secret_access_key",
+                &redacted_opt(&self.aws_secret_access_key),
+            )
+            .field("aws_session_token", &redacted_opt(&self.aws_session_token))
+            .field(
+                "gcp_service_account_json",
+                &redacted_opt(&self.gcp_service_account_json),
+            )
+            .field(
+                "azure_client_secret",
+                &redacted_opt(&self.azure_client_secret),
+            )
+            .field("azure_session_token_id", &self.azure_session_token_id)
             .field("connect_timeout_ms", &self.connect_timeout_ms)
             .finish()
     }
@@ -715,6 +820,7 @@ impl fmt::Debug for ConnectElasticsearchRequest {
 pub struct ConnectDynamodbRequest {
     pub profile_id: Option<Uuid>,
     pub region: String,
+    #[serde(default)]
     pub access_key_id: String,
     pub secret_access_key: Option<String>,
     pub session_token: Option<String>,
@@ -722,6 +828,8 @@ pub struct ConnectDynamodbRequest {
     pub environment: Option<EnvironmentTag>,
     pub read_only: Option<bool>,
     pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub cloud_auth: Option<CloudAuthConfig>,
     #[serde(default)]
     pub connect_timeout_ms: Option<u64>,
     #[serde(default)]
@@ -748,6 +856,7 @@ impl fmt::Debug for ConnectDynamodbRequest {
             .field("environment", &self.environment)
             .field("read_only", &self.read_only)
             .field("tls", &self.tls)
+            .field("cloud_auth", &self.cloud_auth)
             .field("connect_timeout_ms", &self.connect_timeout_ms)
             .field("io_timeout_ms", &self.io_timeout_ms)
             .finish()
@@ -805,7 +914,265 @@ pub struct ConnectMemcachedRequest {
     pub io_timeout_ms: Option<u64>,
 }
 
-/// Internally-tagged dry-run connection test payload supporting all 20 engines.
+#[derive(Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectDuckdbRequest {
+    pub profile_id: Option<Uuid>,
+    pub file_path: Option<String>,
+    pub endpoint_url: Option<String>,
+    pub auth_token: Option<String>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectDuckdbRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectDuckdbRequest")
+            .field("profile_id", &self.profile_id)
+            .field(
+                "file_path",
+                &self.file_path.as_deref().map(Redactor::redact),
+            )
+            .field(
+                "endpoint_url",
+                &self.endpoint_url.as_deref().map(Redactor::redact),
+            )
+            .field("auth_token", &redacted_opt(&self.auth_token))
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectSnowflakeRequest {
+    pub profile_id: Option<Uuid>,
+    pub account: String,
+    pub warehouse: Option<String>,
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    pub role: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub auth_token: Option<String>,
+    pub private_key_pem: Option<String>,
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub cloud_auth: Option<CloudAuthConfig>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectSnowflakeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectSnowflakeRequest")
+            .field("profile_id", &self.profile_id)
+            .field("account", &self.account)
+            .field("warehouse", &self.warehouse)
+            .field("database", &self.database)
+            .field("schema", &self.schema)
+            .field("role", &self.role)
+            .field("username", &self.username)
+            .field("password", &redacted_opt(&self.password))
+            .field("auth_token", &redacted_opt(&self.auth_token))
+            .field("private_key_pem", &redacted_opt(&self.private_key_pem))
+            .field(
+                "endpoint_url",
+                &self.endpoint_url.as_deref().map(Redactor::redact),
+            )
+            .field("cloud_auth", &self.cloud_auth)
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectAthenaRequest {
+    pub profile_id: Option<Uuid>,
+    pub region: String,
+    pub workgroup: Option<String>,
+    pub catalog: Option<String>,
+    pub database: Option<String>,
+    pub output_location: Option<String>,
+    pub aws_profile: Option<String>,
+    pub access_key_id: Option<String>,
+    pub secret_access_key: Option<String>,
+    pub session_token: Option<String>,
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub cloud_auth: Option<CloudAuthConfig>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectAthenaRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectAthenaRequest")
+            .field("profile_id", &self.profile_id)
+            .field("region", &self.region)
+            .field("workgroup", &self.workgroup)
+            .field("catalog", &self.catalog)
+            .field("database", &self.database)
+            .field("output_location", &self.output_location)
+            .field("aws_profile", &self.aws_profile)
+            .field("access_key_id", &redacted_opt(&self.access_key_id))
+            .field("secret_access_key", &redacted_opt(&self.secret_access_key))
+            .field("session_token", &redacted_opt(&self.session_token))
+            .field(
+                "endpoint_url",
+                &self.endpoint_url.as_deref().map(Redactor::redact),
+            )
+            .field("cloud_auth", &self.cloud_auth)
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectOracleRequest {
+    pub profile_id: Option<Uuid>,
+    pub endpoint_url: String,
+    pub schema: Option<String>,
+    pub auth_mode: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub cloud_auth: Option<CloudAuthConfig>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectOracleRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectOracleRequest")
+            .field("profile_id", &self.profile_id)
+            .field("endpoint_url", &Redactor::redact(&self.endpoint_url))
+            .field("schema", &self.schema)
+            .field("auth_mode", &self.auth_mode)
+            .field("username", &self.username)
+            .field("password", &redacted_opt(&self.password))
+            .field("bearer_token", &redacted_opt(&self.bearer_token))
+            .field("cloud_auth", &self.cloud_auth)
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectCosmosdbRequest {
+    pub profile_id: Option<Uuid>,
+    pub endpoint_url: String,
+    pub database: String,
+    pub auth_mode: Option<String>,
+    pub master_key: Option<String>,
+    pub access_token: Option<String>,
+    pub azure_client_secret: Option<String>,
+    pub azure_session_token_id: Option<String>,
+    #[serde(default)]
+    pub cloud_auth: Option<CloudAuthConfig>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectCosmosdbRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectCosmosdbRequest")
+            .field("profile_id", &self.profile_id)
+            .field("endpoint_url", &Redactor::redact(&self.endpoint_url))
+            .field("database", &self.database)
+            .field("auth_mode", &self.auth_mode)
+            .field("master_key", &redacted_opt(&self.master_key))
+            .field("access_token", &redacted_opt(&self.access_token))
+            .field(
+                "azure_client_secret",
+                &redacted_opt(&self.azure_client_secret),
+            )
+            .field("azure_session_token_id", &self.azure_session_token_id)
+            .field("cloud_auth", &self.cloud_auth)
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectFirestoreRequest {
+    pub profile_id: Option<Uuid>,
+    pub project_id: String,
+    pub database_id: Option<String>,
+    pub emulator_url: Option<String>,
+    pub auth_mode: Option<String>,
+    pub access_token: Option<String>,
+    pub service_account_json: Option<String>,
+    #[serde(default)]
+    pub cloud_auth: Option<CloudAuthConfig>,
+    pub environment: Option<EnvironmentTag>,
+    pub read_only: Option<bool>,
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for ConnectFirestoreRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectFirestoreRequest")
+            .field("profile_id", &self.profile_id)
+            .field("project_id", &self.project_id)
+            .field("database_id", &self.database_id)
+            .field(
+                "emulator_url",
+                &self.emulator_url.as_deref().map(Redactor::redact),
+            )
+            .field("auth_mode", &self.auth_mode)
+            .field("access_token", &redacted_opt(&self.access_token))
+            .field(
+                "service_account_json",
+                &redacted_opt(&self.service_account_json),
+            )
+            .field("cloud_auth", &self.cloud_auth)
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("tls", &self.tls)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .finish()
+    }
+}
+
+/// Internally-tagged dry-run connection test payload supporting all 26 engines.
 #[derive(Clone, Deserialize)]
 #[serde(tag = "engine", rename_all = "snake_case")]
 pub enum TestConnectionRequest {
@@ -822,10 +1189,16 @@ pub enum TestConnectionRequest {
     Libsql(ConnectLibsqlRequest),
     Cassandra(ConnectCassandraRequest),
     SqlServer(ConnectSqlServerRequest),
+    DuckDb(ConnectDuckdbRequest),
+    Snowflake(ConnectSnowflakeRequest),
+    Athena(ConnectAthenaRequest),
+    Oracle(ConnectOracleRequest),
     MongoDb(ConnectMongodbRequest),
     Elasticsearch(ConnectElasticsearchRequest),
     DynamoDb(ConnectDynamodbRequest),
     CouchDb(ConnectCouchdbRequest),
+    CosmosDb(ConnectCosmosdbRequest),
+    Firestore(ConnectFirestoreRequest),
     Redis(ConnectRedisRequest),
     Valkey(ConnectRedisRequest),
     Memcached(ConnectMemcachedRequest),
@@ -847,10 +1220,16 @@ impl TestConnectionRequest {
             Self::Libsql(_) => EngineId::Libsql,
             Self::Cassandra(_) => EngineId::Cassandra,
             Self::SqlServer(_) => EngineId::SqlServer,
+            Self::DuckDb(_) => EngineId::DuckDb,
+            Self::Snowflake(_) => EngineId::Snowflake,
+            Self::Athena(_) => EngineId::Athena,
+            Self::Oracle(_) => EngineId::Oracle,
             Self::MongoDb(_) => EngineId::MongoDb,
             Self::Elasticsearch(_) => EngineId::Elasticsearch,
             Self::DynamoDb(_) => EngineId::DynamoDb,
             Self::CouchDb(_) => EngineId::CouchDb,
+            Self::CosmosDb(_) => EngineId::CosmosDb,
+            Self::Firestore(_) => EngineId::Firestore,
             Self::Redis(_) => EngineId::Redis,
             Self::Valkey(_) => EngineId::Valkey,
             Self::Memcached(_) => EngineId::Memcached,
@@ -874,10 +1253,16 @@ impl fmt::Debug for TestConnectionRequest {
             Self::Libsql(r) => f.debug_tuple("Libsql").field(r).finish(),
             Self::Cassandra(r) => f.debug_tuple("Cassandra").field(r).finish(),
             Self::SqlServer(r) => f.debug_tuple("SqlServer").field(r).finish(),
+            Self::DuckDb(r) => f.debug_tuple("DuckDb").field(r).finish(),
+            Self::Snowflake(r) => f.debug_tuple("Snowflake").field(r).finish(),
+            Self::Athena(r) => f.debug_tuple("Athena").field(r).finish(),
+            Self::Oracle(r) => f.debug_tuple("Oracle").field(r).finish(),
             Self::MongoDb(r) => f.debug_tuple("MongoDb").field(r).finish(),
             Self::Elasticsearch(r) => f.debug_tuple("Elasticsearch").field(r).finish(),
             Self::DynamoDb(r) => f.debug_tuple("DynamoDb").field(r).finish(),
             Self::CouchDb(r) => f.debug_tuple("CouchDb").field(r).finish(),
+            Self::CosmosDb(r) => f.debug_tuple("CosmosDb").field(r).finish(),
+            Self::Firestore(r) => f.debug_tuple("Firestore").field(r).finish(),
             Self::Redis(r) => f.debug_tuple("Redis").field(r).finish(),
             Self::Valkey(r) => f.debug_tuple("Valkey").field(r).finish(),
             Self::Memcached(r) => f.debug_tuple("Memcached").field(r).finish(),
@@ -972,6 +1357,10 @@ pub struct ConnectSpannerSidecarRequest {
     pub access_token: Option<String>,
     #[serde(default)]
     pub read_timestamp_rfc3339: Option<String>,
+    #[serde(default)]
+    pub cloud_auth: Option<CloudAuthConfig>,
+    #[serde(default)]
+    pub gcp_service_account_json: Option<String>,
 }
 
 impl fmt::Debug for ConnectSpannerSidecarRequest {
@@ -996,6 +1385,11 @@ impl fmt::Debug for ConnectSpannerSidecarRequest {
             )
             .field("access_token", &redacted_opt(&self.access_token))
             .field("read_timestamp_rfc3339", &self.read_timestamp_rfc3339)
+            .field("cloud_auth", &self.cloud_auth)
+            .field(
+                "gcp_service_account_json",
+                &redacted_opt(&self.gcp_service_account_json),
+            )
             .finish()
     }
 }
@@ -1265,10 +1659,16 @@ fn default_port_for_engine(engine: EngineId, tls_enabled: bool) -> Option<u16> {
         EngineId::Memcached => Some(11211),
         EngineId::Elasticsearch => Some(9200),
         EngineId::CouchDb => Some(if tls_enabled { 6984 } else { 5984 }),
-        EngineId::Libsql | EngineId::BigQuery | EngineId::CloudSpanner | EngineId::DynamoDb => {
-            Some(if tls_enabled { 443 } else { 80 })
-        }
-        EngineId::Sqlite => None,
+        EngineId::Libsql
+        | EngineId::BigQuery
+        | EngineId::CloudSpanner
+        | EngineId::DynamoDb
+        | EngineId::Snowflake
+        | EngineId::Athena
+        | EngineId::Oracle
+        | EngineId::CosmosDb
+        | EngineId::Firestore => Some(if tls_enabled { 443 } else { 80 }),
+        EngineId::Sqlite | EngineId::DuckDb => None,
     }
 }
 
@@ -1485,6 +1885,7 @@ fn extract_saved_profile_endpoints(profile: &ConnectionConfig) -> Vec<(String, O
                 "connectionUri",
                 "endpointUrl",
                 "emulatorHost",
+                "emulatorUrl",
                 "url",
                 "host",
                 "clusterNodes",
@@ -1690,6 +2091,55 @@ pub async fn verify_profile_pinning_for_keychain(
                     false
                 }
             }
+            EngineId::Athena => {
+                if pin.target_endpoints.is_empty() {
+                    true
+                } else if let Some(reg) = pin
+                    .region
+                    .map(str::trim)
+                    .filter(|r| is_valid_aws_region_slug(r))
+                {
+                    let std_host = format!("athena.{reg}.amazonaws.com");
+                    let fips_host = format!("athena-fips.{reg}.amazonaws.com");
+                    pin.target_endpoints.iter().all(|(h, p)| {
+                        (h.eq_ignore_ascii_case(&std_host) || h.eq_ignore_ascii_case(&fips_host))
+                            && p.unwrap_or(443) == 443
+                    })
+                } else {
+                    false
+                }
+            }
+            EngineId::Firestore => pin.target_endpoints.iter().all(|(h, p)| {
+                h.eq_ignore_ascii_case("firestore.googleapis.com") && p.unwrap_or(443) == 443
+            }),
+            EngineId::Snowflake => {
+                if let Some(acct) = saved
+                    .cloud_auth
+                    .as_ref()
+                    .and_then(|c| c.snowflake_account.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let expected_host = if acct.contains('.') {
+                        if acct
+                            .to_ascii_lowercase()
+                            .ends_with(".snowflakecomputing.com")
+                        {
+                            acct.to_ascii_lowercase()
+                        } else {
+                            format!("{}.snowflakecomputing.com", acct.to_ascii_lowercase())
+                        }
+                    } else {
+                        format!("{}.snowflakecomputing.com", acct.to_ascii_lowercase())
+                    };
+                    pin.target_endpoints.is_empty()
+                        || pin.target_endpoints.iter().all(|(h, p)| {
+                            h.eq_ignore_ascii_case(&expected_host) && p.unwrap_or(443) == 443
+                        })
+                } else {
+                    false
+                }
+            }
             _ => false,
         };
         if !exact_cloud_ok {
@@ -1776,6 +2226,10 @@ fn resolve_sql_dialect(raw: Option<&str>) -> SqlDialect {
         Some("big_query" | "bigquery") => SqlDialect::BigQuery,
         Some("cql" | "cassandra" | "scylladb") => SqlDialect::Cql,
         Some("t_sql" | "tsql" | "sql_server" | "mssql") => SqlDialect::TSql,
+        Some("duck_db" | "duckdb") => SqlDialect::DuckDb,
+        Some("snowflake") => SqlDialect::Snowflake,
+        Some("athena") => SqlDialect::Athena,
+        Some("oracle" | "ords") => SqlDialect::Oracle,
         _ => SqlDialect::Ansi,
     }
 }
@@ -2409,6 +2863,26 @@ pub async fn connect_sqlite_impl(
     .await
 }
 
+fn has_active_cloud_iam(cloud_auth: Option<&CloudAuthConfig>) -> bool {
+    cloud_auth.is_some_and(|c| c.auth_mode != CloudAuthMode::None)
+}
+
+async fn resolve_effective_cloud_auth(
+    state: &AppState,
+    req_profile_id: Option<Uuid>,
+    req_cloud_auth: Option<CloudAuthConfig>,
+) -> CairnResult<Option<CloudAuthConfig>> {
+    if let Some(ca) = req_cloud_auth.filter(|c| !c.is_empty()) {
+        return Ok(Some(ca));
+    }
+    let Some(pid) = req_profile_id else {
+        return Ok(None);
+    };
+    let saved =
+        run_store_blocking(state.store.clone(), move |store| store.profiles().get(pid)).await?;
+    Ok(saved.and_then(|p| p.cloud_auth).filter(|c| !c.is_empty()))
+}
+
 async fn build_postgres_driver(
     state: &AppState,
     req: ConnectPostgresRequest,
@@ -2434,9 +2908,12 @@ async fn build_postgres_driver(
         _ => 5432,
     };
     let port = req.port.unwrap_or(default_port);
+    let effective_cloud_auth =
+        resolve_effective_cloud_auth(state, req.profile_id, req.cloud_auth).await?;
+    let cloud_iam_active = has_active_cloud_iam(effective_cloud_auth.as_ref());
     let tls = req.tls.unwrap_or_else(|| {
         let mut cfg = TlsConfig::default();
-        if engine == EngineId::Redshift {
+        if engine == EngineId::Redshift || cloud_iam_active {
             cfg.enabled = true;
         }
         cfg
@@ -2457,8 +2934,8 @@ async fn build_postgres_driver(
     )
     .await?;
 
-    let needs_db_keychain =
-        req.profile_id.is_some() && req.password.as_deref().is_none_or(str::is_empty);
+    let needs_db_keychain = req.profile_id.is_some()
+        && (req.password.as_deref().is_none_or(str::is_empty) || cloud_iam_active);
     let db_keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_db_keychain) {
         verify_profile_pinning_for_keychain(
             state,
@@ -2480,7 +2957,7 @@ async fn build_postgres_driver(
         false
     };
 
-    let password = resolve_password_pinned(
+    let mut password = resolve_password_pinned(
         state,
         req.profile_id,
         req.password,
@@ -2488,6 +2965,23 @@ async fn build_postgres_driver(
         db_keychain_allowed,
     )
     .await?;
+
+    let mut used_session_token = false;
+    if let Some(handle) = req
+        .azure_session_token_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let token = state.resolve_azure_session_token(handle).ok_or_else(|| {
+            CairnError::auth_failed(
+                "Microsoft Entra ID session token has expired or is invalid; sign in again",
+            )
+        })?;
+        password = Some(token);
+        used_session_token = true;
+    }
+
     let tls_active = tls.enabled;
     let ssh_active = req.ssh.is_some();
     let tunnel = maybe_open_ssh_tunnel(
@@ -2503,22 +2997,61 @@ async fn build_postgres_driver(
     )
     .await?;
 
-    let driver = PostgresDriver::connect(
-        PostgresConnectOptions {
+    let opts = PostgresConnectOptions {
+        engine,
+        host: req.host.clone(),
+        port,
+        database: req.database.clone(),
+        username: req.username.clone(),
+        password,
+        read_only,
+        tls,
+        spill_dir: Some(state.spill_dir.clone()),
+        connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
+    };
+
+    let driver = if cloud_iam_active && !used_session_token {
+        let fallback = db_keychain_allowed.then(|| Arc::clone(&state.credentials));
+        let cred_overlay = InlineOverlayCredentialProvider::new(fallback)
+            .with_secret_opt(CredentialKind::AwsAccessKeyId, req.aws_access_key_id)
+            .with_secret_opt(
+                CredentialKind::AwsSecretAccessKey,
+                req.aws_secret_access_key,
+            )
+            .with_secret_opt(CredentialKind::AwsSessionToken, req.aws_session_token)
+            .with_secret_opt(
+                CredentialKind::GcpServiceAccountJson,
+                req.gcp_service_account_json,
+            )
+            .with_secret_opt(CredentialKind::AzureClientSecret, req.azure_client_secret);
+        let cfg = ConnectionConfig {
+            profile_id,
+            name: req.host.clone(),
             engine,
-            host: req.host,
-            port,
-            database: req.database,
-            username: req.username,
-            password,
+            environment,
             read_only,
-            tls,
-            spill_dir: Some(state.spill_dir.clone()),
-            connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
-        },
-        tunnel,
-    )
-    .await?;
+            host: Some(req.host),
+            port: Some(port),
+            database: Some(req.database),
+            username: Some(req.username),
+            file_path: None,
+            tls_enabled: tls_active,
+            ssh_enabled: ssh_active,
+            extra_options_json: None,
+            cloud_auth: effective_cloud_auth,
+        };
+        let runtime = CloudIamRuntimeOptions {
+            air_gapped: effective_policy.air_gapped,
+            token_cache: Some(Arc::clone(&state.cloud_tokens)),
+            ..CloudIamRuntimeOptions::default()
+        };
+        let cancel = CancellationToken::new();
+        PostgresDriver::connect_with_cloud_iam(opts, &cfg, &cred_overlay, &runtime, tunnel, &cancel)
+            .await
+            .map_err(redact_cairn_error)?
+    } else {
+        PostgresDriver::connect(opts, tunnel).await?
+    };
 
     Ok(BuiltDriver {
         driver: Arc::new(driver),
@@ -2566,7 +3099,16 @@ async fn build_mysql_driver(
     };
     let default_port = if engine == EngineId::TiDb { 4000 } else { 3306 };
     let port = req.port.unwrap_or(default_port);
-    let tls = req.tls.unwrap_or_default();
+    let effective_cloud_auth =
+        resolve_effective_cloud_auth(state, req.profile_id, req.cloud_auth).await?;
+    let cloud_iam_active = has_active_cloud_iam(effective_cloud_auth.as_ref());
+    let tls = req.tls.unwrap_or_else(|| {
+        let mut cfg = TlsConfig::default();
+        if cloud_iam_active {
+            cfg.enabled = true;
+        }
+        cfg
+    });
 
     let endpoints = extract_endpoints_strict(&req.host, Some(port))?;
     enforce_air_gap_for_endpoints(&effective_policy, &endpoints, "MySQL / MariaDB / TiDB")?;
@@ -2583,8 +3125,8 @@ async fn build_mysql_driver(
     )
     .await?;
 
-    let needs_db_keychain =
-        req.profile_id.is_some() && req.password.as_deref().is_none_or(str::is_empty);
+    let needs_db_keychain = req.profile_id.is_some()
+        && (req.password.as_deref().is_none_or(str::is_empty) || cloud_iam_active);
     let db_keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_db_keychain) {
         verify_profile_pinning_for_keychain(
             state,
@@ -2606,7 +3148,7 @@ async fn build_mysql_driver(
         false
     };
 
-    let password = resolve_password_pinned(
+    let mut password = resolve_password_pinned(
         state,
         req.profile_id,
         req.password,
@@ -2614,6 +3156,23 @@ async fn build_mysql_driver(
         db_keychain_allowed,
     )
     .await?;
+
+    let mut used_session_token = false;
+    if let Some(handle) = req
+        .azure_session_token_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let token = state.resolve_azure_session_token(handle).ok_or_else(|| {
+            CairnError::auth_failed(
+                "Microsoft Entra ID session token has expired or is invalid; sign in again",
+            )
+        })?;
+        password = Some(token);
+        used_session_token = true;
+    }
+
     let tls_active = tls.enabled;
     let ssh_active = req.ssh.is_some();
     let tunnel = maybe_open_ssh_tunnel(
@@ -2629,22 +3188,61 @@ async fn build_mysql_driver(
     )
     .await?;
 
-    let driver = MysqlDriver::connect(
-        MysqlConnectOptions {
+    let opts = MysqlConnectOptions {
+        engine,
+        host: req.host.clone(),
+        port,
+        database: req.database.clone(),
+        username: req.username.clone(),
+        password,
+        read_only,
+        tls,
+        spill_dir: Some(state.spill_dir.clone()),
+        connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
+    };
+
+    let driver = if cloud_iam_active && !used_session_token {
+        let fallback = db_keychain_allowed.then(|| Arc::clone(&state.credentials));
+        let cred_overlay = InlineOverlayCredentialProvider::new(fallback)
+            .with_secret_opt(CredentialKind::AwsAccessKeyId, req.aws_access_key_id)
+            .with_secret_opt(
+                CredentialKind::AwsSecretAccessKey,
+                req.aws_secret_access_key,
+            )
+            .with_secret_opt(CredentialKind::AwsSessionToken, req.aws_session_token)
+            .with_secret_opt(
+                CredentialKind::GcpServiceAccountJson,
+                req.gcp_service_account_json,
+            )
+            .with_secret_opt(CredentialKind::AzureClientSecret, req.azure_client_secret);
+        let cfg = ConnectionConfig {
+            profile_id,
+            name: req.host.clone(),
             engine,
-            host: req.host,
-            port,
-            database: req.database,
-            username: req.username,
-            password,
+            environment,
             read_only,
-            tls,
-            spill_dir: Some(state.spill_dir.clone()),
-            connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
-        },
-        tunnel,
-    )
-    .await?;
+            host: Some(req.host),
+            port: Some(port),
+            database: req.database,
+            username: Some(req.username),
+            file_path: None,
+            tls_enabled: tls_active,
+            ssh_enabled: ssh_active,
+            extra_options_json: None,
+            cloud_auth: effective_cloud_auth,
+        };
+        let runtime = CloudIamRuntimeOptions {
+            air_gapped: effective_policy.air_gapped,
+            token_cache: Some(Arc::clone(&state.cloud_tokens)),
+            ..CloudIamRuntimeOptions::default()
+        };
+        let cancel = CancellationToken::new();
+        MysqlDriver::connect_with_cloud_iam(opts, &cfg, &cred_overlay, &runtime, tunnel, &cancel)
+            .await
+            .map_err(redact_cairn_error)?
+    } else {
+        MysqlDriver::connect(opts, tunnel).await?
+    };
 
     Ok(BuiltDriver {
         driver: Arc::new(driver),
@@ -2837,6 +3435,11 @@ async fn build_bigquery_driver(
         ));
     }
 
+    let effective_cloud_auth =
+        resolve_effective_cloud_auth(state, req.profile_id, req.cloud_auth).await?;
+    let cloud_iam_active = has_active_cloud_iam(effective_cloud_auth.as_ref());
+
+    let mut keychain_allowed = false;
     let access_token = if has_inline_token {
         req.access_token
             .filter(|s| !s.is_empty())
@@ -2858,7 +3461,7 @@ async fn build_bigquery_driver(
                 Some(ep) => extract_endpoints_strict(ep, None)?,
                 None => Vec::new(),
             };
-            let keychain_allowed = verify_profile_pinning_for_keychain(
+            keychain_allowed = verify_profile_pinning_for_keychain(
                 state,
                 &KeychainPinCheck {
                     profile_id: pid,
@@ -2892,20 +3495,70 @@ async fn build_bigquery_driver(
             .endpoint_url
             .as_deref()
             .is_some_and(|u| u.trim().to_ascii_lowercase().starts_with("https://"));
-    let driver = BigQueryDriver::connect(BigQueryConnectOptions {
-        project_id: req.project_id,
-        dataset: req.dataset,
+
+    let opts = BigQueryConnectOptions {
+        project_id: req.project_id.clone(),
+        dataset: req.dataset.clone(),
         location: req.location,
-        access_token,
-        endpoint_url: req.endpoint_url,
+        access_token: access_token.clone(),
+        endpoint_url: req.endpoint_url.clone(),
         maximum_bytes_billed: req.maximum_bytes_billed,
         read_only,
         tls,
         spill_dir: Some(state.spill_dir.clone()),
         connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
         io_timeout: clamp_timeout(req.io_timeout_ms, timeout_cap),
-    })
-    .await?;
+    };
+
+    let has_inline_sa = req
+        .gcp_service_account_json
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let driver = if access_token.is_none() && !is_local && (cloud_iam_active || has_inline_sa) {
+        if !trusted_gcp {
+            return Err(CairnError::policy_denied(
+                "refusing to transmit GCP Cloud IAM OAuth2 token to untrusted or plaintext BigQuery endpoint",
+            ));
+        }
+        let fallback = keychain_allowed.then(|| Arc::clone(&state.credentials));
+        let cred_overlay = InlineOverlayCredentialProvider::new(fallback).with_secret_opt(
+            CredentialKind::GcpServiceAccountJson,
+            req.gcp_service_account_json,
+        );
+        let effective_ca = effective_cloud_auth.unwrap_or(CloudAuthConfig {
+            provider: Some(CloudProvider::Gcp),
+            auth_mode: CloudAuthMode::GcpAdc,
+            gcp_project_id: Some(req.project_id.clone()),
+            ..CloudAuthConfig::default()
+        });
+        let cfg = ConnectionConfig {
+            profile_id,
+            name: req.project_id.clone(),
+            engine: EngineId::BigQuery,
+            environment,
+            read_only,
+            host: req.endpoint_url,
+            port: Some(443),
+            database: req.dataset,
+            username: None,
+            file_path: None,
+            tls_enabled: tls_active,
+            ssh_enabled: false,
+            extra_options_json: None,
+            cloud_auth: Some(effective_ca),
+        };
+        let runtime = CloudIamRuntimeOptions {
+            air_gapped: effective_policy.air_gapped,
+            token_cache: Some(Arc::clone(&state.cloud_tokens)),
+            ..CloudIamRuntimeOptions::default()
+        };
+        let cancel = CancellationToken::new();
+        BigQueryDriver::connect_with_cloud_iam(opts, &cfg, &cred_overlay, &runtime, &cancel)
+            .await
+            .map_err(redact_cairn_error)?
+    } else {
+        BigQueryDriver::connect(opts).await?
+    };
 
     Ok(BuiltDriver {
         driver: Arc::new(driver),
@@ -3159,8 +3812,17 @@ async fn build_sql_server_driver(
         resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
             .await?;
     let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let effective_cloud_auth =
+        resolve_effective_cloud_auth(state, req.profile_id, req.cloud_auth).await?;
+    let cloud_iam_active = has_active_cloud_iam(effective_cloud_auth.as_ref());
     let port = req.port.unwrap_or(1433);
-    let tls = req.tls.unwrap_or_default();
+    let tls = req.tls.unwrap_or_else(|| {
+        let mut cfg = TlsConfig::default();
+        if cloud_iam_active {
+            cfg.enabled = true;
+        }
+        cfg
+    });
 
     let endpoints = extract_endpoints_strict(&req.host, Some(port))?;
     enforce_air_gap_for_endpoints(&effective_policy, &endpoints, "SQL Server")?;
@@ -3178,8 +3840,9 @@ async fn build_sql_server_driver(
     .await?;
 
     let needs_pw = req.profile_id.is_some()
-        && req.password.as_deref().is_none_or(str::is_empty)
-        && req.access_token.as_deref().is_none_or(str::is_empty);
+        && ((req.password.as_deref().is_none_or(str::is_empty)
+            && req.access_token.as_deref().is_none_or(str::is_empty))
+            || cloud_iam_active);
     let keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_pw) {
         verify_profile_pinning_for_keychain(
             state,
@@ -3209,7 +3872,7 @@ async fn build_sql_server_driver(
         keychain_allowed,
     )
     .await?;
-    let access_token = if password.is_none() {
+    let mut access_token = if password.is_none() {
         resolve_password_pinned(
             state,
             req.profile_id,
@@ -3223,6 +3886,22 @@ async fn build_sql_server_driver(
             .filter(|s| !s.is_empty())
             .map(SecretString::new)
     };
+    let mut used_session_token = false;
+    if let Some(handle) = req
+        .azure_session_token_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let token = state.resolve_azure_session_token(handle).ok_or_else(|| {
+            CairnError::auth_failed(
+                "Microsoft Entra ID session token has expired or is invalid; sign in again",
+            )
+        })?;
+        access_token = Some(token);
+        used_session_token = true;
+    }
+
     let tls_active = tls.enabled;
     let ssh_active = req.ssh.is_some();
     let tunnel = maybe_open_ssh_tunnel(
@@ -3238,26 +3917,66 @@ async fn build_sql_server_driver(
     )
     .await?;
 
-    let driver = MssqlDriver::connect(
-        MssqlConnectOptions {
-            host: req.host,
-            port,
-            database: req
-                .database
-                .filter(|d| !d.trim().is_empty())
-                .unwrap_or_else(|| "master".to_string()),
-            username: req.username,
-            password,
-            access_token,
+    let db_name = req
+        .database
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| "master".to_string());
+    let opts = MssqlConnectOptions {
+        host: req.host.clone(),
+        port,
+        database: db_name.clone(),
+        username: req.username.clone(),
+        password,
+        access_token,
+        read_only,
+        tls,
+        tls_strict_tds8: req.tls_strict_tds8.unwrap_or(false),
+        spill_dir: Some(state.spill_dir.clone()),
+        connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
+    };
+
+    let driver = if cloud_iam_active && !used_session_token {
+        let fallback = keychain_allowed.then(|| Arc::clone(&state.credentials));
+        let cred_overlay = InlineOverlayCredentialProvider::new(fallback)
+            .with_secret_opt(CredentialKind::AwsAccessKeyId, req.aws_access_key_id)
+            .with_secret_opt(
+                CredentialKind::AwsSecretAccessKey,
+                req.aws_secret_access_key,
+            )
+            .with_secret_opt(CredentialKind::AwsSessionToken, req.aws_session_token)
+            .with_secret_opt(
+                CredentialKind::GcpServiceAccountJson,
+                req.gcp_service_account_json,
+            )
+            .with_secret_opt(CredentialKind::AzureClientSecret, req.azure_client_secret);
+        let cfg = ConnectionConfig {
+            profile_id,
+            name: req.host.clone(),
+            engine: EngineId::SqlServer,
+            environment,
             read_only,
-            tls,
-            tls_strict_tds8: req.tls_strict_tds8.unwrap_or(false),
-            spill_dir: Some(state.spill_dir.clone()),
-            connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
-        },
-        tunnel,
-    )
-    .await?;
+            host: Some(req.host),
+            port: Some(port),
+            database: Some(db_name),
+            username: Some(req.username),
+            file_path: None,
+            tls_enabled: tls_active,
+            ssh_enabled: ssh_active,
+            extra_options_json: None,
+            cloud_auth: effective_cloud_auth,
+        };
+        let runtime = CloudIamRuntimeOptions {
+            air_gapped: effective_policy.air_gapped,
+            token_cache: Some(Arc::clone(&state.cloud_tokens)),
+            ..CloudIamRuntimeOptions::default()
+        };
+        let cancel = CancellationToken::new();
+        MssqlDriver::connect_with_cloud_iam(opts, &cfg, &cred_overlay, &runtime, tunnel, &cancel)
+            .await
+            .map_err(redact_cairn_error)?
+    } else {
+        MssqlDriver::connect(opts, tunnel).await?
+    };
 
     Ok(BuiltDriver {
         driver: Arc::new(driver),
@@ -3701,7 +4420,12 @@ async fn build_spanner_driver(
         ));
     }
 
-    let resolved_access_token = if has_inline_token {
+    let effective_cloud_auth =
+        resolve_effective_cloud_auth(state, req.profile_id, req.cloud_auth).await?;
+    let cloud_iam_active = has_active_cloud_iam(effective_cloud_auth.as_ref());
+    let mut spanner_keychain_allowed = false;
+
+    let mut resolved_access_token = if has_inline_token {
         req.access_token
             .filter(|s| !s.is_empty())
             .map(SecretString::new)
@@ -3723,7 +4447,7 @@ async fn build_spanner_driver(
                 Some(eh) => extract_endpoints_strict(eh, None)?,
                 None => Vec::new(),
             };
-            let keychain_allowed = verify_profile_pinning_for_keychain(
+            spanner_keychain_allowed = verify_profile_pinning_for_keychain(
                 state,
                 &KeychainPinCheck {
                     profile_id: pid,
@@ -3744,13 +4468,65 @@ async fn build_spanner_driver(
                 Some(pid),
                 None,
                 CredentialKind::CloudCredential,
-                keychain_allowed,
+                spanner_keychain_allowed,
             )
             .await?
         }
     } else {
         None
     };
+
+    let has_inline_sa = req
+        .gcp_service_account_json
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if resolved_access_token.is_none() && !is_local_emulator && (cloud_iam_active || has_inline_sa)
+    {
+        if !trusted_gcp {
+            return Err(CairnError::policy_denied(
+                "refusing to transmit GCP Cloud IAM OAuth2 token to untrusted or plaintext Spanner endpoint",
+            ));
+        }
+        let sa_json = if let Some(inline) = req
+            .gcp_service_account_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(SecretString::new(inline))
+        } else if spanner_keychain_allowed {
+            if let Some(pid) = req.profile_id {
+                state
+                    .credentials
+                    .resolve_secret(pid, CredentialKind::GcpServiceAccountJson)
+                    .await
+                    .map_err(redact_cairn_error)?
+                    .filter(|s| !s.expose().trim().is_empty())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let adc = match sa_json {
+            Some(sa) => parse_gcp_adc_json(sa.expose()).map_err(redact_cairn_error)?,
+            None => tokio::task::spawn_blocking(|| load_gcp_adc(None))
+                .await
+                .map_err(|e| CairnError::internal(format!("GCP ADC worker failed: {e}")))?
+                .map_err(redact_cairn_error)?,
+        };
+        let cancel = CancellationToken::new();
+        let exchanged = exchange_gcp_oauth_token(
+            &adc,
+            &[GCP_CLOUD_PLATFORM_SCOPE],
+            None,
+            effective_policy.air_gapped,
+            &cancel,
+        )
+        .await
+        .map_err(redact_cairn_error)?;
+        resolved_access_token = Some(exchanged.token);
+    }
 
     let binary_path = resolve_spanner_sidecar_binary(req.binary_path.as_deref())?;
     let expected_sha256 = resolve_expected_spanner_sha256(
@@ -4759,6 +5535,9 @@ pub async fn explain_sql_structured_impl(
                 | EngineId::ClickHouse
                 | EngineId::SqlServer
                 | EngineId::Cassandra
+                | EngineId::Snowflake
+                | EngineId::Athena
+                | EngineId::Oracle
         );
     let req_id = request_id.unwrap_or_else(Uuid::new_v4);
     let cancel_token = CancellationToken::new();
@@ -4889,7 +5668,11 @@ pub async fn explain_sql_impl(
 
     if matches!(
         engine,
-        EngineId::CloudSpanner | EngineId::BigQuery | EngineId::SqlServer | EngineId::Cassandra
+        EngineId::CloudSpanner
+            | EngineId::BigQuery
+            | EngineId::SqlServer
+            | EngineId::Cassandra
+            | EngineId::Oracle
     ) {
         let req_id = request_id.unwrap_or_else(Uuid::new_v4);
         let started = Instant::now();
@@ -4970,6 +5753,9 @@ pub async fn explain_sql_impl(
                 | EngineId::Redshift
                 | EngineId::BigQuery
                 | EngineId::ClickHouse
+                | EngineId::Snowflake
+                | EngineId::Athena
+                | EngineId::Oracle
         )
         && environment.is_production()
         && !confirmed_dangerous.unwrap_or(false)
@@ -5025,6 +5811,13 @@ pub async fn explain_sql_impl(
                 format!("EXPLAIN {target_sql}")
             }
         }
+        (_, SqlDialect::DuckDb) => {
+            if use_analyze {
+                format!("EXPLAIN ANALYZE {target_sql}")
+            } else {
+                format!("EXPLAIN {target_sql}")
+            }
+        }
         (
             _,
             SqlDialect::ClickHouse
@@ -5032,6 +5825,9 @@ pub async fn explain_sql_impl(
             | SqlDialect::Cql
             | SqlDialect::TSql
             | SqlDialect::SpannerGoogleSql
+            | SqlDialect::Snowflake
+            | SqlDialect::Athena
+            | SqlDialect::Oracle
             | SqlDialect::Ansi,
         ) => format!("EXPLAIN {target_sql}"),
     };
@@ -6357,6 +7153,9 @@ pub async fn import_data_to_table_impl(
             | EngineId::BigQuery
             | EngineId::Cassandra
             | EngineId::Libsql
+            | EngineId::Snowflake
+            | EngineId::Athena
+            | EngineId::Oracle
     );
 
     state
@@ -7288,8 +8087,12 @@ async fn build_dynamodb_driver(
     )
     .await?;
 
-    let needs_keychain =
-        req.profile_id.is_some() && req.secret_access_key.as_deref().is_none_or(str::is_empty);
+    let effective_cloud_auth =
+        resolve_effective_cloud_auth(state, req.profile_id, req.cloud_auth).await?;
+    let cloud_iam_active = has_active_cloud_iam(effective_cloud_auth.as_ref());
+
+    let needs_keychain = req.profile_id.is_some()
+        && (req.secret_access_key.as_deref().is_none_or(str::is_empty) || cloud_iam_active);
     let keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_keychain) {
         if !is_https && !is_local {
             return Err(CairnError::policy_denied(
@@ -7325,42 +8128,121 @@ async fn build_dynamodb_driver(
         false
     };
 
-    let secret_access_key = match resolve_password_pinned(
-        state,
-        req.profile_id,
-        req.secret_access_key,
-        CredentialKind::CloudCredential,
-        keychain_allowed,
-    )
-    .await?
+    let (access_key_id, secret_access_key, session_token) = if cloud_iam_active
+        && (req.access_key_id.trim().is_empty()
+            || req.secret_access_key.as_deref().is_none_or(str::is_empty))
     {
-        Some(s) => s,
-        None => resolve_password_pinned(
+        let fallback = keychain_allowed.then(|| Arc::clone(&state.credentials));
+        let cred_overlay = InlineOverlayCredentialProvider::new(fallback)
+            .with_secret_opt(
+                CredentialKind::AwsAccessKeyId,
+                (!req.access_key_id.trim().is_empty()).then(|| req.access_key_id.clone()),
+            )
+            .with_secret_opt(CredentialKind::AwsSecretAccessKey, req.secret_access_key)
+            .with_secret_opt(CredentialKind::AwsSessionToken, req.session_token);
+        let cfg = ConnectionConfig {
+            profile_id,
+            name: format!("dynamodb-{}", req.region),
+            engine: EngineId::DynamoDb,
+            environment,
+            read_only,
+            host: req.endpoint_url.clone(),
+            port: Some(443),
+            database: None,
+            username: None,
+            file_path: None,
+            tls_enabled: is_https,
+            ssh_enabled: false,
+            extra_options_json: None,
+            cloud_auth: effective_cloud_auth,
+        };
+        let runtime = CloudIamRuntimeOptions {
+            air_gapped: effective_policy.air_gapped,
+            token_cache: Some(Arc::clone(&state.cloud_tokens)),
+            ..CloudIamRuntimeOptions::default()
+        };
+        let cancel = CancellationToken::new();
+        let aws = resolve_aws_credentials(&cfg, &cred_overlay, &runtime, &cancel)
+            .await
+            .map_err(redact_cairn_error)?;
+        (aws.access_key_id, aws.secret_access_key, aws.session_token)
+    } else {
+        let ak = if !req.access_key_id.trim().is_empty() {
+            req.access_key_id
+        } else {
+            resolve_password_pinned(
+                state,
+                req.profile_id,
+                None,
+                CredentialKind::AwsAccessKeyId,
+                keychain_allowed,
+            )
+            .await?
+            .map(|s| s.expose().trim().to_string())
+            .unwrap_or_default()
+        };
+        let sk = match resolve_password_pinned(
             state,
             req.profile_id,
-            None,
-            CredentialKind::DatabasePassword,
+            req.secret_access_key,
+            CredentialKind::AwsSecretAccessKey,
             keychain_allowed,
         )
         .await?
-        .ok_or_else(|| {
-            CairnError::auth_failed(
-                "DynamoDB requires secretAccessKey (provide inline or store in OS Keychain)",
+        {
+            Some(s) => s,
+            None => match resolve_password_pinned(
+                state,
+                req.profile_id,
+                None,
+                CredentialKind::CloudCredential,
+                keychain_allowed,
             )
-        })?,
+            .await?
+            {
+                Some(s) => s,
+                None => resolve_password_pinned(
+                    state,
+                    req.profile_id,
+                    None,
+                    CredentialKind::DatabasePassword,
+                    keychain_allowed,
+                )
+                .await?
+                .ok_or_else(|| {
+                    CairnError::auth_failed(
+                        "DynamoDB requires secretAccessKey (provide inline or store in OS Keychain)",
+                    )
+                })?,
+            },
+        };
+        let st = match resolve_password_pinned(
+            state,
+            req.profile_id,
+            req.session_token,
+            CredentialKind::AwsSessionToken,
+            keychain_allowed,
+        )
+        .await?
+        {
+            Some(s) => Some(s),
+            None => {
+                resolve_password_pinned(
+                    state,
+                    req.profile_id,
+                    None,
+                    CredentialKind::ApiToken,
+                    keychain_allowed,
+                )
+                .await?
+            }
+        };
+        (ak, sk, st)
     };
-    let session_token = resolve_password_pinned(
-        state,
-        req.profile_id,
-        req.session_token,
-        CredentialKind::ApiToken,
-        keychain_allowed,
-    )
-    .await?;
 
     let driver = DynamoDbDriver::connect(DynamoDbConnectOptions {
         region: req.region,
-        access_key_id: req.access_key_id,
+        access_key_id,
         secret_access_key,
         session_token,
         endpoint_url: req.endpoint_url,
@@ -8318,7 +9200,1266 @@ pub async fn connect_memcached_impl(
     .await
 }
 
-/// Dry-run connectivity test for ANY of the 20 supported engines inside a hard 10-second timeout.
+async fn build_duckdb_driver(
+    state: &AppState,
+    req: ConnectDuckdbRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+
+    let effective_http_endpoint = req
+        .endpoint_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req.file_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        })
+        .map(str::to_string);
+
+    let (tls, tls_active, auth_token, file_path) = if let Some(ref ep) = effective_http_endpoint {
+        let is_https = ep.to_ascii_lowercase().starts_with("https://");
+        let is_local = is_loopback_endpoint(ep);
+        let tls = req.tls.unwrap_or_else(|| TlsConfig {
+            enabled: is_https,
+            ..TlsConfig::default()
+        });
+        enforce_air_gap_for_endpoint(&effective_policy, Some(ep), "DuckDB HTTP")?;
+        enforce_and_audit_tls_policy(
+            state,
+            profile_id,
+            environment,
+            read_only,
+            EngineId::DuckDb,
+            &effective_policy,
+            tls.accept_invalid_certs,
+        )
+        .await?;
+
+        let needs_keychain =
+            req.profile_id.is_some() && req.auth_token.as_deref().is_none_or(str::is_empty);
+        let keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_keychain) {
+            if !is_https && !is_local {
+                return Err(CairnError::policy_denied(
+                    "refusing to transmit OS Keychain DuckDB API token over plaintext HTTP to a non-loopback host",
+                ));
+            }
+            let endpoints = extract_endpoints_strict(ep, None)?;
+            verify_profile_pinning_for_keychain(
+                state,
+                &KeychainPinCheck {
+                    profile_id: pid,
+                    engine: EngineId::DuckDb,
+                    target_endpoints: endpoints,
+                    tls_enabled: is_https,
+                    tls_accept_invalid_certs: tls.accept_invalid_certs,
+                    tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                    region: None,
+                    ssh_host: None,
+                    ssh_port: None,
+                    using_ssh_keychain: false,
+                },
+            )
+            .await?
+        } else {
+            false
+        };
+        let token = resolve_password_pinned(
+            state,
+            req.profile_id,
+            req.auth_token,
+            CredentialKind::ApiToken,
+            keychain_allowed,
+        )
+        .await?;
+        (tls, is_https, token, None)
+    } else {
+        let normalized = req.file_path.as_deref().map(normalize_sqlite_path);
+        if let Some(ref p) = normalized {
+            if !p.is_empty() && !p.eq_ignore_ascii_case(":memory:") {
+                let path_buf = PathBuf::from(p);
+                let data_dir = state.resolve_data_dir();
+                tokio::task::spawn_blocking(move || -> CairnResult<()> {
+                    if is_internal_cairn_store_path(&path_buf, &data_dir) {
+                        return Err(CairnError::policy_denied(
+                            "opening cairn's internal metadata database (`cairn.sqlite`) as a user connection is forbidden",
+                        ));
+                    }
+                    reject_sqlite_symlink_or_non_regular(&path_buf)?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| {
+                    CairnError::internal(format!("DuckDB path validation worker failed: {e}"))
+                })??;
+            }
+        }
+        (req.tls.unwrap_or_default(), false, None, normalized)
+    };
+
+    let driver = DuckDbDriver::connect(DuckDbConnectOptions {
+        file_path,
+        endpoint_url: effective_http_endpoint,
+        auth_token,
+        cli_path: None,
+        read_only,
+        air_gapped: effective_policy.air_gapped,
+        tls,
+        spill_dir: Some(state.spill_dir.clone()),
+        connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
+        io_timeout: timeout_cap,
+    })
+    .await
+    .map_err(redact_cairn_error)?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_duckdb_impl(
+    state: &AppState,
+    req: ConnectDuckdbRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = Box::pin(build_duckdb_driver(state, req, None)).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_snowflake_driver(
+    state: &AppState,
+    req: ConnectSnowflakeRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let effective_cloud_auth =
+        resolve_effective_cloud_auth(state, req.profile_id, req.cloud_auth).await?;
+
+    let account = if !req.account.trim().is_empty() {
+        req.account.trim().to_string()
+    } else {
+        effective_cloud_auth
+            .as_ref()
+            .and_then(|c| c.snowflake_account.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                CairnError::invalid_input("Snowflake requires a non-empty account identifier")
+            })?
+    };
+
+    let is_local = req
+        .endpoint_url
+        .as_deref()
+        .is_some_and(is_loopback_endpoint);
+    let is_https = match req.endpoint_url.as_deref().map(str::trim) {
+        None | Some("") => true,
+        Some(u) => u.to_ascii_lowercase().starts_with("https://"),
+    };
+    let tls = req.tls.unwrap_or_else(|| TlsConfig {
+        enabled: is_https,
+        ..TlsConfig::default()
+    });
+
+    enforce_air_gap_for_endpoint(&effective_policy, req.endpoint_url.as_deref(), "Snowflake")?;
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::Snowflake,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let needs_keychain = req.profile_id.is_some()
+        && req.private_key_pem.as_deref().is_none_or(str::is_empty)
+        && req.auth_token.as_deref().is_none_or(str::is_empty)
+        && req.password.as_deref().is_none_or(str::is_empty);
+    let keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_keychain) {
+        if !is_https && !is_local {
+            return Err(CairnError::policy_denied(
+                "refusing to transmit OS Keychain Snowflake credentials over plaintext HTTP to a non-loopback host",
+            ));
+        }
+        let endpoints = match req
+            .endpoint_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ep) => extract_endpoints_strict(ep, None)?,
+            None => Vec::new(),
+        };
+        verify_profile_pinning_for_keychain(
+            state,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::Snowflake,
+                target_endpoints: endpoints,
+                tls_enabled: is_https,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: None,
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
+        )
+        .await?
+    } else {
+        false
+    };
+
+    let pem_opt = resolve_password_pinned(
+        state,
+        req.profile_id,
+        req.private_key_pem,
+        CredentialKind::SnowflakePrivateKeyPem,
+        keychain_allowed,
+    )
+    .await?;
+
+    let auth = if let Some(private_key_pem) = pem_opt {
+        let username = req
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CairnError::invalid_input(
+                    "Snowflake Key-Pair JWT authentication requires a non-empty `username`",
+                )
+            })?
+            .to_string();
+        SnowflakeAuth::KeyPairJwt {
+            username,
+            private_key_pem,
+            public_key_fp_sha256: None,
+        }
+    } else {
+        let inline_token = req
+            .auth_token
+            .filter(|s| !s.is_empty())
+            .or_else(|| req.password.filter(|s| !s.is_empty()));
+        let token = match resolve_password_pinned(
+            state,
+            req.profile_id,
+            inline_token,
+            CredentialKind::ApiToken,
+            keychain_allowed,
+        )
+        .await?
+        {
+            Some(t) => t,
+            None => resolve_password_pinned(
+                state,
+                req.profile_id,
+                None,
+                CredentialKind::DatabasePassword,
+                keychain_allowed,
+            )
+            .await?
+            .ok_or_else(|| {
+                CairnError::auth_failed(
+                    "Snowflake requires a PAT/OAuth Bearer token or RSA Private Key PEM (provide inline or store in OS Keychain)",
+                )
+            })?,
+        };
+        SnowflakeAuth::BearerToken {
+            token,
+            token_type: None,
+        }
+    };
+
+    let warehouse = req.warehouse.or_else(|| {
+        effective_cloud_auth
+            .as_ref()
+            .and_then(|c| c.snowflake_warehouse.clone())
+    });
+    let role = req.role.or_else(|| {
+        effective_cloud_auth
+            .as_ref()
+            .and_then(|c| c.snowflake_role.clone())
+    });
+
+    let driver = SnowflakeDriver::connect(SnowflakeConnectOptions {
+        account,
+        auth,
+        warehouse,
+        database: req.database,
+        schema: req.schema,
+        role,
+        endpoint_url: req.endpoint_url,
+        read_only,
+        air_gapped: effective_policy.air_gapped,
+        tls,
+        spill_dir: Some(state.spill_dir.clone()),
+        connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
+        io_timeout: timeout_cap,
+        poll_interval: None,
+    })
+    .await
+    .map_err(redact_cairn_error)?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active: is_https,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_snowflake_impl(
+    state: &AppState,
+    req: ConnectSnowflakeRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = Box::pin(build_snowflake_driver(state, req, None)).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_athena_driver(
+    state: &AppState,
+    req: ConnectAthenaRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let effective_cloud_auth =
+        resolve_effective_cloud_auth(state, req.profile_id, req.cloud_auth).await?;
+
+    let region = if !req.region.trim().is_empty() {
+        req.region.trim().to_string()
+    } else {
+        effective_cloud_auth
+            .as_ref()
+            .and_then(|c| c.aws_region.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("us-east-1")
+            .to_string()
+    };
+
+    let is_local = req
+        .endpoint_url
+        .as_deref()
+        .is_some_and(is_loopback_endpoint);
+    let is_https = match req.endpoint_url.as_deref().map(str::trim) {
+        None | Some("") => true,
+        Some(u) => u.to_ascii_lowercase().starts_with("https://"),
+    };
+    let tls = req.tls.unwrap_or_else(|| TlsConfig {
+        enabled: is_https,
+        ..TlsConfig::default()
+    });
+
+    enforce_air_gap_for_endpoint(
+        &effective_policy,
+        req.endpoint_url.as_deref(),
+        "Amazon Athena",
+    )?;
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::Athena,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let needs_keychain = req.profile_id.is_some()
+        && (req.access_key_id.as_deref().is_none_or(str::is_empty)
+            || req.secret_access_key.as_deref().is_none_or(str::is_empty));
+    let keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_keychain) {
+        if !is_https && !is_local {
+            return Err(CairnError::policy_denied(
+                "refusing to transmit OS Keychain AWS Athena credentials over plaintext HTTP to a non-loopback host",
+            ));
+        }
+        let endpoints = match req
+            .endpoint_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ep) => extract_endpoints_strict(ep, None)?,
+            None => Vec::new(),
+        };
+        verify_profile_pinning_for_keychain(
+            state,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::Athena,
+                target_endpoints: endpoints,
+                tls_enabled: is_https,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: Some(&region),
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
+        )
+        .await?
+    } else {
+        false
+    };
+
+    let fallback = keychain_allowed.then(|| Arc::clone(&state.credentials));
+    let mut cred_overlay = InlineOverlayCredentialProvider::new(fallback)
+        .with_secret_opt(CredentialKind::AwsAccessKeyId, req.access_key_id)
+        .with_secret_opt(CredentialKind::AwsSecretAccessKey, req.secret_access_key)
+        .with_secret_opt(CredentialKind::AwsSessionToken, req.session_token);
+    if !cred_overlay.has_inline(CredentialKind::AwsSecretAccessKey) && keychain_allowed {
+        if let Some(legacy) = resolve_password_pinned(
+            state,
+            req.profile_id,
+            None,
+            CredentialKind::CloudCredential,
+            true,
+        )
+        .await?
+        {
+            cred_overlay = cred_overlay.with_secret_opt(
+                CredentialKind::AwsSecretAccessKey,
+                Some(legacy.expose().to_string()),
+            );
+        }
+    }
+
+    let mut merged_ca = effective_cloud_auth.unwrap_or_default();
+    merged_ca.provider = Some(CloudProvider::Aws);
+    if merged_ca.auth_mode == CloudAuthMode::None {
+        merged_ca.auth_mode = CloudAuthMode::AwsProfile;
+    }
+    if req
+        .aws_profile
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        merged_ca.aws_profile = req.aws_profile;
+    }
+    merged_ca.aws_region = Some(region.clone());
+
+    let workgroup = req.workgroup.or_else(|| merged_ca.athena_workgroup.clone());
+    let catalog = req.catalog.or_else(|| merged_ca.athena_catalog.clone());
+    let output_location = req
+        .output_location
+        .or_else(|| merged_ca.athena_output_location.clone());
+
+    let cfg = ConnectionConfig {
+        profile_id,
+        name: format!("athena-{region}"),
+        engine: EngineId::Athena,
+        environment,
+        read_only,
+        host: req.endpoint_url.clone(),
+        port: Some(443),
+        database: req.database.clone(),
+        username: None,
+        file_path: None,
+        tls_enabled: is_https,
+        ssh_enabled: false,
+        extra_options_json: None,
+        cloud_auth: Some(merged_ca),
+    };
+    let runtime = CloudIamRuntimeOptions {
+        air_gapped: effective_policy.air_gapped,
+        token_cache: Some(Arc::clone(&state.cloud_tokens)),
+        ..CloudIamRuntimeOptions::default()
+    };
+    let cancel = CancellationToken::new();
+    let credentials = resolve_aws_credentials(&cfg, &cred_overlay, &runtime, &cancel)
+        .await
+        .map_err(redact_cairn_error)?;
+
+    let driver = AthenaDriver::connect(AthenaConnectOptions {
+        region,
+        credentials,
+        catalog,
+        database: req.database,
+        workgroup,
+        output_location,
+        endpoint_url: req.endpoint_url,
+        read_only,
+        air_gapped: effective_policy.air_gapped,
+        tls,
+        spill_dir: Some(state.spill_dir.clone()),
+        connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
+        io_timeout: timeout_cap,
+        poll_interval: None,
+    })
+    .await
+    .map_err(redact_cairn_error)?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active: is_https,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_athena_impl(
+    state: &AppState,
+    req: ConnectAthenaRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = Box::pin(build_athena_driver(state, req, None)).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_oracle_driver(
+    state: &AppState,
+    req: ConnectOracleRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let effective_cloud_auth =
+        resolve_effective_cloud_auth(state, req.profile_id, req.cloud_auth).await?;
+
+    let is_local = is_loopback_endpoint(&req.endpoint_url);
+    let is_https = req
+        .endpoint_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://");
+    let tls = req.tls.unwrap_or_else(|| TlsConfig {
+        enabled: is_https,
+        ..TlsConfig::default()
+    });
+
+    enforce_air_gap_for_endpoint(&effective_policy, Some(&req.endpoint_url), "Oracle ORDS")?;
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::Oracle,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let needs_keychain = req.profile_id.is_some()
+        && req.password.as_deref().is_none_or(str::is_empty)
+        && req.bearer_token.as_deref().is_none_or(str::is_empty);
+    let keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_keychain) {
+        if !is_https && !is_local {
+            return Err(CairnError::policy_denied(
+                "refusing to transmit OS Keychain Oracle ORDS credentials over plaintext HTTP to a non-loopback host",
+            ));
+        }
+        let endpoints = extract_endpoints_strict(&req.endpoint_url, None)?;
+        verify_profile_pinning_for_keychain(
+            state,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::Oracle,
+                target_endpoints: endpoints,
+                tls_enabled: is_https,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: None,
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
+        )
+        .await?
+    } else {
+        false
+    };
+
+    let wants_bearer = req
+        .auth_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("bearer"))
+        || req
+            .bearer_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+    let auth = if wants_bearer {
+        let token = resolve_password_pinned(
+            state,
+            req.profile_id,
+            req.bearer_token,
+            CredentialKind::ApiToken,
+            keychain_allowed,
+        )
+        .await?
+        .ok_or_else(|| {
+            CairnError::auth_failed(
+                "Oracle ORDS Bearer authentication requires a bearerToken (provide inline or store in OS Keychain)",
+            )
+        })?;
+        OracleAuth::BearerToken(token)
+    } else {
+        let password = resolve_password_pinned(
+            state,
+            req.profile_id,
+            req.password,
+            CredentialKind::DatabasePassword,
+            keychain_allowed,
+        )
+        .await?;
+        match (
+            req.username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            password,
+        ) {
+            (Some(user), Some(pw)) => OracleAuth::Basic {
+                username: user.to_string(),
+                password: pw,
+            },
+            _ => {
+                if let Some(tok) = resolve_password_pinned(
+                    state,
+                    req.profile_id,
+                    None,
+                    CredentialKind::ApiToken,
+                    keychain_allowed,
+                )
+                .await?
+                {
+                    OracleAuth::BearerToken(tok)
+                } else {
+                    return Err(CairnError::auth_failed(
+                        "Oracle ORDS requires Basic (username + password) or OAuth2 Bearer token credentials",
+                    ));
+                }
+            }
+        }
+    };
+
+    let schema = req
+        .schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            effective_cloud_auth
+                .as_ref()
+                .and_then(|c| c.oracle_ords_schema.clone())
+        })
+        .or_else(|| {
+            req.username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|u| u.to_ascii_lowercase())
+        })
+        .unwrap_or_else(|| "admin".to_string());
+
+    let driver = OracleDriver::connect(OracleConnectOptions {
+        base_url: req.endpoint_url,
+        schema,
+        auth,
+        read_only,
+        air_gapped: effective_policy.air_gapped,
+        tls,
+        spill_dir: Some(state.spill_dir.clone()),
+        connect_timeout: clamp_timeout(req.connect_timeout_ms, timeout_cap),
+        io_timeout: timeout_cap,
+    })
+    .await
+    .map_err(redact_cairn_error)?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active: is_https,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_oracle_impl(
+    state: &AppState,
+    req: ConnectOracleRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = Box::pin(build_oracle_driver(state, req, None)).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_cosmosdb_driver(
+    state: &AppState,
+    req: ConnectCosmosdbRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let effective_cloud_auth =
+        resolve_effective_cloud_auth(state, req.profile_id, req.cloud_auth).await?;
+
+    let is_local = is_loopback_endpoint(&req.endpoint_url);
+    let is_https = req
+        .endpoint_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://");
+    let tls = req.tls.unwrap_or_else(|| TlsConfig {
+        enabled: is_https,
+        ..TlsConfig::default()
+    });
+
+    enforce_air_gap_for_endpoint(
+        &effective_policy,
+        Some(&req.endpoint_url),
+        "Azure Cosmos DB",
+    )?;
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::CosmosDb,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let needs_keychain = req.profile_id.is_some()
+        && req.master_key.as_deref().is_none_or(str::is_empty)
+        && req.access_token.as_deref().is_none_or(str::is_empty)
+        && req.azure_client_secret.as_deref().is_none_or(str::is_empty)
+        && req
+            .azure_session_token_id
+            .as_deref()
+            .is_none_or(str::is_empty);
+    let keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_keychain) {
+        if !is_https && !is_local {
+            return Err(CairnError::policy_denied(
+                "refusing to transmit OS Keychain Cosmos DB credentials over plaintext HTTP to a non-loopback host",
+            ));
+        }
+        let endpoints = extract_endpoints_strict(&req.endpoint_url, None)?;
+        verify_profile_pinning_for_keychain(
+            state,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::CosmosDb,
+                target_endpoints: endpoints,
+                tls_enabled: is_https,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: None,
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
+        )
+        .await?
+    } else {
+        false
+    };
+
+    let wants_entra = req
+        .auth_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("entra_id"))
+        || req
+            .azure_session_token_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || req
+            .azure_client_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || effective_cloud_auth.as_ref().is_some_and(|c| {
+            matches!(
+                c.auth_mode,
+                CloudAuthMode::AzureEntraClientSecret
+                    | CloudAuthMode::AzureEntraDeviceCode
+                    | CloudAuthMode::AzureCli
+            )
+        });
+
+    let auth = if let Some(handle) = req
+        .azure_session_token_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let tok = state.resolve_azure_session_token(handle).ok_or_else(|| {
+            CairnError::auth_failed(
+                "Microsoft Entra ID session token has expired or is invalid; sign in again",
+            )
+        })?;
+        CosmosDbAuth::EntraAccessToken(tok)
+    } else if wants_entra {
+        if let Some(tok) = req
+            .access_token
+            .filter(|s| !s.is_empty())
+            .map(SecretString::new)
+        {
+            CosmosDbAuth::EntraAccessToken(tok)
+        } else {
+            let client_secret = resolve_password_pinned(
+                state,
+                req.profile_id,
+                req.azure_client_secret,
+                CredentialKind::AzureClientSecret,
+                keychain_allowed,
+            )
+            .await?;
+            let tenant_id = effective_cloud_auth
+                .as_ref()
+                .and_then(|c| c.azure_tenant_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let client_id = effective_cloud_auth
+                .as_ref()
+                .and_then(|c| c.azure_client_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let scope = effective_cloud_auth
+                .as_ref()
+                .and_then(|c| c.azure_scope.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            if let Some(secret) = client_secret {
+                let tid = tenant_id.ok_or_else(|| {
+                    CairnError::invalid_input(
+                        "Cosmos DB Entra ID client secret auth requires `cloudAuth.azure_tenant_id`",
+                    )
+                })?;
+                let cid = client_id.ok_or_else(|| {
+                    CairnError::invalid_input(
+                        "Cosmos DB Entra ID client secret auth requires `cloudAuth.azure_client_id`",
+                    )
+                })?;
+                CosmosDbAuth::EntraClientCredentials {
+                    tenant_id: tid,
+                    client_id: cid,
+                    client_secret: secret,
+                    scope,
+                    authority_url_override: None,
+                }
+            } else if let Some(refresh_token) = resolve_password_pinned(
+                state,
+                req.profile_id,
+                None,
+                CredentialKind::AzureRefreshToken,
+                keychain_allowed,
+            )
+            .await?
+            {
+                let tid = tenant_id.ok_or_else(|| {
+                    CairnError::invalid_input(
+                        "Cosmos DB Entra ID refresh auth requires `cloudAuth.azure_tenant_id`",
+                    )
+                })?;
+                let cid = client_id.ok_or_else(|| {
+                    CairnError::invalid_input(
+                        "Cosmos DB Entra ID refresh auth requires `cloudAuth.azure_client_id`",
+                    )
+                })?;
+                CosmosDbAuth::EntraRefreshToken {
+                    tenant_id: tid,
+                    client_id: cid,
+                    refresh_token,
+                    scope,
+                    authority_url_override: None,
+                }
+            } else if let Some(tok) = resolve_password_pinned(
+                state,
+                req.profile_id,
+                None,
+                CredentialKind::ApiToken,
+                keychain_allowed,
+            )
+            .await?
+            {
+                CosmosDbAuth::EntraAccessToken(tok)
+            } else {
+                return Err(CairnError::auth_failed(
+                    "Cosmos DB Entra ID requires a signed-in device session, client secret, refresh token, or Bearer access token",
+                ));
+            }
+        }
+    } else {
+        let key = match resolve_password_pinned(
+            state,
+            req.profile_id,
+            req.master_key,
+            CredentialKind::CosmosMasterKey,
+            keychain_allowed,
+        )
+        .await?
+        {
+            Some(k) => k,
+            None => resolve_password_pinned(
+                state,
+                req.profile_id,
+                None,
+                CredentialKind::DatabasePassword,
+                keychain_allowed,
+            )
+            .await?
+            .ok_or_else(|| {
+                CairnError::auth_failed(
+                    "Cosmos DB requires a Master Key (provide inline or store in OS Keychain) or Microsoft Entra ID authentication",
+                )
+            })?,
+        };
+        CosmosDbAuth::MasterKey(key)
+    };
+
+    let default_database = if !req.database.trim().is_empty() {
+        Some(req.database.trim().to_string())
+    } else {
+        effective_cloud_auth
+            .as_ref()
+            .and_then(|c| c.cosmos_database.clone())
+    };
+
+    let driver = CosmosDbDriver::connect_with_policy(
+        CosmosDbConnectOptions {
+            endpoint_url: req.endpoint_url,
+            default_database,
+            auth,
+            tunnel_local_addr: None,
+            tls,
+            read_only,
+            air_gapped: effective_policy.air_gapped,
+            connect_timeout_ms: clamp_timeout_ms(req.connect_timeout_ms, timeout_cap),
+            io_timeout_ms: clamp_timeout_ms(None, timeout_cap),
+            spill_dir: Some(state.spill_dir.clone()),
+        },
+        Arc::clone(&state.policy),
+    )
+    .await
+    .map_err(redact_cairn_error)?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active: is_https,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_cosmosdb_impl(
+    state: &AppState,
+    req: ConnectCosmosdbRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = Box::pin(build_cosmosdb_driver(state, req, None)).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+async fn build_firestore_driver(
+    state: &AppState,
+    req: ConnectFirestoreRequest,
+    timeout_cap: Option<Duration>,
+) -> CairnResult<BuiltDriver> {
+    let (environment, read_only, effective_policy) =
+        resolve_effective_profile_posture(state, req.profile_id, req.environment, req.read_only)
+            .await?;
+    let profile_id = req.profile_id.unwrap_or_else(Uuid::new_v4);
+    let effective_cloud_auth =
+        resolve_effective_cloud_auth(state, req.profile_id, req.cloud_auth).await?;
+
+    let is_local = req
+        .emulator_url
+        .as_deref()
+        .is_some_and(is_loopback_endpoint);
+    let trusted_gcp = is_trusted_googleapis_endpoint(req.emulator_url.as_deref());
+    let is_https = match req.emulator_url.as_deref().map(str::trim) {
+        None | Some("") => true,
+        Some(u) => u.to_ascii_lowercase().starts_with("https://"),
+    };
+    let tls = req.tls.unwrap_or_else(|| TlsConfig {
+        enabled: is_https,
+        ..TlsConfig::default()
+    });
+
+    enforce_air_gap_for_endpoint(
+        &effective_policy,
+        req.emulator_url.as_deref(),
+        "Google Cloud Firestore",
+    )?;
+    enforce_and_audit_tls_policy(
+        state,
+        profile_id,
+        environment,
+        read_only,
+        EngineId::Firestore,
+        &effective_policy,
+        tls.accept_invalid_certs,
+    )
+    .await?;
+
+    let has_inline_token = req.access_token.as_deref().is_some_and(|s| !s.is_empty());
+    let has_inline_sa = req
+        .service_account_json
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if (has_inline_token || has_inline_sa) && !trusted_gcp && !is_local {
+        return Err(CairnError::policy_denied(
+            "refusing to transmit Google Cloud Firestore credentials to untrusted or plaintext endpoint",
+        ));
+    }
+
+    let needs_keychain =
+        req.profile_id.is_some() && !has_inline_token && !has_inline_sa && !is_local;
+    let keychain_allowed = if let Some(pid) = req.profile_id.filter(|_| needs_keychain) {
+        if !trusted_gcp {
+            return Err(CairnError::policy_denied(
+                "refusing to forward OS Keychain Firestore credentials to plaintext or non-googleapis.com endpoint",
+            ));
+        }
+        let endpoints = match req
+            .emulator_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ep) => extract_endpoints_strict(ep, None)?,
+            None => Vec::new(),
+        };
+        verify_profile_pinning_for_keychain(
+            state,
+            &KeychainPinCheck {
+                profile_id: pid,
+                engine: EngineId::Firestore,
+                target_endpoints: endpoints,
+                tls_enabled: true,
+                tls_accept_invalid_certs: tls.accept_invalid_certs,
+                tls_ca_cert_pem: tls.ca_cert_pem.as_deref(),
+                region: None,
+                ssh_host: None,
+                ssh_port: None,
+                using_ssh_keychain: false,
+            },
+        )
+        .await?
+    } else {
+        false
+    };
+
+    let auth = if is_local && !has_inline_token && !has_inline_sa {
+        FirestoreAuth::Emulator
+    } else if has_inline_token {
+        FirestoreAuth::BearerToken(SecretString::new(req.access_token.unwrap_or_default()))
+    } else if let Some(raw_sa) = req
+        .service_account_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let creds = parse_gcp_adc_json(raw_sa).map_err(redact_cairn_error)?;
+        FirestoreAuth::GcpAdc {
+            credentials: creds,
+            token_uri_override: None,
+            scopes: vec![
+                GCP_DATASTORE_SCOPE.to_string(),
+                GCP_CLOUD_PLATFORM_SCOPE.to_string(),
+            ],
+        }
+    } else if let Some(tok) = resolve_password_pinned(
+        state,
+        req.profile_id,
+        None,
+        CredentialKind::ApiToken,
+        keychain_allowed,
+    )
+    .await?
+    {
+        FirestoreAuth::BearerToken(tok)
+    } else if let Some(sa_secret) = resolve_password_pinned(
+        state,
+        req.profile_id,
+        None,
+        CredentialKind::GcpServiceAccountJson,
+        keychain_allowed,
+    )
+    .await?
+    {
+        let creds = parse_gcp_adc_json(sa_secret.expose()).map_err(redact_cairn_error)?;
+        FirestoreAuth::GcpAdc {
+            credentials: creds,
+            token_uri_override: None,
+            scopes: vec![
+                GCP_DATASTORE_SCOPE.to_string(),
+                GCP_CLOUD_PLATFORM_SCOPE.to_string(),
+            ],
+        }
+    } else if let Some(cloud_cred) = resolve_password_pinned(
+        state,
+        req.profile_id,
+        None,
+        CredentialKind::CloudCredential,
+        keychain_allowed,
+    )
+    .await?
+    {
+        let creds = parse_gcp_adc_json(cloud_cred.expose()).map_err(redact_cairn_error)?;
+        FirestoreAuth::GcpAdc {
+            credentials: creds,
+            token_uri_override: None,
+            scopes: vec![
+                GCP_DATASTORE_SCOPE.to_string(),
+                GCP_CLOUD_PLATFORM_SCOPE.to_string(),
+            ],
+        }
+    } else if req
+        .auth_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("gcp_adc"))
+        || effective_cloud_auth
+            .as_ref()
+            .is_some_and(|c| c.auth_mode == CloudAuthMode::GcpAdc)
+    {
+        let creds = tokio::task::spawn_blocking(|| load_gcp_adc(None))
+            .await
+            .map_err(|e| CairnError::internal(format!("GCP ADC worker failed: {e}")))?
+            .map_err(redact_cairn_error)?;
+        FirestoreAuth::GcpAdc {
+            credentials: creds,
+            token_uri_override: None,
+            scopes: vec![
+                GCP_DATASTORE_SCOPE.to_string(),
+                GCP_CLOUD_PLATFORM_SCOPE.to_string(),
+            ],
+        }
+    } else {
+        return Err(CairnError::auth_failed(
+            "Firestore requires GCP ADC, Service Account JSON, Bearer token, or a local loopback Emulator URL",
+        ));
+    };
+
+    let database_id = req
+        .database_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            effective_cloud_auth
+                .as_ref()
+                .and_then(|c| c.firestore_database.clone())
+        })
+        .unwrap_or_else(|| DEFAULT_FIRESTORE_DATABASE.to_string());
+
+    let driver = FirestoreDriver::connect_with_policy(
+        FirestoreConnectOptions {
+            project_id: req.project_id,
+            database_id,
+            endpoint_url: req.emulator_url,
+            auth,
+            tunnel_local_addr: None,
+            tls,
+            read_only,
+            air_gapped: effective_policy.air_gapped,
+            connect_timeout_ms: clamp_timeout_ms(req.connect_timeout_ms, timeout_cap),
+            io_timeout_ms: clamp_timeout_ms(None, timeout_cap),
+            spill_dir: Some(state.spill_dir.clone()),
+        },
+        Arc::clone(&state.policy),
+    )
+    .await
+    .map_err(redact_cairn_error)?;
+
+    Ok(BuiltDriver {
+        driver: Arc::new(driver),
+        profile_id,
+        environment,
+        read_only,
+        tls_active: is_https,
+        ssh_active: false,
+    })
+}
+
+pub async fn connect_firestore_impl(
+    state: &AppState,
+    req: ConnectFirestoreRequest,
+) -> CairnResult<ConnectResponse> {
+    let built = Box::pin(build_firestore_driver(state, req, None)).await?;
+    register_connection(
+        state,
+        built.profile_id,
+        built.environment,
+        built.read_only,
+        built.driver,
+    )
+    .await
+}
+
+/// Dry-run connectivity test for ANY of the 26 supported engines inside a hard 10-second timeout.
 ///
 /// Security & Isolation invariants (#136 §2.1):
 /// - Enforces Air-Gapped / `EnterprisePolicy`, H4 Keychain host/port/TLS pinning, M5 TLS audit,
@@ -8334,74 +10475,92 @@ pub async fn test_connection_impl(
     let engine = req.engine_id();
     let started = Instant::now();
 
-    let build_fut = async move {
-        match req {
-            TestConnectionRequest::Sqlite(r) => build_sqlite_driver(state, r).await,
-            TestConnectionRequest::Postgres(mut r) => {
-                r.engine = Some(EngineId::Postgres);
-                build_postgres_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::CockroachDb(mut r) => {
-                r.engine = Some(EngineId::CockroachDb);
-                build_postgres_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::Redshift(mut r) => {
-                r.engine = Some(EngineId::Redshift);
-                build_postgres_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::Mysql(mut r) => {
-                r.engine = Some(EngineId::Mysql);
-                build_mysql_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::MariaDb(mut r) => {
-                r.engine = Some(EngineId::MariaDb);
-                build_mysql_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::TiDb(mut r) => {
-                r.engine = Some(EngineId::TiDb);
-                build_mysql_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::CloudSpanner(r) => {
-                build_spanner_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::ClickHouse(r) => {
-                build_clickhouse_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::BigQuery(r) => {
-                build_bigquery_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::Libsql(r) => {
-                build_libsql_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::Cassandra(r) => {
-                build_cassandra_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::SqlServer(r) => {
-                build_sql_server_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::MongoDb(r) => {
-                build_mongodb_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::Elasticsearch(r) => {
-                build_elasticsearch_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::DynamoDb(r) => {
-                build_dynamodb_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::CouchDb(r) => {
-                build_couchdb_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::Redis(mut r) => {
-                r.engine = Some(EngineId::Redis);
-                build_redis_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::Valkey(mut r) => {
-                r.engine = Some(EngineId::Valkey);
-                build_redis_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
-            TestConnectionRequest::Memcached(r) => {
-                build_memcached_driver(state, r, Some(HARD_TIMEOUT)).await
-            }
+    let build_fut: std::pin::Pin<
+        Box<dyn std::future::Future<Output = CairnResult<BuiltDriver>> + Send + '_>,
+    > = match req {
+        TestConnectionRequest::Sqlite(r) => Box::pin(build_sqlite_driver(state, r)),
+        TestConnectionRequest::Postgres(mut r) => {
+            r.engine = Some(EngineId::Postgres);
+            Box::pin(build_postgres_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::CockroachDb(mut r) => {
+            r.engine = Some(EngineId::CockroachDb);
+            Box::pin(build_postgres_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::Redshift(mut r) => {
+            r.engine = Some(EngineId::Redshift);
+            Box::pin(build_postgres_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::Mysql(mut r) => {
+            r.engine = Some(EngineId::Mysql);
+            Box::pin(build_mysql_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::MariaDb(mut r) => {
+            r.engine = Some(EngineId::MariaDb);
+            Box::pin(build_mysql_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::TiDb(mut r) => {
+            r.engine = Some(EngineId::TiDb);
+            Box::pin(build_mysql_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::CloudSpanner(r) => {
+            Box::pin(build_spanner_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::ClickHouse(r) => {
+            Box::pin(build_clickhouse_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::BigQuery(r) => {
+            Box::pin(build_bigquery_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::Libsql(r) => {
+            Box::pin(build_libsql_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::Cassandra(r) => {
+            Box::pin(build_cassandra_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::SqlServer(r) => {
+            Box::pin(build_sql_server_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::DuckDb(r) => {
+            Box::pin(build_duckdb_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::Snowflake(r) => {
+            Box::pin(build_snowflake_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::Athena(r) => {
+            Box::pin(build_athena_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::Oracle(r) => {
+            Box::pin(build_oracle_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::MongoDb(r) => {
+            Box::pin(build_mongodb_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::Elasticsearch(r) => {
+            Box::pin(build_elasticsearch_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::DynamoDb(r) => {
+            Box::pin(build_dynamodb_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::CouchDb(r) => {
+            Box::pin(build_couchdb_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::CosmosDb(r) => {
+            Box::pin(build_cosmosdb_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::Firestore(r) => {
+            Box::pin(build_firestore_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::Redis(mut r) => {
+            r.engine = Some(EngineId::Redis);
+            Box::pin(build_redis_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::Valkey(mut r) => {
+            r.engine = Some(EngineId::Valkey);
+            Box::pin(build_redis_driver(state, r, Some(HARD_TIMEOUT)))
+        }
+        TestConnectionRequest::Memcached(r) => {
+            Box::pin(build_memcached_driver(state, r, Some(HARD_TIMEOUT)))
         }
     };
 
@@ -10194,6 +12353,58 @@ pub async fn connect_memcached(
     req: ConnectMemcachedRequest,
 ) -> Result<ConnectResponse, IpcError> {
     connect_memcached_impl(&state, req)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_duckdb(
+    state: State<'_, AppState>,
+    req: ConnectDuckdbRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_duckdb_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_snowflake(
+    state: State<'_, AppState>,
+    req: ConnectSnowflakeRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_snowflake_impl(&state, req)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_athena(
+    state: State<'_, AppState>,
+    req: ConnectAthenaRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_athena_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_oracle(
+    state: State<'_, AppState>,
+    req: ConnectOracleRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_oracle_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_cosmosdb(
+    state: State<'_, AppState>,
+    req: ConnectCosmosdbRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_cosmosdb_impl(&state, req).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn connect_firestore(
+    state: State<'_, AppState>,
+    req: ConnectFirestoreRequest,
+) -> Result<ConnectResponse, IpcError> {
+    connect_firestore_impl(&state, req)
         .await
         .map_err(Into::into)
 }

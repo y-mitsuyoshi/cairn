@@ -12,30 +12,46 @@ import {
   type AiSuggestedQuery,
   type AiTaskKind,
   type AppSettings,
+  type AwsProfileSummary,
+  type AzureDeviceLoginChallenge,
   type CairnIpcClient,
+  type CloudAuthConfig,
+  type CloudAuthMode,
+  type CloudConnectionPreset,
+  type CloudDiscoveredResource,
+  type CloudDiscoveryReport,
+  type CloudProvider,
   type CollectionMeta,
   type ColumnStats,
+  type ConnectAthenaRequest,
   type ConnectBigqueryRequest,
   type ConnectCassandraRequest,
   type ConnectClickhouseRequest,
+  type ConnectCosmosdbRequest,
   type ConnectCouchdbRequest,
+  type ConnectDuckdbRequest,
   type ConnectDynamodbRequest,
   type ConnectElasticsearchRequest,
+  type ConnectFirestoreRequest,
   type ConnectLibsqlRequest,
   type ConnectMemcachedRequest,
   type ConnectMysqlRequest,
+  type ConnectOracleRequest,
   type ConnectPostgresRequest,
   type ConnectRedisRequest,
   type ConnectResponse,
+  type ConnectSnowflakeRequest,
   type ConnectSpannerSidecarRequest,
   type ConnectSqlServerRequest,
   type ConnectionConfig,
   type CredentialKindKey,
   type DecodedArrowPage,
+  type DiscoverCloudResourcesRequest,
   type EffectiveSecurityPolicy,
   type EngineId,
   type EnvironmentTag,
   type ExplainPlanResult,
+  type GcpAdcDetection,
   type HealthStatus,
   type ImportDataToTableRequest,
   type ImportDocumentsRequest,
@@ -47,6 +63,8 @@ import {
   type KvValueEntry,
   type KvValueType,
   type ParamBindValue,
+  type PollAzureDeviceLoginRequest,
+  type PollAzureDeviceLoginResponse,
   type QueryHistoryEntry,
   type QueryParamSpec,
   type QueryResultMeta,
@@ -60,6 +78,7 @@ import {
   type ServerProcessEntry,
   type SqlitePathHints,
   type SshConnectInput,
+  type StartAzureDeviceLoginRequest,
   type StatementResultMeta,
   type TableInfoSummary,
   type TableMeta,
@@ -85,6 +104,12 @@ import {
   parseProfileExtra,
 } from "../utils/engineCatalog";
 import type { ExportFormat } from "../utils/exportData";
+import { quoteSqlIdentifier } from "../utils/exportData";
+import { clearLocalHistory, recordLocalHistorySnapshot } from "../utils/localHistory";
+import {
+  type SqlExecutionMode,
+  extractResultTabName,
+} from "../utils/sqlExecutionScope";
 import {
   type LocalDdlOperation,
   type LocalTableSchemaDiff,
@@ -119,6 +144,7 @@ export const DEFAULT_PAGE_SIZE = 200;
 export const DEFAULT_KV_SCAN_COUNT = 200;
 export const MAX_CACHED_ARROW_PAGES = 16;
 export const MAX_PINNED_RESULTS_PER_TAB = 5;
+export const MAX_RESULT_SNAPSHOTS_PER_TAB = 8;
 export const MAX_PINNED_ROWS = 2000;
 export const MAX_ACTIVITY_CONSOLE_ENTRIES = 500;
 export const MAX_KV_CLI_LINES = 500;
@@ -138,6 +164,8 @@ export interface SendAiAssistInput {
 
 export type ActiveParadigm = "relational" | "document" | "key_value";
 export type WorkspaceMode = "content" | "structure" | "relations" | "info" | "er" | "query";
+export type SqlEditorViewMode = "editor" | "notebook";
+export type TransactionMode = "auto" | "manual";
 export type SpannerDialect = "google_sql" | "postgres";
 export type RedisTopologyMode = "standalone" | "cluster" | "sentinel";
 export type DocumentQueryMode = "find" | "aggregate";
@@ -171,6 +199,17 @@ export interface PinnedResultSnapshot {
   capturedAtMs: number;
   pageData: DecodedArrowPage;
   totalRows: number;
+  truncated: boolean;
+}
+
+export interface NamedResultSnapshot {
+  id: string;
+  label: string;
+  sqlPreview: string;
+  capturedAtMs: number;
+  pageData: DecodedArrowPage;
+  totalRows: number;
+  elapsedMs: number;
   truncated: boolean;
 }
 
@@ -262,6 +301,8 @@ export interface ExecuteSqlTextResult {
   ok: boolean;
   needsConfirmation?: boolean;
   error?: string;
+  pageData?: DecodedArrowPage | null;
+  resultMeta?: QueryResultMeta | null;
 }
 
 export interface WorkspaceTab {
@@ -275,6 +316,7 @@ export interface WorkspaceTab {
   schema: RelationalSchema | null;
   databases: string[];
   activeDatabase: string | null;
+  activeSchema: string | null;
   isConnecting: boolean;
   isExecuting: boolean;
   isLoadingPage: boolean;
@@ -283,11 +325,16 @@ export interface WorkspaceTab {
 
   // Sequel Ace / TablePlus / DataGrip relational workspace modes
   workspaceMode: WorkspaceMode;
+  sqlViewMode: SqlEditorViewMode;
+  sqlExecutionMode: SqlExecutionMode;
+  txMode: TransactionMode;
+  inManualTx: boolean;
   activeTable: ActiveTableRef | null;
   tableInfo: TableInfoSummary | null;
   isLoadingTableInfo: boolean;
   fkNavHistory: FkBreadcrumbEntry[];
   pinnedResults: PinnedResultSnapshot[];
+  resultSnapshots: NamedResultSnapshot[];
 
   // Relational SQL state
   sql: string;
@@ -398,6 +445,38 @@ export interface ConnectionFormPatch {
   redisUsername?: string;
   redisPassword?: string;
   redisTlsEnabled?: boolean;
+  // 6 New Engines form fields
+  snowflakeAccount?: string;
+  snowflakeWarehouse?: string;
+  snowflakeSchema?: string;
+  snowflakeRole?: string;
+  snowflakeAuthMode?: "token" | "private_key" | "password";
+  snowflakePrivateKeyPem?: string;
+  athenaWorkgroup?: string;
+  athenaCatalog?: string;
+  athenaOutputLocation?: string;
+  oracleOrdsSchema?: string;
+  oracleAuthMode?: "basic" | "bearer";
+  cosmosAuthMode?: "master_key" | "entra_id";
+  cosmosMasterKey?: string;
+  firestoreProjectId?: string;
+  firestoreDatabase?: string;
+  firestoreEmulatorUrl?: string;
+  firestoreAuthMode?: "gcp_adc" | "service_account" | "bearer";
+  // Cloud IAM non-secret & transient secret fields
+  cloudProvider?: CloudProvider | "";
+  cloudAuthMode?: CloudAuthMode;
+  awsProfile?: string;
+  awsRoleArn?: string;
+  gcpProjectId?: string;
+  gcpCloudSqlInstance?: string;
+  gcpServiceAccountJson?: string;
+  azureTenantId?: string;
+  azureClientId?: string;
+  azureSubscriptionId?: string;
+  azureScope?: string;
+  azureClientSecret?: string;
+  azureSessionTokenId?: string;
 }
 
 export interface SessionState {
@@ -473,6 +552,40 @@ export interface SessionState {
   redisPassword: string;
   redisTlsEnabled: boolean;
 
+  // 6 New Engines form fields
+  snowflakeAccount: string;
+  snowflakeWarehouse: string;
+  snowflakeSchema: string;
+  snowflakeRole: string;
+  snowflakeAuthMode: "token" | "private_key" | "password";
+  snowflakePrivateKeyPem: string;
+  athenaWorkgroup: string;
+  athenaCatalog: string;
+  athenaOutputLocation: string;
+  oracleOrdsSchema: string;
+  oracleAuthMode: "basic" | "bearer";
+  cosmosAuthMode: "master_key" | "entra_id";
+  cosmosMasterKey: string;
+  firestoreProjectId: string;
+  firestoreDatabase: string;
+  firestoreEmulatorUrl: string;
+  firestoreAuthMode: "gcp_adc" | "service_account" | "bearer";
+
+  // Cloud IAM Auth form fields (secrets live strictly in transient fields & OS Keychain)
+  cloudProvider: CloudProvider | "";
+  cloudAuthMode: CloudAuthMode;
+  awsProfile: string;
+  awsRoleArn: string;
+  gcpProjectId: string;
+  gcpCloudSqlInstance: string;
+  gcpServiceAccountJson: string;
+  azureTenantId: string;
+  azureClientId: string;
+  azureSubscriptionId: string;
+  azureScope: string;
+  azureClientSecret: string;
+  azureSessionTokenId: string;
+
   // Saved profiles, settings, security policy, history, snippets, diagnostics
   profiles: ConnectionConfig[];
   selectedProfileId: string | null;
@@ -504,12 +617,18 @@ export interface SessionState {
   schema: RelationalSchema | null;
   databases: string[];
   activeDatabase: string | null;
+  activeSchema: string | null;
   workspaceMode: WorkspaceMode;
+  sqlViewMode: SqlEditorViewMode;
+  sqlExecutionMode: SqlExecutionMode;
+  txMode: TransactionMode;
+  inManualTx: boolean;
   activeTable: ActiveTableRef | null;
   tableInfo: TableInfoSummary | null;
   isLoadingTableInfo: boolean;
   fkNavHistory: FkBreadcrumbEntry[];
   pinnedResults: PinnedResultSnapshot[];
+  resultSnapshots: NamedResultSnapshot[];
   sql: string;
   isConnecting: boolean;
   isExecuting: boolean;
@@ -574,6 +693,9 @@ export interface SessionState {
   aiError: string | null;
   aiAutoRunReadOnly: boolean;
   aiIncludeSchema: boolean;
+  aiRequireSchemaApproval: boolean;
+  aiSchemaApprovedForSession: boolean;
+  aiAlwaysAllowReadOnlyExec: boolean;
   aiTestResult: AiConnectionTestResult | null;
   aiTestingConnection: boolean;
 
@@ -613,6 +735,12 @@ export interface SessionState {
   dismissKvConfirmation(): void;
   clearExplainPlan(): void;
   setWorkspaceMode(mode: WorkspaceMode): void;
+  setSqlViewMode(mode: SqlEditorViewMode): void;
+  setSqlExecutionMode(mode: SqlExecutionMode): void;
+  setTxMode(mode: TransactionMode): Promise<void>;
+  commitManualTx(): Promise<boolean>;
+  rollbackManualTx(): Promise<boolean>;
+  switchSchema(schemaName: string): Promise<boolean>;
   setActiveTable(table: ActiveTableRef | null): void;
   openTable(namespace: string | null, tableName: string, mode?: WorkspaceMode): Promise<void>;
   loadTableInfo(namespace: string | null, tableName: string): Promise<TableInfoSummary | null>;
@@ -620,6 +748,8 @@ export interface SessionState {
   popFkHistory(): Promise<void>;
   pinCurrentResult(label?: string): void;
   unpinResult(id: string): void;
+  renameResultSnapshot(id: string, nextLabel: string): void;
+  removeResultSnapshot(id: string): void;
   clearActivityConsole(): void;
 
   // Lifecycle & Profile / Settings / Security actions
@@ -791,6 +921,9 @@ export interface SessionState {
   setAiDraftPrompt(draft: string): void;
   setAiAutoRunReadOnly(enabled: boolean): void;
   setAiIncludeSchema(enabled: boolean): void;
+  setAiRequireSchemaApproval(required: boolean): void;
+  approveAiSchemaForSession(): void;
+  setAiAlwaysAllowReadOnlyExec(enabled: boolean): void;
   loadAiConfig(): Promise<AiConfigView | null>;
   saveAiConfig(request: SaveAiConfigRequest): Promise<AiConfigView | null>;
   clearAiCredentials(provider: AiProviderId): Promise<AiConfigView | null>;
@@ -798,6 +931,14 @@ export interface SessionState {
   sendAiAssist(req: SendAiAssistInput): Promise<AiAssistResponse | null>;
   clearAiHistory(tabIdOverride?: string): void;
   applyAiQueryToEditor(query: AiSuggestedQuery, autoRun?: boolean): Promise<void>;
+
+  // Cloud IAM & Cloud Explorer actions
+  applyCloudPreset(preset: CloudConnectionPreset, discovered?: CloudDiscoveredResource): void;
+  listAwsProfiles(): Promise<AwsProfileSummary[]>;
+  detectGcpAdc(): Promise<GcpAdcDetection | null>;
+  startAzureDeviceLogin(req: StartAzureDeviceLoginRequest): Promise<AzureDeviceLoginChallenge>;
+  pollAzureDeviceLogin(req: PollAzureDeviceLoginRequest): Promise<PollAzureDeviceLoginResponse>;
+  discoverCloudResources(req: DiscoverCloudResourcesRequest): Promise<CloudDiscoveryReport>;
 }
 
 const DEFAULT_SQL = "SELECT 1 AS id, 'cairn ready' AS status, 9007199254740993 AS big_int;";
@@ -811,13 +952,18 @@ const DEFAULT_PORTS: Partial<Record<EngineId, string>> = {
   maria_db: "3306",
   ti_db: "4000",
   sql_server: "1433",
+  oracle: "443",
   click_house: "8123",
   libsql: "443",
   cassandra: "9042",
+  snowflake: "443",
+  athena: "443",
   mongo_db: "27017",
   elasticsearch: "9200",
   dynamo_db: "443",
   couch_db: "5984",
+  cosmos_db: "443",
+  firestore: "443",
   redis: "6379",
   valkey: "6379",
   memcached: "11211",
@@ -837,12 +983,30 @@ const EMPTY_SECRET_PATCH: Partial<SessionState> = {
   cloudApiToken: "",
   awsSecretAccessKey: "",
   awsSessionToken: "",
+  snowflakePrivateKeyPem: "",
+  cosmosMasterKey: "",
+  gcpServiceAccountJson: "",
+  azureClientSecret: "",
 };
 
 function buildTargetSummaryRedacted(state: SessionState): string {
   switch (state.engine) {
     case "sqlite":
       return normalizeSqlitePath(state.filePath) || ":memory:";
+    case "duck_db":
+      return state.endpointUrl.trim()
+        ? sanitizeUriPassword(state.endpointUrl.trim())
+        : normalizeSqlitePath(state.filePath) || ":memory:";
+    case "snowflake":
+      return `${state.snowflakeAccount.trim() || state.host.trim() || "account"}${state.database.trim() ? `/${state.database.trim()}` : ""}`;
+    case "athena":
+      return `athena:${state.awsRegion.trim() || "us-east-1"}${state.athenaWorkgroup.trim() ? `/${state.athenaWorkgroup.trim()}` : ""}`;
+    case "oracle":
+      return sanitizeUriPassword(state.endpointUrl.trim() || "https://localhost/ords");
+    case "cosmos_db":
+      return `${sanitizeUriPassword(state.endpointUrl.trim() || "https://account.documents.azure.com")}${state.database.trim() ? `/${state.database.trim()}` : ""}`;
+    case "firestore":
+      return `${state.firestoreProjectId.trim() || state.gcpProjectId.trim() || "project"}/${state.firestoreDatabase.trim() || "(default)"}`;
     case "cloud_spanner":
       return `${state.spannerProjectId.trim() || "project"}/${state.spannerInstanceId.trim() || "instance"}/${state.spannerDatabaseId.trim() || "db"}`;
     case "big_query":
@@ -1179,6 +1343,80 @@ function buildSshConfig(state: SessionState): SshConnectInput | undefined {
   return ssh;
 }
 
+/**
+ * Build strictly non-secret `CloudAuthConfig` matching Rust `cairn_core::CloudAuthConfig`.
+ * Secrets (AWS secret/session keys, GCP Service Account JSON, Azure client secrets,
+ * Snowflake private key PEM, Cosmos master keys) MUST NEVER appear in this object.
+ */
+export function buildCloudAuthConfig(state: SessionState): CloudAuthConfig | undefined {
+  const clean = (val: string | undefined | null): string | null => {
+    const trimmed = (val ?? "").trim();
+    return trimmed.length > 0 ? trimmed : null;
+  };
+
+  let provider: CloudProvider | null = state.cloudProvider || null;
+  let authMode: CloudAuthMode = state.cloudAuthMode || "none";
+
+  if (!provider && authMode !== "none") {
+    if (authMode.startsWith("aws_")) provider = "aws";
+    else if (authMode.startsWith("gcp_")) provider = "gcp";
+    else if (authMode.startsWith("azure_")) provider = "azure";
+  }
+
+  // Ensure cloud-native engines retain their non-secret metadata cleanly
+  const isAthena = state.engine === "athena";
+  const isSnowflake = state.engine === "snowflake";
+  const isOracle = state.engine === "oracle";
+  const isCosmos = state.engine === "cosmos_db";
+  const isFirestore = state.engine === "firestore";
+
+  if (isAthena && !provider) provider = "aws";
+  if (isCosmos && state.cosmosAuthMode === "entra_id" && !provider) {
+    provider = "azure";
+    if (authMode === "none") authMode = "azure_entra_device_code";
+  }
+  if (isFirestore && !provider && state.firestoreAuthMode !== "bearer") {
+    provider = "gcp";
+    if (authMode === "none") authMode = "gcp_adc";
+  }
+
+  const cfg: CloudAuthConfig = {
+    provider,
+    auth_mode: authMode,
+    aws_profile: provider === "aws" || isAthena ? clean(state.awsProfile) : null,
+    aws_region:
+      provider === "aws" || isAthena || state.engine === "dynamo_db"
+        ? clean(state.awsRegion)
+        : null,
+    aws_role_arn: provider === "aws" || isAthena ? clean(state.awsRoleArn) : null,
+    gcp_project_id:
+      provider === "gcp" || isFirestore
+        ? clean(state.gcpProjectId || state.firestoreProjectId || state.bigqueryProjectId || state.spannerProjectId)
+        : null,
+    gcp_cloud_sql_instance: provider === "gcp" ? clean(state.gcpCloudSqlInstance) : null,
+    azure_tenant_id: provider === "azure" ? clean(state.azureTenantId) : null,
+    azure_client_id: provider === "azure" ? clean(state.azureClientId) : null,
+    azure_subscription_id: provider === "azure" ? clean(state.azureSubscriptionId) : null,
+    azure_scope: provider === "azure" ? clean(state.azureScope) : null,
+    snowflake_account: isSnowflake ? clean(state.snowflakeAccount) : null,
+    snowflake_warehouse: isSnowflake ? clean(state.snowflakeWarehouse) : null,
+    snowflake_role: isSnowflake ? clean(state.snowflakeRole) : null,
+    athena_workgroup: isAthena ? clean(state.athenaWorkgroup) : null,
+    athena_output_location: isAthena ? clean(state.athenaOutputLocation) : null,
+    athena_catalog: isAthena ? clean(state.athenaCatalog) : null,
+    cosmos_database: isCosmos ? clean(state.database) : null,
+    firestore_database: isFirestore ? clean(state.firestoreDatabase) : null,
+    oracle_ords_schema: isOracle ? clean(state.oracleOrdsSchema) : null,
+  };
+
+  const hasAny =
+    cfg.provider !== null ||
+    cfg.auth_mode !== "none" ||
+    Object.entries(cfg).some(([k, v]) => k !== "auth_mode" && v !== null && v !== undefined);
+
+  return hasAny ? cfg : undefined;
+}
+
 function buildConnectionConfigFromState(
   state: SessionState,
   clearSecrets?: CredentialKindKey[],
@@ -1189,10 +1427,22 @@ function buildConnectionConfigFromState(
     switch (state.engine) {
       case "sqlite":
         return `SQLite (${state.filePath || ":memory:"})`;
+      case "duck_db":
+        return `DuckDB (${state.endpointUrl.trim() ? sanitizeUriPassword(state.endpointUrl.trim()) : state.filePath || ":memory:"})`;
+      case "snowflake":
+        return `Snowflake (${state.snowflakeAccount.trim() || "account"})`;
+      case "athena":
+        return `Athena (${state.awsRegion.trim() || "us-east-1"}/${state.athenaWorkgroup.trim() || "primary"})`;
+      case "oracle":
+        return `Oracle (${sanitizeUriPassword(state.endpointUrl.trim() || "ords")})`;
+      case "cosmos_db":
+        return `Cosmos DB (${state.database.trim() || sanitizeUriPassword(state.endpointUrl.trim()) || "account"})`;
+      case "firestore":
+        return `Firestore (${state.firestoreProjectId.trim() || state.gcpProjectId.trim() || "project"})`;
       case "cloud_spanner":
         return `Spanner (${state.spannerProjectId}/${state.spannerDatabaseId})`;
       case "big_query":
-        return `BigQuery (${state.spannerProjectId || "project"})`;
+        return `BigQuery (${state.bigqueryProjectId || state.spannerProjectId || "project"})`;
       case "mongo_db":
         return `MongoDB (${state.mongoDefaultDatabase || state.host})`;
       case "redis":
@@ -1215,6 +1465,8 @@ function buildConnectionConfigFromState(
   if (state.profileFolder.trim()) uiExtra["folder"] = state.profileFolder.trim();
   if (state.profileFavorite) uiExtra["favorite"] = true;
 
+  const cloudAuth = buildCloudAuthConfig(state);
+
   const base: ConnectionConfig = {
     profile_id: profileId,
     name,
@@ -1229,6 +1481,7 @@ function buildConnectionConfigFromState(
     tls_enabled: false,
     ssh_enabled: false,
     ...(Object.keys(uiExtra).length > 0 ? { extra_options_json: JSON.stringify(uiExtra) } : {}),
+    ...(cloudAuth ? { cloud_auth: cloudAuth } : {}),
   };
 
   let secretPassword: string | undefined;
@@ -1238,6 +1491,135 @@ function buildConnectionConfigFromState(
     case "sqlite":
       base.file_path = state.filePath || ":memory:";
       break;
+    case "duck_db": {
+      const ep = sanitizeUriPassword(state.endpointUrl.trim());
+      base.file_path = ep ? null : state.filePath || ":memory:";
+      base.host = ep || null;
+      base.tls_enabled = ep ? ep.toLowerCase().startsWith("https://") : false;
+      if (ep) {
+        base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
+          endpointUrl: ep,
+          ...(base.tls_enabled
+            ? {
+                tlsAcceptInvalidCerts: state.tlsAcceptInvalidCerts,
+                tlsCaCertPem: state.tlsCaCertPem.trim() || null,
+              }
+            : {}),
+        });
+      }
+      if (state.cloudApiToken.trim()) {
+        extraSecrets.api_token = state.cloudApiToken.trim();
+      }
+      break;
+    }
+    case "snowflake": {
+      const account = state.snowflakeAccount.trim();
+      base.host = account || null;
+      base.port = 443;
+      base.database = state.database.trim() || null;
+      base.username = state.username.trim() || null;
+      base.tls_enabled = true;
+      base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
+        snowflakeAccount: account || null,
+        snowflakeWarehouse: state.snowflakeWarehouse.trim() || null,
+        snowflakeSchema: state.snowflakeSchema.trim() || null,
+        snowflakeRole: state.snowflakeRole.trim() || null,
+        snowflakeAuthMode: state.snowflakeAuthMode,
+      });
+      if (state.password) {
+        secretPassword = state.password;
+      }
+      if (state.cloudApiToken.trim()) {
+        extraSecrets.api_token = state.cloudApiToken.trim();
+      }
+      if (state.snowflakePrivateKeyPem.trim()) {
+        extraSecrets.snowflake_private_key_pem = state.snowflakePrivateKeyPem.trim();
+      }
+      break;
+    }
+    case "athena": {
+      base.host = state.endpointUrl.trim() ? sanitizeUriPassword(state.endpointUrl.trim()) : null;
+      base.port = 443;
+      base.database = state.database.trim() || null;
+      base.tls_enabled = true;
+      base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
+        awsRegion: state.awsRegion.trim() || "us-east-1",
+        athenaWorkgroup: state.athenaWorkgroup.trim() || "primary",
+        athenaCatalog: state.athenaCatalog.trim() || "AwsDataCatalog",
+        athenaOutputLocation: state.athenaOutputLocation.trim() || null,
+      });
+      break;
+    }
+    case "oracle": {
+      const sanitizedEndpoint = sanitizeUriPassword(state.endpointUrl.trim());
+      base.host = sanitizedEndpoint || null;
+      base.port = 443;
+      base.database = state.oracleOrdsSchema.trim() || null;
+      base.username = state.username.trim() || null;
+      base.tls_enabled =
+        state.tlsEnabled || sanitizedEndpoint.toLowerCase().startsWith("https://");
+      base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
+        ...(sanitizedEndpoint ? { endpointUrl: sanitizedEndpoint } : {}),
+        oracleOrdsSchema: state.oracleOrdsSchema.trim() || null,
+        oracleAuthMode: state.oracleAuthMode,
+        ...(base.tls_enabled
+          ? {
+              tlsAcceptInvalidCerts: state.tlsAcceptInvalidCerts,
+              tlsCaCertPem: state.tlsCaCertPem.trim() || null,
+            }
+          : {}),
+      });
+      if (state.password) {
+        secretPassword = state.password;
+      }
+      if (state.cloudApiToken.trim()) {
+        extraSecrets.api_token = state.cloudApiToken.trim();
+      }
+      break;
+    }
+    case "cosmos_db": {
+      const sanitizedEndpoint = sanitizeUriPassword(state.endpointUrl.trim());
+      base.host = sanitizedEndpoint || null;
+      base.port = 443;
+      base.database = state.database.trim() || null;
+      base.tls_enabled = sanitizedEndpoint
+        ? !sanitizedEndpoint.toLowerCase().startsWith("http://")
+        : true;
+      base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
+        ...(sanitizedEndpoint ? { endpointUrl: sanitizedEndpoint } : {}),
+        cosmosAuthMode: state.cosmosAuthMode,
+        ...(base.tls_enabled
+          ? {
+              tlsAcceptInvalidCerts: state.tlsAcceptInvalidCerts,
+              tlsCaCertPem: state.tlsCaCertPem.trim() || null,
+            }
+          : {}),
+      });
+      if (state.cosmosMasterKey.trim()) {
+        extraSecrets.cosmos_master_key = state.cosmosMasterKey.trim();
+      }
+      break;
+    }
+    case "firestore": {
+      const projectId = state.firestoreProjectId.trim() || state.gcpProjectId.trim();
+      const emulator = state.firestoreEmulatorUrl.trim()
+        ? sanitizeUriPassword(state.firestoreEmulatorUrl.trim())
+        : null;
+      base.host = emulator;
+      base.port = 443;
+      base.database = `${projectId}/${state.firestoreDatabase.trim() || "(default)"}`;
+      base.tls_enabled = emulator ? emulator.toLowerCase().startsWith("https://") : true;
+      base.extra_options_json = mergeProfileExtra(base.extra_options_json, {
+        firestoreProjectId: projectId || null,
+        firestoreDatabase: state.firestoreDatabase.trim() || "(default)",
+        ...(emulator ? { firestoreEmulatorUrl: emulator } : {}),
+        firestoreAuthMode: state.firestoreAuthMode,
+      });
+      if (state.cloudApiToken.trim()) {
+        extraSecrets.api_token = state.cloudApiToken.trim();
+      }
+      break;
+    }
     case "postgres":
     case "cockroach_db":
     case "redshift":
@@ -1442,6 +1824,23 @@ function buildConnectionConfigFromState(
     }
   }
 
+  // Cloud IAM transient secrets ALWAYS go strictly into dedicated OS Keychain slots (never cloud_auth!)
+  if (state.awsAccessKeyId.trim()) {
+    extraSecrets.aws_access_key_id = state.awsAccessKeyId.trim();
+  }
+  if (state.awsSecretAccessKey.trim()) {
+    extraSecrets.aws_secret_access_key = state.awsSecretAccessKey.trim();
+  }
+  if (state.awsSessionToken.trim()) {
+    extraSecrets.aws_session_token = state.awsSessionToken.trim();
+  }
+  if (state.gcpServiceAccountJson.trim()) {
+    extraSecrets.gcp_service_account_json = state.gcpServiceAccountJson.trim();
+  }
+  if (state.azureClientSecret.trim()) {
+    extraSecrets.azure_client_secret = state.azureClientSecret.trim();
+  }
+
   return {
     profile: base,
     ...(secretPassword ? { password: secretPassword } : {}),
@@ -1512,17 +1911,23 @@ function createWorkspaceTab(
     schema: null,
     databases: [],
     activeDatabase: null,
+    activeSchema: null,
     isConnecting: false,
     isExecuting: false,
     isLoadingPage: false,
     isRefreshingSchema: false,
     activeRequestId: null,
     workspaceMode: "query",
+    sqlViewMode: "editor",
+    sqlExecutionMode: "full_script",
+    txMode: "auto",
+    inManualTx: false,
     activeTable: null,
     tableInfo: null,
     isLoadingTableInfo: false,
     fkNavHistory: [],
     pinnedResults: [],
+    resultSnapshots: [],
     sql,
     resultSets: [],
     activeResultIndex: 0,
@@ -1580,17 +1985,23 @@ function snapshotActiveTabFromState(state: SessionState): WorkspaceTab {
     schema: state.schema,
     databases: state.databases,
     activeDatabase: state.activeDatabase,
+    activeSchema: state.activeSchema,
     isConnecting: state.isConnecting,
     isExecuting: state.isExecuting,
     isLoadingPage: state.isLoadingPage,
     isRefreshingSchema: state.isRefreshingSchema,
     activeRequestId: state.activeRequestId,
     workspaceMode: state.workspaceMode,
+    sqlViewMode: state.sqlViewMode,
+    sqlExecutionMode: state.sqlExecutionMode,
+    txMode: state.txMode,
+    inManualTx: state.inManualTx,
     activeTable: state.activeTable,
     tableInfo: state.tableInfo,
     isLoadingTableInfo: state.isLoadingTableInfo,
     fkNavHistory: state.fkNavHistory,
     pinnedResults: state.pinnedResults,
+    resultSnapshots: state.resultSnapshots,
     sql: state.sql,
     resultSets: state.resultSets,
     activeResultIndex: state.activeResultIndex,
@@ -1646,17 +2057,23 @@ function hydrateStateFromTab(tab: WorkspaceTab): Partial<SessionState> {
     schema: tab.schema,
     databases: tab.databases,
     activeDatabase: tab.activeDatabase,
+    activeSchema: tab.activeSchema,
     isConnecting: tab.isConnecting,
     isExecuting: tab.isExecuting,
     isLoadingPage: tab.isLoadingPage,
     isRefreshingSchema: tab.isRefreshingSchema,
     activeRequestId: tab.activeRequestId,
     workspaceMode: tab.workspaceMode,
+    sqlViewMode: tab.sqlViewMode,
+    sqlExecutionMode: tab.sqlExecutionMode,
+    txMode: tab.txMode,
+    inManualTx: tab.inManualTx,
     activeTable: tab.activeTable,
     tableInfo: tab.tableInfo,
     isLoadingTableInfo: tab.isLoadingTableInfo,
     fkNavHistory: tab.fkNavHistory,
     pinnedResults: tab.pinnedResults,
+    resultSnapshots: tab.resultSnapshots,
     sql: tab.sql,
     resultSets: tab.resultSets,
     activeResultIndex: tab.activeResultIndex,
@@ -1962,6 +2379,38 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       redisPassword: "",
       redisTlsEnabled: false,
 
+      snowflakeAccount: "",
+      snowflakeWarehouse: "",
+      snowflakeSchema: "PUBLIC",
+      snowflakeRole: "",
+      snowflakeAuthMode: "token",
+      snowflakePrivateKeyPem: "",
+      athenaWorkgroup: "primary",
+      athenaCatalog: "AwsDataCatalog",
+      athenaOutputLocation: "",
+      oracleOrdsSchema: "",
+      oracleAuthMode: "basic",
+      cosmosAuthMode: "master_key",
+      cosmosMasterKey: "",
+      firestoreProjectId: "",
+      firestoreDatabase: "(default)",
+      firestoreEmulatorUrl: "",
+      firestoreAuthMode: "gcp_adc",
+
+      cloudProvider: "",
+      cloudAuthMode: "none",
+      awsProfile: "",
+      awsRoleArn: "",
+      gcpProjectId: "",
+      gcpCloudSqlInstance: "",
+      gcpServiceAccountJson: "",
+      azureTenantId: "",
+      azureClientId: "",
+      azureSubscriptionId: "",
+      azureScope: "",
+      azureClientSecret: "",
+      azureSessionTokenId: "",
+
       profiles: [],
       selectedProfileId: null,
       profileName: "",
@@ -1999,12 +2448,18 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       schema: null,
       databases: [],
       activeDatabase: null,
+      activeSchema: null,
       workspaceMode: "query",
+      sqlViewMode: "editor",
+      sqlExecutionMode: "full_script",
+      txMode: "auto",
+      inManualTx: false,
       activeTable: null,
       tableInfo: null,
       isLoadingTableInfo: false,
       fkNavHistory: [],
       pinnedResults: [],
+      resultSnapshots: [],
       sql: DEFAULT_SQL,
       isConnecting: false,
       isExecuting: false,
@@ -2066,6 +2521,9 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       aiError: null,
       aiAutoRunReadOnly: false,
       aiIncludeSchema: true,
+      aiRequireSchemaApproval: true,
+      aiSchemaApprovedForSession: false,
+      aiAlwaysAllowReadOnlyExec: false,
       aiTestResult: null,
       aiTestingConnection: false,
 
@@ -2186,6 +2644,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         // Prune closed tab AI conversation history so closed tabs never leak memory
         const nextAiMessagesByTab = { ...fresh.aiMessagesByTab };
         delete nextAiMessagesByTab[tabId];
+        clearLocalHistory(tabId);
 
         if (fresh.activeTabId === tabId) {
           const nextActive = remaining[Math.max(0, closedIdx - 1)] ?? remaining[0];
@@ -2463,6 +2922,87 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         applyTabPatch(get().activeTabId, { workspaceMode });
       },
 
+      setSqlViewMode(sqlViewMode) {
+        applyTabPatch(get().activeTabId, { sqlViewMode });
+      },
+
+      setSqlExecutionMode(sqlExecutionMode) {
+        applyTabPatch(get().activeTabId, { sqlExecutionMode });
+      },
+
+      async setTxMode(txMode) {
+        const originTabId = get().activeTabId;
+        const tab = getTabById(originTabId);
+        if (!tab) return;
+        if (txMode === "manual") {
+          applyTabPatch(originTabId, { txMode: "manual" });
+          if (tab.connection && !tab.inManualTx) {
+            const beginSql =
+              tab.connection.engine === "sql_server" ? "BEGIN TRANSACTION;" : "BEGIN;";
+            const res = await get().executeSqlText(beginSql, { tabIdOverride: originTabId });
+            if (res.ok) {
+              applyTabPatch(originTabId, { inManualTx: true });
+            }
+          }
+          return;
+        }
+        applyTabPatch(originTabId, { txMode: "auto", inManualTx: false });
+      },
+
+      async commitManualTx() {
+        const originTabId = get().activeTabId;
+        const tab = getTabById(originTabId);
+        if (!tab?.connection) return false;
+        const res = await get().executeSqlText("COMMIT;", { tabIdOverride: originTabId });
+        if (res.ok) {
+          applyTabPatch(originTabId, { inManualTx: false });
+          useToastStore.getState().pushToast("Transaction committed", "success");
+          return true;
+        }
+        return false;
+      },
+
+      async rollbackManualTx() {
+        const originTabId = get().activeTabId;
+        const tab = getTabById(originTabId);
+        if (!tab?.connection) return false;
+        const res = await get().executeSqlText("ROLLBACK;", { tabIdOverride: originTabId });
+        if (res.ok) {
+          applyTabPatch(originTabId, { inManualTx: false });
+          useToastStore.getState().pushToast("Transaction rolled back", "info");
+          return true;
+        }
+        return false;
+      },
+
+      async switchSchema(schemaName) {
+        const originTabId = get().activeTabId;
+        const trimmed = schemaName.trim();
+        if (!trimmed) return false;
+        const tab = getTabById(originTabId);
+        applyTabPatch(originTabId, { activeSchema: trimmed });
+        const conn = tab?.connection;
+        if (!conn) return true;
+        const quoted = quoteSqlIdentifier(trimmed, conn.engine, get().spannerDialect);
+        if (
+          conn.engine === "postgres" ||
+          conn.engine === "cockroach_db" ||
+          conn.engine === "redshift"
+        ) {
+          await get().executeSqlText(`SET search_path TO ${quoted};`, {
+            tabIdOverride: originTabId,
+          });
+        } else if (
+          conn.engine === "mysql" ||
+          conn.engine === "maria_db" ||
+          conn.engine === "ti_db"
+        ) {
+          await get().executeSqlText(`USE ${quoted};`, { tabIdOverride: originTabId });
+        }
+        useToastStore.getState().pushToast(`Active schema: ${trimmed}`, "info");
+        return true;
+      },
+
       setActiveTable(activeTable) {
         applyTabPatch(get().activeTabId, { activeTable, tableInfo: null });
       },
@@ -2617,6 +3157,28 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         });
       },
 
+      renameResultSnapshot(id, nextLabel) {
+        const trimmed = nextLabel.trim();
+        if (!trimmed) return;
+        const originTabId = get().activeTabId;
+        const tab = getTabById(originTabId);
+        if (!tab) return;
+        applyTabPatch(originTabId, {
+          resultSnapshots: tab.resultSnapshots.map((s) =>
+            s.id === id ? { ...s, label: trimmed.slice(0, 64) } : s,
+          ),
+        });
+      },
+
+      removeResultSnapshot(id) {
+        const originTabId = get().activeTabId;
+        const tab = getTabById(originTabId);
+        if (!tab) return;
+        applyTabPatch(originTabId, {
+          resultSnapshots: tab.resultSnapshots.filter((s) => s.id !== id),
+        });
+      },
+
       clearActivityConsole() {
         set({ activityConsole: [] });
       },
@@ -2664,7 +3226,15 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               current.engine === "couch_db") &&
               current.tlsEnabled) ||
             current.engine === "big_query" ||
-            current.engine === "dynamo_db",
+            current.engine === "dynamo_db" ||
+            current.engine === "snowflake" ||
+            current.engine === "athena" ||
+            (current.engine === "oracle" &&
+              (current.tlsEnabled || current.endpointUrl.toLowerCase().startsWith("https://"))) ||
+            (current.engine === "cosmos_db" &&
+              !current.endpointUrl.toLowerCase().startsWith("http://")) ||
+            (current.engine === "firestore" &&
+              !current.firestoreEmulatorUrl.toLowerCase().startsWith("http://")),
           ssh: isSqlNetwork && current.sshEnabled,
           profileId: current.selectedProfileId,
           connectionName:
@@ -2687,6 +3257,27 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
 
         try {
           let resp: ConnectResponse;
+          const cloudAuth = buildCloudAuthConfig(current);
+          const sharedCloudSecrets = {
+            ...(current.awsAccessKeyId.trim()
+              ? { awsAccessKeyId: current.awsAccessKeyId.trim() }
+              : {}),
+            ...(current.awsSecretAccessKey.trim()
+              ? { awsSecretAccessKey: current.awsSecretAccessKey.trim() }
+              : {}),
+            ...(current.awsSessionToken.trim()
+              ? { awsSessionToken: current.awsSessionToken.trim() }
+              : {}),
+            ...(current.gcpServiceAccountJson.trim()
+              ? { gcpServiceAccountJson: current.gcpServiceAccountJson.trim() }
+              : {}),
+            ...(current.azureClientSecret.trim()
+              ? { azureClientSecret: current.azureClientSecret.trim() }
+              : {}),
+            ...(current.azureSessionTokenId.trim()
+              ? { azureSessionTokenId: current.azureSessionTokenId.trim() }
+              : {}),
+          };
           switch (current.engine) {
             case "sqlite": {
               const normalizedPath = normalizeSqlitePath(current.filePath) || ":memory:";
@@ -2696,6 +3287,170 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 environment: current.environment,
                 readOnly: effectiveReadOnly,
               });
+              break;
+            }
+            case "duck_db": {
+              if (!ipc.connectDuckdb) {
+                throw new Error("DuckDB IPC client is not available.");
+              }
+              const tls = buildTlsConfig(current);
+              const ep = current.endpointUrl.trim();
+              const req: ConnectDuckdbRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                ...(ep
+                  ? { endpointUrl: ep }
+                  : { filePath: normalizeSqlitePath(current.filePath) || ":memory:" }),
+                ...(current.cloudApiToken.trim() ? { authToken: current.cloudApiToken.trim() } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+              };
+              resp = await ipc.connectDuckdb(req);
+              break;
+            }
+            case "snowflake": {
+              if (!ipc.connectSnowflake) {
+                throw new Error("Snowflake IPC client is not available.");
+              }
+              const tls = buildTlsConfig(current);
+              const req: ConnectSnowflakeRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                account: current.snowflakeAccount.trim(),
+                ...(current.snowflakeWarehouse.trim()
+                  ? { warehouse: current.snowflakeWarehouse.trim() }
+                  : {}),
+                ...(current.database.trim() ? { database: current.database.trim() } : {}),
+                ...(current.snowflakeSchema.trim() ? { schema: current.snowflakeSchema.trim() } : {}),
+                ...(current.snowflakeRole.trim() ? { role: current.snowflakeRole.trim() } : {}),
+                ...(current.username.trim() ? { username: current.username.trim() } : {}),
+                ...(current.password ? { password: current.password } : {}),
+                ...(current.cloudApiToken.trim() ? { authToken: current.cloudApiToken.trim() } : {}),
+                ...(current.snowflakePrivateKeyPem.trim()
+                  ? { privateKeyPem: current.snowflakePrivateKeyPem.trim() }
+                  : {}),
+                ...(cloudAuth ? { cloudAuth } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+              };
+              resp = await ipc.connectSnowflake(req);
+              break;
+            }
+            case "athena": {
+              if (!ipc.connectAthena) {
+                throw new Error("Amazon Athena IPC client is not available.");
+              }
+              const tls = buildTlsConfig(current);
+              const req: ConnectAthenaRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                region: current.awsRegion.trim() || "us-east-1",
+                ...(current.athenaWorkgroup.trim()
+                  ? { workgroup: current.athenaWorkgroup.trim() }
+                  : {}),
+                ...(current.athenaCatalog.trim() ? { catalog: current.athenaCatalog.trim() } : {}),
+                ...(current.database.trim() ? { database: current.database.trim() } : {}),
+                ...(current.athenaOutputLocation.trim()
+                  ? { outputLocation: current.athenaOutputLocation.trim() }
+                  : {}),
+                ...(current.awsProfile.trim() ? { awsProfile: current.awsProfile.trim() } : {}),
+                ...(current.awsAccessKeyId.trim()
+                  ? { accessKeyId: current.awsAccessKeyId.trim() }
+                  : {}),
+                ...(current.awsSecretAccessKey.trim()
+                  ? { secretAccessKey: current.awsSecretAccessKey.trim() }
+                  : {}),
+                ...(current.awsSessionToken.trim()
+                  ? { sessionToken: current.awsSessionToken.trim() }
+                  : {}),
+                ...(current.endpointUrl.trim() ? { endpointUrl: current.endpointUrl.trim() } : {}),
+                ...(cloudAuth ? { cloudAuth } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+              };
+              resp = await ipc.connectAthena(req);
+              break;
+            }
+            case "oracle": {
+              if (!ipc.connectOracle) {
+                throw new Error("Oracle ORDS IPC client is not available.");
+              }
+              const tls = buildTlsConfig(current);
+              const req: ConnectOracleRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                endpointUrl: current.endpointUrl.trim() || "https://127.0.0.1/ords",
+                ...(current.oracleOrdsSchema.trim()
+                  ? { schema: current.oracleOrdsSchema.trim() }
+                  : {}),
+                authMode: current.oracleAuthMode,
+                ...(current.username.trim() ? { username: current.username.trim() } : {}),
+                ...(current.password ? { password: current.password } : {}),
+                ...(current.cloudApiToken.trim()
+                  ? { bearerToken: current.cloudApiToken.trim() }
+                  : {}),
+                ...(cloudAuth ? { cloudAuth } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+              };
+              resp = await ipc.connectOracle(req);
+              break;
+            }
+            case "cosmos_db": {
+              if (!ipc.connectCosmosdb) {
+                throw new Error("Azure Cosmos DB IPC client is not available.");
+              }
+              const tls = buildTlsConfig(current);
+              const req: ConnectCosmosdbRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                endpointUrl: current.endpointUrl.trim(),
+                database: current.database.trim(),
+                authMode: current.cosmosAuthMode,
+                ...(current.cosmosMasterKey.trim()
+                  ? { masterKey: current.cosmosMasterKey.trim() }
+                  : {}),
+                ...(current.cloudApiToken.trim()
+                  ? { accessToken: current.cloudApiToken.trim() }
+                  : {}),
+                ...(current.azureClientSecret.trim()
+                  ? { azureClientSecret: current.azureClientSecret.trim() }
+                  : {}),
+                ...(current.azureSessionTokenId.trim()
+                  ? { azureSessionTokenId: current.azureSessionTokenId.trim() }
+                  : {}),
+                ...(cloudAuth ? { cloudAuth } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+              };
+              resp = await ipc.connectCosmosdb(req);
+              break;
+            }
+            case "firestore": {
+              if (!ipc.connectFirestore) {
+                throw new Error("Cloud Firestore IPC client is not available.");
+              }
+              const tls = buildTlsConfig(current);
+              const req: ConnectFirestoreRequest = {
+                ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
+                projectId: current.firestoreProjectId.trim() || current.gcpProjectId.trim(),
+                databaseId: current.firestoreDatabase.trim() || "(default)",
+                ...(current.firestoreEmulatorUrl.trim()
+                  ? { emulatorUrl: current.firestoreEmulatorUrl.trim() }
+                  : {}),
+                authMode: current.firestoreAuthMode,
+                ...(current.cloudApiToken.trim()
+                  ? { accessToken: current.cloudApiToken.trim() }
+                  : {}),
+                ...(current.gcpServiceAccountJson.trim()
+                  ? { serviceAccountJson: current.gcpServiceAccountJson.trim() }
+                  : {}),
+                ...(cloudAuth ? { cloudAuth } : {}),
+                environment: current.environment,
+                readOnly: effectiveReadOnly,
+                ...(tls ? { tls } : {}),
+              };
+              resp = await ipc.connectFirestore(req);
               break;
             }
             case "postgres":
@@ -2719,6 +3474,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 readOnly: effectiveReadOnly,
                 ...(tls ? { tls } : {}),
                 ...(ssh ? { ssh } : {}),
+                ...(cloudAuth ? { cloudAuth, ...sharedCloudSecrets } : {}),
               };
               resp = await ipc.connectPostgres(req);
               break;
@@ -2744,6 +3500,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 readOnly: effectiveReadOnly,
                 ...(tls ? { tls } : {}),
                 ...(ssh ? { ssh } : {}),
+                ...(cloudAuth ? { cloudAuth, ...sharedCloudSecrets } : {}),
               };
               resp = await ipc.connectMysql(req);
               break;
@@ -2766,6 +3523,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 readOnly: effectiveReadOnly,
                 ...(tls ? { tls } : {}),
                 ...(ssh ? { ssh } : {}),
+                ...(cloudAuth ? { cloudAuth, ...sharedCloudSecrets } : {}),
               };
               resp = await ipc.connectSqlServer(req);
               break;
@@ -2808,6 +3566,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                   : {}),
                 ...(bqEndpoint ? { endpointUrl: bqEndpoint } : {}),
                 ...(current.cloudApiToken.trim() ? { accessToken: current.cloudApiToken.trim() } : {}),
+                ...(cloudAuth ? { cloudAuth } : {}),
+                ...(current.gcpServiceAccountJson.trim()
+                  ? { gcpServiceAccountJson: current.gcpServiceAccountJson.trim() }
+                  : {}),
                 environment: current.environment,
                 readOnly: effectiveReadOnly,
                 ...(tls ? { tls } : {}),
@@ -2881,6 +3643,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 ...(current.spannerEmulatorHost.trim()
                   ? { emulatorHost: current.spannerEmulatorHost.trim() }
                   : {}),
+                ...(cloudAuth ? { cloudAuth } : {}),
+                ...(current.gcpServiceAccountJson.trim()
+                  ? { gcpServiceAccountJson: current.gcpServiceAccountJson.trim() }
+                  : {}),
               };
               resp = await ipc.connectSpannerSidecar(req);
               break;
@@ -2945,6 +3711,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 ...(current.awsSessionToken.trim()
                   ? { sessionToken: current.awsSessionToken.trim() }
                   : {}),
+                ...(cloudAuth ? { cloudAuth } : {}),
                 environment: current.environment,
                 readOnly: effectiveReadOnly,
                 ...(tls ? { tls } : {}),
@@ -3102,11 +3869,13 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             current.readOnly || isReadOnlyForcedByPolicy(current.environment, current.securityPolicy);
 
           // Build internally tagged request matching Rust `TestConnectionRequest` (#146)
+          const cloudAuth = buildCloudAuthConfig(current);
           const baseCommon: Record<string, unknown> = {
             engine: current.engine,
             ...(current.selectedProfileId ? { profileId: current.selectedProfileId } : {}),
             environment: current.environment,
             readOnly: effectiveReadOnly,
+            ...(cloudAuth ? { cloudAuth } : {}),
           };
 
           let reqPayload: Record<string, unknown> = { ...baseCommon };
@@ -3115,6 +3884,109 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               reqPayload = {
                 ...baseCommon,
                 filePath: normalizeSqlitePath(current.filePath) || ":memory:",
+              };
+              break;
+            case "duck_db":
+              reqPayload = {
+                ...baseCommon,
+                ...(current.endpointUrl.trim()
+                  ? { endpointUrl: current.endpointUrl.trim() }
+                  : { filePath: normalizeSqlitePath(current.filePath) || ":memory:" }),
+                ...(current.cloudApiToken.trim() ? { authToken: current.cloudApiToken.trim() } : {}),
+                ...(tls ? { tls } : {}),
+              };
+              break;
+            case "snowflake":
+              reqPayload = {
+                ...baseCommon,
+                account: current.snowflakeAccount.trim(),
+                ...(current.snowflakeWarehouse.trim()
+                  ? { warehouse: current.snowflakeWarehouse.trim() }
+                  : {}),
+                ...(current.database.trim() ? { database: current.database.trim() } : {}),
+                ...(current.snowflakeSchema.trim() ? { schema: current.snowflakeSchema.trim() } : {}),
+                ...(current.snowflakeRole.trim() ? { role: current.snowflakeRole.trim() } : {}),
+                ...(current.username.trim() ? { username: current.username.trim() } : {}),
+                ...(current.password ? { password: current.password } : {}),
+                ...(current.cloudApiToken.trim() ? { authToken: current.cloudApiToken.trim() } : {}),
+                ...(current.snowflakePrivateKeyPem.trim()
+                  ? { privateKeyPem: current.snowflakePrivateKeyPem.trim() }
+                  : {}),
+                ...(tls ? { tls } : {}),
+              };
+              break;
+            case "athena":
+              reqPayload = {
+                ...baseCommon,
+                region: current.awsRegion.trim() || "us-east-1",
+                ...(current.athenaWorkgroup.trim()
+                  ? { workgroup: current.athenaWorkgroup.trim() }
+                  : {}),
+                ...(current.athenaCatalog.trim() ? { catalog: current.athenaCatalog.trim() } : {}),
+                ...(current.database.trim() ? { database: current.database.trim() } : {}),
+                ...(current.athenaOutputLocation.trim()
+                  ? { outputLocation: current.athenaOutputLocation.trim() }
+                  : {}),
+                ...(current.awsProfile.trim() ? { awsProfile: current.awsProfile.trim() } : {}),
+                ...(current.awsAccessKeyId.trim()
+                  ? { accessKeyId: current.awsAccessKeyId.trim() }
+                  : {}),
+                ...(current.awsSecretAccessKey.trim()
+                  ? { secretAccessKey: current.awsSecretAccessKey.trim() }
+                  : {}),
+                ...(current.awsSessionToken.trim()
+                  ? { sessionToken: current.awsSessionToken.trim() }
+                  : {}),
+                ...(tls ? { tls } : {}),
+              };
+              break;
+            case "oracle":
+              reqPayload = {
+                ...baseCommon,
+                endpointUrl: current.endpointUrl.trim() || "https://127.0.0.1/ords",
+                ...(current.oracleOrdsSchema.trim()
+                  ? { schema: current.oracleOrdsSchema.trim() }
+                  : {}),
+                authMode: current.oracleAuthMode,
+                ...(current.username.trim() ? { username: current.username.trim() } : {}),
+                ...(current.password ? { password: current.password } : {}),
+                ...(current.cloudApiToken.trim()
+                  ? { bearerToken: current.cloudApiToken.trim() }
+                  : {}),
+                ...(tls ? { tls } : {}),
+              };
+              break;
+            case "cosmos_db":
+              reqPayload = {
+                ...baseCommon,
+                endpointUrl: current.endpointUrl.trim(),
+                database: current.database.trim(),
+                authMode: current.cosmosAuthMode,
+                ...(current.cosmosMasterKey.trim()
+                  ? { masterKey: current.cosmosMasterKey.trim() }
+                  : {}),
+                ...(current.cloudApiToken.trim()
+                  ? { accessToken: current.cloudApiToken.trim() }
+                  : {}),
+                ...(tls ? { tls } : {}),
+              };
+              break;
+            case "firestore":
+              reqPayload = {
+                ...baseCommon,
+                projectId: current.firestoreProjectId.trim() || current.gcpProjectId.trim(),
+                databaseId: current.firestoreDatabase.trim() || "(default)",
+                ...(current.firestoreEmulatorUrl.trim()
+                  ? { emulatorUrl: current.firestoreEmulatorUrl.trim() }
+                  : {}),
+                authMode: current.firestoreAuthMode,
+                ...(current.cloudApiToken.trim()
+                  ? { accessToken: current.cloudApiToken.trim() }
+                  : {}),
+                ...(current.gcpServiceAccountJson.trim()
+                  ? { serviceAccountJson: current.gcpServiceAccountJson.trim() }
+                  : {}),
+                ...(tls ? { tls } : {}),
               };
               break;
             case "postgres":
@@ -3484,12 +4356,16 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           schema: null,
           databases: [],
           activeDatabase: null,
+          activeSchema: null,
           workspaceMode: "query",
+          txMode: "auto",
+          inManualTx: false,
           activeTable: null,
           tableInfo: null,
           isLoadingTableInfo: false,
           fkNavHistory: [],
           pinnedResults: [],
+          resultSnapshots: [],
           isConnecting: false,
           isExecuting: false,
           isLoadingPage: false,
@@ -3629,7 +4505,17 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           if (!currentTab?.connection || currentTab.connection.connectionId !== targetConnId) {
             return;
           }
-          applyTabPatch(originTabId, { schema, isRefreshingSchema: false });
+          const firstSchemaName = schema.namespaces[0]?.name || null;
+          const nextActiveSchema =
+            currentTab.activeSchema &&
+            schema.namespaces.some((ns) => ns.name === currentTab.activeSchema)
+              ? currentTab.activeSchema
+              : firstSchemaName;
+          applyTabPatch(originTabId, {
+            schema,
+            activeSchema: nextActiveSchema,
+            isRefreshingSchema: false,
+          });
         } catch (err) {
           applyTabPatch(originTabId, {
             isRefreshingSchema: false,
@@ -3651,7 +4537,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           if (conn.engine === "sqlite" || conn.engine === "cloud_spanner") {
             dbs = conn.engine === "sqlite" ? ["main"] : [];
           } else if (
-            (conn.engine === "mongo_db" || conn.engine === "couch_db") &&
+            (conn.engine === "mongo_db" ||
+              conn.engine === "couch_db" ||
+              conn.engine === "cosmos_db" ||
+              conn.engine === "firestore") &&
             ipc.listDocumentDatabases
           ) {
             dbs = await ipc.listDocumentDatabases(targetConnId);
@@ -4074,8 +4963,35 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           bigqueryEndpointUrl: "",
           esAuthMode: "none",
           cassandraKeyspace: "",
-          awsRegion: "us-east-1",
+          awsRegion: profile.cloud_auth?.aws_region ?? "us-east-1",
           awsAccessKeyId: "",
+          snowflakeAccount: profile.cloud_auth?.snowflake_account ?? "",
+          snowflakeWarehouse: profile.cloud_auth?.snowflake_warehouse ?? "",
+          snowflakeSchema: "PUBLIC",
+          snowflakeRole: profile.cloud_auth?.snowflake_role ?? "",
+          snowflakeAuthMode: "token",
+          athenaWorkgroup: profile.cloud_auth?.athena_workgroup ?? "primary",
+          athenaCatalog: profile.cloud_auth?.athena_catalog ?? "AwsDataCatalog",
+          athenaOutputLocation: profile.cloud_auth?.athena_output_location ?? "",
+          oracleOrdsSchema: profile.cloud_auth?.oracle_ords_schema ?? "",
+          oracleAuthMode: "basic",
+          cosmosAuthMode:
+            profile.cloud_auth?.provider === "azure" ? "entra_id" : "master_key",
+          firestoreProjectId: profile.cloud_auth?.gcp_project_id ?? "",
+          firestoreDatabase: profile.cloud_auth?.firestore_database ?? "(default)",
+          firestoreEmulatorUrl: "",
+          firestoreAuthMode: "gcp_adc",
+          cloudProvider: profile.cloud_auth?.provider ?? "",
+          cloudAuthMode: profile.cloud_auth?.auth_mode ?? "none",
+          awsProfile: profile.cloud_auth?.aws_profile ?? "",
+          awsRoleArn: profile.cloud_auth?.aws_role_arn ?? "",
+          gcpProjectId: profile.cloud_auth?.gcp_project_id ?? "",
+          gcpCloudSqlInstance: profile.cloud_auth?.gcp_cloud_sql_instance ?? "",
+          azureTenantId: profile.cloud_auth?.azure_tenant_id ?? "",
+          azureClientId: profile.cloud_auth?.azure_client_id ?? "",
+          azureSubscriptionId: profile.cloud_auth?.azure_subscription_id ?? "",
+          azureScope: profile.cloud_auth?.azure_scope ?? "",
+          azureSessionTokenId: "",
           errorMessage: null,
         };
 
@@ -4086,6 +5002,149 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             set({
               ...basePatch,
               filePath: profile.file_path ?? ":memory:",
+            });
+            break;
+          }
+          case "duck_db": {
+            const ep =
+              typeof extraOpts?.["endpointUrl"] === "string"
+                ? extraOpts["endpointUrl"]
+                : (profile.host ?? "");
+            set({
+              ...basePatch,
+              filePath: profile.file_path ?? ":memory:",
+              endpointUrl: ep,
+              tlsEnabled: profile.tls_enabled,
+              tlsAcceptInvalidCerts: Boolean(extraOpts?.["tlsAcceptInvalidCerts"]),
+              tlsCaCertPem:
+                typeof extraOpts?.["tlsCaCertPem"] === "string" ? extraOpts["tlsCaCertPem"] : "",
+            });
+            break;
+          }
+          case "snowflake": {
+            const rawAuth = extraOpts?.["snowflakeAuthMode"];
+            set({
+              ...basePatch,
+              snowflakeAccount:
+                profile.cloud_auth?.snowflake_account ??
+                (typeof extraOpts?.["snowflakeAccount"] === "string"
+                  ? extraOpts["snowflakeAccount"]
+                  : (profile.host ?? "")),
+              snowflakeWarehouse:
+                profile.cloud_auth?.snowflake_warehouse ??
+                (typeof extraOpts?.["snowflakeWarehouse"] === "string"
+                  ? extraOpts["snowflakeWarehouse"]
+                  : ""),
+              snowflakeSchema:
+                typeof extraOpts?.["snowflakeSchema"] === "string"
+                  ? extraOpts["snowflakeSchema"]
+                  : "PUBLIC",
+              snowflakeRole:
+                profile.cloud_auth?.snowflake_role ??
+                (typeof extraOpts?.["snowflakeRole"] === "string"
+                  ? extraOpts["snowflakeRole"]
+                  : ""),
+              snowflakeAuthMode:
+                rawAuth === "private_key" || rawAuth === "password" ? rawAuth : "token",
+              database: profile.database ?? "",
+              username: profile.username ?? "",
+              tlsEnabled: true,
+            });
+            break;
+          }
+          case "athena": {
+            set({
+              ...basePatch,
+              endpointUrl: profile.host ?? "",
+              database: profile.database ?? "",
+              awsRegion:
+                profile.cloud_auth?.aws_region ??
+                (typeof extraOpts?.["awsRegion"] === "string"
+                  ? extraOpts["awsRegion"]
+                  : "us-east-1"),
+              athenaWorkgroup:
+                profile.cloud_auth?.athena_workgroup ??
+                (typeof extraOpts?.["athenaWorkgroup"] === "string"
+                  ? extraOpts["athenaWorkgroup"]
+                  : "primary"),
+              athenaCatalog:
+                profile.cloud_auth?.athena_catalog ??
+                (typeof extraOpts?.["athenaCatalog"] === "string"
+                  ? extraOpts["athenaCatalog"]
+                  : "AwsDataCatalog"),
+              athenaOutputLocation:
+                profile.cloud_auth?.athena_output_location ??
+                (typeof extraOpts?.["athenaOutputLocation"] === "string"
+                  ? extraOpts["athenaOutputLocation"]
+                  : ""),
+              tlsEnabled: true,
+            });
+            break;
+          }
+          case "oracle": {
+            const rawAuth = extraOpts?.["oracleAuthMode"];
+            set({
+              ...basePatch,
+              endpointUrl:
+                typeof extraOpts?.["endpointUrl"] === "string"
+                  ? extraOpts["endpointUrl"]
+                  : (profile.host ?? ""),
+              oracleOrdsSchema:
+                profile.cloud_auth?.oracle_ords_schema ??
+                (typeof extraOpts?.["oracleOrdsSchema"] === "string"
+                  ? extraOpts["oracleOrdsSchema"]
+                  : (profile.database ?? "")),
+              oracleAuthMode: rawAuth === "bearer" ? "bearer" : "basic",
+              username: profile.username ?? "",
+              tlsEnabled: profile.tls_enabled,
+              tlsAcceptInvalidCerts: Boolean(extraOpts?.["tlsAcceptInvalidCerts"]),
+              tlsCaCertPem:
+                typeof extraOpts?.["tlsCaCertPem"] === "string" ? extraOpts["tlsCaCertPem"] : "",
+            });
+            break;
+          }
+          case "cosmos_db": {
+            const rawAuth = extraOpts?.["cosmosAuthMode"];
+            set({
+              ...basePatch,
+              endpointUrl:
+                typeof extraOpts?.["endpointUrl"] === "string"
+                  ? extraOpts["endpointUrl"]
+                  : (profile.host ?? ""),
+              database: profile.cloud_auth?.cosmos_database ?? profile.database ?? "",
+              cosmosAuthMode:
+                rawAuth === "entra_id" || profile.cloud_auth?.provider === "azure"
+                  ? "entra_id"
+                  : "master_key",
+              tlsEnabled: profile.tls_enabled,
+              tlsAcceptInvalidCerts: Boolean(extraOpts?.["tlsAcceptInvalidCerts"]),
+              tlsCaCertPem:
+                typeof extraOpts?.["tlsCaCertPem"] === "string" ? extraOpts["tlsCaCertPem"] : "",
+            });
+            break;
+          }
+          case "firestore": {
+            const parts = (profile.database ?? "").split("/");
+            const rawAuth = extraOpts?.["firestoreAuthMode"];
+            set({
+              ...basePatch,
+              firestoreProjectId:
+                profile.cloud_auth?.gcp_project_id ??
+                (typeof extraOpts?.["firestoreProjectId"] === "string"
+                  ? extraOpts["firestoreProjectId"]
+                  : (parts[0] ?? "")),
+              firestoreDatabase:
+                profile.cloud_auth?.firestore_database ??
+                (typeof extraOpts?.["firestoreDatabase"] === "string"
+                  ? extraOpts["firestoreDatabase"]
+                  : (parts[1] || "(default)")),
+              firestoreEmulatorUrl:
+                typeof extraOpts?.["firestoreEmulatorUrl"] === "string"
+                  ? extraOpts["firestoreEmulatorUrl"]
+                  : (profile.host ?? ""),
+              firestoreAuthMode:
+                rawAuth === "service_account" || rawAuth === "bearer" ? rawAuth : "gcp_adc",
+              tlsEnabled: profile.tls_enabled,
             });
             break;
           }
@@ -4315,6 +5374,32 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           bigqueryProjectId: "",
           bigqueryEndpointUrl: "",
           esAuthMode: "none",
+          snowflakeAccount: "",
+          snowflakeWarehouse: "",
+          snowflakeSchema: "PUBLIC",
+          snowflakeRole: "",
+          snowflakeAuthMode: "token",
+          athenaWorkgroup: "primary",
+          athenaCatalog: "AwsDataCatalog",
+          athenaOutputLocation: "",
+          oracleOrdsSchema: "",
+          oracleAuthMode: "basic",
+          cosmosAuthMode: "master_key",
+          firestoreProjectId: "",
+          firestoreDatabase: "(default)",
+          firestoreEmulatorUrl: "",
+          firestoreAuthMode: "gcp_adc",
+          cloudProvider: "",
+          cloudAuthMode: "none",
+          awsProfile: "",
+          awsRoleArn: "",
+          gcpProjectId: "",
+          gcpCloudSqlInstance: "",
+          azureTenantId: "",
+          azureClientId: "",
+          azureSubscriptionId: "",
+          azureScope: "",
+          azureSessionTokenId: "",
         });
       },
 
@@ -4969,6 +6054,11 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           applyTabPatch(originTabId, { sql: sqlText });
         }
 
+        // Capture deduplicated, redacted SQL snapshot in Local History on execution
+        recordLocalHistorySnapshot(originTabId, sqlText, "execute", {
+          tabTitle: originTab?.title,
+        });
+
         await get().closeResultSession();
         const opId = bumpTabSeq(originTabId, "query");
         const requestId = generateUuid();
@@ -5068,6 +6158,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           }
 
           // Keep isExecuting true until initial Arrow page fetch & decode finishes.
+          let decodedForReturn: DecodedArrowPage | null = null;
           if (primaryMeta.is_result_set && primaryMeta.session_id) {
             const bytes = await ipc.fetchArrowPage(primaryMeta.session_id, 0, pageSize);
             const decoded = await decodeArrowIpcBytesLazy(bytes);
@@ -5079,7 +6170,29 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             ) {
               return { ok: false };
             }
+            decodedForReturn = decoded;
             const lru = insertLruPage({}, [], 0, decoded);
+            const existingSnaps = afterDecodeTab.resultSnapshots;
+            const cappedRows = decoded.rows.slice(0, MAX_PINNED_ROWS);
+            const snapLabel = extractResultTabName(sqlText, existingSnaps.length);
+            const nextSnap: NamedResultSnapshot = {
+              id: `res-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+              label: snapLabel,
+              sqlPreview: redactSqlForClientStorage(sqlText.trim()).slice(0, 96),
+              capturedAtMs: Date.now(),
+              pageData: {
+                columns: decoded.columns,
+                rows: cappedRows,
+                rowCount: cappedRows.length,
+              },
+              totalRows: primaryMeta.total_rows,
+              elapsedMs: primaryMeta.elapsed_ms,
+              truncated: decoded.rows.length > MAX_PINNED_ROWS,
+            };
+            const nextSnapshots = [
+              ...existingSnaps.slice(-(MAX_RESULT_SNAPSHOTS_PER_TAB - 1)),
+              nextSnap,
+            ];
             applyTabPatch(originTabId, {
               ...nextStagingPatch,
               resultSets: resultsList,
@@ -5089,6 +6202,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               pageData: decoded,
               pageCache: lru.pageCache,
               pageCacheOrder: lru.pageCacheOrder,
+              resultSnapshots: nextSnapshots,
               isExecuting: false,
               activeRequestId: null,
             });
@@ -5118,7 +6232,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             elapsedMs: primaryMeta.elapsed_ms,
             rowCount: primaryMeta.is_result_set ? primaryMeta.total_rows : primaryMeta.rows_affected,
           });
-          return { ok: true };
+          return { ok: true, pageData: decodedForReturn, resultMeta: primaryMeta };
         } catch (err) {
           if (opId !== getTabSeq(originTabId, "query")) {
             return { ok: false };
@@ -6498,6 +7612,21 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         set({ aiIncludeSchema: enabled });
       },
 
+      setAiRequireSchemaApproval(required) {
+        set({
+          aiRequireSchemaApproval: required,
+          ...(required ? { aiSchemaApprovedForSession: false } : {}),
+        });
+      },
+
+      approveAiSchemaForSession() {
+        set({ aiSchemaApprovedForSession: true });
+      },
+
+      setAiAlwaysAllowReadOnlyExec(enabled) {
+        set({ aiAlwaysAllowReadOnlyExec: enabled });
+      },
+
       async loadAiConfig() {
         const effectiveAirGapped = Boolean(
           get().securityPolicy?.airGapped || get().appSettings.air_gapped,
@@ -6833,6 +7962,119 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             updateEditor: true,
           });
         }
+      },
+
+      applyCloudPreset(preset, discovered) {
+        const ca = preset.cloudAuth;
+        const extra = preset.extraOptions ?? {};
+        const engine = preset.engine;
+        const endpoint =
+          discovered?.endpointUrl ??
+          extra["endpointUrl"] ??
+          (preset.host && /^https?:\/\//i.test(preset.host) ? preset.host : "");
+        const defaultPort = DEFAULT_PORTS[engine] ?? "";
+
+        const patch: Partial<SessionState> = {
+          ...EMPTY_SECRET_PATCH,
+          selectedProfileId: null,
+          profileName: preset.name || discovered?.name || getEngineMeta(engine).label,
+          engine,
+          host: preset.host ?? "127.0.0.1",
+          port: preset.port !== undefined && preset.port !== null ? String(preset.port) : defaultPort,
+          database: preset.database ?? "",
+          tlsEnabled: Boolean(preset.tlsEnabled),
+          endpointUrl: endpoint,
+          cloudProvider: ca?.provider ?? discovered?.provider ?? "",
+          cloudAuthMode: ca?.auth_mode ?? "none",
+          awsProfile: ca?.aws_profile ?? "",
+          awsRegion: ca?.aws_region ?? discovered?.region ?? "us-east-1",
+          awsRoleArn: ca?.aws_role_arn ?? "",
+          gcpProjectId: ca?.gcp_project_id ?? "",
+          gcpCloudSqlInstance: ca?.gcp_cloud_sql_instance ?? "",
+          azureTenantId: ca?.azure_tenant_id ?? "",
+          azureClientId: ca?.azure_client_id ?? "",
+          azureSubscriptionId: ca?.azure_subscription_id ?? "",
+          azureScope: ca?.azure_scope ?? "",
+          athenaWorkgroup: ca?.athena_workgroup ?? "primary",
+          athenaCatalog: ca?.athena_catalog ?? "AwsDataCatalog",
+          athenaOutputLocation: ca?.athena_output_location ?? "",
+          bigqueryProjectId:
+            engine === "big_query" ? (ca?.gcp_project_id ?? "") : get().bigqueryProjectId,
+          bigqueryDataset:
+            engine === "big_query" ? (preset.database ?? "") : get().bigqueryDataset,
+          spannerProjectId:
+            engine === "cloud_spanner" ? (ca?.gcp_project_id ?? "") : get().spannerProjectId,
+          spannerInstanceId:
+            engine === "cloud_spanner"
+              ? (extra["instanceId"] ?? discovered?.metadata?.["instance"] ?? "")
+              : get().spannerInstanceId,
+          spannerDatabaseId:
+            engine === "cloud_spanner" ? (preset.database ?? "") : get().spannerDatabaseId,
+          firestoreProjectId:
+            engine === "firestore" ? (ca?.gcp_project_id ?? "") : get().firestoreProjectId,
+          firestoreDatabase:
+            engine === "firestore"
+              ? (ca?.firestore_database ?? preset.database ?? "(default)")
+              : get().firestoreDatabase,
+          firestoreAuthMode: engine === "firestore" ? "gcp_adc" : get().firestoreAuthMode,
+          cosmosAuthMode:
+            engine === "cosmos_db"
+              ? ca?.auth_mode && ca.auth_mode !== "none"
+                ? "entra_id"
+                : "master_key"
+              : get().cosmosAuthMode,
+          errorMessage: null,
+        };
+
+        set(patch);
+      },
+
+      async listAwsProfiles() {
+        if (!ipc.listAwsProfiles) {
+          return [];
+        }
+        try {
+          return await ipc.listAwsProfiles();
+        } catch {
+          return [];
+        }
+      },
+
+      async detectGcpAdc() {
+        if (!ipc.detectGcpAdc) {
+          return null;
+        }
+        try {
+          return await ipc.detectGcpAdc();
+        } catch {
+          return null;
+        }
+      },
+
+      async startAzureDeviceLogin(req) {
+        if (!ipc.startAzureDeviceLogin) {
+          throw new Error("Azure Entra ID device login IPC is not available.");
+        }
+        return ipc.startAzureDeviceLogin(req);
+      },
+
+      async pollAzureDeviceLogin(req) {
+        if (!ipc.pollAzureDeviceLogin) {
+          throw new Error("Azure Entra ID device login polling IPC is not available.");
+        }
+        return ipc.pollAzureDeviceLogin(req);
+      },
+
+      async discoverCloudResources(req) {
+        const state = get();
+        const airGapped = Boolean(state.securityPolicy?.airGapped || state.appSettings.air_gapped);
+        if (airGapped) {
+          throw new Error("Air-Gapped offline mode disables external cloud resource discovery.");
+        }
+        if (!ipc.discoverCloudResources) {
+          throw new Error("Cloud Explorer discovery IPC is not available.");
+        }
+        return ipc.discoverCloudResources(req);
       },
     };
   });

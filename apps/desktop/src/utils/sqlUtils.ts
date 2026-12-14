@@ -145,6 +145,9 @@ export function buildSelectLimitSql(opts: SelectLimitSqlOptions): string {
   if (engine === "sql_server") {
     return `SELECT TOP ${safeLimit} ${selectExpr} FROM ${tableIdent}${wherePart}${orderPart};`;
   }
+  if (engine === "oracle") {
+    return `SELECT ${selectExpr} FROM ${tableIdent}${wherePart}${orderPart} FETCH FIRST ${safeLimit} ROWS ONLY;`;
+  }
   return `SELECT ${selectExpr} FROM ${tableIdent}${wherePart}${orderPart} LIMIT ${safeLimit};`;
 }
 
@@ -194,6 +197,14 @@ export function engineToSqlDialect(
       return "big_query";
     case "cassandra":
       return "cql";
+    case "duck_db":
+      return "duck_db";
+    case "snowflake":
+      return "snowflake";
+    case "athena":
+      return "athena";
+    case "oracle":
+      return "oracle";
     case "cloud_spanner":
       return spannerDialect === "postgres" ? "postgres" : "spanner_google_sql";
     default:

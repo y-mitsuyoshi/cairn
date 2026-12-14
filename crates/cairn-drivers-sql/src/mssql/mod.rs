@@ -29,11 +29,11 @@ use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use cairn_core::{
     default_spill_dir, now_epoch_ms, parse_text_explain_plan, split_statements, ArrowPageWriter,
-    CairnError, CairnResult, ColumnMeta, ColumnSummary, DataSourceDriver, EngineId,
-    ExecutionContext, ExplainPlanResult, ForeignKeyMeta, HealthStatus, IndexMeta, Paradigm,
-    Redactor, RelationalDriver, RelationalExecutionOutcome, RelationalSchema, SchemaNamespace,
-    SecretString, ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry, SqlDialect,
-    StatementKind, TableInfoSummary, TableMeta,
+    CairnError, CairnResult, ColumnMeta, ColumnSummary, ConnectionConfig, CredentialProvider,
+    DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult, ForeignKeyMeta, HealthStatus,
+    IndexMeta, Paradigm, Redactor, RelationalDriver, RelationalExecutionOutcome, RelationalSchema,
+    SchemaNamespace, SecretString, ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry,
+    SqlDialect, StatementKind, TableInfoSummary, TableMeta,
 };
 use tokio::net::TcpStream;
 use tokio::sync::Mutex as AsyncMutex;
@@ -42,6 +42,9 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::cloud_iam::{
+    resolve_sql_cloud_iam_secret, CloudIamRuntimeOptions, ResolvedCloudSecretKind,
+};
 use crate::mssql::wire::{
     decode_prelogin_encryption, encode_login7, encode_prelogin, encode_sql_batch,
     parse_tds_token_stream, read_tds_message, write_tds_message, Login7Params, TdsColumnMeta,
@@ -96,6 +99,41 @@ impl fmt::Debug for MssqlConnectOptions {
             .field("spill_dir", &self.spill_dir)
             .field("connect_timeout", &self.connect_timeout)
             .finish()
+    }
+}
+
+impl MssqlConnectOptions {
+    /// Resolve Microsoft Entra ID (`AzureScope::AzureSql`) bearer token via Cloud IAM and inject
+    /// it into `self.access_token` (for TDS `FEDAUTH`).
+    pub async fn apply_cloud_iam(
+        &mut self,
+        config: &ConnectionConfig,
+        creds: &dyn CredentialProvider,
+        runtime: &CloudIamRuntimeOptions,
+        cancel: &CancellationToken,
+    ) -> CairnResult<bool> {
+        let mut effective_cfg = config.clone();
+        effective_cfg.tls_enabled = self.tls.enabled;
+        if effective_cfg.host.is_none() && !self.host.is_empty() {
+            effective_cfg.host = Some(self.host.clone());
+        }
+        if effective_cfg.port.is_none() {
+            effective_cfg.port = Some(self.port);
+        }
+        if let Some(resolved) =
+            resolve_sql_cloud_iam_secret(&effective_cfg, creds, runtime, cancel).await?
+        {
+            match resolved.kind {
+                ResolvedCloudSecretKind::BearerToken => {
+                    self.access_token = Some(resolved.secret);
+                }
+                ResolvedCloudSecretKind::DatabasePassword => {
+                    self.password = Some(resolved.secret);
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -645,6 +683,20 @@ impl MssqlDriver {
             read_only: Arc::new(AtomicBool::new(initial_ro)),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Resolve Microsoft Entra ID (`AzureScope::AzureSql`) FEDAUTH token into `opts` and connect
+    /// to SQL Server / Azure SQL.
+    pub async fn connect_with_cloud_iam(
+        mut opts: MssqlConnectOptions,
+        config: &ConnectionConfig,
+        creds: &dyn CredentialProvider,
+        runtime: &CloudIamRuntimeOptions,
+        tunnel: Option<SshTunnelHandle>,
+        cancel: &CancellationToken,
+    ) -> CairnResult<Self> {
+        let _ = opts.apply_cloud_iam(config, creds, runtime, cancel).await?;
+        Self::connect(opts, tunnel).await
     }
 
     pub fn is_read_only(&self) -> bool {

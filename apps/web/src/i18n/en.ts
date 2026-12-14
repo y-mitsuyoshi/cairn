@@ -80,6 +80,10 @@ export const en: Messages = {
   "features.queryExplain.body":
     "Explore foreign-key relationships on a draggable crow's-foot canvas, export SVG or Mermaid, and spot full table scans directly inside Visual EXPLAIN.",
   "features.queryExplain.badge": "Schema & Plan",
+  "features.cloudIam.title": "Cloud Native IAM & Cloud Explorer",
+  "features.cloudIam.body":
+    "Discover and connect to cloud databases in one click without static passwords. Reads AWS ~/.aws/config, AWS SSO, and RDS/Aurora IAM tokens, auto-refreshes GCP ADC and Cloud SQL IAM, and signs in with Microsoft Entra ID (OAuth2 / Device Code). Strictly blocked in Air-Gapped mode.",
+  "features.cloudIam.badge": "Cloud IAM & Explorer",
   "features.multiTab.title": "Multi-DB tabs & Cmd/Ctrl+K",
   "features.multiTab.body":
     "Keep production, staging, and local connections side by side with color tags, folders, built-in SSH tunnels, and fast keyboard switching.",

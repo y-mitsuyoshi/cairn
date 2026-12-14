@@ -79,6 +79,9 @@ export interface Messages {
   readonly "features.queryExplain.title": string;
   readonly "features.queryExplain.body": string;
   readonly "features.queryExplain.badge": string;
+  readonly "features.cloudIam.title": string;
+  readonly "features.cloudIam.body": string;
+  readonly "features.cloudIam.badge": string;
   readonly "features.multiTab.title": string;
   readonly "features.multiTab.body": string;
   readonly "features.nosql.title": string;
@@ -88,7 +91,7 @@ export interface Messages {
   readonly "features.aiByok.title": string;
   readonly "features.aiByok.body": string;
 
-  // Supported Databases (20 engines + filter)
+  // Supported Databases (dynamic engine catalog + filter)
   readonly "databases.title": string;
   readonly "databases.subtitle": string;
   readonly "databases.filterAll": string;

@@ -236,6 +236,8 @@ async fn enterprise_policy_enforces_read_only_production_and_air_gap_across_conn
             emulator_host: None,
             access_token: None,
             read_timestamp_rfc3339: None,
+            cloud_auth: None,
+            gcp_service_account_json: None,
         },
     )
     .await
@@ -265,6 +267,8 @@ async fn enterprise_policy_enforces_read_only_production_and_air_gap_across_conn
                 emulator_host: Some(spoofed.to_string()),
                 access_token: None,
                 read_timestamp_rfc3339: None,
+                cloud_auth: None,
+                gcp_service_account_json: None,
             },
         )
         .await
@@ -497,6 +501,13 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
         read_only: Some(true),
         tls: None,
         ssh: Some(ssh),
+        cloud_auth: None,
+        aws_access_key_id: None,
+        aws_secret_access_key: None,
+        aws_session_token: None,
+        gcp_service_account_json: None,
+        azure_client_secret: None,
+        azure_session_token_id: None,
         connect_timeout_ms: None,
     };
     assert!(!format!("{pg_req:?}").contains("PG_SUPER_SECRET"));
@@ -513,6 +524,13 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
         read_only: Some(true),
         tls: None,
         ssh: None,
+        cloud_auth: None,
+        aws_access_key_id: None,
+        aws_secret_access_key: None,
+        aws_session_token: None,
+        gcp_service_account_json: None,
+        azure_client_secret: None,
+        azure_session_token_id: None,
         connect_timeout_ms: None,
     };
     assert!(!format!("{mysql_req:?}").contains("MYSQL_SUPER_SECRET"));
@@ -544,6 +562,8 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
         emulator_host: None,
         access_token: Some("ya29.SPANNER_OAUTH_SECRET_TOKEN".to_string()),
         read_timestamp_rfc3339: None,
+        cloud_auth: None,
+        gcp_service_account_json: None,
     };
     assert!(!format!("{spanner_req:?}").contains("SPANNER_OAUTH_SECRET_TOKEN"));
 
@@ -587,6 +607,8 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
         environment: None,
         read_only: Some(true),
         tls: None,
+        cloud_auth: None,
+        gcp_service_account_json: None,
         connect_timeout_ms: None,
         io_timeout_ms: None,
     };
@@ -633,6 +655,13 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
         tls: None,
         tls_strict_tds8: None,
         ssh: None,
+        cloud_auth: None,
+        aws_access_key_id: None,
+        aws_secret_access_key: None,
+        aws_session_token: None,
+        gcp_service_account_json: None,
+        azure_client_secret: None,
+        azure_session_token_id: None,
         connect_timeout_ms: None,
     };
     let mssql_dbg = format!("{mssql_req:?}");
@@ -668,6 +697,7 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
         environment: None,
         read_only: Some(true),
         tls: None,
+        cloud_auth: None,
         connect_timeout_ms: None,
         io_timeout_ms: None,
     };
@@ -713,6 +743,7 @@ fn secret_bearing_ipc_requests_redact_debug_output() {
             tls_enabled: true,
             ssh_enabled: false,
             extra_options_json: None,
+            cloud_auth: None,
         },
         password: Some("PROFILE_PW_SECRET".to_string()),
         secrets: Some(secrets),
@@ -1157,6 +1188,7 @@ async fn round4_h1_h4_l1_l2_m5_m6_m7_security_invariants() {
                 tls_enabled: true,
                 ssh_enabled: false,
                 extra_options_json: None,
+                cloud_auth: None,
             },
             password: None,
             secrets: Some(HashMap::from([(
@@ -1184,6 +1216,8 @@ async fn round4_h1_h4_l1_l2_m5_m6_m7_security_invariants() {
             emulator_host: Some("http://attacker.example:9020".to_string()),
             access_token: None,
             read_timestamp_rfc3339: None,
+            cloud_auth: None,
+            gcp_service_account_json: None,
         },
     )
     .await
@@ -1209,6 +1243,7 @@ async fn round4_h1_h4_l1_l2_m5_m6_m7_security_invariants() {
                 tls_enabled: true,
                 ssh_enabled: false,
                 extra_options_json: None,
+                cloud_auth: None,
             },
             password: Some("KEYCHAIN_ONLY_SECRET".to_string()),
             secrets: None,
@@ -1348,6 +1383,13 @@ async fn round4_h1_h4_l1_l2_m5_m6_m7_security_invariants() {
                 client_key_pem: None,
             }),
             ssh: None,
+            cloud_auth: None,
+            aws_access_key_id: None,
+            aws_secret_access_key: None,
+            aws_session_token: None,
+            gcp_service_account_json: None,
+            azure_client_secret: None,
+            azure_session_token_id: None,
             connect_timeout_ms: None,
         },
     )
@@ -1612,6 +1654,8 @@ async fn round4_h1_h4_l1_l2_m5_m6_m7_security_invariants() {
             environment: Some(EnvironmentTag::Production),
             read_only: Some(true),
             tls: None,
+            cloud_auth: None,
+            gcp_service_account_json: None,
             connect_timeout_ms: None,
             io_timeout_ms: None,
         }),
@@ -1638,6 +1682,13 @@ async fn round4_h1_h4_l1_l2_m5_m6_m7_security_invariants() {
                 ..Default::default()
             }),
             ssh: None,
+            cloud_auth: None,
+            aws_access_key_id: None,
+            aws_secret_access_key: None,
+            aws_session_token: None,
+            gcp_service_account_json: None,
+            azure_client_secret: None,
+            azure_session_token_id: None,
             connect_timeout_ms: None,
         }),
     )
@@ -1667,6 +1718,7 @@ async fn round5_p0_p1_p2_security_and_hardening_invariants() {
         tls_enabled: true,
         ssh_enabled: false,
         extra_options_json: None,
+        cloud_auth: None,
     };
     save_profile_impl(
         &state,
@@ -1834,6 +1886,7 @@ async fn round5_p0_p1_p2_security_and_hardening_invariants() {
                 tls_enabled: true,
                 ssh_enabled: false,
                 extra_options_json: None,
+                cloud_auth: None,
             },
             password: None,
             secrets: None,
@@ -1912,6 +1965,13 @@ async fn round5_p0_p1_p2_security_and_hardening_invariants() {
                 read_only: Some(true),
                 tls: None,
                 ssh: None,
+                cloud_auth: None,
+                aws_access_key_id: None,
+                aws_secret_access_key: None,
+                aws_session_token: None,
+                gcp_service_account_json: None,
+                azure_client_secret: None,
+                azure_session_token_id: None,
                 connect_timeout_ms: None,
             },
         )
@@ -1943,6 +2003,13 @@ async fn round5_p0_p1_p2_security_and_hardening_invariants() {
                     passphrase: None,
                     trust_on_first_use: Some(false),
                 }),
+                cloud_auth: None,
+                aws_access_key_id: None,
+                aws_secret_access_key: None,
+                aws_session_token: None,
+                gcp_service_account_json: None,
+                azure_client_secret: None,
+                azure_session_token_id: None,
                 connect_timeout_ms: None,
             },
         )
@@ -2026,6 +2093,7 @@ async fn round5_p0_p1_p2_security_and_hardening_invariants() {
                 tls_enabled: false,
                 ssh_enabled: false,
                 extra_options_json: None,
+                cloud_auth: None,
             },
             password: None,
             secrets: None,

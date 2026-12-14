@@ -3,12 +3,16 @@
 //! - Elasticsearch / OpenSearch (`DocumentDriver`, `cairn-core::http_client`, Query DSL, `_bulk`, `X-Opaque-Id` cancel)
 //! - Amazon DynamoDB (`DocumentDriver`, pure-Rust AWS SigV4, `Query`/`Scan` + AttributeValue codec, 25-item `BatchWriteItem`)
 //! - Apache CouchDB (`DocumentDriver`, REST + Mango bookmark paging, `HEAD` ETag `_rev` resolution, `_bulk_docs`)
+//! - Azure Cosmos DB NoSQL (`DocumentDriver`, REST API `2018-12-31`, HMAC-SHA256 Master Key + Entra ID `type=aad`, `x-ms-continuation`)
+//! - Google Cloud Firestore (`DocumentDriver`, REST API v1 + local Emulator, GCP ADC / OAuth2 Bearer, lossless Value <-> Extended JSON)
 //! - Redis / Valkey (`KeyValueDriver`, Standalone / Cluster / Sentinel, `SCAN` enforced, `KEYS *` forbidden)
 //! - Memcached (`KeyValueDriver`, pure-Rust TCP/TLS ASCII protocol, `lru_crawler metadump` + `cachedump` fallback)
 
+pub mod cosmosdb;
 pub mod couchdb;
 pub mod dynamodb;
 pub mod elasticsearch;
+pub mod firestore;
 pub mod http_util;
 pub mod memcached;
 pub mod mongo;
@@ -20,6 +24,14 @@ pub fn ensure_rustls_ring_provider() {
     cairn_core::tls::ensure_rustls_ring_provider();
 }
 
+pub use cosmosdb::{
+    build_cosmos_aad_auth, build_cosmos_master_key_auth, build_cosmos_query_payload,
+    extract_cosmos_doc_id, extract_cosmos_partition_key_header, format_rfc1123_date_from_unix_secs,
+    format_rfc1123_date_now, parse_cosmos_partition_key_paths, resolve_cosmos_auth,
+    validate_cosmos_resource_id, CosmosDbAuth, CosmosDbConnectOptions, CosmosDbDriver,
+    CosmosDocumentMutation, CosmosMutationSummary, COSMOS_API_VERSION, DEFAULT_COSMOS_PAGE_SIZE,
+    MAX_COSMOS_PAGE_SIZE,
+};
 pub use couchdb::{
     build_couchdb_mango_body, build_couchdb_metrics_snapshot, encode_couchdb_doc_id_path,
     extract_couchdb_id_and_rev, is_empty_couchdb_filter, parse_couchdb_active_tasks,
@@ -40,6 +52,15 @@ pub use elasticsearch::{
     parse_es_tasks, validate_es_doc_id, validate_es_index, validate_es_task_id, ElasticsearchAuth,
     ElasticsearchConnectOptions, ElasticsearchDriver, EsClusterInfo, DEFAULT_ES_SEARCH_SIZE,
     MAX_ES_RESULT_WINDOW, MAX_ES_SEARCH_SIZE,
+};
+pub use firestore::{
+    build_firestore_structured_query, ext_json_to_firestore_fields, ext_json_to_firestore_value,
+    extract_firestore_doc_id, firestore_document_to_ext_json, firestore_value_to_ext_json,
+    resolve_firestore_auth, validate_firestore_collection_path, validate_firestore_segment,
+    FirestoreAuth, FirestoreConnectOptions, FirestoreDocumentMutation, FirestoreDriver,
+    FirestoreMutationSummary, DEFAULT_FIRESTORE_DATABASE, DEFAULT_FIRESTORE_ENDPOINT,
+    DEFAULT_FIRESTORE_PAGE_SIZE, GCP_DATASTORE_SCOPE, MAX_FIRESTORE_PAGE_SIZE, MAX_JS_SAFE_INT,
+    MIN_JS_SAFE_INT,
 };
 pub use http_util::{
     error_body_preview, truncate_utf8_preview, upgrade_to_https_if_requested,

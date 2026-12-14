@@ -28,10 +28,10 @@ use cairn_core::explain::parse_text_explain_plan;
 use cairn_core::{
     default_spill_dir, now_epoch_ms, parse_postgres_explain_json, split_statements,
     ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnMeta, ColumnSummary,
-    DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult, ForeignKeyMeta, HealthStatus,
-    IndexMeta, Paradigm, RelationalDriver, RelationalExecutionOutcome, RelationalSchema,
-    SchemaNamespace, SecretString, ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry,
-    SqlDialect, StatementKind, TableMeta,
+    ConnectionConfig, CredentialProvider, DataSourceDriver, EngineId, ExecutionContext,
+    ExplainPlanResult, ForeignKeyMeta, HealthStatus, IndexMeta, Paradigm, RelationalDriver,
+    RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, SecretString, ServerMetricItem,
+    ServerMetricsSnapshot, ServerProcessEntry, SqlDialect, StatementKind, TableMeta,
 };
 use futures_util::TryStreamExt;
 use tokio::net::TcpStream;
@@ -40,8 +40,10 @@ use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{Kind, Type};
 use tokio_postgres::{CancelToken, Client, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::cloud_iam::{resolve_sql_cloud_iam_secret, CloudIamRuntimeOptions};
 use crate::ssh::{SshTunnelHandle, DEFAULT_CONNECT_TIMEOUT};
 use crate::tls::{build_rustls_config, ensure_rustls_ring_provider, TlsConfig};
 
@@ -392,6 +394,20 @@ impl PostgresDriver {
             read_only: Arc::new(AtomicBool::new(initial_ro)),
             in_transaction: AtomicBool::new(false),
         })
+    }
+
+    /// Resolve Cloud IAM credentials (`AwsRdsIam`, `GcpCloudSqlIam`, `AzureEntra*`) into `opts`
+    /// and connect to PostgreSQL, CockroachDB, or Amazon Redshift.
+    pub async fn connect_with_cloud_iam(
+        mut opts: PostgresConnectOptions,
+        config: &ConnectionConfig,
+        creds: &dyn CredentialProvider,
+        runtime: &CloudIamRuntimeOptions,
+        tunnel: Option<SshTunnelHandle>,
+        cancel: &CancellationToken,
+    ) -> CairnResult<Self> {
+        let _ = opts.apply_cloud_iam(config, creds, runtime, cancel).await?;
+        Self::connect(opts, tunnel).await
     }
 
     pub fn flavor(&self) -> PgFlavor {
@@ -1929,6 +1945,39 @@ async fn stream_pg_rows_to_arrow(
 
     let handle = writer.finish()?;
     Ok((handle, summaries))
+}
+
+impl PostgresConnectOptions {
+    /// Resolve short-lived Cloud IAM password (`AwsRdsIam`, `GcpCloudSqlIam`, `AzureEntra*`)
+    /// from `config` + `CredentialProvider` and inject it into `self.password`.
+    ///
+    /// Returns `Ok(true)` if a Cloud IAM token was injected, or `Ok(false)` when standard auth applies.
+    pub async fn apply_cloud_iam(
+        &mut self,
+        config: &ConnectionConfig,
+        creds: &dyn CredentialProvider,
+        runtime: &CloudIamRuntimeOptions,
+        cancel: &CancellationToken,
+    ) -> CairnResult<bool> {
+        let mut effective_cfg = config.clone();
+        effective_cfg.tls_enabled = self.tls.enabled;
+        if effective_cfg.host.is_none() && !self.host.is_empty() {
+            effective_cfg.host = Some(self.host.clone());
+        }
+        if effective_cfg.port.is_none() {
+            effective_cfg.port = Some(self.port);
+        }
+        if effective_cfg.username.is_none() && !self.username.is_empty() {
+            effective_cfg.username = Some(self.username.clone());
+        }
+        if let Some(resolved) =
+            resolve_sql_cloud_iam_secret(&effective_cfg, creds, runtime, cancel).await?
+        {
+            self.password = Some(resolved.secret);
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 pub fn map_pg_error(err: tokio_postgres::Error) -> CairnError {

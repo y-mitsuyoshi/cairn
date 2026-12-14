@@ -255,6 +255,14 @@ impl KeyringCredentialProvider {
             CredentialKind::AiApiKey => "ai_api_key",
             CredentialKind::AiAwsSecretKey => "ai_aws_secret_key",
             CredentialKind::AiAwsSessionToken => "ai_aws_session_token",
+            CredentialKind::AwsAccessKeyId => "aws_access_key_id",
+            CredentialKind::AwsSecretAccessKey => "aws_secret_access_key",
+            CredentialKind::AwsSessionToken => "aws_session_token",
+            CredentialKind::GcpServiceAccountJson => "gcp_service_account_json",
+            CredentialKind::AzureClientSecret => "azure_client_secret",
+            CredentialKind::AzureRefreshToken => "azure_refresh_token",
+            CredentialKind::SnowflakePrivateKeyPem => "snowflake_private_key_pem",
+            CredentialKind::CosmosMasterKey => "cosmos_master_key",
         };
         format!("{profile_id}:{kind_slug}")
     }

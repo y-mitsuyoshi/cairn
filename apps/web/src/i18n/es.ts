@@ -80,6 +80,10 @@ export const es: Messages = {
   "features.queryExplain.body":
     "Explora relaciones con notación pata de gallo arrastrable, exporta a SVG o Mermaid y detecta escaneos completos en Visual EXPLAIN.",
   "features.queryExplain.badge": "Esquema y plan",
+  "features.cloudIam.title": "IAM nativo en la nube y Cloud Explorer",
+  "features.cloudIam.body":
+    "Descubre y conéctate en un clic a instancias gestionadas sin contraseñas estáticas. Compatible con AWS (~/.aws/config, AWS SSO y tokens IAM de RDS/Aurora), GCP (renovación automática de ADC y Cloud SQL IAM) y Azure (Microsoft Entra ID OAuth2 / Device Code), bloqueado estrictamente en modo Air-Gapped.",
+  "features.cloudIam.badge": "Cloud IAM y Explorer",
   "features.multiTab.title": "Pestañas multi-DB y Cmd/Ctrl+K",
   "features.multiTab.body":
     "Trabaja con producción, staging y local en paralelo con etiquetas de color, carpetas, túneles SSH integrados y atajos de teclado.",

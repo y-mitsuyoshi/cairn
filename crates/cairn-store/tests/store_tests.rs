@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
 use cairn_core::{
-    now_epoch_ms, AuditOutcome, AuditSink, ColumnMeta, ConnectionConfig, CredentialKind, EngineId,
-    EnvironmentTag, ExecutionContext, ForeignKeyMeta, Paradigm, RedactedAuditEvent,
-    RelationalSchema, SchemaNamespace, SecretString, TableMeta,
+    now_epoch_ms, AuditOutcome, AuditSink, CloudAuthConfig, CloudAuthMode, CloudProvider,
+    ColumnMeta, ConnectionConfig, CredentialKind, EngineId, EnvironmentTag, ExecutionContext,
+    ForeignKeyMeta, Paradigm, RedactedAuditEvent, RelationalSchema, SchemaNamespace, SecretString,
+    TableMeta,
 };
 use cairn_store::{
     chunk_account_key, delete_secret_chunked, normalize_ai_aws_region, normalize_ai_provider,
@@ -57,6 +58,7 @@ fn store_persists_profiles_redacts_history_and_manages_air_gapped_settings() {
         tls_enabled: false,
         ssh_enabled: false,
         extra_options_json: Some(r#"{"sshHost":"bastion.internal","sshPort":22}"#.to_string()),
+        cloud_auth: None,
     };
 
     store.profiles().upsert(&profile).unwrap();
@@ -693,6 +695,7 @@ fn round4_h5_profile_repo_rejects_secrets_and_supports_safe_export_import() {
         extra_options_json: Some(
             r##"{"color":"#2563eb","folder":"Analytics","favorite":true}"##.to_string(),
         ),
+        cloud_auth: None,
     };
     validate_profile_has_no_secrets(&clean_profile).unwrap();
     repo.upsert(&clean_profile).unwrap();
@@ -1252,4 +1255,146 @@ fn round6_ai_settings_backwards_compat_validation_and_keychain_slots() {
         KeyringCredentialProvider::account_key(pid, CredentialKind::AiAwsSessionToken),
         format!("{pid}:ai_aws_session_token")
     );
+}
+
+#[test]
+fn cloud_auth_config_backwards_compat_migration_v5_and_cloud_keyring_keys() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("legacy_v4.sqlite");
+
+    // 1. Simulate a pre-v5 SQLite store without `cloud_auth_json` column
+    let legacy_profile_id = Uuid::new_v4();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at_ms INTEGER NOT NULL);
+            CREATE TABLE connection_profiles (
+                profile_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                engine TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                read_only INTEGER NOT NULL DEFAULT 0,
+                host TEXT,
+                port INTEGER,
+                database_name TEXT,
+                username TEXT,
+                file_path TEXT,
+                tls_enabled INTEGER NOT NULL DEFAULT 0,
+                ssh_enabled INTEGER NOT NULL DEFAULT 0,
+                extra_options_json TEXT,
+                updated_at_ms INTEGER NOT NULL
+            );
+            INSERT INTO schema_migrations(version, applied_at_ms) VALUES (1, 100), (2, 100), (3, 100), (4, 100);
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO connection_profiles (profile_id, name, engine, environment, read_only, host, port, database_name, username, tls_enabled, ssh_enabled, updated_at_ms)
+             VALUES (?1, 'Legacy PG', '\"postgres\"', '\"production\"', 1, 'db.internal', 5432, 'app', 'ro', 1, 0, 1000)",
+            rusqlite::params![legacy_profile_id.to_string()],
+        )
+        .unwrap();
+    }
+
+    // Re-opening via Store::open must apply Migration V5 cleanly and read legacy row with cloud_auth == None
+    let store = Store::open(&db_path).unwrap();
+    let legacy = store
+        .profiles()
+        .get(legacy_profile_id)
+        .unwrap()
+        .expect("legacy profile must survive migration v5");
+    assert_eq!(legacy.name, "Legacy PG");
+    assert_eq!(legacy.engine, EngineId::Postgres);
+    assert_eq!(legacy.cloud_auth, None);
+
+    // 2. Persist a new cloud profile (Snowflake + AWS/GCP/Azure fields) and verify round-trip
+    let sf_profile = ConnectionConfig {
+        profile_id: Uuid::new_v4(),
+        name: "Prod Snowflake Analytics".to_string(),
+        engine: EngineId::Snowflake,
+        environment: EnvironmentTag::Production,
+        read_only: true,
+        host: Some("acme-prod.snowflakecomputing.com".to_string()),
+        port: Some(443),
+        database: Some("ANALYTICS".to_string()),
+        username: Some("BI_READER".to_string()),
+        file_path: None,
+        tls_enabled: true,
+        ssh_enabled: false,
+        extra_options_json: None,
+        cloud_auth: Some(CloudAuthConfig {
+            provider: Some(CloudProvider::Aws),
+            auth_mode: CloudAuthMode::AwsRdsIam,
+            aws_profile: Some("prod-ro".to_string()),
+            aws_region: Some("us-east-1".to_string()),
+            snowflake_account: Some("acme-prod".to_string()),
+            snowflake_warehouse: Some("COMPUTE_WH".to_string()),
+            snowflake_role: Some("ANALYST_RO".to_string()),
+            ..CloudAuthConfig::default()
+        }),
+    };
+    store.profiles().upsert(&sf_profile).unwrap();
+    let fetched = store
+        .profiles()
+        .get(sf_profile.profile_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched, sf_profile);
+
+    // 3. Reject secrets smuggled inside CloudAuthConfig fields
+    let mut bad_cloud = sf_profile.clone();
+    bad_cloud.cloud_auth.as_mut().unwrap().aws_profile = Some(
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SecretSignatureBytes99"
+            .to_string(),
+    );
+    assert_eq!(
+        store.profiles().upsert(&bad_cloud).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+
+    // 4. Backwards-compatible JSON import of a legacy v1 profile without `cloud_auth` field
+    let legacy_json = format!(
+        r#"[{{
+            "profile_id": "{}",
+            "name": "Imported DuckDB",
+            "engine": "duck_db",
+            "environment": "development",
+            "read_only": false,
+            "host": null,
+            "port": null,
+            "database": null,
+            "username": null,
+            "file_path": "/tmp/local.duckdb",
+            "tls_enabled": false,
+            "ssh_enabled": false
+        }}]"#,
+        Uuid::new_v4()
+    );
+    let import_res = store.profiles().import_profiles_json(&legacy_json).unwrap();
+    assert_eq!(import_res.imported_count, 1);
+
+    // 5. All 8 new cloud CredentialKind keyring account keys
+    let pid = Uuid::new_v4();
+    for (kind, expected_suffix) in [
+        (CredentialKind::AwsAccessKeyId, "aws_access_key_id"),
+        (CredentialKind::AwsSecretAccessKey, "aws_secret_access_key"),
+        (CredentialKind::AwsSessionToken, "aws_session_token"),
+        (
+            CredentialKind::GcpServiceAccountJson,
+            "gcp_service_account_json",
+        ),
+        (CredentialKind::AzureClientSecret, "azure_client_secret"),
+        (CredentialKind::AzureRefreshToken, "azure_refresh_token"),
+        (
+            CredentialKind::SnowflakePrivateKeyPem,
+            "snowflake_private_key_pem",
+        ),
+        (CredentialKind::CosmosMasterKey, "cosmos_master_key"),
+    ] {
+        assert_eq!(
+            KeyringCredentialProvider::account_key(pid, kind),
+            format!("{pid}:{expected_suffix}")
+        );
+    }
 }

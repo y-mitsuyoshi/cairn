@@ -339,8 +339,8 @@ describe("Round-4 Security Fixes (H3 / H5 / M4 / M7), P0 Regressions & 20-Engine
     expect(store.getState().schema?.namespaces[0]?.tables[0]?.name).toBe("tab1_only");
   });
 
-  it("supports all 20 engines across 4 groups, dialect quoting, non-transactional staging, connectInNewTab, and pinned result bounds", async () => {
-    expect(ENGINE_CATALOG).toHaveLength(20);
+  it("supports all 26 engines across 4 groups, dialect quoting, non-transactional staging, connectInNewTab, and pinned result bounds", async () => {
+    expect(ENGINE_CATALOG).toHaveLength(26);
     expect(engineToParadigm("click_house")).toBe("relational");
     expect(engineToParadigm("elasticsearch")).toBe("document");
     expect(engineToParadigm("dynamo_db")).toBe("document");

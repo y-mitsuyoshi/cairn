@@ -373,13 +373,21 @@ fn redactor_covers_sql_redis_headers_multiline_escaped_quotes_uri_and_pgp() {
 #[test]
 fn all_credential_kinds_covers_all_nine_variants() {
     let kinds = all_credential_kinds();
-    assert_eq!(kinds.len(), 9);
+    assert_eq!(kinds.len(), 17);
     assert_eq!(kinds, CredentialKind::ALL);
     let unique: HashSet<CredentialKind> = kinds.iter().copied().collect();
-    assert_eq!(unique.len(), 9);
+    assert_eq!(unique.len(), 17);
     assert!(unique.contains(&CredentialKind::AiApiKey));
     assert!(unique.contains(&CredentialKind::AiAwsSecretKey));
     assert!(unique.contains(&CredentialKind::AiAwsSessionToken));
+    assert!(unique.contains(&CredentialKind::AwsAccessKeyId));
+    assert!(unique.contains(&CredentialKind::AwsSecretAccessKey));
+    assert!(unique.contains(&CredentialKind::AwsSessionToken));
+    assert!(unique.contains(&CredentialKind::GcpServiceAccountJson));
+    assert!(unique.contains(&CredentialKind::AzureClientSecret));
+    assert!(unique.contains(&CredentialKind::AzureRefreshToken));
+    assert!(unique.contains(&CredentialKind::SnowflakePrivateKeyPem));
+    assert!(unique.contains(&CredentialKind::CosmosMasterKey));
     for &kind in kinds {
         let s = kind.as_str();
         assert_eq!(kind.to_string(), s);

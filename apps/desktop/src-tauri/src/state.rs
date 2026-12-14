@@ -1,14 +1,16 @@
 //! Composition root and shared runtime state for the Tauri desktop host.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cairn_core::{
-    default_spill_dir, ArrowPageHandle, AuditSink, CairnResult, CredentialProvider,
-    DataSourceDriver, DefaultSafetyPolicy, EnvironmentTag, MemoryCredentialProvider,
-    NdjsonPageHandle, PreExecutionPolicy,
+    default_spill_dir, ArrowPageHandle, AuditSink, CairnResult, CloudTokenCache,
+    CredentialProvider, DataSourceDriver, DefaultSafetyPolicy, EnvironmentTag,
+    MemoryCredentialProvider, NdjsonPageHandle, PreExecutionPolicy, SecretString,
 };
 use cairn_store::{KeyringCredentialProvider, Store, StoreAuditSink};
 use tokio::sync::RwLock;
@@ -30,6 +32,43 @@ pub fn ensure_rustls_crypto_provider() {
     });
 }
 
+/// Maximum concurrent pending Microsoft Entra ID device-code login flows cached in memory.
+pub const MAX_PENDING_AZURE_DEVICE_FLOWS: usize = 128;
+
+/// Backend-only state for an in-flight Microsoft Entra ID OAuth 2.0 Device Code flow.
+///
+/// Raw `device_code` secrets are strictly held in backend memory keyed by an opaque random UUID
+/// handle and are NEVER serialized or returned to the WebView frontend.
+#[derive(Clone)]
+pub struct PendingAzureDeviceFlow {
+    pub device_code: SecretString,
+    pub tenant_id: String,
+    pub client_id: String,
+    pub scope: String,
+    pub authority_url_override: Option<String>,
+    pub expires_at_epoch_secs: u64,
+}
+
+impl fmt::Debug for PendingAzureDeviceFlow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingAzureDeviceFlow")
+            .field("device_code", &"[REDACTED]")
+            .field("tenant_id", &self.tenant_id)
+            .field("client_id", &self.client_id)
+            .field("scope", &self.scope)
+            .field("authority_url_override", &self.authority_url_override)
+            .field("expires_at_epoch_secs", &self.expires_at_epoch_secs)
+            .finish()
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 pub struct ActiveConnection {
     pub profile_id: Uuid,
     pub environment: EnvironmentTag,
@@ -45,6 +84,8 @@ pub struct AppState {
     pub session_owners: RwLock<HashMap<Uuid, Uuid>>,
     pub active_cancels: RwLock<HashMap<Uuid, CancellationToken>>,
     pub cancel_owners: RwLock<HashMap<Uuid, Uuid>>,
+    pub cloud_tokens: Arc<CloudTokenCache>,
+    pub azure_device_flows: RwLock<HashMap<Uuid, PendingAzureDeviceFlow>>,
     pub credentials: Arc<dyn CredentialProvider>,
     pub policy: Arc<dyn PreExecutionPolicy>,
     pub audit: Arc<dyn AuditSink>,
@@ -71,6 +112,8 @@ impl AppState {
             session_owners: RwLock::new(HashMap::new()),
             active_cancels: RwLock::new(HashMap::new()),
             cancel_owners: RwLock::new(HashMap::new()),
+            cloud_tokens: Arc::new(CloudTokenCache::new()),
+            azure_device_flows: RwLock::new(HashMap::new()),
             credentials,
             policy,
             audit,
@@ -324,5 +367,67 @@ impl AppState {
         }
 
         cancel_ids
+    }
+
+    /// Store an in-flight Microsoft Entra ID device-code flow in the bounded-TTL backend map.
+    pub async fn insert_azure_device_flow(&self, flow_id: Uuid, flow: PendingAzureDeviceFlow) {
+        let now = now_epoch_secs();
+        let mut flows = self.azure_device_flows.write().await;
+        flows.retain(|_, f| f.expires_at_epoch_secs > now);
+        while flows.len() >= MAX_PENDING_AZURE_DEVICE_FLOWS {
+            let oldest_key = flows
+                .iter()
+                .min_by_key(|(_, f)| f.expires_at_epoch_secs)
+                .map(|(&k, _)| k);
+            if let Some(k) = oldest_key {
+                flows.remove(&k);
+            } else {
+                break;
+            }
+        }
+        flows.insert(flow_id, flow);
+    }
+
+    /// Look up a non-expired Microsoft Entra ID device-code flow by opaque handle.
+    pub async fn get_azure_device_flow(&self, flow_id: Uuid) -> Option<PendingAzureDeviceFlow> {
+        let now = now_epoch_secs();
+        let mut flows = self.azure_device_flows.write().await;
+        match flows.get(&flow_id) {
+            Some(flow) if flow.expires_at_epoch_secs > now => Some(flow.clone()),
+            Some(_) => {
+                flows.remove(&flow_id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Remove a completed or cancelled Microsoft Entra ID device-code flow.
+    pub async fn remove_azure_device_flow(&self, flow_id: Uuid) {
+        let mut flows = self.azure_device_flows.write().await;
+        flows.remove(&flow_id);
+    }
+
+    /// Cache an issued Microsoft Entra ID access token keyed by an opaque random session handle
+    /// (never returned raw to JS).
+    pub fn store_azure_session_token(
+        &self,
+        session_token_id: Uuid,
+        access_token: SecretString,
+        expires_in_secs: u64,
+    ) {
+        let key = format!("azure_session:{session_token_id}");
+        self.cloud_tokens
+            .insert_with_ttl(key, access_token, expires_in_secs);
+    }
+
+    /// Resolve a cached Microsoft Entra ID access token from an opaque `session_token_id`.
+    pub fn resolve_azure_session_token(&self, session_token_id: &str) -> Option<SecretString> {
+        let trimmed = session_token_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let key = format!("azure_session:{trimmed}");
+        self.cloud_tokens.get_valid(&key)
     }
 }

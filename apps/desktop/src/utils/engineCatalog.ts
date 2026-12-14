@@ -1,4 +1,4 @@
-import type { EngineId } from "../ipc/tauriClient";
+import type { CloudProvider, EngineId } from "../ipc/tauriClient";
 
 export type EngineGroupId = "relational" | "analytical" | "document" | "key_value";
 
@@ -135,8 +135,56 @@ export const ENGINE_CATALOG: readonly EngineMeta[] = [
     supportsSsh: true,
     description: "Microsoft SQL Server / Azure SQL",
   },
+  {
+    id: "oracle",
+    label: "Oracle",
+    shortLabel: "Oracle",
+    group: "relational",
+    paradigm: "relational",
+    defaultPort: 443,
+    transactionalSql: true,
+    supportsTls: true,
+    supportsSsh: false,
+    description: "Oracle Database via ORDS / Autonomous SQL",
+  },
 
   // Group 2: Cloud & Analytical
+  {
+    id: "duck_db",
+    label: "DuckDB",
+    shortLabel: "DuckDB",
+    group: "analytical",
+    paradigm: "relational",
+    defaultPort: null,
+    transactionalSql: true,
+    supportsTls: true,
+    supportsSsh: false,
+    description: "In-process columnar analytics (.duckdb / HTTP)",
+  },
+  {
+    id: "snowflake",
+    label: "Snowflake",
+    shortLabel: "Snowflake",
+    group: "analytical",
+    paradigm: "relational",
+    defaultPort: 443,
+    transactionalSql: true,
+    supportsTls: true,
+    supportsSsh: false,
+    description: "Cloud SQL data warehouse (REST / Key-Pair)",
+  },
+  {
+    id: "athena",
+    label: "Amazon Athena",
+    shortLabel: "Athena",
+    group: "analytical",
+    paradigm: "relational",
+    defaultPort: 443,
+    transactionalSql: false,
+    supportsTls: true,
+    supportsSsh: false,
+    description: "Serverless AWS S3 SQL analytics (SigV4)",
+  },
   {
     id: "cloud_spanner",
     label: "Cloud Spanner",
@@ -259,6 +307,30 @@ export const ENGINE_CATALOG: readonly EngineMeta[] = [
     supportsSsh: false,
     description: "HTTP/JSON document DB with Mango queries",
   },
+  {
+    id: "cosmos_db",
+    label: "Azure Cosmos DB",
+    shortLabel: "Cosmos DB",
+    group: "document",
+    paradigm: "document",
+    defaultPort: 443,
+    transactionalSql: false,
+    supportsTls: true,
+    supportsSsh: false,
+    description: "Globally distributed Azure JSON document store",
+  },
+  {
+    id: "firestore",
+    label: "Cloud Firestore",
+    shortLabel: "Firestore",
+    group: "document",
+    paradigm: "document",
+    defaultPort: 443,
+    transactionalSql: false,
+    supportsTls: true,
+    supportsSsh: false,
+    description: "Serverless Google Cloud document database",
+  },
 
   // Group 4: Key-Value
   {
@@ -324,6 +396,42 @@ export function engineToParadigm(engine: EngineId | string): ParadigmKind {
 
 export function isTransactionalSqlEngine(engine: EngineId | string): boolean {
   return getEngineMeta(engine).transactionalSql;
+}
+
+const CLOUD_IAM_SUPPORTED_ENGINES: ReadonlySet<EngineId> = new Set<EngineId>([
+  "postgres",
+  "mysql",
+  "maria_db",
+  "sql_server",
+  "redshift",
+  "big_query",
+  "dynamo_db",
+  "athena",
+  "cosmos_db",
+  "firestore",
+  "cloud_spanner",
+]);
+
+export function supportsCloudIam(engine: EngineId | string): boolean {
+  return CLOUD_IAM_SUPPORTED_ENGINES.has(engine as EngineId);
+}
+
+export function defaultCloudProviderForEngine(engine: EngineId | string): CloudProvider | null {
+  switch (engine) {
+    case "redshift":
+    case "dynamo_db":
+    case "athena":
+      return "aws";
+    case "big_query":
+    case "firestore":
+    case "cloud_spanner":
+      return "gcp";
+    case "cosmos_db":
+    case "sql_server":
+      return "azure";
+    default:
+      return null;
+  }
 }
 
 export interface ProfileExtraMetadata {

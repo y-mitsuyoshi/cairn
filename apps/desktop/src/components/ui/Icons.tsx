@@ -436,3 +436,32 @@ export function IconMessageSquare(props: IconProps) {
     </svg>
   );
 }
+
+export function IconList(props: IconProps) {
+  return (
+    <svg {...baseProps(props.size ?? 14, props)}>
+      <line x1="8" y1="6" x2="21" y2="6" />
+      <line x1="8" y1="12" x2="21" y2="12" />
+      <line x1="8" y1="18" x2="21" y2="18" />
+      <line x1="3" y1="6" x2="3.01" y2="6" />
+      <line x1="3" y1="12" x2="3.01" y2="12" />
+      <line x1="3" y1="18" x2="3.01" y2="18" />
+    </svg>
+  );
+}
+
+export function IconChevronUp(props: IconProps) {
+  return (
+    <svg {...baseProps(props.size ?? 13, props)}>
+      <path d="m18 15-6-6-6 6" />
+    </svg>
+  );
+}
+
+export function IconCloud(props: IconProps) {
+  return (
+    <svg {...baseProps(props.size ?? 14, props)}>
+      <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+    </svg>
+  );
+}
