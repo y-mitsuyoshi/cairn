@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       msix_version:
-        description: "4-part MSIX Identity Version (must be strictly greater than previously published Store version)"
+        description: "4-part MSIX Identity Version (revision must be 0, and strictly greater than the published Store version)"
         required: false
-        default: "0.2.0.1"
+        default: "0.2.1.0"
         type: string
 
 permissions:
@@ -99,7 +99,7 @@ jobs:
       - name: Package unsigned Store-ready MSIX
         shell: pwsh
         run: |
-          $msixVer = "${{ inputs.msix_version || '0.2.0.1' }}"
+          $msixVer = "${{ inputs.msix_version || '0.2.1.0' }}"
           .\scripts\build-msix.ps1 `
             -IdentityName "${{ vars.MSIX_IDENTITY_NAME }}" `
             -Publisher "${{ vars.MSIX_PUBLISHER }}" `

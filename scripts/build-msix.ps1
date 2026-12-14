@@ -73,6 +73,9 @@ $BuildPart = if ($VersionMatch.Groups[4].Success -and $VersionMatch.Groups[4].Va
     "0"
 }
 $Version4Part = "{0}.{1}.{2}.{3}" -f $VersionMatch.Groups[1].Value, $VersionMatch.Groups[2].Value, $VersionMatch.Groups[3].Value, $BuildPart
+if ($BuildPart -ne "0") {
+    throw "Microsoft Store rejects MSIX versions with a non-zero revision (got '$Version4Part'). Bump MAJOR.MINOR.PATCH instead (e.g. 0.2.1.0)."
+}
 
 $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
 if ([string]::IsNullOrWhiteSpace($DesktopExe)) {
