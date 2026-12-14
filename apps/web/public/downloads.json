@@ -4,7 +4,7 @@
   "version": "0.2.0",
   "tag": "v0.2.0",
   "channel": "stable",
-  "releaseDate": "2026-12-14T06:55:04Z",
+  "releaseDate": "2026-12-14T07:37:44Z",
   "repository": "y-mitsuyoshi/cairn",
   "releaseNotesUrl": "https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.2.0",
   "checksumsUrl": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/SHA256SUMS.txt",
@@ -25,8 +25,8 @@
       "filename": "cairn-windows-x64-setup.exe",
       "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-windows-x64-setup.exe",
       "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-windows-x64-setup.exe",
-      "sizeBytes": 14486544,
-      "sha256": "dff44fff8b3ef08b745a72cf94d69ba9523e67d54d9a29ffd6db0d17c492f04d"
+      "sizeBytes": 14496083,
+      "sha256": "cc20ab7bb2b30e922ecafd206fb2e104cab92ead421aa332e3a5a9208951b4ef"
     },
     "windows-x64-msi": {
       "os": "windows",
@@ -39,8 +39,8 @@
       "filename": "cairn-windows-x64.msi",
       "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-windows-x64.msi",
       "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-windows-x64.msi",
-      "sizeBytes": 20697088,
-      "sha256": "ac1b9e6a9f5a79ac6a6fbe2ec2dfbf3e811b36043389612b1b1c269c81283a87"
+      "sizeBytes": 20701184,
+      "sha256": "019a176f7423c2d5115753b8b7e44ae4fcb6b3d78393e90840b63e931bd04eb7"
     },
     "macos-arm64-dmg": {
       "os": "macos",
