@@ -203,7 +203,7 @@ describe("Round-4 Security Fixes (H3 / H5 / M4 / M7), P0 Regressions & 20-Engine
     );
   });
 
-  it("M7: defaults CSV formula guard to ON (neutralizing leading whitespace/newline) and formats DataGrip Copy As formats", () => {
+  it("M7: defaults CSV formula guard to ON (neutralizing leading whitespace/newline) and formats Grid Copy As formats", () => {
     const page = {
       columns: [
         { name: "id", typeLabel: "Int64" },

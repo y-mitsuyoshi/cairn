@@ -137,7 +137,7 @@ export const ja: Record<TranslationKey, string> = {
   "schema.import": "取込",
   "schema.copyName": "名前をコピー",
 
-  // Sequel Ace Workspace Mode Bar
+  // Workspace Mode Bar
   "mode.content": "データ",
   "mode.structure": "構造",
   "mode.relations": "リレーション",
@@ -161,7 +161,7 @@ export const ja: Record<TranslationKey, string> = {
   "editor.pinnedTab": "固定 {index}",
   "editor.compareResults": "比較",
 
-  // Data Grid & TablePlus / DataGrip Tools
+  // Data Grid & Export Tools
   "grid.rowsSummary": "{shown} / {total} 行",
   "grid.pageSummary": "{page} / {pages} ページ",
   "grid.prev": "前へ",
@@ -202,7 +202,7 @@ export const ja: Record<TranslationKey, string> = {
   "grid.nextRow": "次の行",
   "grid.noPkWarning": "主キーが検出されませんでした。先頭列を代替キーとして使用します。",
 
-  // Pending Changes Dock (TablePlus)
+  // Pending Changes Dock
   "staging.pending": "{table} に {count} 件の未確定変更",
   "staging.previewSql": "SQL 確認",
   "staging.discard": "破棄",
@@ -529,7 +529,7 @@ export const ja: Record<TranslationKey, string> = {
   "ai.permBadgeSchema": "SCHEMA READ",
   "ai.permSettingsTitle": "AI 権限",
 
-  // DataGrip Workflow: Smart Run, Tx, Outline, Local History, Notebook, Compare, Explain Table
+  // Query Workflow: Smart Run, Tx, Outline, Local History, Notebook, Compare, Explain Table
   "header.switchSchema": "スキーマ切替",
   "editor.modeEditor": "エディタ",
   "editor.modeNotebook": "ノートブック",
@@ -649,6 +649,53 @@ export const ja: Record<TranslationKey, string> = {
   "cloud.discovering": "検出中…",
   "cloud.explorerHint": "プロバイダを選択し「検出」を押すとデータベース一覧を取得します。",
   "cloud.noResources": "該当するデータベースリソースが見つかりませんでした。",
+
+  // Power Features: Schema Diff, Database Search, Export Formats, SQL Diagnostics & Params
+  "grid.exportXlsx": "Excel (.xlsx)",
+  "grid.exportMarkdown": "Markdown (.md)",
+  "tools.databaseSearch": "データベース検索",
+  "diff.dialect": "出力方言",
+  "diff.includeDestructive": "破壊的 DROP 文を含める",
+  "diff.destructiveWarning": "DROP 有効 — 実行前に内容を必ず確認してください。",
+  "diff.destructiveBadge": "DROP",
+  "diff.pasteSnapshot": "JSON スナップショット貼付",
+  "diff.snapshotPlaceholder": "{\"namespaces\":[{\"name\":\"public\",\"tables\":[]}]}",
+  "diff.invalidSnapshot": "スキーマ JSON の形式が不正です。",
+  "diff.openInNewTab": "新しい SQL タブで開く",
+  "diff.summaryTablesAdded": "+テーブル",
+  "diff.summaryTablesRemoved": "-テーブル",
+  "diff.summaryTablesModified": "~テーブル",
+  "diff.summaryColsAdded": "+列",
+  "diff.summaryColsRemoved": "-列",
+  "diff.summaryDestructive": "破壊的",
+  "diff.comparing": "比較中…",
+  "diff.compareNow": "比較",
+  "searchDb.title": "データベース検索",
+  "searchDb.placeholder": "テーブル・列・インデックス・行データを検索…",
+  "searchDb.scopeAll": "すべて",
+  "searchDb.scopeObjects": "オブジェクト",
+  "searchDb.scopeData": "データ",
+  "searchDb.caseSensitive": "大文字・小文字を区別",
+  "searchDb.search": "検索",
+  "searchDb.searching": "検索中…",
+  "searchDb.objectsGroup": "オブジェクト ({count})",
+  "searchDb.dataGroup": "データ一致 ({count})",
+  "searchDb.emptyHint": "キーワードを入力してスキーマとテーブル行を検索します。",
+  "searchDb.noResults": "一致するオブジェクトまたは行が見つかりません。",
+  "searchDb.notConnected": "SQL データベースに接続すると検索できます。",
+  "searchDb.stats": "{matches} 件一致 · {tables} テーブル · {ms}ms",
+  "searchDb.truncated": "上位の結果のみ表示しています（条件を絞ってください）。",
+  "editor.schemaDiagnosticsCount": "{count} 件の診断",
+  "params.title": "クエリパラメータ",
+  "params.subtitle": "{count} 件のパラメータ",
+  "params.execute": "クエリを実行",
+  "params.preview": "プレビュー",
+  "params.showPreview": "プレビュー表示",
+  "params.hidePreview": "プレビュー非表示",
+  "params.typeText": "テキスト",
+  "params.typeNumber": "数値",
+  "params.typeBoolean": "真偽値",
+  "params.typeNull": "NULL",
 
   // Common
   "common.close": "閉じる",

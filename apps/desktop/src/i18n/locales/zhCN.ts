@@ -137,7 +137,7 @@ export const zhCN: Record<TranslationKey, string> = {
   "schema.import": "导入",
   "schema.copyName": "复制名称",
 
-  // Sequel Ace Workspace Mode Bar
+  // Workspace Mode Bar
   "mode.content": "数据",
   "mode.structure": "结构",
   "mode.relations": "关系",
@@ -161,7 +161,7 @@ export const zhCN: Record<TranslationKey, string> = {
   "editor.pinnedTab": "固定 {index}",
   "editor.compareResults": "对比",
 
-  // Data Grid & TablePlus / DataGrip Tools
+  // Data Grid & Export Tools
   "grid.rowsSummary": "{shown} / {total} 行",
   "grid.pageSummary": "第 {page} / {pages} 页",
   "grid.prev": "上一页",
@@ -202,7 +202,7 @@ export const zhCN: Record<TranslationKey, string> = {
   "grid.nextRow": "下一行",
   "grid.noPkWarning": "未检测到主键，暂存的修改与删除将回退使用第一列定位。",
 
-  // Pending Changes Dock (TablePlus)
+  // Pending Changes Dock
   "staging.pending": "{table} 有 {count} 处待提交更改",
   "staging.previewSql": "预览 SQL",
   "staging.discard": "放弃",
@@ -529,7 +529,7 @@ export const zhCN: Record<TranslationKey, string> = {
   "ai.permBadgeSchema": "SCHEMA READ",
   "ai.permSettingsTitle": "AI 权限",
 
-  // DataGrip Workflow: Smart Run, Tx, Outline, Local History, Notebook, Compare, Explain Table
+  // Query Workflow: Smart Run, Tx, Outline, Local History, Notebook, Compare, Explain Table
   "header.switchSchema": "切换模式",
   "editor.modeEditor": "编辑器",
   "editor.modeNotebook": "笔记本",
@@ -649,6 +649,53 @@ export const zhCN: Record<TranslationKey, string> = {
   "cloud.discovering": "正在发现…",
   "cloud.explorerHint": "选择云服务商并点击“发现资源”以列出数据库。",
   "cloud.noResources": "当前范围内未发现数据库资源。",
+
+  // Power Features: Schema Diff, Database Search, Export Formats, SQL Diagnostics & Params
+  "grid.exportXlsx": "Excel (.xlsx)",
+  "grid.exportMarkdown": "Markdown (.md)",
+  "tools.databaseSearch": "搜索数据库",
+  "diff.dialect": "目标方言",
+  "diff.includeDestructive": "包含破坏性 DROP 语句",
+  "diff.destructiveWarning": "已启用 DROP — 执行前请仔细检查。",
+  "diff.destructiveBadge": "DROP",
+  "diff.pasteSnapshot": "粘贴 JSON 快照",
+  "diff.snapshotPlaceholder": "{\"namespaces\":[{\"name\":\"public\",\"tables\":[]}]}",
+  "diff.invalidSnapshot": "无效的架构 JSON 快照。",
+  "diff.openInNewTab": "在新 SQL 标签页打开",
+  "diff.summaryTablesAdded": "+表",
+  "diff.summaryTablesRemoved": "-表",
+  "diff.summaryTablesModified": "~表",
+  "diff.summaryColsAdded": "+列",
+  "diff.summaryColsRemoved": "-列",
+  "diff.summaryDestructive": "破坏性",
+  "diff.comparing": "比较中…",
+  "diff.compareNow": "比较",
+  "searchDb.title": "搜索数据库",
+  "searchDb.placeholder": "搜索表、列、索引或行数据…",
+  "searchDb.scopeAll": "全部",
+  "searchDb.scopeObjects": "对象",
+  "searchDb.scopeData": "数据",
+  "searchDb.caseSensitive": "区分大小写",
+  "searchDb.search": "搜索",
+  "searchDb.searching": "搜索中…",
+  "searchDb.objectsGroup": "对象 ({count})",
+  "searchDb.dataGroup": "数据匹配 ({count})",
+  "searchDb.emptyHint": "输入关键字以搜索架构对象和表数据。",
+  "searchDb.noResults": "未找到匹配的对象或行。",
+  "searchDb.notConnected": "请先连接 SQL 数据库以进行搜索。",
+  "searchDb.stats": "{matches} 条匹配 · {tables} 张表 · {ms}ms",
+  "searchDb.truncated": "仅显示前部结果 — 请缩小搜索范围。",
+  "editor.schemaDiagnosticsCount": "{count} 个提示",
+  "params.title": "查询参数",
+  "params.subtitle": "{count} 个参数",
+  "params.execute": "运行查询",
+  "params.preview": "预览",
+  "params.showPreview": "显示预览",
+  "params.hidePreview": "隐藏预览",
+  "params.typeText": "文本",
+  "params.typeNumber": "数字",
+  "params.typeBoolean": "布尔值",
+  "params.typeNull": "NULL",
 
   // Common
   "common.close": "关闭",

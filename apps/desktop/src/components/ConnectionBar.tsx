@@ -28,6 +28,7 @@ import {
   IconLock,
   IconMoon,
   IconPlus,
+  IconSearch,
   IconShield,
   IconSun,
   IconTerminal,
@@ -48,10 +49,13 @@ export interface ConnectionBarProps {
   onOpenKnownHosts?: (() => void) | undefined;
   onOpenErDiagram?: (() => void) | undefined;
   onOpenSchemaDiff?: (() => void) | undefined;
+  onOpenDatabaseSearch?: (() => void) | undefined;
   onOpenDataDiff?: (() => void) | undefined;
   onOpenCreateTable?: (() => void) | undefined;
   onOpenImport?: (() => void) | undefined;
   onExportSqlDump?: (() => void) | undefined;
+  onExportExcel?: (() => void) | undefined;
+  onExportMarkdown?: (() => void) | undefined;
   onOpenServerMonitor?: (() => void) | undefined;
   onToggleConsole?: (() => void) | undefined;
   onOpenSecurity?: (() => void) | undefined;
@@ -68,10 +72,13 @@ export function ConnectionBar({
   onOpenKnownHosts,
   onOpenErDiagram,
   onOpenSchemaDiff,
+  onOpenDatabaseSearch,
   onOpenDataDiff,
   onOpenCreateTable,
   onOpenImport,
   onExportSqlDump,
+  onExportExcel,
+  onExportMarkdown,
   onOpenServerMonitor,
   onToggleConsole,
   onOpenSecurity,
@@ -520,6 +527,7 @@ export function ConnectionBar({
                 {onOpenSchemaDiff && (
                   <button
                     type="button"
+                    data-testid="tools-schema-diff-btn"
                     onClick={() => {
                       close();
                       onOpenSchemaDiff();
@@ -528,6 +536,20 @@ export function ConnectionBar({
                   >
                     <IconGitCompare size={13} />
                     {t("tools.schemaDiff")}
+                  </button>
+                )}
+                {onOpenDatabaseSearch && (
+                  <button
+                    type="button"
+                    data-testid="tools-database-search-btn"
+                    onClick={() => {
+                      close();
+                      onOpenDatabaseSearch();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-[var(--bg-hover)]"
+                  >
+                    <IconSearch size={13} />
+                    {t("tools.databaseSearch")}
                   </button>
                 )}
                 {onOpenDataDiff && (
@@ -585,6 +607,34 @@ export function ConnectionBar({
                   >
                     <IconDownload size={13} />
                     {t("tools.exportDump")}
+                  </button>
+                )}
+                {onExportExcel && (
+                  <button
+                    type="button"
+                    data-testid="tools-export-xlsx-btn"
+                    onClick={() => {
+                      close();
+                      onExportExcel();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-[var(--bg-hover)]"
+                  >
+                    <IconDownload size={13} />
+                    {t("grid.exportXlsx")}
+                  </button>
+                )}
+                {onExportMarkdown && (
+                  <button
+                    type="button"
+                    data-testid="tools-export-md-btn"
+                    onClick={() => {
+                      close();
+                      onExportMarkdown();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-[var(--bg-hover)]"
+                  >
+                    <IconDownload size={13} />
+                    {t("grid.exportMarkdown")}
                   </button>
                 )}
 

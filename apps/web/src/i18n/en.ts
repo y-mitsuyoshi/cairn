@@ -84,18 +84,24 @@ export const en: Messages = {
   "features.cloudIam.body":
     "Discover and connect to cloud databases in one click without static passwords. Reads AWS ~/.aws/config, AWS SSO, and RDS/Aurora IAM tokens, auto-refreshes GCP ADC and Cloud SQL IAM, and signs in with Microsoft Entra ID (OAuth2 / Device Code). Strictly blocked in Air-Gapped mode.",
   "features.cloudIam.badge": "Cloud IAM & Explorer",
-  "features.multiTab.title": "Multi-DB tabs & Cmd/Ctrl+K",
+  "features.gridInsights.title": "Data Grid & Insights",
+  "features.gridInsights.body":
+    "Jump across foreign keys in one click, transpose wide rows, pin columns, and see live Sum/Avg/Min/Max on any selection. Plot quick Bar, Line, or Pie charts and compare outputs via Result Set Diff with numeric tolerance.",
+  "features.schemaSql.title": "Schema Diff & SQL Intelligence",
+  "features.schemaSql.body":
+    "Diff schemas across environments to generate migration DDL, get real-time SQL diagnostics (Expand *, unknown column hints, Ctrl+Click go-to-definition, :param binding), run DB-wide search, and export native .xlsx, Markdown, CSV, JSON, or SQL.",
+  "features.multiTab.title": "Console workflow, Notebook & Local History",
   "features.multiTab.body":
-    "Keep production, staging, and local connections side by side with color tags, folders, built-in SSH tunnels, and fast keyboard switching.",
+    "Execute precise scopes with Smart Run, switch between Auto and Manual Tx, work in Jupyter-style Notebook mode, and recover edits from Local History across color-tagged multi-DB tabs, built-in SSH tunnels, and Cmd/Ctrl+K.",
   "features.nosql.title": "Real NoSQL tooling",
   "features.nosql.body":
     "Toggle MongoDB between JSON Tree and flat table views, browse Redis/Valkey via safe cursor SCAN trees, and query DynamoDB, Elasticsearch, or CouchDB.",
   "features.updates.title": "Quiet in-app updates & offline mode",
   "features.updates.body":
     "Get notified right inside the app when a new version ships with Ed25519 signature checks, or cut all external traffic in one click with Air-Gapped mode.",
-  "features.aiByok.title": "Optional BYOK AI assistant",
+  "features.aiByok.title": "Optional BYOK AI with permission guardrails",
   "features.aiByok.body":
-    "Bring your own Bedrock, Claude, OpenAI, Gemini, or local LLM key to draft queries, fix errors, and inspect schema structure. Only schema metadata is sent; keys stay in your OS keychain.",
+    "Bring your own Bedrock, Claude, OpenAI, Gemini, or local LLM key to draft queries and fix errors with explicit AI permission guardrails. Only schema metadata is sent; keys stay in your OS keychain.",
 
   "databases.title": "SQL, NoSQL, and cloud — native Rust drivers.",
   "databases.subtitle":
@@ -137,4 +143,7 @@ export const en: Messages = {
   "footer.checksums": "SHA256SUMS.txt",
   "footer.codeSigningPolicy": "Code Signing Policy",
   "footer.privacyPolicy": "Privacy Policy",
+  "footer.trademarks": "Trademarks",
+  "footer.trademarkNotice":
+    "All third-party database, cloud, and AI provider names are trademarks of their respective owners. cairn is an independent Apache-2.0 open-source project and is not affiliated with or endorsed by them.",
 };

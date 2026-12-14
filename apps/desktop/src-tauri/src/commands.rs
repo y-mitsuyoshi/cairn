@@ -11,19 +11,21 @@ use std::time::{Duration, Instant};
 use arrow_array::{RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use cairn_core::{
-    all_credential_kinds, bind_query_params, default_spill_dir, ensure_spill_dir,
-    exchange_gcp_oauth_token, extract_query_params, format_sql, format_typed_sql_literal, lex_sql,
-    load_gcp_adc, parse_gcp_adc_json, parse_import_json_documents, parse_import_rows,
-    preview_import_text, quote_sql_identifier, split_statements, statement_at_cursor,
-    ArrowPageWriter, AuditOutcome, CairnError, CairnResult, CloudAuthConfig, CloudAuthMode,
-    CloudProvider, CollectionMeta, ColumnStats, ColumnSummary, ConnectionConfig, CredentialKind,
-    DataSourceDriver, DdlAction, DocumentOpKind, DocumentQuerySpec, EngineId, EnvironmentTag,
-    ExecutionContext, ExecutionIntent, ExplainPlanResult, ExportFormat, ExportOptions,
-    HealthStatus, ImportFormat, ImportPreview, KvCommandOutcome, KvScanPage, KvTopology,
-    KvValueEntry, KvValueType, ParamBindValue, PolicyDecision, QueryParamSpec, QueryResultMeta,
-    RedactedAuditEvent, Redactor, RelationalExecutionOutcome, RelationalSchema, SchemaDiffResult,
-    SecretString, ServerMetricsSnapshot, ServerProcessEntry, SqlDialect, SqlStatement, SqlToken,
-    SqlTokenKind, TableInfoSummary, TableMeta, GCP_CLOUD_PLATFORM_SCOPE, MAX_IMPORT_BYTES,
+    all_credential_kinds, bind_query_params, default_spill_dir, diff_schemas, ensure_spill_dir,
+    exchange_gcp_oauth_token, extract_query_params, format_sql, format_sql_literal,
+    format_typed_sql_literal, lex_sql, load_gcp_adc, parse_gcp_adc_json,
+    parse_import_json_documents, parse_import_rows, preview_import_text, quote_sql_identifier,
+    split_statements, statement_at_cursor, ArrowPageWriter, AuditOutcome, CairnError, CairnResult,
+    CloudAuthConfig, CloudAuthMode, CloudProvider, CollectionMeta, ColumnStats, ColumnSummary,
+    ConnectionConfig, CredentialKind, DataSourceDriver, DdlAction, DocumentOpKind,
+    DocumentQuerySpec, EngineId, EnvironmentTag, ExecutionContext, ExecutionIntent,
+    ExplainPlanResult, ExportFormat, ExportOptions, HealthStatus, ImportFormat, ImportPreview,
+    KvCommandOutcome, KvScanPage, KvTopology, KvValueEntry, KvValueType, ParamBindValue,
+    PolicyDecision, QueryParamSpec, QueryResultMeta, RedactedAuditEvent, Redactor,
+    RelationalExecutionOutcome, RelationalSchema, SchemaDiffOptions, SchemaDiffReport,
+    SchemaDiffResult, SchemaSnapshot, SecretString, ServerMetricsSnapshot, ServerProcessEntry,
+    SqlDialect, SqlStatement, SqlToken, SqlTokenKind, TableInfoSummary, TableMeta,
+    GCP_CLOUD_PLATFORM_SCOPE, MAX_IMPORT_BYTES,
 };
 use cairn_drivers_nosql::{
     build_prefix_tree, CosmosDbAuth, CosmosDbConnectOptions, CosmosDbDriver, CouchDbAuth,
@@ -4809,6 +4811,940 @@ pub fn diff_table_schemas_impl(
 ) -> CairnResult<SchemaDiffResult> {
     let resolved = resolve_sql_dialect(dialect);
     cairn_core::diff_table_schemas(source_table, target_table, resolved)
+}
+
+/// Request payload for full-schema comparison and migration DDL preview (`diff_schemas_ipc`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffSchemasIpcRequest {
+    #[serde(default)]
+    pub source_connection_id: Option<Uuid>,
+    #[serde(default)]
+    pub target_connection_id: Option<Uuid>,
+    #[serde(default)]
+    pub source_snapshot: Option<SchemaSnapshot>,
+    #[serde(default)]
+    pub target_snapshot: Option<SchemaSnapshot>,
+    #[serde(default)]
+    pub dialect: Option<String>,
+    #[serde(default)]
+    pub include_destructive: Option<bool>,
+}
+
+/// Pure read-only full-schema diff and migration DDL preview across two active connections
+/// and/or explicit `SchemaSnapshot` payloads (NEVER executes DDL).
+pub async fn diff_schemas_ipc_impl(
+    state: &AppState,
+    request: DiffSchemasIpcRequest,
+) -> CairnResult<SchemaDiffReport> {
+    let (source_snapshot, source_dialect) =
+        match (request.source_snapshot, request.source_connection_id) {
+            (Some(snap), conn_opt) => {
+                let dialect = if let Some(cid) = conn_opt {
+                    lookup_connection(state, cid)
+                        .await
+                        .ok()
+                        .and_then(|(drv, _, _, _)| drv.relational().map(|r| r.dialect()))
+                } else {
+                    None
+                };
+                (snap, dialect)
+            }
+            (None, Some(cid)) => resolve_connection_schema_and_dialect(state, cid)
+                .await
+                .map_err(redact_cairn_error)?,
+            (None, None) => {
+                return Err(CairnError::invalid_input(
+                    "either sourceConnectionId or sourceSnapshot must be provided",
+                ));
+            }
+        };
+
+    let (target_snapshot, target_dialect) =
+        match (request.target_snapshot, request.target_connection_id) {
+            (Some(snap), conn_opt) => {
+                let dialect = if let Some(cid) = conn_opt {
+                    lookup_connection(state, cid)
+                        .await
+                        .ok()
+                        .and_then(|(drv, _, _, _)| drv.relational().map(|r| r.dialect()))
+                } else {
+                    None
+                };
+                (snap, dialect)
+            }
+            (None, Some(cid)) => resolve_connection_schema_and_dialect(state, cid)
+                .await
+                .map_err(redact_cairn_error)?,
+            (None, None) => {
+                return Err(CairnError::invalid_input(
+                    "either targetConnectionId or targetSnapshot must be provided",
+                ));
+            }
+        };
+
+    let resolved_dialect = match request
+        .dialect
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => resolve_sql_dialect(Some(raw)),
+        None => target_dialect
+            .or(source_dialect)
+            .unwrap_or(SqlDialect::Ansi),
+    };
+
+    let options = SchemaDiffOptions {
+        include_destructive: request.include_destructive.unwrap_or(false),
+    };
+
+    Ok(diff_schemas(
+        &source_snapshot,
+        &target_snapshot,
+        resolved_dialect,
+        &options,
+    ))
+}
+
+async fn resolve_connection_schema_and_dialect(
+    state: &AppState,
+    connection_id: Uuid,
+) -> CairnResult<(SchemaSnapshot, Option<SqlDialect>)> {
+    let (driver, profile_id, environment, read_only) =
+        lookup_connection(state, connection_id).await?;
+    let rel = driver
+        .relational()
+        .ok_or_else(|| CairnError::invalid_input("driver does not support relational paradigm"))?;
+    let dialect = rel.dialect();
+    let ctx = ExecutionContext::new(profile_id, environment, read_only);
+    let schema = rel.introspect_schema(&ctx).await?;
+    let schema_for_cache = schema.clone();
+    let _ = run_store_blocking(state.store.clone(), move |store| {
+        store
+            .schema_cache()
+            .put(profile_id, &schema_for_cache, DEFAULT_SCHEMA_CACHE_TTL_SECS)
+    })
+    .await;
+    Ok((schema, Some(dialect)))
+}
+
+/// Hard validation & safety bounds for `search_database_fulltext`.
+pub const MAX_SEARCH_QUERY_CHARS: usize = 256;
+pub const DEFAULT_SEARCH_MAX_TABLES: u32 = 25;
+pub const MAX_SEARCH_TABLES: u32 = 100;
+pub const DEFAULT_SEARCH_MAX_MATCHES_PER_TABLE: u32 = 10;
+pub const MAX_SEARCH_MATCHES_PER_TABLE: u32 = 50;
+pub const DEFAULT_SEARCH_MAX_TOTAL_MATCHES: u32 = 200;
+pub const MAX_SEARCH_TOTAL_MATCHES: u32 = 500;
+const MAX_SEARCH_COLUMNS_PER_TABLE: usize = 64;
+const MAX_SEARCH_PREVIEW_CHARS: usize = 220;
+
+/// Scope selector for `search_database_fulltext`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseSearchScope {
+    #[default]
+    All,
+    Objects,
+    Data,
+}
+
+/// Classification of a single full-text database search result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseSearchMatchKind {
+    Object,
+    Data,
+}
+
+/// Request payload for `search_database_fulltext`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseSearchRequest {
+    pub connection_id: Uuid,
+    pub query: String,
+    #[serde(default)]
+    pub scope: Option<DatabaseSearchScope>,
+    #[serde(default)]
+    pub max_tables: Option<u32>,
+    #[serde(default)]
+    pub max_matches_per_table: Option<u32>,
+    #[serde(default)]
+    pub max_total_matches: Option<u32>,
+    #[serde(default)]
+    pub case_sensitive: Option<bool>,
+    #[serde(default)]
+    pub request_id: Option<Uuid>,
+}
+
+/// Structured match returned by `search_database_fulltext`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseSearchMatch {
+    pub kind: DatabaseSearchMatchKind,
+    pub schema: String,
+    pub table: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_type: Option<String>,
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_key_column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_key_value: Option<String>,
+    pub matched_text: String,
+}
+
+/// Response payload returned by `search_database_fulltext`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseSearchResponse {
+    pub query: String,
+    pub scope: DatabaseSearchScope,
+    pub matches: Vec<DatabaseSearchMatch>,
+    pub tables_scanned: usize,
+    pub truncated: bool,
+    pub elapsed_ms: u64,
+    pub warnings: Vec<String>,
+}
+
+/// Read-only full-text search across database schema objects and bounded table row data.
+///
+/// Security invariants:
+/// - Validates query non-empty (max 256 chars, zero NUL bytes) and strictly clamps table/match caps.
+/// - Works cleanly in Read-Only mode (executes strictly read-only introspection & bounded `SELECT`).
+/// - Quotes all SQL identifiers via dialect-aware quoting and escapes both single quotes and
+///   `LIKE` wildcards (`%`, `_`, `\`) so untrusted queries can never cause SQL injection.
+/// - Respects `CancellationToken` across introspection, DDL lookups, and per-table scans.
+/// - Scrubs all error strings and per-table warnings through `Redactor::redact`.
+pub async fn search_database_fulltext_impl(
+    state: &AppState,
+    request: DatabaseSearchRequest,
+) -> CairnResult<DatabaseSearchResponse> {
+    let started = Instant::now();
+    let trimmed_query = request.query.trim();
+    if trimmed_query.is_empty() {
+        return Err(CairnError::invalid_input("search query must not be empty"));
+    }
+    if trimmed_query.contains('\0') {
+        return Err(CairnError::invalid_input(
+            "search query must not contain NUL characters",
+        ));
+    }
+    if trimmed_query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+        return Err(CairnError::invalid_input(format!(
+            "search query must not exceed {MAX_SEARCH_QUERY_CHARS} characters"
+        )));
+    }
+
+    let scope = request.scope.unwrap_or_default();
+    let max_tables = request
+        .max_tables
+        .unwrap_or(DEFAULT_SEARCH_MAX_TABLES)
+        .clamp(1, MAX_SEARCH_TABLES) as usize;
+    let max_matches_per_table = request
+        .max_matches_per_table
+        .unwrap_or(DEFAULT_SEARCH_MAX_MATCHES_PER_TABLE)
+        .clamp(1, MAX_SEARCH_MATCHES_PER_TABLE) as usize;
+    let max_total_matches = request
+        .max_total_matches
+        .unwrap_or(DEFAULT_SEARCH_MAX_TOTAL_MATCHES)
+        .clamp(1, MAX_SEARCH_TOTAL_MATCHES) as usize;
+    let case_sensitive = request.case_sensitive.unwrap_or(false);
+
+    let (driver, profile_id, environment, read_only) =
+        lookup_connection(state, request.connection_id)
+            .await
+            .map_err(redact_cairn_error)?;
+    let rel = driver.relational().ok_or_else(|| {
+        CairnError::unsupported("fulltext database search requires a relational SQL connection")
+    })?;
+    let dialect = rel.dialect();
+
+    let req_id = request.request_id.unwrap_or_else(Uuid::new_v4);
+    let cancel = CancellationToken::new();
+    let mut ctx = ExecutionContext::new(profile_id, environment, read_only)
+        .with_cancellation_token(cancel.clone());
+    ctx.request_id = req_id;
+    state
+        .register_cancel(req_id, request.connection_id, cancel.clone())
+        .await;
+
+    let search_res: CairnResult<DatabaseSearchResponse> = async {
+        if cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+
+        let schema = rel.introspect_schema(&ctx).await?;
+        let needle_lower = trimmed_query.to_lowercase();
+
+        let mut matches: Vec<DatabaseSearchMatch> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut tables_scanned: usize = 0;
+        let mut truncated = false;
+
+        // 1. Object metadata & view/DDL search.
+        if matches!(
+            scope,
+            DatabaseSearchScope::All | DatabaseSearchScope::Objects
+        ) {
+            let mut ddl_inspected: usize = 0;
+
+            'obj_loop: for ns in &schema.namespaces {
+                if is_system_search_namespace(&ns.name) {
+                    continue;
+                }
+                for table in &ns.tables {
+                    if cancel.is_cancelled() {
+                        return Err(CairnError::Cancelled);
+                    }
+                    if is_internal_sqlite_table(&table.name) {
+                        continue;
+                    }
+                    if matches.len() >= max_total_matches {
+                        truncated = true;
+                        break 'obj_loop;
+                    }
+
+                    let is_view = table.kind.to_ascii_uppercase().contains("VIEW");
+                    let mut table_matched_meta = false;
+
+                    if search_text_matches(
+                        &table.name,
+                        trimmed_query,
+                        &needle_lower,
+                        case_sensitive,
+                    ) {
+                        table_matched_meta = true;
+                        matches.push(DatabaseSearchMatch {
+                            kind: DatabaseSearchMatchKind::Object,
+                            schema: ns.name.clone(),
+                            table: table.name.clone(),
+                            column: None,
+                            object_type: Some(if is_view { "view" } else { "table" }.to_string()),
+                            preview: format!(
+                                "{} {}.{} ({} columns)",
+                                table.kind,
+                                ns.name,
+                                table.name,
+                                table.columns.len()
+                            ),
+                            row_key_column: None,
+                            row_key_value: None,
+                            matched_text: table.name.clone(),
+                        });
+                        if matches.len() >= max_total_matches {
+                            truncated = true;
+                            break 'obj_loop;
+                        }
+                    }
+
+                    for col in &table.columns {
+                        if matches.len() >= max_total_matches {
+                            truncated = true;
+                            break 'obj_loop;
+                        }
+                        if search_text_matches(
+                            &col.name,
+                            trimmed_query,
+                            &needle_lower,
+                            case_sensitive,
+                        ) {
+                            table_matched_meta = true;
+                            matches.push(DatabaseSearchMatch {
+                                kind: DatabaseSearchMatchKind::Object,
+                                schema: ns.name.clone(),
+                                table: table.name.clone(),
+                                column: Some(col.name.clone()),
+                                object_type: Some("column".to_string()),
+                                preview: format!(
+                                    "{}.{} ({}{})",
+                                    table.name,
+                                    col.name,
+                                    col.data_type,
+                                    if col.is_primary_key { ", PK" } else { "" }
+                                ),
+                                row_key_column: None,
+                                row_key_value: None,
+                                matched_text: col.name.clone(),
+                            });
+                        } else if search_text_matches(
+                            &col.data_type,
+                            trimmed_query,
+                            &needle_lower,
+                            case_sensitive,
+                        ) {
+                            table_matched_meta = true;
+                            matches.push(DatabaseSearchMatch {
+                                kind: DatabaseSearchMatchKind::Object,
+                                schema: ns.name.clone(),
+                                table: table.name.clone(),
+                                column: Some(col.name.clone()),
+                                object_type: Some("column_type".to_string()),
+                                preview: format!("{}.{} : {}", table.name, col.name, col.data_type),
+                                row_key_column: None,
+                                row_key_value: None,
+                                matched_text: col.data_type.clone(),
+                            });
+                        }
+                    }
+
+                    for idx in &table.indexes {
+                        if matches.len() >= max_total_matches {
+                            truncated = true;
+                            break 'obj_loop;
+                        }
+                        if search_text_matches(
+                            &idx.name,
+                            trimmed_query,
+                            &needle_lower,
+                            case_sensitive,
+                        ) {
+                            table_matched_meta = true;
+                            matches.push(DatabaseSearchMatch {
+                                kind: DatabaseSearchMatchKind::Object,
+                                schema: ns.name.clone(),
+                                table: table.name.clone(),
+                                column: idx.columns.first().cloned(),
+                                object_type: Some("index".to_string()),
+                                preview: format!(
+                                    "{}INDEX {} ON {} ({})",
+                                    if idx.unique { "UNIQUE " } else { "" },
+                                    idx.name,
+                                    table.name,
+                                    idx.columns.join(", ")
+                                ),
+                                row_key_column: None,
+                                row_key_value: None,
+                                matched_text: idx.name.clone(),
+                            });
+                        }
+                    }
+
+                    for fk in &table.foreign_keys {
+                        if matches.len() >= max_total_matches {
+                            truncated = true;
+                            break 'obj_loop;
+                        }
+                        let fk_name_hit = search_text_matches(
+                            &fk.name,
+                            trimmed_query,
+                            &needle_lower,
+                            case_sensitive,
+                        );
+                        let fk_ref_hit = search_text_matches(
+                            &fk.referenced_table,
+                            trimmed_query,
+                            &needle_lower,
+                            case_sensitive,
+                        );
+                        if fk_name_hit || fk_ref_hit {
+                            table_matched_meta = true;
+                            matches.push(DatabaseSearchMatch {
+                                kind: DatabaseSearchMatchKind::Object,
+                                schema: ns.name.clone(),
+                                table: table.name.clone(),
+                                column: fk.columns.first().cloned(),
+                                object_type: Some("foreign_key".to_string()),
+                                preview: format!(
+                                    "FK {} ({}) -> {}({})",
+                                    fk.name,
+                                    fk.columns.join(", "),
+                                    fk.referenced_table,
+                                    fk.referenced_columns.join(", ")
+                                ),
+                                row_key_column: None,
+                                row_key_value: None,
+                                matched_text: if fk_name_hit {
+                                    fk.name.clone()
+                                } else {
+                                    fk.referenced_table.clone()
+                                },
+                            });
+                        }
+                    }
+
+                    // Inspect view DDL always (up to max_tables) and table DDL when no metadata hit yet.
+                    if (is_view || !table_matched_meta) && ddl_inspected < max_tables {
+                        ddl_inspected = ddl_inspected.saturating_add(1);
+                        let ns_arg = if ns.name.trim().is_empty() {
+                            None
+                        } else {
+                            Some(ns.name.as_str())
+                        };
+                        if let Ok(ddl) = rel.get_table_ddl(&ctx, ns_arg, &table.name).await {
+                            if search_text_matches(
+                                &ddl,
+                                trimmed_query,
+                                &needle_lower,
+                                case_sensitive,
+                            ) {
+                                if matches.len() >= max_total_matches {
+                                    truncated = true;
+                                    break 'obj_loop;
+                                }
+                                let snippet =
+                                    extract_match_snippet(&ddl, trimmed_query, case_sensitive);
+                                matches.push(DatabaseSearchMatch {
+                                    kind: DatabaseSearchMatchKind::Object,
+                                    schema: ns.name.clone(),
+                                    table: table.name.clone(),
+                                    column: None,
+                                    object_type: Some(
+                                        if is_view { "view_ddl" } else { "ddl" }.to_string(),
+                                    ),
+                                    preview: snippet.clone(),
+                                    row_key_column: None,
+                                    row_key_value: None,
+                                    matched_text: snippet,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Bounded read-only table row data search.
+        if matches!(scope, DatabaseSearchScope::All | DatabaseSearchScope::Data) {
+            'data_loop: for ns in &schema.namespaces {
+                if is_system_search_namespace(&ns.name) {
+                    continue;
+                }
+                for table in &ns.tables {
+                    if cancel.is_cancelled() {
+                        return Err(CairnError::Cancelled);
+                    }
+                    if table.kind.to_ascii_uppercase().contains("VIEW")
+                        || is_internal_sqlite_table(&table.name)
+                    {
+                        continue;
+                    }
+                    if matches.len() >= max_total_matches {
+                        truncated = true;
+                        break 'data_loop;
+                    }
+                    if tables_scanned >= max_tables {
+                        truncated = true;
+                        break 'data_loop;
+                    }
+
+                    let searchable_cols: Vec<String> = table
+                        .columns
+                        .iter()
+                        .filter(|c| !is_binary_column_type(&c.data_type))
+                        .take(MAX_SEARCH_COLUMNS_PER_TABLE)
+                        .map(|c| c.name.clone())
+                        .collect();
+                    if searchable_cols.is_empty() {
+                        continue;
+                    }
+
+                    let row_key_col: Option<String> = table
+                        .columns
+                        .iter()
+                        .find(|c| c.is_primary_key)
+                        .or_else(|| table.columns.first())
+                        .map(|c| c.name.clone());
+
+                    let mut select_cols: Vec<String> =
+                        Vec::with_capacity(searchable_cols.len() + 1);
+                    let mut seen_cols: HashSet<String> = HashSet::new();
+                    if let Some(ref pk) = row_key_col {
+                        if seen_cols.insert(pk.to_ascii_lowercase()) {
+                            select_cols.push(pk.clone());
+                        }
+                    }
+                    for col_name in &searchable_cols {
+                        if seen_cols.insert(col_name.to_ascii_lowercase()) {
+                            select_cols.push(col_name.clone());
+                        }
+                    }
+
+                    let select_sql = build_fulltext_select_sql(
+                        dialect,
+                        &ns.name,
+                        &table.name,
+                        &select_cols,
+                        &searchable_cols,
+                        trimmed_query,
+                        case_sensitive,
+                        max_matches_per_table,
+                    );
+
+                    tables_scanned = tables_scanned.saturating_add(1);
+
+                    match rel.execute_query(&ctx, &select_sql).await {
+                        Ok(RelationalExecutionOutcome::ResultSet { handle, .. }) => {
+                            let cancel_bg = cancel.clone();
+                            let row_limit = max_matches_per_table;
+                            let rows = tokio::task::spawn_blocking(move || {
+                                handle.read_rows_as_text(row_limit, &cancel_bg)
+                            })
+                            .await
+                            .map_err(|e| {
+                                CairnError::internal(format!("fulltext scan reader failed: {e}"))
+                            })??;
+
+                            let key_col_idx = row_key_col.as_ref().and_then(|pk| {
+                                select_cols.iter().position(|c| c.eq_ignore_ascii_case(pk))
+                            });
+                            let searchable_set: HashSet<String> = searchable_cols
+                                .iter()
+                                .map(|c| c.to_ascii_lowercase())
+                                .collect();
+
+                            let mut table_matches = 0usize;
+                            for row in &rows {
+                                if table_matches >= max_matches_per_table {
+                                    break;
+                                }
+                                if matches.len() >= max_total_matches {
+                                    truncated = true;
+                                    break 'data_loop;
+                                }
+
+                                let key_val = key_col_idx
+                                    .and_then(|idx| row.get(idx))
+                                    .and_then(|v| v.clone());
+                                let row_preview = format_row_preview(&select_cols, row);
+
+                                for (col_idx, col_name) in select_cols.iter().enumerate() {
+                                    if table_matches >= max_matches_per_table {
+                                        break;
+                                    }
+                                    if matches.len() >= max_total_matches {
+                                        truncated = true;
+                                        break 'data_loop;
+                                    }
+                                    if !searchable_set.contains(&col_name.to_ascii_lowercase()) {
+                                        continue;
+                                    }
+                                    let Some(cell_val) =
+                                        row.get(col_idx).and_then(|v| v.as_deref())
+                                    else {
+                                        continue;
+                                    };
+                                    if search_text_matches(
+                                        cell_val,
+                                        trimmed_query,
+                                        &needle_lower,
+                                        case_sensitive,
+                                    ) {
+                                        let matched_snippet = extract_match_snippet(
+                                            cell_val,
+                                            trimmed_query,
+                                            case_sensitive,
+                                        );
+                                        matches.push(DatabaseSearchMatch {
+                                            kind: DatabaseSearchMatchKind::Data,
+                                            schema: ns.name.clone(),
+                                            table: table.name.clone(),
+                                            column: Some(col_name.clone()),
+                                            object_type: None,
+                                            preview: row_preview.clone(),
+                                            row_key_column: row_key_col.clone(),
+                                            row_key_value: key_val.clone(),
+                                            matched_text: matched_snippet,
+                                        });
+                                        table_matches = table_matches.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                        Ok(RelationalExecutionOutcome::Affected { .. }) => {}
+                        Err(CairnError::Cancelled) => return Err(CairnError::Cancelled),
+                        Err(err) => {
+                            let redacted = Redactor::redact(&err.to_string());
+                            warnings.push(format!(
+                                "Skipped table `{}.{}`: {redacted}",
+                                ns.name, table.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(DatabaseSearchResponse {
+            query: trimmed_query.to_string(),
+            scope,
+            matches,
+            tables_scanned,
+            truncated,
+            elapsed_ms,
+            warnings,
+        })
+    }
+    .await;
+
+    state.remove_cancel(req_id).await;
+    search_res.map_err(redact_cairn_error)
+}
+
+fn is_system_search_namespace(ns: &str) -> bool {
+    let lower = ns.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "information_schema" | "pg_catalog" | "pg_toast" | "performance_schema" | "sys"
+    )
+}
+
+fn is_internal_sqlite_table(table: &str) -> bool {
+    table.to_ascii_lowercase().starts_with("sqlite_")
+}
+
+fn is_binary_column_type(data_type: &str) -> bool {
+    let upper = data_type.trim().to_ascii_uppercase();
+    let base = upper.split('(').next().unwrap_or(&upper).trim();
+    matches!(
+        base,
+        "BLOB"
+            | "BYTEA"
+            | "BINARY"
+            | "VARBINARY"
+            | "IMAGE"
+            | "TINYBLOB"
+            | "MEDIUMBLOB"
+            | "LONGBLOB"
+            | "RAW"
+            | "LONG RAW"
+            | "BFILE"
+    )
+}
+
+fn search_text_matches(
+    haystack: &str,
+    needle: &str,
+    needle_lower: &str,
+    case_sensitive: bool,
+) -> bool {
+    if case_sensitive {
+        haystack.contains(needle)
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '%' => out.push_str("\\%"),
+            '_' => out.push_str("\\_"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn quote_search_segment(ident: &str, dialect: SqlDialect) -> String {
+    let cleaned: String = ident
+        .chars()
+        .filter(|c| *c != '\0' && *c != '\r' && *c != '\n')
+        .collect();
+    if cleaned.contains('.') {
+        match dialect {
+            SqlDialect::Mysql
+            | SqlDialect::SpannerGoogleSql
+            | SqlDialect::ClickHouse
+            | SqlDialect::BigQuery => format!("`{}`", cleaned.replace('`', "``")),
+            SqlDialect::TSql => format!("[{}]", cleaned.replace(']', "]]")),
+            _ => format!("\"{}\"", cleaned.replace('"', "\"\"")),
+        }
+    } else {
+        quote_sql_identifier(&cleaned, dialect)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fulltext_select_sql(
+    dialect: SqlDialect,
+    ns: &str,
+    table_name: &str,
+    select_cols: &[String],
+    searchable_cols: &[String],
+    query: &str,
+    case_sensitive: bool,
+    limit: usize,
+) -> String {
+    let trimmed_ns = ns.trim();
+    let q_table = if trimmed_ns.is_empty()
+        || (dialect == SqlDialect::Sqlite && trimmed_ns.eq_ignore_ascii_case("main"))
+    {
+        quote_search_segment(table_name, dialect)
+    } else {
+        format!(
+            "{}.{}",
+            quote_search_segment(trimmed_ns, dialect),
+            quote_search_segment(table_name, dialect)
+        )
+    };
+
+    let q_select_cols = select_cols
+        .iter()
+        .map(|c| quote_search_segment(c, dialect))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let escaped_like = escape_like_pattern(query);
+    let like_pattern = format!("%{escaped_like}%");
+    let like_lit = format_sql_literal(Some(&like_pattern), dialect);
+    let raw_lit = format_sql_literal(Some(query), dialect);
+    let esc_lit = format_sql_literal(Some("\\"), dialect);
+
+    let predicates: Vec<String> = searchable_cols
+        .iter()
+        .map(|col| {
+            let q_col = quote_search_segment(col, dialect);
+            match dialect {
+                SqlDialect::Sqlite => {
+                    if case_sensitive {
+                        format!("INSTR(CAST({q_col} AS TEXT), {raw_lit}) > 0")
+                    } else {
+                        format!(
+                            "LOWER(CAST({q_col} AS TEXT)) LIKE LOWER({like_lit}) ESCAPE {esc_lit}"
+                        )
+                    }
+                }
+                SqlDialect::Postgres | SqlDialect::DuckDb => {
+                    if case_sensitive {
+                        format!("CAST({q_col} AS TEXT) LIKE {like_lit} ESCAPE {esc_lit}")
+                    } else {
+                        format!("CAST({q_col} AS TEXT) ILIKE {like_lit} ESCAPE {esc_lit}")
+                    }
+                }
+                SqlDialect::Mysql => {
+                    if case_sensitive {
+                        format!("CAST({q_col} AS CHAR) LIKE BINARY {like_lit} ESCAPE {esc_lit}")
+                    } else {
+                        format!(
+                            "LOWER(CAST({q_col} AS CHAR)) LIKE LOWER({like_lit}) ESCAPE {esc_lit}"
+                        )
+                    }
+                }
+                SqlDialect::TSql => {
+                    if case_sensitive {
+                        format!(
+                            "CAST({q_col} AS NVARCHAR(MAX)) LIKE {like_lit} ESCAPE {esc_lit}"
+                        )
+                    } else {
+                        format!(
+                            "LOWER(CAST({q_col} AS NVARCHAR(MAX))) LIKE LOWER({like_lit}) ESCAPE {esc_lit}"
+                        )
+                    }
+                }
+                SqlDialect::Oracle => {
+                    if case_sensitive {
+                        format!("TO_CHAR({q_col}) LIKE {like_lit} ESCAPE {esc_lit}")
+                    } else {
+                        format!("LOWER(TO_CHAR({q_col})) LIKE LOWER({like_lit}) ESCAPE {esc_lit}")
+                    }
+                }
+                SqlDialect::Snowflake => {
+                    if case_sensitive {
+                        format!("TO_VARCHAR({q_col}) LIKE {like_lit} ESCAPE {esc_lit}")
+                    } else {
+                        format!(
+                            "LOWER(TO_VARCHAR({q_col})) LIKE LOWER({like_lit}) ESCAPE {esc_lit}"
+                        )
+                    }
+                }
+                SqlDialect::ClickHouse => {
+                    if case_sensitive {
+                        format!("position(toString({q_col}), {raw_lit}) > 0")
+                    } else {
+                        format!("positionCaseInsensitive(toString({q_col}), {raw_lit}) > 0")
+                    }
+                }
+                SqlDialect::BigQuery | SqlDialect::SpannerGoogleSql => {
+                    if case_sensitive {
+                        format!("STRPOS(CAST({q_col} AS STRING), {raw_lit}) > 0")
+                    } else {
+                        format!("STRPOS(LOWER(CAST({q_col} AS STRING)), LOWER({raw_lit})) > 0")
+                    }
+                }
+                SqlDialect::Ansi | SqlDialect::Athena | SqlDialect::Cql => {
+                    if case_sensitive {
+                        format!("CAST({q_col} AS VARCHAR) LIKE {like_lit} ESCAPE {esc_lit}")
+                    } else {
+                        format!(
+                            "LOWER(CAST({q_col} AS VARCHAR)) LIKE LOWER({like_lit}) ESCAPE {esc_lit}"
+                        )
+                    }
+                }
+            }
+        })
+        .collect();
+
+    let where_clause = predicates.join(" OR ");
+    match dialect {
+        SqlDialect::TSql => {
+            format!("SELECT TOP {limit} {q_select_cols} FROM {q_table} WHERE ({where_clause})")
+        }
+        SqlDialect::Oracle => {
+            format!(
+                "SELECT {q_select_cols} FROM {q_table} WHERE ({where_clause}) FETCH FIRST {limit} ROWS ONLY"
+            )
+        }
+        _ => {
+            format!("SELECT {q_select_cols} FROM {q_table} WHERE ({where_clause}) LIMIT {limit}")
+        }
+    }
+}
+
+fn format_row_preview(columns: &[String], row: &[Option<String>]) -> String {
+    let mut parts = Vec::new();
+    for (idx, col) in columns.iter().enumerate() {
+        let val = row.get(idx).and_then(|v| v.as_deref()).unwrap_or("NULL");
+        let compact = val.split_whitespace().collect::<Vec<_>>().join(" ");
+        parts.push(format!("{col}={compact}"));
+    }
+    truncate_chars(&parts.join(", "), MAX_SEARCH_PREVIEW_CHARS)
+}
+
+fn extract_match_snippet(text: &str, needle: &str, case_sensitive: bool) -> String {
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= MAX_SEARCH_PREVIEW_CHARS {
+        return compact;
+    }
+    let match_char_idx = if case_sensitive {
+        compact.find(needle).map(|b| compact[..b].chars().count())
+    } else {
+        let lower = compact.to_lowercase();
+        let needle_lower = needle.to_lowercase();
+        lower
+            .find(&needle_lower)
+            .map(|b| lower[..b].chars().count())
+    };
+    let Some(pos) = match_char_idx else {
+        return truncate_chars(&compact, MAX_SEARCH_PREVIEW_CHARS);
+    };
+    let start = pos.saturating_sub(60);
+    let chars: Vec<char> = compact.chars().collect();
+    let end = (start + MAX_SEARCH_PREVIEW_CHARS).min(chars.len());
+    let mut snippet: String = chars[start..end].iter().collect();
+    if start > 0 {
+        snippet.insert_str(0, "...");
+    }
+    if end < chars.len() {
+        snippet.push_str("...");
+    }
+    snippet
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
 }
 
 /// Export all saved connection profiles as strictly non-secret JSON (never reads OS Keychain).
@@ -12281,6 +13217,28 @@ pub fn diff_table_schemas(
     dialect: Option<String>,
 ) -> Result<SchemaDiffResult, IpcError> {
     diff_table_schemas_impl(&source_table, &target_table, dialect.as_deref()).map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn diff_schemas_ipc(
+    state: State<'_, AppState>,
+    request: DiffSchemasIpcRequest,
+) -> Result<SchemaDiffReport, IpcError> {
+    diff_schemas_ipc_impl(&state, request)
+        .await
+        .map_err(redact_cairn_error)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn search_database_fulltext(
+    state: State<'_, AppState>,
+    request: DatabaseSearchRequest,
+) -> Result<DatabaseSearchResponse, IpcError> {
+    search_database_fulltext_impl(&state, request)
+        .await
+        .map_err(redact_cairn_error)
+        .map_err(Into::into)
 }
 
 #[tauri::command]

@@ -180,6 +180,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::get_statement_at_cursor,
             commands::build_ddl_sql,
             commands::diff_table_schemas,
+            commands::diff_schemas_ipc,
+            commands::search_database_fulltext,
             commands::export_sql_dump_to_file,
             commands::export_profiles_json,
             commands::import_profiles_json,

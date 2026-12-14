@@ -503,7 +503,7 @@ describe("Round-6 BYOK AI Assistant UI & Store", () => {
       sendBtn.click();
     });
 
-    // DataGrip AI Security Layer: first schema read requires explicit inline approval
+    // AI Security Layer: first schema read requires explicit inline approval
     const schemaPermCard = container.querySelector('[data-testid="ai-permission-card"]');
     expect(schemaPermCard).not.toBeNull();
     expect(assistCalls).toHaveLength(0);

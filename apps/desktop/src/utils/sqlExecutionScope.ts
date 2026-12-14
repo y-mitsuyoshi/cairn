@@ -1,5 +1,5 @@
 /**
- * DataGrip-grade SQL execution scope resolution, comment-driven result tab naming,
+ * Smart SQL execution scope resolution, comment-driven result tab naming,
  * and script structure outline parsing.
  *
  * All scanning respects:
@@ -466,7 +466,7 @@ export function extractExplicitCommentName(sql: string): string | null {
 }
 
 /**
- * Resolve the exact SQL target to execute according to DataGrip-style smart execution modes.
+ * Resolve the exact SQL target to execute according to smart execution modes.
  */
 export function extractExecutionTarget(
   sql: string,

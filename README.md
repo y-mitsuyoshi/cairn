@@ -2,19 +2,19 @@
 
 Cross-platform (Windows / macOS / Linux), high-performance, high-security **Apache-2.0 open-core** multi-paradigm database client built with **Tauri v2**, **Rust**, **Apache Arrow IPC**, and **React 19 / TypeScript**.
 
-## Supported Databases (20 Engines)
+## Supported Databases
 
 `cairn` treats three database paradigms as first-class citizens without forcing NoSQL stores into flat relational grids:
 
-1. **Relational SQL (`RelationalDriver`)**:
+1. **Relational & Analytical SQL (`RelationalDriver`)**:
    - **PostgreSQL**, **CockroachDB**, **Amazon Redshift** (`tokio-postgres` + Pure Rust `rustls`)
    - **MySQL**, **MariaDB**, **TiDB** (`mysql_async` + Pure Rust `rustls`, with TiDB dialect awareness)
-   - **SQLite** (`rusqlite` `bundled`, `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only` + `SQLITE_LIMIT_ATTACHED = 0`)
-   - **LibSQL / Turso**, **SQL Server (TDS 7.4/8.0)**, **ClickHouse**, **Google BigQuery**, **Cassandra / ScyllaDB (CQL v4)**
+   - **SQLite** (`rusqlite` `bundled`, `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only` + `SQLITE_LIMIT_ATTACHED = 0`) & **DuckDB**
+   - **LibSQL / Turso**, **SQL Server (TDS 7.4/8.0)**, **ClickHouse**, **Google BigQuery**, **Snowflake**, **Amazon Athena**, **Oracle (ORDS / REST)**, **Apache Cassandra / ScyllaDB (CQL v4)**
    - **Google Cloud Spanner** (out-of-process Sidecar plugin `plugins/cairn-plugin-spanner` over `CRNP` JSON-RPC 2.0 + Arrow IPC stdio framing, GoogleSQL & PostgreSQL dialects, Stale Read, Interleaved Tables)
 2. **Document & Search (`DocumentDriver`)**:
    - **MongoDB** (`mongodb >= 3.10.2`, `rustls-tls`, Extended JSON -> `0600` NDJSON spill pager, `maxTimeMS` + `killOp` cancellation, JSON Tree / Flatten Table view)
-   - **Elasticsearch / OpenSearch**, **Amazon DynamoDB** (AWS SigV4), **Apache CouchDB**
+   - **Elasticsearch / OpenSearch**, **Amazon DynamoDB** (AWS SigV4), **Azure Cosmos DB**, **Google Cloud Firestore**, **Apache CouchDB**
 3. **Key-Value & Cache (`KeyValueDriver`)**:
    - **Redis / Valkey** (`redis >= 1.7`, `rustls`, Standalone / Cluster / Sentinel, cursor-based `SCAN` enforced with clamped `COUNT`, `KEYS *` auto-execution structurally forbidden, virtual prefix tree browser & CLI)
    - **Memcached**
@@ -24,7 +24,7 @@ Cross-platform (Windows / macOS / Linux), high-performance, high-security **Apac
 - **Multi-Connection Tabs & Workspace Modes**: Switch cleanly across `Content`, `Structure`, `Relations`, `Table Info`, **`ER Diagram`**, and `Query` views with color tags, favorites, folders, and 4 languages (`en`, `ja`, `zh-CN`, `es`) in Warm Cairn Light & Dark themes.
 - **Graphical Interactive ER Diagram**: Draggable table nodes, FK topological auto-layout, crow's-foot cardinality (`1:1`, `1:N`, `0..N`), zoom/pan + interactive minimap, 1-hop relationship focus inspector, and standalone **SVG / PNG / Mermaid (`erDiagram`)** export.
 - **High-Speed Virtual Grid & Safe Staged Editing**: 60fps Arrow-backed virtual scroll, vertical Row Form, Quick Look, inline diff staging with transactional SQL/JSON preview, Visual EXPLAIN plan tree, Schema & Data Diff, and streaming CSV/JSON/SQL export & import.
-- **VS Code-Style In-App Updates & Cloudflare LP**: Background update checks (strictly disabled in Air-Gapped mode), status bar badges, non-intrusive toast notifications, Ed25519 signature verification (`requireSignedVersion = true`), and a 4-language Cloudflare Workers LP & release proxy in `apps/web/`.
+- **Non-Intrusive In-App Updates & Cloudflare Landing Page**: Background update checks (strictly disabled in Air-Gapped mode), status bar badges, non-intrusive toast notifications, Ed25519 signature verification (`requireSignedVersion = true`), and a 4-language Cloudflare Workers LP & release proxy in `apps/web/`.
 
 ## Security, Privacy & Code Signing
 
@@ -69,3 +69,10 @@ pnpm typecheck
 pnpm test
 pnpm build
 ```
+
+## License & Trademarks
+
+- **License**: `cairn` is licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+- **Clean-Room & Open Standards**: Built-in drivers, protocol codecs, and exporters are independent clean-room implementations against publicly documented wire protocols, REST APIs, and open standards with zero proprietary vendor SDKs. See [`NOTICE`](NOTICE).
+- **Trademarks & Non-Affiliation**: All third-party database, cloud, and AI provider names are trademarks of their respective owners. `cairn` is an independent open-source project and is not affiliated with, endorsed by, or sponsored by any third-party vendor. See [`TRADEMARKS.md`](TRADEMARKS.md).
+- **Privacy**: Zero telemetry, OS keychain secret isolation, and fail-closed Air-Gapped offline mode. See [`PRIVACY.md`](PRIVACY.md).

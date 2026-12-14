@@ -19,10 +19,13 @@ import {
 } from "../store/stagingStore";
 import { useToastStore } from "../store/toastStore";
 import {
+  type BackendExportFormat,
   COPY_ROW_WARN_LIMIT,
   type ExportFormat,
+  downloadBinaryFile,
   downloadTextFile,
   exportArrowPage,
+  exportArrowPageXlsx,
   formatAsMarkdownTable,
   formatAsSqlInClause,
   formatAsTsv,
@@ -46,6 +49,14 @@ import {
   listSchemaTableNames,
 } from "../utils/sqlUtils";
 import {
+  buildFkJumpQuery,
+  buildReverseFkJumpQuery,
+  computeCellSelectionStats,
+  computePinnedColumnOffsets,
+  formatAggregateNumber,
+} from "../utils/gridAnalytics";
+import { ResultChartView } from "./results/ResultChartView";
+import {
   IconArrowLeft,
   IconBarChart,
   IconChevronDown,
@@ -57,10 +68,36 @@ import {
   IconLink,
   IconPin,
   IconPlus,
+  IconTable,
   IconView,
 } from "./ui/Icons";
 import { ModalShell } from "./ui/ModalShell";
 import { PopoverMenu } from "./ui/PopoverMenu";
+
+export interface GridForeignKeyRef {
+  columnName: string;
+  referencedTable: string;
+  referencedColumn: string;
+  referencedSchema?: string | undefined;
+}
+
+export interface GridReverseForeignKeyRef {
+  fromTable: string;
+  fromColumn: string;
+  fromSchema?: string | undefined;
+  localColumn: string;
+}
+
+export interface GridFkJumpPayload {
+  targetSchema?: string | undefined;
+  targetTable: string;
+  targetColumn: string;
+  value: unknown;
+  sql: string;
+  label: string;
+  direction?: "outgoing" | "incoming" | undefined;
+  inNewTab?: boolean | undefined;
+}
 
 export interface VirtualResultGridProps {
   meta: QueryResultMeta | null;
@@ -69,8 +106,11 @@ export interface VirtualResultGridProps {
   pageOffset: number;
   pageSize: number;
   engine?: EngineId | undefined;
+  dialect?: string | undefined;
   spannerDialect?: SpannerDialectKind | undefined;
   schema?: RelationalSchema | null | undefined;
+  foreignKeys?: ReadonlyArray<GridForeignKeyRef> | undefined;
+  reverseForeignKeys?: ReadonlyArray<GridReverseForeignKeyRef> | undefined;
   readOnly?: boolean | undefined;
   isLoading?: boolean | undefined;
   fkNavHistory?: FkBreadcrumbEntry[] | undefined;
@@ -78,6 +118,7 @@ export interface VirtualResultGridProps {
   onFetchCachePage?: ((pageIndex: number) => Promise<DecodedArrowPage | null> | void) | undefined;
   onComputeColumnStats?: ((colIdx: number) => Promise<ColumnStats | null>) | undefined;
   onRunVisualSql?: ((sql: string) => void) | undefined;
+  onFkJump?: ((payload: GridFkJumpPayload) => void) | undefined;
   onNavigateFk?: ((targetTable: string, sql: string, inNewTab: boolean) => void) | undefined;
   onFkBack?: (() => void) | undefined;
   onExport?: ((format: ExportFormat, content: string) => void) | undefined;
@@ -85,7 +126,7 @@ export interface VirtualResultGridProps {
     | ((format: ExportFormat, scope: "page" | "all", csvFormulaGuard: boolean) => void)
     | undefined;
   onExportToFile?:
-    | ((format: ExportFormat, fileName: string, csvFormulaGuard: boolean) => void)
+    | ((format: BackendExportFormat, fileName: string, csvFormulaGuard: boolean) => void)
     | undefined;
   onExportSqlDump?: (() => void) | undefined;
 }
@@ -223,8 +264,29 @@ function computeLocalColumnStats(
   };
 }
 
+interface ResolvedOutgoingFk {
+  columnName: string;
+  referencedTable: string;
+  referencedColumn: string;
+  referencedSchema?: string | undefined;
+  legacyMeta?: ForeignKeyMeta | undefined;
+}
+
+interface MultiCellCoord {
+  absRowIndex: number;
+  pageIndex: number;
+  rowInPage: number;
+  colIdx: number;
+}
+
+interface CellClickModifiers {
+  shiftKey: boolean;
+  ctrlOrMeta: boolean;
+}
+
 interface GridRowProps {
   displayRowNum: number;
+  visRowIndex: number;
   absRowIndex: number;
   rowInPage: number;
   pageIndex: number;
@@ -244,7 +306,18 @@ interface GridRowProps {
   readOnly: boolean;
   updates: Record<string, StagedCellUpdate>;
   selectedColIdx: number | null;
-  fkByColName: Map<string, ForeignKeyMeta>;
+  multiSelectedCols: ReadonlySet<number> | undefined;
+  canJumpFk: boolean;
+  fkByColName: Map<string, ResolvedOutgoingFk>;
+  reverseFksByColName: Map<string, GridReverseForeignKeyRef[]>;
+  onCellClick: (
+    visRowIndex: number,
+    absRowIndex: number,
+    pageIndex: number,
+    rowInPage: number,
+    colIdx: number,
+    mods: CellClickModifiers,
+  ) => void;
   onSelectCell: (
     absRowIndex: number,
     pageIndex: number,
@@ -252,12 +325,25 @@ interface GridRowProps {
     colIdx: number,
     focusEditor: boolean,
   ) => void;
-  onJumpFk: (fk: ForeignKeyMeta, rowCells: (string | null)[], inNewTab: boolean) => void;
+  onJumpFk: (
+    fk: ResolvedOutgoingFk,
+    rowCells: (string | null)[],
+    displayedValue: string | null,
+    colType: string,
+    inNewTab: boolean,
+  ) => void;
+  onJumpReverseFk: (
+    ref: GridReverseForeignKeyRef,
+    displayedValue: string | null,
+    colType: string,
+    inNewTab: boolean,
+  ) => void;
   onToggleDeleteRow: (absRowIndex: number, pageIndex: number, rowInPage: number) => void;
 }
 
 const GridRow = memo(function GridRow({
   displayRowNum,
+  visRowIndex,
   absRowIndex,
   rowInPage,
   pageIndex,
@@ -277,9 +363,14 @@ const GridRow = memo(function GridRow({
   readOnly,
   updates,
   selectedColIdx,
+  multiSelectedCols,
+  canJumpFk,
   fkByColName,
+  reverseFksByColName,
+  onCellClick,
   onSelectCell,
   onJumpFk,
+  onJumpReverseFk,
   onToggleDeleteRow,
 }: GridRowProps) {
   const isOdd = displayRowNum % 2 === 1;
@@ -312,8 +403,13 @@ const GridRow = memo(function GridRow({
     const displayed = staged ? staged.nextValue : original;
     const cellMeta = classifyCellType(col.typeLabel, displayed);
     const isSelected = selectedColIdx === colIdx;
+    const isMultiSelected = multiSelectedCols?.has(colIdx) ?? false;
     const isLastPinned = isPinned && pinnedColIndices[pinnedColIndices.length - 1] === colIdx;
-    const fkMeta = displayed !== null ? fkByColName.get(col.name.toLowerCase()) : undefined;
+    const lowerColName = col.name.toLowerCase();
+    const fkMeta = displayed !== null ? fkByColName.get(lowerColName) : undefined;
+    const reverseFks =
+      displayed !== null && canJumpFk ? reverseFksByColName.get(lowerColName) : undefined;
+    const primaryReverseFk = reverseFks?.[0];
 
     // Warm Cairn calm cells: keep subtle badges ONLY for NULL, JSON, HEX/Binary (zero I64/DEC confetti)
     const showCalmBadge =
@@ -323,34 +419,50 @@ const GridRow = memo(function GridRow({
       <div
         key={colIdx}
         role="gridcell"
-        aria-selected={isSelected}
+        aria-selected={isSelected || isMultiSelected}
+        data-row-idx={absRowIndex}
+        data-col-idx={colIdx}
         style={{
           width: `${width}px`,
           ...(stickyLeft !== undefined ? { left: `${stickyLeft}px` } : {}),
         }}
         onClick={(e) => {
-          if (fkMeta && (e.ctrlKey || e.metaKey)) {
+          if (fkMeta && canJumpFk && (e.ctrlKey || e.metaKey) && !e.shiftKey) {
             e.preventDefault();
-            onJumpFk(fkMeta, rowCells, true);
+            onJumpFk(fkMeta, rowCells, displayed, col.typeLabel, true);
             return;
           }
-          onSelectCell(absRowIndex, pageIndex, rowInPage, colIdx, false);
+          if (e.shiftKey) {
+            e.preventDefault();
+          }
+          onCellClick(visRowIndex, absRowIndex, pageIndex, rowInPage, colIdx, {
+            shiftKey: e.shiftKey,
+            ctrlOrMeta: e.ctrlKey || e.metaKey,
+          });
         }}
         onDoubleClick={() => onSelectCell(absRowIndex, pageIndex, rowInPage, colIdx, true)}
         className={`group/cell flex shrink-0 cursor-pointer items-center gap-1.5 truncate border-r border-[var(--border-subtle)]/70 px-3 py-1 tabular-nums ${
           cellMeta.rightAlign ? "justify-end text-right" : ""
-        } ${isSelected ? "ring-1 ring-inset ring-[var(--accent)]" : ""} ${
+        } ${
+          isSelected
+            ? "ring-1 ring-inset ring-[var(--accent)]"
+            : isMultiSelected
+              ? "ring-1 ring-inset ring-[var(--accent)]/60"
+              : ""
+        } ${
           isPinned
             ? `sticky z-10 ${isLastPinned ? "shadow-[2px_0_6px_-2px_rgba(0,0,0,0.18)]" : ""}`
             : ""
         } ${
-          staged
-            ? "bg-[var(--env-staging-soft)] text-[var(--text-primary)]"
-            : isPinned
-              ? isOdd
-                ? "bg-[var(--bg-zebra)] text-[var(--text-primary)]"
-                : "bg-[var(--bg-surface)] text-[var(--text-primary)]"
-              : "text-[var(--text-primary)]"
+          isMultiSelected
+            ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
+            : staged
+              ? "bg-[var(--env-staging-soft)] text-[var(--text-primary)]"
+              : isPinned
+                ? isOdd
+                  ? "bg-[var(--bg-zebra)] text-[var(--text-primary)]"
+                  : "bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                : "text-[var(--text-primary)]"
         }`}
         title={displayed ?? "NULL"}
       >
@@ -375,15 +487,38 @@ const GridRow = memo(function GridRow({
             {fkMeta && (
               <button
                 type="button"
-                aria-label={`Jump to ${fkMeta.referenced_table}`}
-                title={`Go to ${fkMeta.referenced_table} (Ctrl/⌘+Click for new tab)`}
+                data-testid="fk-jump-btn"
+                aria-label={`Jump to ${fkMeta.referencedTable}`}
+                title={`Go to ${fkMeta.referencedTable}.${fkMeta.referencedColumn} (Ctrl/⌘+Click for new tab)`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onJumpFk(fkMeta, rowCells, e.ctrlKey || e.metaKey);
+                  onJumpFk(fkMeta, rowCells, displayed, col.typeLabel, e.ctrlKey || e.metaKey);
                 }}
-                className="ml-auto shrink-0 rounded p-0.5 text-[var(--status-info)] opacity-0 transition hover:bg-[var(--status-info-soft)] group-hover/cell:opacity-100"
+                className="ml-auto shrink-0 rounded p-0.5 text-[var(--status-info)] opacity-0 transition hover:bg-[var(--status-info-soft)] focus:opacity-100 group-hover/cell:opacity-100"
               >
                 <IconLink size={11} />
+              </button>
+            )}
+            {primaryReverseFk && (
+              <button
+                type="button"
+                data-testid="reverse-fk-jump-btn"
+                aria-label={`Inspect referencing rows in ${primaryReverseFk.fromTable}`}
+                title={`Referencing rows: ${reverseFks!
+                  .map((r) => `${r.fromTable}.${r.fromColumn}`)
+                  .join(", ")}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onJumpReverseFk(
+                    primaryReverseFk,
+                    displayed,
+                    col.typeLabel,
+                    e.ctrlKey || e.metaKey,
+                  );
+                }}
+                className={`${fkMeta ? "" : "ml-auto "}shrink-0 rounded px-1 py-0.5 font-sans text-[10px] font-medium text-[var(--accent)] opacity-0 transition hover:bg-[var(--accent-soft)] focus:opacity-100 group-hover/cell:opacity-100`}
+              >
+                ←{reverseFks && reverseFks.length > 1 ? reverseFks.length : ""}
               </button>
             )}
           </>
@@ -458,8 +593,11 @@ export function VirtualResultGrid({
   pageOffset,
   pageSize,
   engine = "sqlite",
+  dialect,
   spannerDialect,
   schema,
+  foreignKeys,
+  reverseForeignKeys,
   readOnly = false,
   isLoading = false,
   fkNavHistory = [],
@@ -467,6 +605,7 @@ export function VirtualResultGrid({
   onFetchCachePage,
   onComputeColumnStats,
   onRunVisualSql,
+  onFkJump,
   onNavigateFk,
   onFkBack,
   onExport,
@@ -482,11 +621,19 @@ export function VirtualResultGrid({
   const statsReqSeqRef = useRef(0);
 
   const [selectedCell, setSelectedCell] = useState<SelectedCellCoord | null>(null);
+  const [selectionAnchor, setSelectionAnchor] = useState<{
+    visRow: number;
+    colIdx: number;
+  } | null>(null);
+  const [multiSelectedCells, setMultiSelectedCells] = useState<Map<string, MultiCellCoord>>(
+    () => new Map(),
+  );
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorMode, setInspectorMode] = useState<"cell" | "row_form">("cell");
   const [inspectorWidthPx, setInspectorWidthPx] = useState(356);
   const [quickLookOpen, setQuickLookOpen] = useState(false);
   const [transposed, setTransposed] = useState(false);
+  const [viewMode, setViewMode] = useState<"table" | "chart">("table");
 
   const [draftEdit, setDraftEdit] = useState<string>("");
   const [draftIsNull, setDraftIsNull] = useState(false);
@@ -508,7 +655,7 @@ export function VirtualResultGrid({
     error: string | null;
   } | null>(null);
 
-  // Visual Filter & Sort SQL Builder state (TablePlus AND/OR)
+  // Visual Filter & Sort SQL Builder state (AND/OR multi-condition)
   const [visualBarOpen, setVisualBarOpen] = useState(false);
   const [visualCombinator, setVisualCombinator] = useState<VisualFilterCombinator>("AND");
   const [visualFilters, setVisualFilters] = useState<VisualFilterChip[]>([]);
@@ -532,18 +679,93 @@ export function VirtualResultGrid({
   const columns = pageData?.columns ?? [];
   const schemaTables = useMemo(() => listSchemaTableNames(schema), [schema]);
 
-  // Active table FK lookup for DataGrip FK Cell Jump
+  const effectiveDialect = useMemo(
+    () =>
+      dialect ??
+      (engine === "cloud_spanner" && spannerDialect === "postgres" ? "postgres" : engine),
+    [dialect, engine, spannerDialect],
+  );
+  const canJumpFk = Boolean(onFkJump || onNavigateFk);
+
+  // Active table FK lookup for FK Cell Jump (merges schema FKs + explicit foreignKeys prop)
   const activeTableMeta = useMemo(() => findTableMeta(schema, tableName), [schema, tableName]);
   const fkByColName = useMemo(() => {
-    const map = new Map<string, ForeignKeyMeta>();
-    const fks = activeTableMeta?.table.foreign_keys ?? [];
-    for (const fk of fks) {
-      for (const col of fk.columns) {
-        map.set(col.toLowerCase(), fk);
+    const map = new Map<string, ResolvedOutgoingFk>();
+    const schemaFks = activeTableMeta?.table.foreign_keys ?? [];
+    for (const fk of schemaFks) {
+      for (let i = 0; i < fk.columns.length; i += 1) {
+        const col = fk.columns[i];
+        const refCol = fk.referenced_columns[i] ?? col;
+        if (!col || !refCol) continue;
+        map.set(col.toLowerCase(), {
+          columnName: col,
+          referencedTable: fk.referenced_table,
+          referencedColumn: refCol,
+          legacyMeta: fk,
+        });
+      }
+    }
+    if (foreignKeys) {
+      for (const fk of foreignKeys) {
+        map.set(fk.columnName.toLowerCase(), {
+          columnName: fk.columnName,
+          referencedTable: fk.referencedTable,
+          referencedColumn: fk.referencedColumn,
+          ...(fk.referencedSchema ? { referencedSchema: fk.referencedSchema } : {}),
+        });
       }
     }
     return map;
-  }, [activeTableMeta]);
+  }, [activeTableMeta, foreignKeys]);
+
+  // Reverse FK lookup (incoming references to current table's PK/local columns)
+  const reverseFksByColName = useMemo(() => {
+    const map = new Map<string, GridReverseForeignKeyRef[]>();
+    const addRef = (ref: GridReverseForeignKeyRef) => {
+      const key = ref.localColumn.toLowerCase();
+      const list = map.get(key) ?? [];
+      const dup = list.some(
+        (item) =>
+          item.fromTable.toLowerCase() === ref.fromTable.toLowerCase() &&
+          item.fromColumn.toLowerCase() === ref.fromColumn.toLowerCase() &&
+          (item.fromSchema ?? "").toLowerCase() === (ref.fromSchema ?? "").toLowerCase(),
+      );
+      if (!dup) {
+        list.push(ref);
+        map.set(key, list);
+      }
+    };
+
+    if (schema && activeTableMeta) {
+      const targetNameLower = activeTableMeta.table.name.toLowerCase();
+      for (const ns of schema.namespaces) {
+        for (const tbl of ns.tables) {
+          for (const fk of tbl.foreign_keys ?? []) {
+            const refTableBare = fk.referenced_table.split(".").pop()?.toLowerCase() ?? "";
+            if (refTableBare !== targetNameLower) continue;
+            for (let i = 0; i < fk.columns.length; i += 1) {
+              const fromCol = fk.columns[i];
+              const localCol = fk.referenced_columns[i] ?? fromCol;
+              if (!fromCol || !localCol) continue;
+              addRef({
+                fromTable: tbl.name,
+                fromColumn: fromCol,
+                ...(ns.name ? { fromSchema: ns.name } : {}),
+                localColumn: localCol,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    if (reverseForeignKeys) {
+      for (const ref of reverseForeignKeys) {
+        addRef(ref);
+      }
+    }
+    return map;
+  }, [schema, activeTableMeta, reverseForeignKeys]);
 
   useEffect(() => {
     return () => {
@@ -555,6 +777,8 @@ export function VirtualResultGrid({
   useEffect(() => {
     statsReqSeqRef.current += 1;
     setSelectedCell(null);
+    setSelectionAnchor(null);
+    setMultiSelectedCells((prev) => (prev.size > 0 ? new Map() : prev));
     setQuickLookOpen(false);
     setStatsState(null);
     requestedPagesRef.current.clear();
@@ -575,6 +799,9 @@ export function VirtualResultGrid({
     setVisualFilters([]);
     setVisualSorts([]);
     setTransposed(false);
+    setViewMode("table");
+    setSelectionAnchor(null);
+    setMultiSelectedCells((prev) => (prev.size > 0 ? new Map() : prev));
   }, [colSignature, columns.length]);
 
   const pkResolution = useMemo(() => {
@@ -722,10 +949,12 @@ export function VirtualResultGrid({
     [columns, colWidths],
   );
 
-  const pinnedColIndices = useMemo(
-    () => pinnedCols.filter((idx) => idx >= 0 && idx < columns.length),
-    [pinnedCols, columns.length],
-  );
+  const pinnedColIndices = useMemo(() => {
+    const uniqueSorted = Array.from(
+      new Set(pinnedCols.filter((idx) => idx >= 0 && idx < columns.length)),
+    ).sort((a, b) => a - b);
+    return uniqueSorted;
+  }, [pinnedCols, columns.length]);
 
   const unpinnedColIndices = useMemo(() => {
     const pinnedSet = new Set(pinnedColIndices);
@@ -736,15 +965,37 @@ export function VirtualResultGrid({
     return result;
   }, [columns.length, pinnedColIndices]);
 
+  const visualColOrder = useMemo(
+    () => [...pinnedColIndices, ...unpinnedColIndices],
+    [pinnedColIndices, unpinnedColIndices],
+  );
+
   const pinnedLeftOffsets = useMemo(() => {
+    const colNames = columns.map((c, idx) => `${c.name}__${idx}`);
+    const pinnedNameSet = new Set(pinnedColIndices.map((idx) => colNames[idx] ?? ""));
+    const widthByKey: Record<string, number> = {};
+    for (let i = 0; i < columns.length; i += 1) {
+      const key = colNames[i];
+      if (key !== undefined) {
+        widthByKey[key] = effectiveColWidths[i] ?? DEFAULT_COL_WIDTH;
+      }
+    }
+    const offsetsByName = computePinnedColumnOffsets(
+      colNames,
+      pinnedNameSet,
+      widthByKey,
+      DEFAULT_COL_WIDTH,
+      ROW_NUM_COL_WIDTH,
+    );
     const map: Record<number, number> = {};
-    let left = ROW_NUM_COL_WIDTH;
     for (const idx of pinnedColIndices) {
-      map[idx] = left;
-      left += effectiveColWidths[idx] ?? DEFAULT_COL_WIDTH;
+      const key = colNames[idx];
+      if (key !== undefined && offsetsByName[key] !== undefined) {
+        map[idx] = offsetsByName[key];
+      }
     }
     return map;
-  }, [pinnedColIndices, effectiveColWidths]);
+  }, [columns, pinnedColIndices, effectiveColWidths]);
 
   const totalWidth = useMemo(
     () => ROW_NUM_COL_WIDTH + effectiveColWidths.reduce((acc, w) => acc + w, 0),
@@ -892,51 +1143,269 @@ export function VirtualResultGrid({
     [columns, getPageByIndex, computeRowIdentity, updates, readOnly],
   );
 
-  const handleJumpFk = useCallback(
-    (fk: ForeignKeyMeta, rowCells: (string | null)[], inNewTab: boolean) => {
-      if (!onNavigateFk) return;
-      const predicates: string[] = [];
-      for (let i = 0; i < fk.columns.length; i += 1) {
-        const srcCol = fk.columns[i];
-        const refCol = fk.referenced_columns[i] ?? srcCol;
-        if (!srcCol || !refCol) continue;
-        const idx = columns.findIndex((c) => c.name.toLowerCase() === srcCol.toLowerCase());
-        if (idx === -1) {
-          useToastStore
-            .getState()
-            .pushToast(
-              `Cannot follow composite FK: column "${srcCol}" is not in the current result projection.`,
-              "warning",
-              3500,
-            );
-          return;
+  const handleCellClick = useCallback(
+    (
+      visRowIndex: number,
+      absRowIndex: number,
+      pIdx: number,
+      rowInPage: number,
+      colIdx: number,
+      mods: CellClickModifiers,
+    ) => {
+      if (mods.shiftKey && selectionAnchor) {
+        const rMin = Math.min(selectionAnchor.visRow, visRowIndex);
+        const rMax = Math.max(selectionAnchor.visRow, visRowIndex);
+        const anchorVisCol = visualColOrder.indexOf(selectionAnchor.colIdx);
+        const targetVisCol = visualColOrder.indexOf(colIdx);
+        const cMin = Math.min(anchorVisCol >= 0 ? anchorVisCol : 0, targetVisCol >= 0 ? targetVisCol : 0);
+        const cMax = Math.max(anchorVisCol >= 0 ? anchorVisCol : 0, targetVisCol >= 0 ? targetVisCol : 0);
+
+        const MAX_SELECTION_CELLS = 20_000;
+        const nextMap = new Map<string, MultiCellCoord>();
+
+        outer: for (let vr = rMin; vr <= rMax; vr += 1) {
+          let rAbs: number;
+          let rPage: number;
+          let rInPage: number;
+          if (continuousMode) {
+            rAbs = vr;
+            rPage = Math.floor(vr / Math.max(1, pageSize));
+            rInPage = vr % Math.max(1, pageSize);
+            if (!getPageByIndex(rPage)?.rows[rInPage]) continue;
+          } else {
+            const origIdx = visibleRowIndices[vr];
+            if (origIdx === undefined) continue;
+            rAbs = pageOffset + origIdx;
+            rPage = currentPageIdx;
+            rInPage = origIdx;
+          }
+          for (let vc = cMin; vc <= cMax; vc += 1) {
+            const cIdx = visualColOrder[vc];
+            if (cIdx === undefined) continue;
+            nextMap.set(`${rAbs}:${cIdx}`, {
+              absRowIndex: rAbs,
+              pageIndex: rPage,
+              rowInPage: rInPage,
+              colIdx: cIdx,
+            });
+            if (nextMap.size >= MAX_SELECTION_CELLS) break outer;
+          }
         }
-        const colType = columns[idx]?.typeLabel;
-        const val = rowCells[idx] ?? null;
-        const refIdent = quoteSqlIdentifier(refCol, engine, spannerDialect);
-        if (val === null) {
-          predicates.push(`${refIdent} IS NULL`);
-        } else if (
-          isNumericSqlType(colType) &&
-          PURE_INT_RE.test(val.trim()) &&
-          val.trim().length <= 18
-        ) {
-          predicates.push(`${refIdent} = ${val.trim()}`);
-        } else {
-          predicates.push(`${refIdent} = ${formatSqlLiteral(val, engine, spannerDialect)}`);
-        }
+        setMultiSelectedCells(nextMap);
+        handleSelectCell(absRowIndex, pIdx, rowInPage, colIdx, false);
+        return;
       }
-      if (predicates.length === 0) return;
-      const sql = buildSelectLimitSql({
-        engine,
-        tableName: fk.referenced_table,
-        ...(spannerDialect ? { spannerDialect } : {}),
-        whereClause: predicates.join(" AND "),
-        limit: 100,
-      });
-      onNavigateFk(fk.referenced_table, sql, inNewTab);
+
+      if (mods.ctrlOrMeta) {
+        setMultiSelectedCells((prev) => {
+          const next = new Map(prev);
+          if (next.size === 0 && selectedCell) {
+            next.set(`${selectedCell.absRowIndex}:${selectedCell.colIdx}`, {
+              absRowIndex: selectedCell.absRowIndex,
+              pageIndex: selectedCell.pageIndex,
+              rowInPage: selectedCell.rowInPage,
+              colIdx: selectedCell.colIdx,
+            });
+          }
+          const key = `${absRowIndex}:${colIdx}`;
+          if (next.has(key)) {
+            next.delete(key);
+          } else {
+            next.set(key, { absRowIndex, pageIndex: pIdx, rowInPage, colIdx });
+          }
+          return next;
+        });
+        setSelectionAnchor({ visRow: visRowIndex, colIdx });
+        handleSelectCell(absRowIndex, pIdx, rowInPage, colIdx, false);
+        return;
+      }
+
+      setMultiSelectedCells((prev) => (prev.size > 0 ? new Map() : prev));
+      setSelectionAnchor({ visRow: visRowIndex, colIdx });
+      handleSelectCell(absRowIndex, pIdx, rowInPage, colIdx, false);
     },
-    [columns, engine, spannerDialect, onNavigateFk],
+    [
+      selectionAnchor,
+      visualColOrder,
+      continuousMode,
+      pageSize,
+      getPageByIndex,
+      visibleRowIndices,
+      pageOffset,
+      currentPageIdx,
+      selectedCell,
+      handleSelectCell,
+    ],
+  );
+
+  const multiSelectedByRow = useMemo(() => {
+    if (multiSelectedCells.size < 2) return null;
+    const byRow = new Map<number, Set<number>>();
+    for (const coord of multiSelectedCells.values()) {
+      let set = byRow.get(coord.absRowIndex);
+      if (!set) {
+        set = new Set<number>();
+        byRow.set(coord.absRowIndex, set);
+      }
+      set.add(coord.colIdx);
+    }
+    return byRow;
+  }, [multiSelectedCells]);
+
+  const selectionStats = useMemo(() => {
+    if (multiSelectedCells.size < 2) return null;
+    const values: unknown[] = [];
+    for (const coord of multiSelectedCells.values()) {
+      const col = columns[coord.colIdx];
+      const page = getPageByIndex(coord.pageIndex);
+      const rowCells = page?.rows[coord.rowInPage];
+      if (!col || !rowCells) continue;
+      const ident = computeRowIdentity(rowCells, coord.absRowIndex);
+      const staged = updates[`${ident.rowKey}::${col.name}`];
+      values.push(staged ? staged.nextValue : (rowCells[coord.colIdx] ?? null));
+    }
+    return values.length >= 2 ? computeCellSelectionStats(values) : null;
+  }, [multiSelectedCells, columns, getPageByIndex, computeRowIdentity, updates]);
+
+  const chartRows = useMemo(() => {
+    if (viewMode !== "chart") return [];
+    return visibleRowIndices.map((idx) =>
+      getEffectiveRowCells(rows[idx] ?? [], pageOffset + idx),
+    );
+  }, [viewMode, visibleRowIndices, rows, pageOffset, getEffectiveRowCells]);
+
+  const coerceFkLiteralValue = useCallback((val: string | null, colType?: string): unknown => {
+    if (val === null) return null;
+    const trimmed = val.trim();
+    if (isNumericSqlType(colType) && PURE_INT_RE.test(trimmed)) {
+      try {
+        return BigInt(trimmed);
+      } catch {
+        return val;
+      }
+    }
+    return val;
+  }, []);
+
+  const handleJumpFk = useCallback(
+    (
+      fk: ResolvedOutgoingFk,
+      rowCells: (string | null)[],
+      displayedValue: string | null,
+      colType: string,
+      inNewTab: boolean,
+    ) => {
+      if (!onFkJump && !onNavigateFk) return;
+
+      // Multi-column composite FK from schema
+      if (fk.legacyMeta && fk.legacyMeta.columns.length > 1) {
+        const predicates: string[] = [];
+        for (let i = 0; i < fk.legacyMeta.columns.length; i += 1) {
+          const srcCol = fk.legacyMeta.columns[i];
+          const refCol = fk.legacyMeta.referenced_columns[i] ?? srcCol;
+          if (!srcCol || !refCol) continue;
+          const idx = columns.findIndex((c) => c.name.toLowerCase() === srcCol.toLowerCase());
+          if (idx === -1) {
+            useToastStore
+              .getState()
+              .pushToast(
+                `Cannot follow composite FK: column "${srcCol}" is not in the current result projection.`,
+                "warning",
+                3500,
+              );
+            return;
+          }
+          const cType = columns[idx]?.typeLabel;
+          const val = rowCells[idx] ?? null;
+          const refIdent = quoteSqlIdentifier(refCol, engine, spannerDialect);
+          if (val === null) {
+            predicates.push(`${refIdent} IS NULL`);
+          } else if (
+            isNumericSqlType(cType) &&
+            PURE_INT_RE.test(val.trim()) &&
+            val.trim().length <= 18
+          ) {
+            predicates.push(`${refIdent} = ${val.trim()}`);
+          } else {
+            predicates.push(`${refIdent} = ${formatSqlLiteral(val, engine, spannerDialect)}`);
+          }
+        }
+        if (predicates.length === 0) return;
+        const sql = buildSelectLimitSql({
+          engine,
+          tableName: fk.referencedTable,
+          ...(spannerDialect ? { spannerDialect } : {}),
+          whereClause: predicates.join(" AND "),
+          limit: 100,
+        });
+        onFkJump?.({
+          ...(fk.referencedSchema ? { targetSchema: fk.referencedSchema } : {}),
+          targetTable: fk.referencedTable,
+          targetColumn: fk.referencedColumn,
+          value: displayedValue,
+          sql,
+          label: `${fk.referencedTable}.${fk.referencedColumn} = ${displayedValue ?? "NULL"}`,
+          direction: "outgoing",
+          inNewTab,
+        });
+        onNavigateFk?.(fk.referencedTable, sql, inNewTab);
+        return;
+      }
+
+      const typedVal = coerceFkLiteralValue(displayedValue, colType);
+      const sql = buildFkJumpQuery(
+        fk.referencedSchema,
+        fk.referencedTable,
+        fk.referencedColumn,
+        typedVal,
+        effectiveDialect,
+        100,
+      );
+      onFkJump?.({
+        ...(fk.referencedSchema ? { targetSchema: fk.referencedSchema } : {}),
+        targetTable: fk.referencedTable,
+        targetColumn: fk.referencedColumn,
+        value: displayedValue,
+        sql,
+        label: `${fk.referencedTable}.${fk.referencedColumn} = ${displayedValue ?? "NULL"}`,
+        direction: "outgoing",
+        inNewTab,
+      });
+      onNavigateFk?.(fk.referencedTable, sql, inNewTab);
+    },
+    [columns, engine, spannerDialect, effectiveDialect, coerceFkLiteralValue, onFkJump, onNavigateFk],
+  );
+
+  const handleJumpReverseFk = useCallback(
+    (
+      ref: GridReverseForeignKeyRef,
+      displayedValue: string | null,
+      colType: string,
+      inNewTab: boolean,
+    ) => {
+      if (!onFkJump && !onNavigateFk) return;
+      const typedVal = coerceFkLiteralValue(displayedValue, colType);
+      const sql = buildReverseFkJumpQuery(
+        ref.fromSchema,
+        ref.fromTable,
+        ref.fromColumn,
+        typedVal,
+        effectiveDialect,
+        100,
+      );
+      onFkJump?.({
+        ...(ref.fromSchema ? { targetSchema: ref.fromSchema } : {}),
+        targetTable: ref.fromTable,
+        targetColumn: ref.fromColumn,
+        value: displayedValue,
+        sql,
+        label: `${ref.fromTable}.${ref.fromColumn} = ${displayedValue ?? "NULL"}`,
+        direction: "incoming",
+        inNewTab,
+      });
+      onNavigateFk?.(ref.fromTable, sql, inNewTab);
+    },
+    [effectiveDialect, coerceFkLiteralValue, onFkJump, onNavigateFk],
   );
 
   const handleToggleDeleteRow = useCallback(
@@ -1169,6 +1638,10 @@ export function VirtualResultGrid({
       } else if (statsState) {
         e.preventDefault();
         setStatsState(null);
+      } else if (multiSelectedCells.size > 0) {
+        e.preventDefault();
+        setMultiSelectedCells(new Map());
+        setSelectionAnchor(null);
       } else if (selectedCell) {
         e.preventDefault();
         setSelectedCell(null);
@@ -1193,7 +1666,7 @@ export function VirtualResultGrid({
       return;
     }
 
-    // TablePlus Quick Look on Spacebar when grid container is focused
+    // Quick Look on Spacebar when grid container is focused
     if (e.key === " " && selectedCell) {
       e.preventDefault();
       setQuickLookOpen((prev) => !prev);
@@ -1345,6 +1818,11 @@ export function VirtualResultGrid({
       return;
     }
     if (!pageData) return;
+    if (format === "xlsx") {
+      const bytes = exportArrowPageXlsx(pageData, tableName || "Sheet1");
+      downloadBinaryFile(bytes, `${tableName || "cairn-export"}.xlsx`);
+      return;
+    }
     const content = exportArrowPage(pageData, format, {
       engine,
       ...(spannerDialect ? { spannerDialect } : {}),
@@ -1355,7 +1833,11 @@ export function VirtualResultGrid({
       onExport(format, content);
       return;
     }
-    downloadTextFile(content, `cairn-export.${format}`);
+    downloadTextFile(
+      content,
+      `${tableName || "cairn-export"}.${format}`,
+      format === "md" ? "text/markdown;charset=utf-8" : "text/plain;charset=utf-8",
+    );
   };
 
   const handleAddRow = () => {
@@ -1472,6 +1954,8 @@ export function VirtualResultGrid({
           </button>
           <button
             type="button"
+            data-testid={`pin-col-${col.name}`}
+            aria-pressed={isPinned}
             aria-label={isPinned ? `Unpin column ${col.name}` : `Pin column ${col.name}`}
             title={isPinned ? "Unfreeze column" : "Freeze column left"}
             onClick={(e) => {
@@ -1480,7 +1964,7 @@ export function VirtualResultGrid({
             }}
             className={`rounded p-0.5 transition ${
               isPinned
-                ? "text-[var(--accent)]"
+                ? "bg-[var(--accent-soft)] text-[var(--accent)]"
                 : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             }`}
           >
@@ -1590,14 +2074,45 @@ export function VirtualResultGrid({
           ) : null}
         </div>
 
-        {/* Right Controls: Transpose, Copy As ▾, Export ▾, Pagination */}
+        {/* Right Controls: Table/Chart, Transpose, Copy As ▾, Export ▾, Pagination */}
         <div className="flex flex-wrap items-center gap-1.5">
+          {columns.length > 0 ? (
+            <button
+              type="button"
+              data-testid="grid-chart-toggle"
+              aria-pressed={viewMode === "chart"}
+              onClick={() =>
+                setViewMode((prev) => {
+                  const next = prev === "chart" ? "table" : "chart";
+                  if (next === "chart") setTransposed(false);
+                  return next;
+                })
+              }
+              title={viewMode === "chart" ? "Switch to Table view" : "Switch to Chart view"}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] transition ${
+                viewMode === "chart"
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {viewMode === "chart" ? <IconTable size={12} /> : <IconBarChart size={12} />}
+              <span className="hidden lg:inline">
+                {viewMode === "chart" ? "Table" : "Chart"}
+              </span>
+            </button>
+          ) : null}
+
           <button
             type="button"
-            onClick={() => setTransposed((v) => !v)}
+            data-testid="grid-transpose-toggle"
+            aria-pressed={transposed}
+            onClick={() => {
+              setViewMode("table");
+              setTransposed((v) => !v);
+            }}
             title="Transpose Rows ↔ Columns"
             className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] transition ${
-              transposed
+              transposed && viewMode === "table"
                 ? "border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
                 : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             }`}
@@ -1606,7 +2121,7 @@ export function VirtualResultGrid({
             <span className="hidden lg:inline">{t("grid.transpose")}</span>
           </button>
 
-          {/* DataGrip Copy As ▾ PopoverMenu */}
+          {/* Copy As ▾ PopoverMenu */}
           <PopoverMenu
             align="right"
             widthClass="w-48"
@@ -1698,6 +2213,8 @@ export function VirtualResultGrid({
                   {(
                     [
                       ["csv", t("grid.exportSafeCsv")],
+                      ["xlsx", t("grid.exportXlsx")],
+                      ["md", t("grid.exportMarkdown")],
                       ["json", t("grid.exportJson")],
                       ["ndjson", t("grid.exportNdjson")],
                       ["sql", t("grid.exportSql")],
@@ -1706,6 +2223,7 @@ export function VirtualResultGrid({
                     <button
                       key={fmt}
                       type="button"
+                      data-testid={`grid-export-${fmt}-btn`}
                       onClick={() => {
                         triggerExport(fmt);
                         close();
@@ -1826,7 +2344,7 @@ export function VirtualResultGrid({
         </div>
       ) : null}
 
-      {/* TablePlus AND/OR Multi-Condition Visual Filter & Sort Bar */}
+      {/* AND/OR Multi-Condition Visual Filter & Sort Bar */}
       {visualBarOpen && onRunVisualSql ? (
         <div className="space-y-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
@@ -2147,8 +2665,14 @@ export function VirtualResultGrid({
       ) : null}
 
       <div className="flex min-h-0 flex-1">
-        {transposed ? (
-          /* DataGrip Transposed View (Columns as rows, Loaded Rows as columns) */
+        {viewMode === "chart" ? (
+          <ResultChartView
+            columns={columns}
+            rows={chartRows}
+            title={tableName || undefined}
+          />
+        ) : transposed ? (
+          /* Transposed View (Columns as rows, Loaded Rows as columns) */
           <div
             tabIndex={0}
             aria-label="Transposed results grid"
@@ -2381,6 +2905,7 @@ export function VirtualResultGrid({
                       <GridRow
                         key={vRow.key}
                         displayRowNum={absIdx + 1}
+                        visRowIndex={vRow.index}
                         absRowIndex={absIdx}
                         rowInPage={rowInPage}
                         pageIndex={pIdx}
@@ -2400,9 +2925,14 @@ export function VirtualResultGrid({
                         readOnly={readOnly}
                         updates={updates}
                         selectedColIdx={selectedCol}
+                        multiSelectedCols={multiSelectedByRow?.get(absIdx)}
+                        canJumpFk={canJumpFk}
                         fkByColName={fkByColName}
+                        reverseFksByColName={reverseFksByColName}
+                        onCellClick={handleCellClick}
                         onSelectCell={handleSelectCell}
                         onJumpFk={handleJumpFk}
+                        onJumpReverseFk={handleJumpReverseFk}
                         onToggleDeleteRow={handleToggleDeleteRow}
                       />
                     );
@@ -2422,6 +2952,7 @@ export function VirtualResultGrid({
                     <GridRow
                       key={vRow.key}
                       displayRowNum={absIdx + 1}
+                      visRowIndex={vRow.index}
                       absRowIndex={absIdx}
                       rowInPage={origIdx}
                       pageIndex={currentPageIdx}
@@ -2441,9 +2972,14 @@ export function VirtualResultGrid({
                       readOnly={readOnly}
                       updates={updates}
                       selectedColIdx={selectedCol}
+                      multiSelectedCols={multiSelectedByRow?.get(absIdx)}
+                      canJumpFk={canJumpFk}
                       fkByColName={fkByColName}
+                      reverseFksByColName={reverseFksByColName}
+                      onCellClick={handleCellClick}
                       onSelectCell={handleSelectCell}
                       onJumpFk={handleJumpFk}
+                      onJumpReverseFk={handleJumpReverseFk}
                       onToggleDeleteRow={handleToggleDeleteRow}
                     />
                   );
@@ -2471,6 +3007,7 @@ export function VirtualResultGrid({
                     <GridRow
                       key={origIdx}
                       displayRowNum={absIdx + 1}
+                      visRowIndex={visIdx}
                       absRowIndex={absIdx}
                       rowInPage={origIdx}
                       pageIndex={currentPageIdx}
@@ -2490,9 +3027,14 @@ export function VirtualResultGrid({
                       readOnly={readOnly}
                       updates={updates}
                       selectedColIdx={selectedCol}
+                      multiSelectedCols={multiSelectedByRow?.get(absIdx)}
+                      canJumpFk={canJumpFk}
                       fkByColName={fkByColName}
+                      reverseFksByColName={reverseFksByColName}
+                      onCellClick={handleCellClick}
                       onSelectCell={handleSelectCell}
                       onJumpFk={handleJumpFk}
+                      onJumpReverseFk={handleJumpReverseFk}
                       onToggleDeleteRow={handleToggleDeleteRow}
                     />
                   );
@@ -2508,7 +3050,7 @@ export function VirtualResultGrid({
           </div>
         )}
 
-        {/* Resizable Cell & TablePlus Vertical Row Form Inspector */}
+        {/* Resizable Cell & Vertical Row Form Inspector */}
         {selectedCell && inspectorOpen ? (
           <div className="relative flex shrink-0">
             <div
@@ -2574,7 +3116,7 @@ export function VirtualResultGrid({
               </div>
 
               {inspectorMode === "row_form" && selectedRowRaw ? (
-                /* TablePlus Vertical Row Form View */
+                /* Vertical Row Form View */
                 <div className="flex min-h-0 flex-1 flex-col">
                   <div className="mb-2 flex items-center justify-between border-b border-[var(--border-subtle)] pb-1.5 font-sans text-[11px]">
                     <span className="font-semibold text-[var(--text-primary)]">
@@ -2828,7 +3370,94 @@ export function VirtualResultGrid({
         ) : null}
       </div>
 
-      {/* TablePlus Quick Look Modal (Spacebar) */}
+      {/* Progressive-Disclosure Live Multi-Cell Selection Aggregation Bar (>= 2 cells) */}
+      {selectionStats && viewMode === "table" ? (
+        <div
+          data-testid="grid-selection-stats"
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/85 px-3 py-1 text-[11px] text-[var(--text-secondary)]"
+        >
+          <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
+            <span>
+              Count:{" "}
+              <strong className="font-semibold text-[var(--text-primary)]">
+                {selectionStats.count.toLocaleString("en-US")}
+              </strong>
+            </span>
+            {selectionStats.nullCount > 0 ? (
+              <span>
+                Nulls:{" "}
+                <strong className="font-semibold text-[var(--text-primary)]">
+                  {selectionStats.nullCount.toLocaleString("en-US")}
+                </strong>
+              </span>
+            ) : null}
+            <span>
+              Distinct:{" "}
+              <strong className="font-semibold text-[var(--text-primary)]">
+                {selectionStats.distinctCount.toLocaleString("en-US")}
+              </strong>
+            </span>
+            {selectionStats.numericCount > 0 &&
+            selectionStats.sum !== null &&
+            selectionStats.avg !== null &&
+            selectionStats.min !== null &&
+            selectionStats.max !== null ? (
+              <>
+                <span className="border-l border-[var(--border-subtle)] pl-3">
+                  Sum:{" "}
+                  <strong className="font-semibold text-[var(--accent)]">
+                    {formatAggregateNumber(selectionStats.sum)}
+                  </strong>
+                </span>
+                <span>
+                  Avg:{" "}
+                  <strong className="font-semibold text-[var(--text-primary)]">
+                    {formatAggregateNumber(selectionStats.avg)}
+                  </strong>
+                </span>
+                <span>
+                  Min:{" "}
+                  <strong className="font-semibold text-[var(--text-primary)]">
+                    {formatAggregateNumber(selectionStats.min)}
+                  </strong>
+                </span>
+                <span>
+                  Max:{" "}
+                  <strong className="font-semibold text-[var(--text-primary)]">
+                    {formatAggregateNumber(selectionStats.max)}
+                  </strong>
+                </span>
+              </>
+            ) : null}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="grid-copy-stats-btn"
+              onClick={() => copyToClipboard(selectionStats.formattedSummary, "selection stats")}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
+            >
+              <IconCopy size={10} />
+              <span>Copy Stats</span>
+            </button>
+            <button
+              type="button"
+              aria-label="Clear cell selection"
+              onClick={() => {
+                setMultiSelectedCells(new Map());
+                setSelectionAnchor(null);
+              }}
+              className="rounded-md p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <IconClose size={11} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Quick Look Modal (Spacebar) */}
       <ModalShell
         open={quickLookOpen && Boolean(selectedCell)}
         onClose={() => setQuickLookOpen(false)}

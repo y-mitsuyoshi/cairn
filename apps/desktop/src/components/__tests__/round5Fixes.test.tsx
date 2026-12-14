@@ -400,7 +400,7 @@ describe("Round-5 P0/P1 Store, Dialect & Security Regressions", () => {
   });
 });
 
-describe("Round-5 UI Modals, Memcached Restrictions & VS Code-Style Updater", () => {
+describe("Round-5 UI Modals, Memcached Restrictions & Non-Intrusive Updater", () => {
   let container: HTMLDivElement;
   let root: Root;
 

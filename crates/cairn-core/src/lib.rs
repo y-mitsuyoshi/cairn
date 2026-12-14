@@ -28,6 +28,7 @@ pub mod import;
 pub mod lexer;
 pub mod pager;
 pub mod params;
+pub mod schema_diff;
 pub mod secret;
 pub mod stats;
 #[cfg(feature = "http-tls")]
@@ -127,6 +128,10 @@ pub use pager::{
 };
 pub use params::{
     bind_query_params, extract_query_params, ParamBindValue, ParamStyle, QueryParamSpec,
+};
+pub use schema_diff::{
+    collect_snapshot_namespaces, diff_schemas, SchemaDiffItem, SchemaDiffObjectKind,
+    SchemaDiffOptions, SchemaDiffReport, SchemaDiffSummary, SchemaSnapshot,
 };
 pub use secret::{Redactor, SecretString};
 pub use stats::{ColumnStats, TopValueBucket};

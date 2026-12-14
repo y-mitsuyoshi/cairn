@@ -76,7 +76,7 @@ const SAMPLE_SCHEMA: RelationalSchema = {
   ],
 };
 
-describe("Round-4 Sequel Ace + TablePlus + DataGrip Pro UX Suite", () => {
+describe("Round-4 Relational Workspace, Grid & Query Pro UX Suite", () => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -96,7 +96,7 @@ describe("Round-4 Sequel Ace + TablePlus + DataGrip Pro UX Suite", () => {
     useStagingStore.getState().clearAll();
   });
 
-  it("Sequel Ace: renders TableStructureView, TableRelationsView, TableInfoView (typed danger guard), CreateTableModal & ActivityConsoleDrawer", async () => {
+  it("Workspace views: renders TableStructureView, TableRelationsView, TableInfoView (typed danger guard), CreateTableModal & ActivityConsoleDrawer", async () => {
     const customersTable: TableMeta = SAMPLE_SCHEMA.namespaces[0]!.tables[0]!;
     const ordersTable: TableMeta = SAMPLE_SCHEMA.namespaces[0]!.tables[1]!;
 
@@ -275,7 +275,7 @@ describe("Round-4 Sequel Ace + TablePlus + DataGrip Pro UX Suite", () => {
     expect(onCloseShortcuts).toHaveBeenCalledTimes(1);
   });
 
-  it("TablePlus & DataGrip Grid: Row Form, Quick Look (Space), Duplicate Row, Transpose, FK jump & PendingChangesBar", async () => {
+  it("Result Grid: Row Form, Quick Look (Space), Duplicate Row, Transpose, FK jump & PendingChangesBar", async () => {
     const meta: QueryResultMeta = {
       session_id: "sess-r4",
       columns: [
@@ -356,7 +356,7 @@ describe("Round-4 Sequel Ace + TablePlus + DataGrip Pro UX Suite", () => {
       false,
     );
 
-    // Switch Cell Inspector to TablePlus Row Form tab
+    // Switch Cell Inspector to Row Form tab
     const rowFormTab = Array.from(container.querySelectorAll("button")).find(
       (b) => b.textContent === "Row Form",
     );
@@ -376,7 +376,7 @@ describe("Round-4 Sequel Ace + TablePlus + DataGrip Pro UX Suite", () => {
     expect(useStagingStore.getState().inserts[0]?.values["customer_id"]).toBe("7");
     expect(useStagingStore.getState().inserts[0]?.values["id"]).toBeNull();
 
-    // Press Space on grid -> opens TablePlus Quick Look modal
+    // Press Space on grid -> opens Quick Look modal
     const gridEl = container.querySelector('[role="grid"]') as HTMLDivElement;
     await act(async () => {
       gridEl.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
@@ -385,7 +385,7 @@ describe("Round-4 Sequel Ace + TablePlus + DataGrip Pro UX Suite", () => {
     expect(quickLookDialog).not.toBeNull();
     expect(quickLookDialog?.textContent).toContain("customer_id (Int64)");
 
-    // Toggle DataGrip Transpose view
+    // Toggle Transpose view
     const transposeBtn = Array.from(container.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Transpose"),
     );
@@ -416,7 +416,7 @@ describe("Round-4 Sequel Ace + TablePlus + DataGrip Pro UX Suite", () => {
     expect(useStagingStore.getState().pendingCount()).toBe(0);
   });
 
-  it("DataGrip: lintSqlText, SchemaDiffModal, DataDiffModal, Search Everywhere scopes & ErrorBanner diagnosis", async () => {
+  it("Query & Diff tools: lintSqlText, SchemaDiffModal, DataDiffModal, Search Everywhere scopes & ErrorBanner diagnosis", async () => {
     // 1. Live SQL Linter: detects DELETE without WHERE + unknown table with Levenshtein suggestion + ignores CTE
     const diags = lintSqlText(
       "WITH active_orders AS (SELECT * FROM orders) SELECT * FROM active_orders JOIN custmers ON 1=1; DELETE FROM orders;",

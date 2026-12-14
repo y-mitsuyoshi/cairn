@@ -82,6 +82,10 @@ export interface Messages {
   readonly "features.cloudIam.title": string;
   readonly "features.cloudIam.body": string;
   readonly "features.cloudIam.badge": string;
+  readonly "features.gridInsights.title": string;
+  readonly "features.gridInsights.body": string;
+  readonly "features.schemaSql.title": string;
+  readonly "features.schemaSql.body": string;
   readonly "features.multiTab.title": string;
   readonly "features.multiTab.body": string;
   readonly "features.nosql.title": string;
@@ -128,6 +132,8 @@ export interface Messages {
   readonly "footer.checksums": string;
   readonly "footer.codeSigningPolicy": string;
   readonly "footer.privacyPolicy": string;
+  readonly "footer.trademarks": string;
+  readonly "footer.trademarkNotice": string;
 }
 
 export type MessageKey = keyof Messages;

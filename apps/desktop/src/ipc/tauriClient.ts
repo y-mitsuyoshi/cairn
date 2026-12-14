@@ -724,6 +724,92 @@ export interface DiffTableSchemasResponse {
   warnings?: string[];
 }
 
+export type SchemaDiffObjectKind =
+  | "table"
+  | "column"
+  | "primary_key"
+  | "index"
+  | "foreign_key";
+
+export type SchemaDiffChangeKind = "added" | "removed" | "modified";
+
+export interface DiffSchemasIpcRequest {
+  sourceConnectionId?: string | null | undefined;
+  targetConnectionId?: string | null | undefined;
+  sourceSnapshot?: RelationalSchema | null | undefined;
+  targetSnapshot?: RelationalSchema | null | undefined;
+  dialect?: string | null | undefined;
+  includeDestructive?: boolean | null | undefined;
+}
+
+export interface SchemaDiffSummary {
+  tablesAdded: number;
+  tablesRemoved: number;
+  tablesModified: number;
+  columnsAdded: number;
+  columnsRemoved: number;
+  columnsModified: number;
+  indexesChanged: number;
+  foreignKeysChanged: number;
+  destructiveCount: number;
+}
+
+export interface SchemaDiffItem {
+  objectKind: SchemaDiffObjectKind;
+  change: SchemaDiffChangeKind;
+  namespace: string;
+  tableName: string;
+  objectName?: string | undefined;
+  detail: string;
+  sourceDefinition?: string | undefined;
+  targetDefinition?: string | undefined;
+  destructive: boolean;
+  migrationSql: string;
+}
+
+export interface SchemaDiffReport {
+  dialect: string;
+  summary: SchemaDiffSummary;
+  items: SchemaDiffItem[];
+  combinedSql: string;
+  warnings: string[];
+}
+
+export type DatabaseSearchScope = "all" | "objects" | "data";
+
+export interface DatabaseSearchRequest {
+  connectionId: string;
+  query: string;
+  scope?: DatabaseSearchScope | null | undefined;
+  maxTables?: number | null | undefined;
+  maxMatchesPerTable?: number | null | undefined;
+  maxTotalMatches?: number | null | undefined;
+  caseSensitive?: boolean | null | undefined;
+  requestId?: string | null | undefined;
+}
+
+export interface DatabaseSearchMatch {
+  kind: "object" | "data";
+  schema: string;
+  table: string;
+  column?: string | undefined;
+  objectType?: string | undefined;
+  preview: string;
+  rowKeyColumn?: string | undefined;
+  rowKeyValue?: string | undefined;
+  matchedText: string;
+}
+
+export interface DatabaseSearchResponse {
+  query: string;
+  scope: DatabaseSearchScope;
+  matches: DatabaseSearchMatch[];
+  tablesScanned: number;
+  truncated: boolean;
+  elapsedMs: number;
+  warnings: string[];
+}
+
 export interface ExportSqlDumpRequest {
   connectionId: string;
   tables?: string[];
@@ -1657,6 +1743,8 @@ export interface CairnIpcClient {
   getStatementAtCursor?(sql: string, byteOffset: number, dialect?: string): Promise<StatementAtCursorResponse | null>;
   buildDdlSql?(req: BuildDdlSqlRequest): Promise<{ sql: string }>;
   diffTableSchemas?(req: DiffTableSchemasRequest): Promise<DiffTableSchemasResponse>;
+  diffSchemasIpc?(request: DiffSchemasIpcRequest): Promise<SchemaDiffReport>;
+  searchDatabaseFulltext?(request: DatabaseSearchRequest): Promise<DatabaseSearchResponse>;
   exportSqlDumpToFile?(req: ExportSqlDumpRequest): Promise<ExportSqlDumpResponse>;
   saveProfile?(req: SaveProfileRequest): Promise<void>;
   listProfiles?(): Promise<ConnectionConfig[]>;
@@ -2424,4 +2512,560 @@ export const tauriIpcClient: CairnIpcClient = {
     }
     return invoke<CloudDiscoveryReport>("discover_cloud_resources", { request: req });
   },
+  async diffSchemasIpc(request) {
+    if (!isTauriRuntime()) {
+      const src = request.sourceSnapshot ?? { namespaces: [] };
+      const tgt = request.targetSnapshot ?? { namespaces: [] };
+      return diffSchemasLocal(
+        src,
+        tgt,
+        request.dialect ?? "postgres",
+        Boolean(request.includeDestructive),
+      );
+    }
+    return invoke<SchemaDiffReport>("diff_schemas_ipc", { request });
+  },
+  async searchDatabaseFulltext(request) {
+    if (!isTauriRuntime()) {
+      return searchSchemaObjectsLocal(null, request.query, {
+        scope: request.scope ?? "all",
+        caseSensitive: Boolean(request.caseSensitive),
+        maxTotalMatches: request.maxTotalMatches ?? 200,
+      });
+    }
+    return invoke<DatabaseSearchResponse>("search_database_fulltext", { request });
+  },
 };
+
+function quoteDiffIdent(ident: string, dialect: string): string {
+  const clean = ident.replace(/\0/g, "");
+  const d = dialect.toLowerCase();
+  if (d === "mysql" || d === "maria_db" || d === "ti_db" || d === "big_query" || d === "click_house" || d === "google_sql") {
+    return `\`${clean.replace(/`/g, "``")}\``;
+  }
+  if (d === "t_sql" || d === "sql_server" || d === "mssql") {
+    return `[${clean.replace(/]/g, "]]")}]`;
+  }
+  return `"${clean.replace(/"/g, '""')}"`;
+}
+
+function quoteDiffTable(namespace: string, tableName: string, dialect: string): string {
+  const ns = namespace.trim();
+  if (!ns || ns === "main" || ns === "default") {
+    return quoteDiffIdent(tableName, dialect);
+  }
+  return `${quoteDiffIdent(ns, dialect)}.${quoteDiffIdent(tableName, dialect)}`;
+}
+
+function formatColDef(col: ColumnMeta, dialect: string): string {
+  const parts = [quoteDiffIdent(col.name, dialect), col.data_type || "TEXT"];
+  if (!col.nullable) parts.push("NOT NULL");
+  if (col.default_expr !== null && col.default_expr !== undefined && col.default_expr !== "") {
+    parts.push(`DEFAULT ${col.default_expr}`);
+  }
+  return parts.join(" ");
+}
+
+function formatColSummary(col: ColumnMeta): string {
+  const parts = [col.data_type || "TEXT", col.nullable ? "NULL" : "NOT NULL"];
+  if (col.default_expr !== null && col.default_expr !== undefined && col.default_expr !== "") {
+    parts.push(`DEFAULT ${col.default_expr}`);
+  }
+  return parts.join(" ");
+}
+
+/**
+ * Pure-TS full-schema diff fallback matching Rust `cairn_core::diff_schemas`.
+ * Compares `source` (desired) against `target` (to migrate).
+ * Destructive DDL (`DROP TABLE` / `DROP COLUMN` / `DROP INDEX` / `DROP CONSTRAINT`) is always
+ * flagged `destructive: true` and omitted from `combinedSql` unless `includeDestructive` is true.
+ */
+export function diffSchemasLocal(
+  source: RelationalSchema,
+  target: RelationalSchema,
+  dialect: string | null = "postgres",
+  includeDestructive = false,
+): SchemaDiffReport {
+  const effDialect = (dialect ?? "postgres").trim() || "postgres";
+  const isSqlite = effDialect.toLowerCase() === "sqlite";
+  const isMysql = ["mysql", "maria_db", "ti_db"].includes(effDialect.toLowerCase());
+  const isTsql = ["t_sql", "sql_server", "mssql"].includes(effDialect.toLowerCase());
+
+  const indexTables = (schema: RelationalSchema) => {
+    const map = new Map<string, { ns: string; table: TableMeta }>();
+    for (const ns of schema.namespaces) {
+      for (const tbl of ns.tables) {
+        const key = `${ns.name.toLowerCase()}::${tbl.name.toLowerCase()}`;
+        map.set(key, { ns: ns.name, table: tbl });
+      }
+    }
+    return map;
+  };
+
+  const sourceMap = indexTables(source);
+  const targetMap = indexTables(target);
+
+  const summary: SchemaDiffSummary = {
+    tablesAdded: 0,
+    tablesRemoved: 0,
+    tablesModified: 0,
+    columnsAdded: 0,
+    columnsRemoved: 0,
+    columnsModified: 0,
+    indexesChanged: 0,
+    foreignKeysChanged: 0,
+    destructiveCount: 0,
+  };
+  const items: SchemaDiffItem[] = [];
+  const warnings: string[] = [];
+
+  const buckets: string[][] = [[], [], [], [], [], [], []];
+  let omittedDestructive = 0;
+
+  const pushItem = (phase: number, item: SchemaDiffItem) => {
+    if (item.destructive) {
+      summary.destructiveCount += 1;
+    }
+    if (!item.destructive || includeDestructive) {
+      const trimmed = item.migrationSql.trim();
+      if (trimmed) {
+        buckets[Math.min(phase, 6)]!.push(trimmed);
+      }
+    } else {
+      omittedDestructive += 1;
+    }
+    items.push(item);
+  };
+
+  // 1. Source tables (added or modified)
+  for (const [key, { ns: srcNs, table: srcTbl }] of sourceMap.entries()) {
+    const tgtEntry = targetMap.get(key);
+    const qualified = quoteDiffTable(srcNs, srcTbl.name, effDialect);
+
+    if (!tgtEntry) {
+      summary.tablesAdded += 1;
+      const colLines = srcTbl.columns.map((c) => `  ${formatColDef(c, effDialect)}`);
+      const pkCols = srcTbl.columns.filter((c) => c.is_primary_key).map((c) => quoteDiffIdent(c.name, effDialect));
+      if (pkCols.length > 0) {
+        colLines.push(`  PRIMARY KEY (${pkCols.join(", ")})`);
+      }
+      const createSql = `CREATE TABLE ${qualified} (\n${colLines.join(",\n")}\n);`;
+      pushItem(2, {
+        objectKind: "table",
+        change: "added",
+        namespace: srcNs,
+        tableName: srcTbl.name,
+        detail: `Table missing in target (${srcTbl.columns.length} columns)`,
+        sourceDefinition: `${srcTbl.columns.length} columns`,
+        destructive: false,
+        migrationSql: createSql,
+      });
+
+      for (const idx of srcTbl.indexes ?? []) {
+        summary.indexesChanged += 1;
+        const uniq = idx.unique ? "UNIQUE " : "";
+        const cols = idx.columns.map((c) => quoteDiffIdent(c, effDialect)).join(", ");
+        pushItem(4, {
+          objectKind: "index",
+          change: "added",
+          namespace: srcNs,
+          tableName: srcTbl.name,
+          objectName: idx.name,
+          detail: `Create ${idx.unique ? "unique " : ""}index ${idx.name}`,
+          sourceDefinition: `(${idx.columns.join(", ")})`,
+          destructive: false,
+          migrationSql: `CREATE ${uniq}INDEX ${quoteDiffIdent(idx.name, effDialect)} ON ${qualified} (${cols});`,
+        });
+      }
+      continue;
+    }
+
+    const tgtTbl = tgtEntry.table;
+    let tableTouched = false;
+
+    const srcCols = new Map(srcTbl.columns.map((c) => [c.name.toLowerCase(), c]));
+    const tgtCols = new Map(tgtTbl.columns.map((c) => [c.name.toLowerCase(), c]));
+
+    for (const [colKey, sCol] of srcCols.entries()) {
+      const tCol = tgtCols.get(colKey);
+      if (!tCol) {
+        tableTouched = true;
+        summary.columnsAdded += 1;
+        const addKw = isTsql ? "ADD" : "ADD COLUMN";
+        pushItem(3, {
+          objectKind: "column",
+          change: "added",
+          namespace: srcNs,
+          tableName: srcTbl.name,
+          objectName: sCol.name,
+          detail: `Add column ${sCol.name} (${formatColSummary(sCol)})`,
+          sourceDefinition: formatColSummary(sCol),
+          destructive: false,
+          migrationSql: `ALTER TABLE ${qualified} ${addKw} ${formatColDef(sCol, effDialect)};`,
+        });
+      } else {
+        const sameType = sCol.data_type.trim().toLowerCase() === tCol.data_type.trim().toLowerCase();
+        const sameNull = sCol.nullable === tCol.nullable;
+        const sameDef = (sCol.default_expr ?? "").trim() === (tCol.default_expr ?? "").trim();
+        if (!sameType || !sameNull || !sameDef) {
+          tableTouched = true;
+          summary.columnsModified += 1;
+          let alterSql: string;
+          if (isSqlite) {
+            alterSql = `-- SQLite requires table rebuild to alter column ${quoteDiffIdent(sCol.name, effDialect)} on ${qualified} to ${formatColSummary(sCol)}`;
+          } else if (isMysql) {
+            alterSql = `ALTER TABLE ${qualified} MODIFY COLUMN ${formatColDef(sCol, effDialect)};`;
+          } else if (isTsql) {
+            alterSql = `ALTER TABLE ${qualified} ALTER COLUMN ${formatColDef(sCol, effDialect)};`;
+          } else {
+            const alters: string[] = [];
+            if (!sameType) {
+              alters.push(
+                `ALTER TABLE ${qualified} ALTER COLUMN ${quoteDiffIdent(sCol.name, effDialect)} TYPE ${sCol.data_type};`,
+              );
+            }
+            if (!sameNull) {
+              alters.push(
+                `ALTER TABLE ${qualified} ALTER COLUMN ${quoteDiffIdent(sCol.name, effDialect)} ${sCol.nullable ? "DROP NOT NULL" : "SET NOT NULL"};`,
+              );
+            }
+            if (!sameDef) {
+              alters.push(
+                sCol.default_expr
+                  ? `ALTER TABLE ${qualified} ALTER COLUMN ${quoteDiffIdent(sCol.name, effDialect)} SET DEFAULT ${sCol.default_expr};`
+                  : `ALTER TABLE ${qualified} ALTER COLUMN ${quoteDiffIdent(sCol.name, effDialect)} DROP DEFAULT;`,
+              );
+            }
+            alterSql = alters.join("\n");
+          }
+          pushItem(3, {
+            objectKind: "column",
+            change: "modified",
+            namespace: srcNs,
+            tableName: srcTbl.name,
+            objectName: sCol.name,
+            detail: `Alter column ${sCol.name}: ${formatColSummary(tCol)} -> ${formatColSummary(sCol)}`,
+            sourceDefinition: formatColSummary(sCol),
+            targetDefinition: formatColSummary(tCol),
+            destructive: false,
+            migrationSql: alterSql,
+          });
+        }
+      }
+    }
+
+    for (const [colKey, tCol] of tgtCols.entries()) {
+      if (!srcCols.has(colKey)) {
+        tableTouched = true;
+        summary.columnsRemoved += 1;
+        pushItem(3, {
+          objectKind: "column",
+          change: "removed",
+          namespace: srcNs,
+          tableName: srcTbl.name,
+          objectName: tCol.name,
+          detail: `Drop column ${tCol.name} (${formatColSummary(tCol)})`,
+          targetDefinition: formatColSummary(tCol),
+          destructive: true,
+          migrationSql: `ALTER TABLE ${qualified} DROP COLUMN ${quoteDiffIdent(tCol.name, effDialect)};`,
+        });
+      }
+    }
+
+    // Primary key comparison
+    const srcPk = srcTbl.columns.filter((c) => c.is_primary_key).map((c) => c.name);
+    const tgtPk = tgtTbl.columns.filter((c) => c.is_primary_key).map((c) => c.name);
+    if (srcPk.join(",").toLowerCase() !== tgtPk.join(",").toLowerCase()) {
+      tableTouched = true;
+      pushItem(3, {
+        objectKind: "primary_key",
+        change: "modified",
+        namespace: srcNs,
+        tableName: srcTbl.name,
+        detail: `Primary key changed: (${tgtPk.join(", ") || "none"}) -> (${srcPk.join(", ") || "none"})`,
+        sourceDefinition: srcPk.join(", "),
+        targetDefinition: tgtPk.join(", "),
+        destructive: tgtPk.length > 0,
+        migrationSql: `-- Update PRIMARY KEY on ${qualified} to (${srcPk.map((c) => quoteDiffIdent(c, effDialect)).join(", ")})`,
+      });
+    }
+
+    // Indexes comparison
+    const srcIdx = new Map((srcTbl.indexes ?? []).map((i) => [i.name.toLowerCase(), i]));
+    const tgtIdx = new Map((tgtTbl.indexes ?? []).map((i) => [i.name.toLowerCase(), i]));
+    for (const [iKey, idx] of srcIdx.entries()) {
+      const other = tgtIdx.get(iKey);
+      const sig = `${idx.unique ? "U:" : ""}${idx.columns.join(",").toLowerCase()}`;
+      const otherSig = other ? `${other.unique ? "U:" : ""}${other.columns.join(",").toLowerCase()}` : null;
+      if (!other || sig !== otherSig) {
+        tableTouched = true;
+        summary.indexesChanged += 1;
+        const uniq = idx.unique ? "UNIQUE " : "";
+        const cols = idx.columns.map((c) => quoteDiffIdent(c, effDialect)).join(", ");
+        pushItem(4, {
+          objectKind: "index",
+          change: other ? "modified" : "added",
+          namespace: srcNs,
+          tableName: srcTbl.name,
+          objectName: idx.name,
+          detail: other ? `Recreate index ${idx.name}` : `Create index ${idx.name}`,
+          sourceDefinition: `(${idx.columns.join(", ")})`,
+          targetDefinition: other ? `(${other.columns.join(", ")})` : undefined,
+          destructive: Boolean(other),
+          migrationSql: other
+            ? `DROP INDEX ${quoteDiffIdent(idx.name, effDialect)};\nCREATE ${uniq}INDEX ${quoteDiffIdent(idx.name, effDialect)} ON ${qualified} (${cols});`
+            : `CREATE ${uniq}INDEX ${quoteDiffIdent(idx.name, effDialect)} ON ${qualified} (${cols});`,
+        });
+      }
+    }
+    for (const [iKey, idx] of tgtIdx.entries()) {
+      if (!srcIdx.has(iKey)) {
+        tableTouched = true;
+        summary.indexesChanged += 1;
+        pushItem(1, {
+          objectKind: "index",
+          change: "removed",
+          namespace: srcNs,
+          tableName: srcTbl.name,
+          objectName: idx.name,
+          detail: `Drop index ${idx.name}`,
+          targetDefinition: `(${idx.columns.join(", ")})`,
+          destructive: true,
+          migrationSql: isMysql
+            ? `DROP INDEX ${quoteDiffIdent(idx.name, effDialect)} ON ${qualified};`
+            : `DROP INDEX ${quoteDiffIdent(idx.name, effDialect)};`,
+        });
+      }
+    }
+
+    // Foreign keys comparison
+    const fkKey = (fk: ForeignKeyMeta) =>
+      `${fk.name || fk.columns.join("_")}`.toLowerCase();
+    const srcFks = new Map((srcTbl.foreign_keys ?? []).map((f) => [fkKey(f), f]));
+    const tgtFks = new Map((tgtTbl.foreign_keys ?? []).map((f) => [fkKey(f), f]));
+    for (const [fKey, fk] of srcFks.entries()) {
+      if (!tgtFks.has(fKey)) {
+        tableTouched = true;
+        summary.foreignKeysChanged += 1;
+        const cols = fk.columns.map((c) => quoteDiffIdent(c, effDialect)).join(", ");
+        const refCols = fk.referenced_columns.map((c) => quoteDiffIdent(c, effDialect)).join(", ");
+        pushItem(5, {
+          objectKind: "foreign_key",
+          change: "added",
+          namespace: srcNs,
+          tableName: srcTbl.name,
+          objectName: fk.name,
+          detail: `Add foreign key ${fk.name} -> ${fk.referenced_table}(${fk.referenced_columns.join(", ")})`,
+          sourceDefinition: `(${fk.columns.join(", ")}) -> ${fk.referenced_table}(${fk.referenced_columns.join(", ")})`,
+          destructive: false,
+          migrationSql: isSqlite
+            ? `-- SQLite requires table rebuild to add foreign key ${fk.name} on ${qualified}`
+            : `ALTER TABLE ${qualified} ADD CONSTRAINT ${quoteDiffIdent(fk.name, effDialect)} FOREIGN KEY (${cols}) REFERENCES ${quoteDiffIdent(fk.referenced_table, effDialect)} (${refCols});`,
+        });
+      }
+    }
+    for (const [fKey, fk] of tgtFks.entries()) {
+      if (!srcFks.has(fKey)) {
+        tableTouched = true;
+        summary.foreignKeysChanged += 1;
+        pushItem(0, {
+          objectKind: "foreign_key",
+          change: "removed",
+          namespace: srcNs,
+          tableName: srcTbl.name,
+          objectName: fk.name,
+          detail: `Drop foreign key ${fk.name}`,
+          targetDefinition: `(${fk.columns.join(", ")}) -> ${fk.referenced_table}(${fk.referenced_columns.join(", ")})`,
+          destructive: true,
+          migrationSql: isMysql
+            ? `ALTER TABLE ${qualified} DROP FOREIGN KEY ${quoteDiffIdent(fk.name, effDialect)};`
+            : `ALTER TABLE ${qualified} DROP CONSTRAINT ${quoteDiffIdent(fk.name, effDialect)};`,
+        });
+      }
+    }
+
+    if (tableTouched) {
+      summary.tablesModified += 1;
+    }
+  }
+
+  // 2. Tables present in target only -> DROP TABLE (destructive)
+  for (const [key, { ns: tgtNs, table: tgtTbl }] of targetMap.entries()) {
+    if (!sourceMap.has(key)) {
+      summary.tablesRemoved += 1;
+      const qualified = quoteDiffTable(tgtNs, tgtTbl.name, effDialect);
+      pushItem(6, {
+        objectKind: "table",
+        change: "removed",
+        namespace: tgtNs,
+        tableName: tgtTbl.name,
+        detail: `Drop table ${tgtTbl.name} (absent in source)`,
+        targetDefinition: `${tgtTbl.columns.length} columns`,
+        destructive: true,
+        migrationSql: `DROP TABLE ${qualified};`,
+      });
+    }
+  }
+
+  if (omittedDestructive > 0) {
+    warnings.push(
+      `${omittedDestructive} destructive DROP statement(s) omitted from migration script. Enable "Include destructive DROP statements" to include them.`,
+    );
+  }
+
+  const combinedSql = buckets.flat().join("\n\n");
+
+  return {
+    dialect: effDialect,
+    summary,
+    items,
+    combinedSql,
+    warnings,
+  };
+}
+
+/**
+ * Pure-TS schema object search fallback for browser preview mode.
+ * Searches table names, view names, column names, data types, indexes, and foreign keys.
+ */
+export function searchSchemaObjectsLocal(
+  schema: RelationalSchema | null,
+  query: string,
+  options?: {
+    scope?: DatabaseSearchScope;
+    caseSensitive?: boolean;
+    maxTotalMatches?: number;
+  },
+): DatabaseSearchResponse {
+  const start = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const trimmed = query.trim();
+  const scope: DatabaseSearchScope = options?.scope ?? "all";
+  const caseSensitive = Boolean(options?.caseSensitive);
+  const limit = Math.max(1, Math.min(options?.maxTotalMatches ?? 200, 500));
+
+  const matches: DatabaseSearchMatch[] = [];
+  const warnings: string[] = [];
+  let tablesScanned = 0;
+  let truncated = false;
+
+  if (!trimmed) {
+    return {
+      query: trimmed,
+      scope,
+      matches: [],
+      tablesScanned: 0,
+      truncated: false,
+      elapsedMs: 0,
+      warnings: [],
+    };
+  }
+
+  if (scope === "data") {
+    warnings.push("Full-table row search requires a live desktop database connection.");
+  }
+
+  const needle = caseSensitive ? trimmed : trimmed.toLowerCase();
+  const hits = (haystack: string): boolean =>
+    (caseSensitive ? haystack : haystack.toLowerCase()).includes(needle);
+
+  const pushMatch = (m: DatabaseSearchMatch) => {
+    if (matches.length >= limit) {
+      truncated = true;
+      return;
+    }
+    matches.push(m);
+  };
+
+  if (schema && scope !== "data") {
+    for (const ns of schema.namespaces) {
+      for (const tbl of ns.tables) {
+        tablesScanned += 1;
+        const isView = tbl.kind.toLowerCase().includes("view");
+        if (hits(tbl.name)) {
+          pushMatch({
+            kind: "object",
+            schema: ns.name,
+            table: tbl.name,
+            objectType: isView ? "view" : "table",
+            preview: `${tbl.kind || "TABLE"} ${ns.name}.${tbl.name} (${tbl.columns.length} cols)`,
+            matchedText: tbl.name,
+          });
+        }
+        for (const col of tbl.columns) {
+          if (hits(col.name)) {
+            pushMatch({
+              kind: "object",
+              schema: ns.name,
+              table: tbl.name,
+              column: col.name,
+              objectType: "column",
+              preview: `${col.name} ${col.data_type}${col.nullable ? "" : " NOT NULL"}`,
+              matchedText: col.name,
+            });
+          } else if (hits(col.data_type)) {
+            pushMatch({
+              kind: "object",
+              schema: ns.name,
+              table: tbl.name,
+              column: col.name,
+              objectType: "column_type",
+              preview: `${col.name}: ${col.data_type}`,
+              matchedText: col.data_type,
+            });
+          }
+        }
+        for (const idx of tbl.indexes ?? []) {
+          if (hits(idx.name) || idx.columns.some((c) => hits(c))) {
+            pushMatch({
+              kind: "object",
+              schema: ns.name,
+              table: tbl.name,
+              objectType: "index",
+              preview: `${idx.unique ? "UNIQUE " : ""}INDEX ${idx.name} (${idx.columns.join(", ")})`,
+              matchedText: idx.name,
+            });
+          }
+        }
+        for (const fk of tbl.foreign_keys ?? []) {
+          if (
+            hits(fk.name) ||
+            hits(fk.referenced_table) ||
+            fk.columns.some((c) => hits(c))
+          ) {
+            pushMatch({
+              kind: "object",
+              schema: ns.name,
+              table: tbl.name,
+              objectType: "foreign_key",
+              preview: `FK ${fk.name}: (${fk.columns.join(", ")}) -> ${fk.referenced_table}(${fk.referenced_columns.join(", ")})`,
+              matchedText: fk.name || fk.referenced_table,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const end = typeof performance !== "undefined" ? performance.now() : Date.now();
+  return {
+    query: trimmed,
+    scope,
+    matches,
+    tablesScanned,
+    truncated,
+    elapsedMs: Math.max(0, Math.round(end - start)),
+    warnings,
+  };
+}
+
+/** Typed wrapper for Rust `diff_schemas_ipc` with local pure-TS fallback in browser preview mode. */
+export function diffSchemasIpc(request: DiffSchemasIpcRequest): Promise<SchemaDiffReport> {
+  return tauriIpcClient.diffSchemasIpc!(request);
+}
+
+/** Typed wrapper for Rust `search_database_fulltext` with local schema-object fallback in browser preview mode. */
+export function searchDatabaseFulltext(
+  request: DatabaseSearchRequest,
+): Promise<DatabaseSearchResponse> {
+  return tauriIpcClient.searchDatabaseFulltext!(request);
+}

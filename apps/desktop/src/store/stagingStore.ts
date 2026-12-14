@@ -53,7 +53,7 @@ export interface StagingState {
   stageCellEdit(edit: StagedCellUpdate): void;
   revertCellEdit(rowKey: string, column: string): void;
   stageRowInsert(values: Record<string, string | null>): void;
-  /** Sequel Ace Duplicate Row: stage a new insert row prefilled from an existing row, clearing PK columns. */
+  /** Duplicate Row: stage a new insert row prefilled from an existing row, clearing PK columns. */
   duplicateRowAsInsert(rowValues: Record<string, string | null>, pkColumns?: string[]): void;
   updateRowInsertCell(tempId: string, column: string, value: string | null): void;
   removeRowInsert(tempId: string): void;

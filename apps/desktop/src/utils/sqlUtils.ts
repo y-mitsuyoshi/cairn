@@ -752,7 +752,7 @@ export interface LocalTableSchemaDiff {
   migrationSql: string[];
 }
 
-/** Client-side table schema comparator & migration DDL generator (DataGrip Schema Diff). */
+/** Client-side table schema comparator & migration DDL generator (Schema Diff). */
 export function diffTableSchemasLocal(
   source: TableMeta,
   target: TableMeta,

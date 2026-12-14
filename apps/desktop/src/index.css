@@ -78,7 +78,7 @@
   --font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont,
     "Hiragino Sans", "Yu Gothic UI", "Meiryo", "PingFang SC", "Microsoft YaHei",
     "Noto Sans CJK JP", "Noto Sans CJK SC", sans-serif;
-  --font-mono: "Cascadia Code", "JetBrains Mono", "SF Mono", Consolas, ui-monospace, monospace;
+  --font-mono: "Cascadia Code", "SF Mono", Consolas, ui-monospace, monospace;
 }
 
 .dark {
@@ -219,7 +219,7 @@ pre,
   font-weight: 600;
 }
 
-/* Live SQL diagnostic underlines (DataGrip-style inline hints) */
+/* Live SQL diagnostic underlines (inline editor hints) */
 .cm-sql-diag-error {
   text-decoration: underline wavy var(--env-prod);
   text-underline-offset: 3px;

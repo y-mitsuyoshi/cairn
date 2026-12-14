@@ -83,18 +83,24 @@ export const zhCN: Messages = {
   "features.cloudIam.body":
     "无需静态密码，一键发现并连接云端数据库实例。支持 AWS（~/.aws/config、AWS SSO、RDS/Aurora IAM 令牌）、GCP（ADC 自动刷新、Cloud SQL IAM）与 Azure（Microsoft Entra ID OAuth2 / Device Code），并在 Air-Gapped 离线模式下严格禁止访问。",
   "features.cloudIam.badge": "Cloud IAM 与云端浏览器",
-  "features.multiTab.title": "多连接标签页与快捷键",
+  "features.gridInsights.title": "数据网格与即时分析",
+  "features.gridInsights.body":
+    "支持外键一键跳转、行列转置（Transpose）、列固定以及选区实时 Sum/Avg/Min/Max 聚合；可随时生成柱状、折线或饼图，并使用带容差的结果集对比（Result Set Diff）核对输出。",
+  "features.schemaSql.title": "结构对比与 SQL 智能诊断",
+  "features.schemaSql.body":
+    "跨环境对比 Schema 并生成迁移 DDL；内置实时 SQL 诊断（Expand *、未知列提示、Ctrl+Click 跳转定义、:param 参数绑定）、全库搜索，以及原生 .xlsx / Markdown / CSV / JSON / SQL 导出。",
+  "features.multiTab.title": "控制台工作流、Notebook 与本地历史",
   "features.multiTab.body":
-    "同时打开生产、预发与本地数据库，支持颜色标签、分组目录、内置 SSH 隧道与 Cmd/Ctrl+K 快速切换。",
+    "支持按语句作用域执行的 Smart Run、自动/手动事务切换、Jupyter 风格 Notebook 模式与 Local History 本地历史回溯；配合多连接颜色标签、内置 SSH 隧道与 Cmd/Ctrl+K 高效切换。",
   "features.nosql.title": "贴合 NoSQL 的原生交互",
   "features.nosql.body":
     "MongoDB 支持 JSON 树与展平表格切换，Redis / Valkey 强制安全游标 SCAN 浏览，并支持 DynamoDB、Elasticsearch 与 CouchDB。",
   "features.updates.title": "应用内更新提醒与离线模式",
   "features.updates.body":
     "新版本发布时在应用内轻提示并支持 Ed25519 签名验证，也可一键切换至零外联的 Air-Gapped 模式。",
-  "features.aiByok.title": "可选 BYOK AI 助手",
+  "features.aiByok.title": "带权限护栏的可选 BYOK AI 助手",
   "features.aiByok.body":
-    "接入自己的 Bedrock、Claude、OpenAI、Gemini 或本地模型密钥，用于生成查询、修复报错与理解表结构。仅发送表结构元数据，密钥仅保存在系统钥匙串。",
+    "接入自己的 Bedrock、Claude、OpenAI、Gemini 或本地模型密钥，在明确的 AI 权限护栏下生成查询与修复报错。仅发送表结构元数据，密钥仅保存在系统钥匙串。",
 
   "databases.title": "主流 SQL 与 NoSQL，原生 Rust 驱动。",
   "databases.subtitle": "无需安装 Java 运行时或手动寻找 JDBC 驱动；Cloud Spanner 通过隔离 Sidecar 运行。",
@@ -132,4 +138,7 @@ export const zhCN: Messages = {
   "footer.checksums": "SHA256SUMS.txt",
   "footer.codeSigningPolicy": "代码签名政策",
   "footer.privacyPolicy": "隐私政策",
+  "footer.trademarks": "商标声明",
+  "footer.trademarkNotice":
+    "文中提及的所有第三方数据库、云平台及 AI 服务名称均为其各自所有者的商标。cairn 是独立的 Apache-2.0 开源项目，与上述各方无任何隶属或背书关系。",
 };

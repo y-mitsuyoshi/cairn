@@ -26,7 +26,7 @@ function makePage(columns: string[], rows: (string | null)[][]): DecodedArrowPag
   };
 }
 
-describe("DataGrip SQL Execution Scope, Tab Naming & Script Structure", () => {
+describe("SQL Execution Scope, Tab Naming & Script Structure", () => {
   it("handles quotes, comments, backticks, and PostgreSQL $$ dollar-quoted blocks without mis-splitting", () => {
     const script = [
       `-- First statement with semicolon; inside comment`,
@@ -134,7 +134,7 @@ describe("DataGrip SQL Execution Scope, Tab Naming & Script Structure", () => {
   });
 });
 
-describe("DataGrip Result Set Comparison Engine", () => {
+describe("Result Set Comparison Engine", () => {
   it("supports numeric tolerance, column exclusion, and maxDiffColumnsPerRow near-matches", () => {
     expect(valuesEqualWithTolerance("10.000", "10.005", 0.01)).toEqual({
       equal: true,
@@ -205,7 +205,7 @@ describe("DataGrip Result Set Comparison Engine", () => {
   });
 });
 
-describe("DataGrip Local History Storage & Line Diff", () => {
+describe("Local History Storage & Line Diff", () => {
   beforeEach(() => {
     window.localStorage.clear();
   });

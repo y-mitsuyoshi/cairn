@@ -21,6 +21,16 @@ const FORBIDDEN_HYPE_PHRASES = [
   "game-changer",
 ];
 
+const FORBIDDEN_COMPETITOR_TRADEMARKS = [
+  "datagrip",
+  "dbeaver",
+  "tableplus",
+  "sequel ace",
+  "sequel pro",
+  "jetbrains",
+  "vs code",
+];
+
 describe("4-language i18n parity & locale resolution", () => {
   const enKeys = Object.keys(DICTIONARIES.en).sort();
 
@@ -60,6 +70,17 @@ describe("4-language i18n parity & locale resolution", () => {
       const combined = Object.values(DICTIONARIES[locale]).join("\n").toLowerCase();
       for (const phrase of FORBIDDEN_HYPE_PHRASES) {
         expect(combined, `unexpected hype phrase "${phrase}" in ${locale}`).not.toContain(phrase);
+      }
+    }
+  });
+
+  it("contains zero competitor product or company trademarks across all locales", () => {
+    for (const locale of SUPPORTED_LOCALES) {
+      const combined = Object.values(DICTIONARIES[locale]).join("\n").toLowerCase();
+      for (const mark of FORBIDDEN_COMPETITOR_TRADEMARKS) {
+        expect(combined, `unexpected competitor trademark "${mark}" in ${locale}`).not.toContain(
+          mark,
+        );
       }
     }
   });

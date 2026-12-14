@@ -1,6 +1,6 @@
 import { LOCALE_LABELS, SUPPORTED_LOCALES, type Locale, type MessageKey } from "../i18n";
 import type { Theme } from "../lib/theme";
-import { CairnLogoMark, IconGitHub, IconMoon, IconSun } from "./Icons";
+import { CairnLogoMark, IconCode, IconMoon, IconSun } from "./Icons";
 
 export interface HeaderProps {
   readonly locale: Locale;
@@ -99,7 +99,7 @@ export function Header({
             aria-label={t("nav.github")}
             className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
           >
-            <IconGitHub size={14} />
+            <IconCode size={14} />
             <span className="hidden sm:inline">{t("nav.github")}</span>
           </a>
         </div>

@@ -1,0 +1,50 @@
+cairn
+Copyright 2026 Yuma Mitsuyoshi
+https://github.com/y-mitsuyoshi/cairn
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Clean-Room Implementation & Open Standards Notice
+================================================================================
+
+All built-in database drivers, protocol codecs, cloud authentication flows, and
+file format exporters in cairn are independent, clean-room implementations built
+against publicly documented wire protocols, HTTP/REST APIs, and open standards,
+including:
+
+- ECMA-376 Office Open XML (OOXML) spreadsheet format (.xlsx)
+- Apache Arrow IPC streaming and file formats
+- JSON-RPC 2.0 over framed stdio (CRNP sidecar protocol)
+- AWS Signature Version 4 (SigV4) request signing
+- OAuth 2.0 and OpenID Connect (OIDC) authentication flows
+- Publicly documented database wire and HTTP protocols (PostgreSQL, MySQL,
+  SQLite, TDS, CQL, RESP, Memcached, HTTP/REST database APIs, and Oracle REST
+  Data Services)
+
+cairn does NOT bundle, link against, or redistribute proprietary vendor SDKs or
+proprietary C client libraries (such as Oracle Instant Client) and prohibits
+OpenSSL and sqlx dependencies across its Rust workspace. All network TLS
+transport is standardized on Pure Rust `rustls`.
+
+================================================================================
+Third-Party Dependencies & License Governance
+================================================================================
+
+Third-party Rust crate dependencies are governed and audited via `deny.toml`
+(`cargo deny check`), enforcing an Apache-2.0-compatible permissive license
+allowlist with zero GPL/AGPL/LGPL copyleft contamination and zero banned crates.
+
+Third-party JavaScript/TypeScript dependencies are governed by permissive
+open-source licenses (MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD,
+BlueOak-1.0.0; build-time CSS compilation uses `lightningcss` under MPL-2.0).
+
+================================================================================
+Trademarks
+================================================================================
+
+All third-party product, database, cloud, and AI provider names referenced in
+cairn are trademarks or registered trademarks of their respective owners.
+cairn is an independent open-source project and is not affiliated with, endorsed
+by, or sponsored by any third-party vendor. See `TRADEMARKS.md` for full
+trademark attributions and nominative fair use notices.

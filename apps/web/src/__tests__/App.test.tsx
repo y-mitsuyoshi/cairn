@@ -265,6 +265,127 @@ describe("cairn Landing Page (App.tsx)", () => {
     }
   });
 
+  it("renders Data Grid & Insights, Schema Diff & SQL Intelligence, and Console workflow cleanly in en and ja with balanced 2-column grid and zero hardcoded counts", () => {
+    act(() => {
+      root.render(
+        <App
+          initialLocale="en"
+          initialTheme="light"
+          initialOs="windows"
+          initialManifest={FALLBACK_MANIFEST}
+          skipManifestFetch
+        />,
+      );
+    });
+
+    const secondaryGrid = container.querySelector<HTMLElement>(
+      '[data-testid="features-secondary-grid"]',
+    );
+    expect(secondaryGrid).not.toBeNull();
+    expect(secondaryGrid?.children.length).toBe(6);
+    expect(secondaryGrid!.children.length % 2).toBe(0);
+
+    const gridInsights = container.querySelector<HTMLElement>(
+      '[data-testid="feature-grid-insights"]',
+    );
+    expect(gridInsights?.textContent).toContain("Data Grid & Insights");
+    expect(gridInsights?.textContent).toContain("Sum/Avg/Min/Max");
+    expect(gridInsights?.textContent).toContain("Result Set Diff");
+
+    const schemaSql = container.querySelector<HTMLElement>('[data-testid="feature-schema-sql"]');
+    expect(schemaSql?.textContent).toContain("Schema Diff & SQL Intelligence");
+    expect(schemaSql?.textContent).toContain("Expand *");
+    expect(schemaSql?.textContent).toContain(":param");
+    expect(schemaSql?.textContent).toContain(".xlsx");
+
+    const consoleWorkflow = container.querySelector<HTMLElement>(
+      '[data-testid="feature-console-workflow"]',
+    );
+    expect(consoleWorkflow?.textContent).toContain("Smart Run");
+    expect(consoleWorkflow?.textContent).toContain("Notebook");
+    expect(consoleWorkflow?.textContent).toContain("Local History");
+
+    const aiByok = container.querySelector<HTMLElement>('[data-testid="feature-ai-byok"]');
+    expect(aiByok?.textContent).toContain("permission guardrails");
+
+    for (const heading of Array.from(container.querySelectorAll("h1, h2, h3"))) {
+      expect(heading.textContent, `hardcoded DB count in en heading: ${heading.textContent}`).not.toMatch(
+        /\b(20|26)\b/,
+      );
+    }
+
+    const select = container.querySelector<HTMLSelectElement>("#cairn-lang-select");
+    expect(select).not.toBeNull();
+    act(() => {
+      setSelectValue(select!, "ja");
+    });
+
+    expect(gridInsights?.textContent).toContain("データグリッドと即席インサイト");
+    expect(gridInsights?.textContent).toContain("Sum/Avg/Min/Max");
+    expect(schemaSql?.textContent).toContain("スキーマ差分と SQL インテリジェンス");
+    expect(schemaSql?.textContent).toContain("Expand *");
+    expect(schemaSql?.textContent).toContain(":param");
+    expect(schemaSql?.textContent).toContain(".xlsx");
+    expect(consoleWorkflow?.textContent).toContain("Smart Run");
+    expect(consoleWorkflow?.textContent).toContain("Notebook");
+    expect(consoleWorkflow?.textContent).toContain("Local History");
+    expect(aiByok?.textContent).toContain("権限ガード");
+
+    for (const heading of Array.from(container.querySelectorAll("h1, h2, h3"))) {
+      expect(heading.textContent, `hardcoded DB count in ja heading: ${heading.textContent}`).not.toMatch(
+        /\b(20|26)\b/,
+      );
+    }
+  });
+
+  it("renders Trademark Non-Affiliation Disclaimer with TRADEMARKS.md link and zero competitor trademarks", () => {
+    act(() => {
+      root.render(
+        <App
+          initialLocale="en"
+          initialTheme="light"
+          initialOs="windows"
+          initialManifest={FALLBACK_MANIFEST}
+          skipManifestFetch
+        />,
+      );
+    });
+
+    const notice = container.querySelector<HTMLElement>('[data-testid="footer-trademark-notice"]');
+    expect(notice).not.toBeNull();
+    expect(notice?.textContent).toContain("trademarks of their respective owners");
+    expect(notice?.textContent).toContain("not affiliated with or endorsed by them");
+    const trademarksLink = notice?.querySelector<HTMLAnchorElement>('a[href$="/blob/main/TRADEMARKS.md"]');
+    expect(trademarksLink).not.toBeNull();
+
+    const enRendered = (container.textContent ?? "").toLowerCase();
+    for (const mark of [
+      "datagrip",
+      "dbeaver",
+      "tableplus",
+      "sequel ace",
+      "sequel pro",
+      "jetbrains",
+      "vs code",
+    ]) {
+      expect(enRendered, `competitor trademark "${mark}" leaked in en`).not.toContain(mark);
+    }
+
+    // Verify zero third-party filled brand logo SVGs (Octocat etc.) are rendered
+    const filledBrandSvgs = Array.from(container.querySelectorAll('svg[fill="currentColor"]'));
+    expect(filledBrandSvgs).toHaveLength(0);
+
+    const select = container.querySelector<HTMLSelectElement>("#cairn-lang-select");
+    expect(select).not.toBeNull();
+    act(() => {
+      setSelectValue(select!, "ja");
+    });
+
+    expect(notice?.textContent).toContain("商標または登録商標");
+    expect(notice?.textContent).toContain("提携・承認関係にはありません");
+    expect(notice?.querySelector('a[href$="/blob/main/TRADEMARKS.md"]')).not.toBeNull();
+  });
+
   it("shows Microsoft Store CTA alongside direct .exe for Windows when microsoftStoreUrl is valid and rejects unsafe URLs", () => {
     const storeManifest: DownloadsManifest = {
       ...SIGNED_MANIFEST,

@@ -159,9 +159,30 @@ export function FeaturesSection({ t }: FeaturesSectionProps) {
           </article>
         </div>
 
-        {/* 4 open typographic items (2x2) — understated, no repetitive icon boxes */}
-        <div className="mt-10 grid grid-cols-1 gap-x-10 gap-y-8 border-t border-[var(--border-subtle)] pt-8 md:grid-cols-2">
-          <div>
+        {/* 6 open typographic items (3x2) — balanced two-column rhythm, zero orphan cards */}
+        <div
+          data-testid="features-secondary-grid"
+          className="mt-10 grid grid-cols-1 gap-x-10 gap-y-8 border-t border-[var(--border-subtle)] pt-8 md:grid-cols-2"
+        >
+          <div data-testid="feature-grid-insights">
+            <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+              {t("features.gridInsights.title")}
+            </h3>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
+              {t("features.gridInsights.body")}
+            </p>
+          </div>
+
+          <div data-testid="feature-schema-sql">
+            <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
+              {t("features.schemaSql.title")}
+            </h3>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
+              {t("features.schemaSql.body")}
+            </p>
+          </div>
+
+          <div data-testid="feature-console-workflow">
             <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
               {t("features.multiTab.title")}
             </h3>
@@ -179,7 +200,7 @@ export function FeaturesSection({ t }: FeaturesSectionProps) {
             </p>
           </div>
 
-          <div>
+          <div data-testid="feature-ai-byok">
             <h3 className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
               {t("features.aiByok.title")}
             </h3>

@@ -140,7 +140,7 @@ function makePage(columns: string[], rows: (string | null)[][]): DecodedArrowPag
   };
 }
 
-describe("DataGrip-Grade UX Components & Workspace Integration", () => {
+describe("Query Workflow UX Components & Workspace Integration", () => {
   let container: HTMLDivElement;
   let root: Root;
 

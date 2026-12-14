@@ -84,18 +84,24 @@ export const ja: Messages = {
   "features.cloudIam.body":
     "固定パスワードなしでクラウド上の DB インスタンスを一覧検出し、ワンクリックで接続。AWS（~/.aws/config・AWS SSO・RDS/Aurora IAM トークン）、GCP（ADC 自動更新・Cloud SQL IAM）、Azure（Microsoft Entra ID OAuth2 / Device Code）に対応し、Air-Gapped モードでは外部通信を厳格に遮断します。",
   "features.cloudIam.badge": "Cloud IAM & Explorer",
-  "features.multiTab.title": "複数DBタブとキーボード操作",
+  "features.gridInsights.title": "データグリッドと即席インサイト",
+  "features.gridInsights.body":
+    "外部キーのワンクリックジャンプ、縦横転置（Transpose）、列固定、選択範囲の Sum/Avg/Min/Max ライブ集計に対応。棒・折れ線・円グラフの即席描画や、許容誤差付きの結果セット差分比較もグリッド上で完結します。",
+  "features.schemaSql.title": "スキーマ差分と SQL インテリジェンス",
+  "features.schemaSql.body":
+    "環境間のスキーマ比較からマイグレーション DDL を生成。Expand *・未定義カラム警告・Ctrl+Click 定義ジャンプ・:param バインドのリアルタイム診断に加え、DB 横断検索やネイティブ .xlsx / Markdown / CSV / JSON / SQL 出力を備えます。",
+  "features.multiTab.title": "高機能コンソール・Notebook・ローカル履歴",
   "features.multiTab.body":
-    "本番・検証・ローカル接続を色タグ付きタブで並べて操作。内蔵 SSH トンネルと Cmd/Ctrl+K でマウスなしでも素早く切り替えられます。",
+    "実行範囲を賢く選ぶ Smart Run、自動／手動トランザクション切替、Jupyter 風の Notebook モード、編集をさかのぼれる Local History を搭載。色タグ付き複数DBタブ・内蔵 SSH トンネル・Cmd/Ctrl+K と組み合わせて軽快に作業できます。",
   "features.nosql.title": "NoSQL もそのまま扱いやすく",
   "features.nosql.body":
     "MongoDB のツリー／表切り替え、Redis / Valkey の安全な SCAN 階層ブラウザと CLI、DynamoDB・Elasticsearch・CouchDB にも対応。",
   "features.updates.title": "アプリ内アップデートと完全オフライン",
   "features.updates.body":
     "新バージョンが出るとアプリ内で控えめに通知。通信を一切遮断する Air-Gapped モードにもワンクリックで切り替えられます。",
-  "features.aiByok.title": "BYOK AI アシスタント（任意）",
+  "features.aiByok.title": "権限ガード付き BYOK AI アシスタント（任意）",
   "features.aiByok.body":
-    "手持ちの Bedrock・Claude・OpenAI・Gemini やローカル LLM のキーを設定すれば、クエリ作成・エラー修正・DB構造の確認に使えます。送信するのはスキーマ構造のみで、キーは OS キーチェーンに保存されます。",
+    "手持ちの Bedrock・Claude・OpenAI・Gemini やローカル LLM のキーで、明示的な権限ガードのもとクエリ作成やエラー修正を行えます。送信するのはスキーマ構造のみで、キーは OS キーチェーンに保存されます。",
 
   "databases.title": "SQL から NoSQL まで、ネイティブ駆動。",
   "databases.subtitle":
@@ -137,4 +143,7 @@ export const ja: Messages = {
   "footer.checksums": "SHA256SUMS.txt",
   "footer.codeSigningPolicy": "コード署名ポリシー",
   "footer.privacyPolicy": "プライバシーポリシー",
+  "footer.trademarks": "商標について",
+  "footer.trademarkNotice":
+    "記載されている各データベース・クラウド・AI プロバイダの名称は各社の商標または登録商標です。cairn は独立した Apache-2.0 オープンソースプロジェクトであり、これら各社と提携・承認関係にはありません。",
 };

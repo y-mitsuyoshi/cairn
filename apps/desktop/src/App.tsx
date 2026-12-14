@@ -2,7 +2,12 @@ import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState
 
 import { ConnectionBar } from "./components/ConnectionBar";
 import { SchemaExplorer } from "./components/SchemaExplorer";
-import type { SqlEditorHandle } from "./components/SqlEditor";
+import type { SqlEditorHandle, SqlGoToDefinitionTarget } from "./components/SqlEditor";
+import type {
+  GridFkJumpPayload,
+  GridForeignKeyRef,
+  GridReverseForeignKeyRef,
+} from "./components/VirtualResultGrid";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { WelcomeWorkspace } from "./components/WelcomeWorkspace";
 import { ScriptStructurePopover } from "./components/editor/ScriptStructurePopover";
@@ -58,7 +63,14 @@ import {
   type SqlExecutionMode,
   extractExecutionTarget,
 } from "./utils/sqlExecutionScope";
-import { buildSelectLimitSql, findTableMeta } from "./utils/sqlUtils";
+import type { SqlDiagnostic } from "./utils/sqlAnalysis";
+import {
+  type NamedSqlParam,
+  type SqlParamBinding,
+  bindNamedSqlParams,
+  extractNamedSqlParams,
+} from "./utils/sqlParams";
+import { buildSelectLimitSql, engineToSqlDialect, findTableMeta } from "./utils/sqlUtils";
 
 const LazySqlEditor = lazy(() =>
   import("./components/SqlEditor").then((m) => ({ default: m.SqlEditor })),
@@ -123,6 +135,14 @@ const LazySavedQueriesDrawer = lazy(() =>
 );
 const LazyQueryParamsModal = lazy(() =>
   import("./components/modals/QueryParamsModal").then((m) => ({ default: m.QueryParamsModal })),
+);
+const LazySqlParamsModal = lazy(() =>
+  import("./components/modals/SqlParamsModal").then((m) => ({ default: m.SqlParamsModal })),
+);
+const LazyDatabaseSearchModal = lazy(() =>
+  import("./components/modals/DatabaseSearchModal").then((m) => ({
+    default: m.DatabaseSearchModal,
+  })),
 );
 const LazyDataImportModal = lazy(() =>
   import("./components/modals/DataImportModal").then((m) => ({ default: m.DataImportModal })),
@@ -403,6 +423,8 @@ const SqlEditorSection = memo(function SqlEditorSection({
   onOpenSavedQueries,
   onOpenLocalHistory,
   onPromptParams,
+  onPromptNamedParams,
+  onGoToDefinition,
   onCursorOffsetChange,
 }: {
   store: typeof useSessionStore;
@@ -414,11 +436,18 @@ const SqlEditorSection = memo(function SqlEditorSection({
     specs: QueryParamSpec[],
     mode: "execute" | "explain" | "explain_analyze",
   ) => void;
+  onPromptNamedParams: (
+    sql: string,
+    params: NamedSqlParam[],
+    mode: "execute" | "explain" | "explain_analyze",
+  ) => void;
+  onGoToDefinition: (target: SqlGoToDefinitionTarget) => void;
   onCursorOffsetChange: (byteOffset: number) => void;
 }) {
   const { t } = useI18n();
   const editorRef = useRef<SqlEditorHandle | null>(null);
   const lastRecordedEditSqlRef = useRef<string>("");
+  const [schemaDiagnostics, setSchemaDiagnostics] = useState<SqlDiagnostic[]>([]);
   const activeTabId = store((s) => s.activeTabId);
   const activeTabTitle = store(
     (s) => s.tabs.find((tab) => tab.id === s.activeTabId)?.title ?? "Query",
@@ -507,6 +536,12 @@ const SqlEditorSection = memo(function SqlEditorSection({
         return;
       }
 
+      const namedParams = extractNamedSqlParams(sqlToRun);
+      if (namedParams.length > 0) {
+        onPromptNamedParams(sqlToRun, namedParams, "execute");
+        return;
+      }
+
       void extractSqlParams(sqlToRun).then((specs) => {
         if (specs.length > 0) {
           onPromptParams(sqlToRun, specs, "execute");
@@ -517,7 +552,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
         }
       });
     },
-    [executeQuery, executeSqlText, extractSqlParams, onPromptParams, store],
+    [executeQuery, executeSqlText, extractSqlParams, onPromptNamedParams, onPromptParams, store],
   );
 
   const handleRun = useCallback(
@@ -545,6 +580,11 @@ const SqlEditorSection = memo(function SqlEditorSection({
       if (!cur.connection || cur.isExecuting || !cur.sql.trim()) {
         return;
       }
+      const namedParams = extractNamedSqlParams(cur.sql);
+      if (namedParams.length > 0) {
+        onPromptNamedParams(cur.sql, namedParams, analyze ? "explain_analyze" : "explain");
+        return;
+      }
       void extractSqlParams(cur.sql).then((specs) => {
         if (specs.length > 0) {
           onPromptParams(cur.sql, specs, analyze ? "explain_analyze" : "explain");
@@ -553,7 +593,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
         }
       });
     },
-    [explainActiveSql, extractSqlParams, onPromptParams, store],
+    [explainActiveSql, extractSqlParams, onPromptNamedParams, onPromptParams, store],
   );
 
   const handleExplainWithAi = useCallback(() => {
@@ -733,8 +773,17 @@ const SqlEditorSection = memo(function SqlEditorSection({
           </button>
         ) : null}
 
-        {/* Right-aligned progressive power tools: Editor|Notebook, Outline, Local History */}
+        {/* Right-aligned progressive power tools: Diagnostics count, Editor|Notebook, Outline, Local History */}
         <div className="ml-auto flex items-center gap-1.5">
+          {sqlViewMode === "editor" && schemaDiagnostics.length > 0 ? (
+            <span
+              data-testid="sql-diagnostics-badge"
+              title={schemaDiagnostics.map((d) => d.message).join("\n")}
+              className="inline-flex items-center rounded-md border border-[var(--env-staging)]/40 bg-[var(--env-staging-soft)] px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-[var(--env-staging)]"
+            >
+              {t("editor.schemaDiagnosticsCount", { count: schemaDiagnostics.length })}
+            </span>
+          ) : null}
           <div
             role="tablist"
             aria-label="SQL view mode"
@@ -840,6 +889,8 @@ const SqlEditorSection = memo(function SqlEditorSection({
             onRunCurrent={handleRunCurrent}
             onCursorOffsetChange={onCursorOffsetChange}
             onSaveSnippet={onOpenSavedQueries}
+            onGoToDefinition={onGoToDefinition}
+            onDiagnosticsChange={setSchemaDiagnostics}
           />
         </Suspense>
       )}
@@ -857,6 +908,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   onOpenSavedQueries,
   onOpenLocalHistory,
   onPromptParams,
+  onPromptNamedParams,
   onCursorOffsetChange,
   onLaunchDemo,
   onErrorRecoveryAction,
@@ -872,6 +924,11 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   onPromptParams: (
     sql: string,
     specs: QueryParamSpec[],
+    mode: "execute" | "explain" | "explain_analyze",
+  ) => void;
+  onPromptNamedParams: (
+    sql: string,
+    params: NamedSqlParam[],
     mode: "execute" | "explain" | "explain_analyze",
   ) => void;
   onCursorOffsetChange: (byteOffset: number) => void;
@@ -996,6 +1053,55 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
       ? `${resolvedActiveTable.namespace}.${resolvedActiveTable.meta.name}`
       : resolvedActiveTable.meta.name
     : null;
+
+  const { activeGridForeignKeys, activeGridReverseForeignKeys } = useMemo(() => {
+    const outgoing: GridForeignKeyRef[] = [];
+    const incoming: GridReverseForeignKeyRef[] = [];
+    if (!schema || !resolvedActiveTable) {
+      return { activeGridForeignKeys: outgoing, activeGridReverseForeignKeys: incoming };
+    }
+    const curName = resolvedActiveTable.meta.name.toLowerCase();
+    const curNs = (resolvedActiveTable.namespace ?? "").toLowerCase();
+
+    for (const fk of resolvedActiveTable.meta.foreign_keys ?? []) {
+      fk.columns.forEach((colName, idx) => {
+        const refCol = fk.referenced_columns[idx] ?? fk.referenced_columns[0] ?? "id";
+        outgoing.push({
+          columnName: colName,
+          referencedTable: fk.referenced_table,
+          referencedColumn: refCol,
+        });
+      });
+    }
+
+    for (const ns of schema.namespaces) {
+      for (const tbl of ns.tables) {
+        for (const fk of tbl.foreign_keys ?? []) {
+          const refRaw = fk.referenced_table.toLowerCase();
+          const refBare = refRaw.includes(".") ? refRaw.split(".").pop() ?? refRaw : refRaw;
+          const matchesTable =
+            refBare === curName || (curNs && refRaw === `${curNs}.${curName}`);
+          if (!matchesTable) continue;
+          fk.columns.forEach((fromCol, idx) => {
+            const localCol = fk.referenced_columns[idx] ?? fk.referenced_columns[0] ?? "id";
+            incoming.push({
+              fromTable: tbl.name,
+              fromColumn: fromCol,
+              fromSchema: ns.name || undefined,
+              localColumn: localCol,
+            });
+          });
+        }
+      }
+    }
+
+    return { activeGridForeignKeys: outgoing, activeGridReverseForeignKeys: incoming };
+  }, [resolvedActiveTable, schema]);
+
+  const activeSqlDialect = useMemo(
+    () => engineToSqlDialect(activeEngine, spannerDialect),
+    [activeEngine, spannerDialect],
+  );
 
   const handleStartSplitDrag = (startY: number) => {
     dragCleanupRef.current?.();
@@ -1155,6 +1261,37 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
     ],
   );
 
+  const handleFkJump = useCallback(
+    (payload: GridFkJumpPayload) => {
+      const targetTable =
+        payload.targetSchema &&
+        payload.targetSchema !== "main" &&
+        payload.targetSchema !== "public"
+          ? `${payload.targetSchema}.${payload.targetTable}`
+          : payload.targetTable;
+      handleNavigateFk(targetTable, payload.sql, Boolean(payload.inNewTab));
+    },
+    [handleNavigateFk],
+  );
+
+  const handleGoToDefinition = useCallback(
+    (target: SqlGoToDefinitionTarget) => {
+      const qualified = target.schemaName
+        ? `${target.schemaName}.${target.tableName}`
+        : target.tableName;
+      const found = findTableMeta(schema, qualified);
+      const ns = found?.namespace ?? target.schemaName ?? null;
+      const tbl = found?.table.name ?? target.tableName;
+      void openTable(ns, tbl, "structure");
+      if (target.columnName) {
+        useToastStore
+          .getState()
+          .pushToast(`Structure: ${tbl}.${target.columnName}`, "info", 2000);
+      }
+    },
+    [openTable, schema],
+  );
+
   const handleExportActiveSqlDump = useCallback(() => {
     const tbl = resolvedActiveTable?.meta.name || useStagingStore.getState().tableName;
     if (!tbl) {
@@ -1242,7 +1379,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
       ) : null}
 
       <main className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
-        {/* Sequel Ace Workspace Mode Bar (Content | Structure | Relations | Table Info | Query) */}
+        {/* Workspace Mode Bar (Content | Structure | Relations | Table Info | Query) */}
         {showModeBar ? (
           <div
             role="tablist"
@@ -1431,6 +1568,8 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                   onOpenSavedQueries={onOpenSavedQueries}
                   onOpenLocalHistory={onOpenLocalHistory}
                   onPromptParams={onPromptParams}
+                  onPromptNamedParams={onPromptNamedParams}
+                  onGoToDefinition={handleGoToDefinition}
                   onCursorOffsetChange={onCursorOffsetChange}
                 />
 
@@ -1659,8 +1798,11 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                     viewingSnapshot ? Math.max(viewingSnapshot.pageData.rowCount, 1) : pageSize
                   }
                   engine={activeEngine}
+                  dialect={activeSqlDialect}
                   spannerDialect={spannerDialect}
                   schema={schema}
+                  foreignKeys={activeGridForeignKeys}
+                  reverseForeignKeys={activeGridReverseForeignKeys}
                   readOnly={viewingSnapshot ? true : effectiveRo}
                   isLoading={viewingSnapshot ? false : isLoadingPage}
                   fkNavHistory={viewingSnapshot ? undefined : fkNavHistory}
@@ -1674,22 +1816,45 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                     viewingSnapshot ? undefined : (colIdx) => computeColumnStats(colIdx)
                   }
                   onRunVisualSql={viewingSnapshot ? undefined : handleRunVisualSql}
+                  onFkJump={viewingSnapshot ? undefined : handleFkJump}
                   onNavigateFk={viewingSnapshot ? undefined : handleNavigateFk}
                   onFkBack={viewingSnapshot ? undefined : () => void popFkHistory()}
                   onExportRequest={(fmt, scope, guard) => {
                     if (viewingSnapshot) {
                       void import("./utils/exportData").then(
-                        ({ downloadTextFile, exportArrowPage }) => {
+                        ({
+                          downloadBinaryFile,
+                          downloadTextFile,
+                          exportArrowPage,
+                          exportArrowPageXlsx,
+                        }) => {
+                          const safeName =
+                            viewingSnapshot.label.replace(/[^a-zA-Z0-9._-]+/g, "_") ||
+                            "cairn-snapshot";
+                          if (fmt === "xlsx") {
+                            const bytes = exportArrowPageXlsx(
+                              viewingSnapshot.pageData,
+                              viewingSnapshot.label || "Sheet1",
+                            );
+                            downloadBinaryFile(bytes, `${safeName}.xlsx`);
+                            useToastStore
+                              .getState()
+                              .pushToast("Exported snapshot as XLSX", "success");
+                            return;
+                          }
                           const content = exportArrowPage(viewingSnapshot.pageData, fmt, {
                             engine: activeEngine,
                             ...(spannerDialect ? { spannerDialect } : {}),
                             tableName: viewingSnapshot.label,
                             csvFormulaGuard: guard,
                           });
-                          const safeName =
-                            viewingSnapshot.label.replace(/[^a-zA-Z0-9._-]+/g, "_") ||
-                            "cairn-snapshot";
-                          downloadTextFile(content, `${safeName}.${fmt}`);
+                          downloadTextFile(
+                            content,
+                            `${safeName}.${fmt}`,
+                            fmt === "md"
+                              ? "text/markdown;charset=utf-8"
+                              : "text/plain;charset=utf-8",
+                          );
                           useToastStore
                             .getState()
                             .pushToast(`Exported snapshot as ${fmt.toUpperCase()}`, "success");
@@ -2009,6 +2174,8 @@ export function App({ store = useSessionStore }: AppProps) {
   const setReadOnly = store((s) => s.setReadOnly);
   const connect = store((s) => s.connect);
   const connectInNewTab = store((s) => s.connectInNewTab);
+  const diffSchemas = store((s) => s.diffSchemas);
+  const searchDatabase = store((s) => s.searchDatabase);
   const launchDemoDatabase = store((s) => s.launchDemoDatabase);
   const disconnect = store((s) => s.disconnect);
   const pingActiveConnection = store((s) => s.pingActiveConnection);
@@ -2072,6 +2239,7 @@ export function App({ store = useSessionStore }: AppProps) {
   const [knownHostsOpen, setKnownHostsOpen] = useState(false);
   const [erDiagramOpen, setErDiagramOpen] = useState(false);
   const [schemaDiffOpen, setSchemaDiffOpen] = useState(false);
+  const [databaseSearchOpen, setDatabaseSearchOpen] = useState(false);
   const [dataDiffOpen, setDataDiffOpen] = useState(false);
   const [localHistoryOpen, setLocalHistoryOpen] = useState(false);
   const [createTableOpen, setCreateTableOpen] = useState(false);
@@ -2091,8 +2259,17 @@ export function App({ store = useSessionStore }: AppProps) {
     specs: QueryParamSpec[];
     mode: "execute" | "explain" | "explain_analyze";
   }>({ open: false, sql: "", specs: [], mode: "execute" });
+  const [namedParamPrompt, setNamedParamPrompt] = useState<{
+    open: boolean;
+    sql: string;
+    params: NamedSqlParam[];
+    mode: "execute" | "explain" | "explain_analyze";
+  }>({ open: false, sql: "", params: [], mode: "execute" });
   const [recentParamsByTab, setRecentParamsByTab] = useState<
     Record<string, Record<string, ParamBindValue>>
+  >({});
+  const [recentNamedParamsByTab, setRecentNamedParamsByTab] = useState<
+    Record<string, Record<string, SqlParamBinding>>
   >({});
   const cursorByteOffsetRef = useRef(0);
   const startupUpdateCheckedRef = useRef(false);
@@ -2113,6 +2290,15 @@ export function App({ store = useSessionStore }: AppProps) {
       const keys = Object.keys(prev);
       if (keys.every((k) => liveIds.has(k))) return prev;
       const next: Record<string, Record<string, ParamBindValue>> = {};
+      for (const k of keys) {
+        if (liveIds.has(k) && prev[k]) next[k] = prev[k];
+      }
+      return next;
+    });
+    setRecentNamedParamsByTab((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => liveIds.has(k))) return prev;
+      const next: Record<string, Record<string, SqlParamBinding>> = {};
       for (const k of keys) {
         if (liveIds.has(k) && prev[k]) next[k] = prev[k];
       }
@@ -2187,6 +2373,7 @@ export function App({ store = useSessionStore }: AppProps) {
     knownHostsOpen ||
     erDiagramOpen ||
     schemaDiffOpen ||
+    databaseSearchOpen ||
     dataDiffOpen ||
     localHistoryOpen ||
     createTableOpen ||
@@ -2195,6 +2382,7 @@ export function App({ store = useSessionStore }: AppProps) {
     shortcutsOpen ||
     importModal.open ||
     paramPrompt.open ||
+    namedParamPrompt.open ||
     ddlModal.open ||
     aiDrawerOpen ||
     Boolean(explainPlan);
@@ -2324,9 +2512,25 @@ export function App({ store = useSessionStore }: AppProps) {
     [],
   );
 
+  const handlePromptNamedParams = useCallback(
+    (
+      targetSql: string,
+      params: NamedSqlParam[],
+      mode: "execute" | "explain" | "explain_analyze",
+    ) => {
+      setNamedParamPrompt({ open: true, sql: targetSql, params, mode });
+    },
+    [],
+  );
+
   const runActiveSqlWithParams = useCallback(() => {
     const cur = store.getState();
     if (!cur.connection || cur.isExecuting || !cur.sql.trim()) {
+      return;
+    }
+    const namedParams = extractNamedSqlParams(cur.sql);
+    if (namedParams.length > 0) {
+      handlePromptNamedParams(cur.sql, namedParams, "execute");
       return;
     }
     void extractSqlParams(cur.sql).then((specs) => {
@@ -2336,12 +2540,21 @@ export function App({ store = useSessionStore }: AppProps) {
         void executeQuery(false);
       }
     });
-  }, [executeQuery, extractSqlParams, handlePromptParams, store]);
+  }, [executeQuery, extractSqlParams, handlePromptNamedParams, handlePromptParams, store]);
 
   const explainActiveSqlWithParams = useCallback(
     (analyze: boolean) => {
       const cur = store.getState();
       if (!cur.connection || cur.isExecuting || !cur.sql.trim()) {
+        return;
+      }
+      const namedParams = extractNamedSqlParams(cur.sql);
+      if (namedParams.length > 0) {
+        handlePromptNamedParams(
+          cur.sql,
+          namedParams,
+          analyze ? "explain_analyze" : "explain",
+        );
         return;
       }
       void extractSqlParams(cur.sql).then((specs) => {
@@ -2352,7 +2565,7 @@ export function App({ store = useSessionStore }: AppProps) {
         }
       });
     },
-    [explainActiveSql, extractSqlParams, handlePromptParams, store],
+    [explainActiveSql, extractSqlParams, handlePromptNamedParams, handlePromptParams, store],
   );
 
   const handleLoadSnippetText = useCallback(
@@ -2824,8 +3037,15 @@ export function App({ store = useSessionStore }: AppProps) {
         id: "open-schema-diff",
         category: "Schema",
         scope: "actions",
-        label: "Compare Table Schemas (Schema Diff)",
+        label: "Compare Schemas (Schema Diff)",
         action: () => setSchemaDiffOpen(true),
+      },
+      {
+        id: "open-database-search",
+        category: "Search",
+        scope: "actions",
+        label: "Search Database (Objects & Data)",
+        action: () => setDatabaseSearchOpen(true),
       },
       {
         id: "open-data-diff",
@@ -2934,6 +3154,20 @@ export function App({ store = useSessionStore }: AppProps) {
             scope: "actions",
             label: "Export Full Result Set as CSV",
             action: () => void exportCurrentResult("csv", "all"),
+          },
+          {
+            id: "export-xlsx-all",
+            category: "Export",
+            scope: "actions",
+            label: "Export Result Set as Excel (.xlsx)",
+            action: () => void exportCurrentResult("xlsx", "all"),
+          },
+          {
+            id: "export-md-all",
+            category: "Export",
+            scope: "actions",
+            label: "Export Result Set as Markdown (.md)",
+            action: () => void exportCurrentResult("md", "all"),
           },
           {
             id: "export-csv-file",
@@ -3202,6 +3436,15 @@ export function App({ store = useSessionStore }: AppProps) {
   const openKnownHostsModal = useCallback(() => setKnownHostsOpen(true), []);
   const openErDiagramModal = useCallback(() => setErDiagramOpen(true), []);
   const openSchemaDiffModal = useCallback(() => setSchemaDiffOpen(true), []);
+  const openDatabaseSearchModal = useCallback(() => setDatabaseSearchOpen(true), []);
+  const handleExportExcelFromTools = useCallback(
+    () => void exportCurrentResult("xlsx", "all"),
+    [exportCurrentResult],
+  );
+  const handleExportMarkdownFromTools = useCallback(
+    () => void exportCurrentResult("md", "all"),
+    [exportCurrentResult],
+  );
   const openDataDiffModal = useCallback(() => setDataDiffOpen(true), []);
   const openLocalHistoryModal = useCallback(() => setLocalHistoryOpen(true), []);
   const openCreateTableModal = useCallback(() => setCreateTableOpen(true), []);
@@ -3260,10 +3503,13 @@ export function App({ store = useSessionStore }: AppProps) {
         onOpenKnownHosts={openKnownHostsModal}
         onOpenErDiagram={openErDiagramModal}
         onOpenSchemaDiff={openSchemaDiffModal}
+        onOpenDatabaseSearch={openDatabaseSearchModal}
         onOpenDataDiff={openDataDiffModal}
         onOpenCreateTable={openCreateTableModal}
         onOpenImport={handleOpenActiveImport}
         onExportSqlDump={handleExportSqlDumpFromTools}
+        onExportExcel={handleExportExcelFromTools}
+        onExportMarkdown={handleExportMarkdownFromTools}
         onOpenServerMonitor={openServerMonitorModal}
         onToggleConsole={toggleConsoleDrawer}
         onOpenSecurity={openSecurityModal}
@@ -3307,13 +3553,14 @@ export function App({ store = useSessionStore }: AppProps) {
           onOpenSavedQueries={openSavedQueriesDrawer}
           onOpenLocalHistory={openLocalHistoryModal}
           onPromptParams={handlePromptParams}
+          onPromptNamedParams={handlePromptNamedParams}
           onCursorOffsetChange={handleCursorOffsetChange}
           onLaunchDemo={launchDefaultDemo}
           onErrorRecoveryAction={handleErrorRecoveryAction}
         />
       )}
 
-      {/* TablePlus Pending Staged Changes Bar */}
+      {/* Pending Staged Changes Bar */}
       {paradigm === "relational" ? (
         <PendingChangesBar
           readOnly={effectiveRo}
@@ -3323,7 +3570,7 @@ export function App({ store = useSessionStore }: AppProps) {
         />
       ) : null}
 
-      {/* Sequel Ace Collapsible Activity Console Drawer (lazy-mounted on demand) */}
+      {/* Collapsible Activity Console Drawer (lazy-mounted on demand) */}
       {consoleOpen ? (
         <Suspense fallback={null}>
           <LazyActivityConsoleDrawer
@@ -3366,7 +3613,7 @@ export function App({ store = useSessionStore }: AppProps) {
         onOpenPalette={openPaletteModal}
       />
 
-      {/* VS Code-style non-intrusive Update Banner */}
+      {/* Non-intrusive Update Banner */}
       <UpdateBanner
         airGapped={Boolean(securityPolicy?.airGapped || appSettings.air_gapped)}
         updateStatus={updateCheckStatus}
@@ -3487,10 +3734,46 @@ export function App({ store = useSessionStore }: AppProps) {
             engine={activeEngine}
             spannerDialect={spannerDialect}
             onClose={() => setSchemaDiffOpen(false)}
+            onDiffSchemas={diffSchemas}
             onOpenSqlInEditor={(migrationSql) => {
               setActiveParadigm("relational");
               setWorkspaceMode("query");
               setSql(migrationSql);
+            }}
+            onOpenSqlInNewTab={(migrationSql) => {
+              setActiveParadigm("relational");
+              addTab("relational", "Schema Migration");
+              setWorkspaceMode("query");
+              setSql(migrationSql);
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {databaseSearchOpen ? (
+        <Suspense fallback={null}>
+          <LazyDatabaseSearchModal
+            open={databaseSearchOpen}
+            connectionId={connection?.connectionId ?? null}
+            engine={activeEngine}
+            spannerDialect={spannerDialect}
+            schema={schema}
+            onClose={() => setDatabaseSearchOpen(false)}
+            onSearchDatabase={searchDatabase}
+            onJumpToObject={(match) => {
+              setDismissedWelcome(true);
+              setActiveParadigm("relational");
+              void openTable(match.schema || null, match.table, "structure");
+            }}
+            onJumpToData={(payload) => {
+              setDismissedWelcome(true);
+              setActiveParadigm("relational");
+              setWorkspaceMode("query");
+              useStagingStore.getState().setTableName(payload.table);
+              setSql(payload.sql);
+              if (store.getState().connection) {
+                void executeSqlText(payload.sql, { updateEditor: true });
+              }
             }}
           />
         </Suspense>
@@ -3571,6 +3854,49 @@ export function App({ store = useSessionStore }: AppProps) {
                 currentSql: curSql,
                 explainPlanSummary: planSummary,
               });
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {namedParamPrompt.open ? (
+        <Suspense fallback={null}>
+          <LazySqlParamsModal
+            isOpen={namedParamPrompt.open}
+            params={namedParamPrompt.params}
+            sql={namedParamPrompt.sql}
+            dialect={engineToSqlDialect(activeEngine, spannerDialect)}
+            initialValues={recentNamedParamsByTab[activeTabId]}
+            labels={{
+              title: t("params.title"),
+              subtitle: t("params.subtitle", { count: namedParamPrompt.params.length }),
+              cancel: t("conn.cancel"),
+              execute: t("params.execute"),
+              previewLabel: t("params.preview"),
+              showPreview: t("params.showPreview"),
+              hidePreview: t("params.hidePreview"),
+              typeText: t("params.typeText"),
+              typeNumber: t("params.typeNumber"),
+              typeBoolean: t("params.typeBoolean"),
+              typeNull: t("params.typeNull"),
+            }}
+            onClose={() => setNamedParamPrompt((prev) => ({ ...prev, open: false }))}
+            onExecute={(boundValues) => {
+              setRecentNamedParamsByTab((prev) => ({ ...prev, [activeTabId]: boundValues }));
+              const targetSql = namedParamPrompt.sql;
+              const mode = namedParamPrompt.mode;
+              const dialect = engineToSqlDialect(activeEngine, spannerDialect);
+              const boundSql = bindNamedSqlParams(targetSql, boundValues, dialect);
+              setNamedParamPrompt((prev) => ({ ...prev, open: false }));
+              if (mode === "explain") {
+                setSql(boundSql);
+                void explainActiveSql(false);
+              } else if (mode === "explain_analyze") {
+                setSql(boundSql);
+                void explainActiveSql(true);
+              } else {
+                void executeSqlText(boundSql);
+              }
             }}
           />
         </Suspense>

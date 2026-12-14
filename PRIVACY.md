@@ -25,9 +25,10 @@
 
 `cairn` initiates network connections **only** in the following user-controlled situations:
 
-1. **Database & SSH Connections**: Direct connections to the database servers or SSH bastions explicitly configured by you.
-2. **Optional Update Checks**: When Air-Gapped mode is disabled and automatic update checks are enabled, `cairn` fetches release metadata (`downloads.json` / `latest.json`) over HTTPS from the official release endpoint (or your configured self-hosted HTTPS update feed). No device identifiers, cookies, or telemetry headers are sent.
-3. **Air-Gapped Offline Mode**: Enabling **Air-Gapped** mode in settings (or via a read-only enterprise MDM `policy.json`) blocks all non-target external network traffic, including update checks.
+1. **Database & SSH Connections**: Direct connections to the database servers, cloud database endpoints, or SSH bastions explicitly configured by you.
+2. **Optional AI Assistant Requests (BYOK)**: If you configure an AI provider API key (stored exclusively in your OS secret store) and explicitly invoke an AI action, `cairn` sends only the user-approved prompt and schema context directly to your configured provider endpoint. In Air-Gapped mode, remote AI endpoints are blocked and only local loopback endpoints (`localhost` / `127.0.0.1` / `[::1]`) are permitted.
+3. **Optional Update Checks**: When Air-Gapped mode is disabled and automatic update checks are enabled, `cairn` fetches release metadata (`downloads.json` / `latest.json`) over HTTPS from the official release endpoint (or your configured self-hosted HTTPS update feed). No device identifiers, cookies, or telemetry headers are sent.
+4. **Air-Gapped Offline Mode**: Enabling **Air-Gapped** mode in settings (or via a read-only enterprise MDM `policy.json`) blocks all non-target external network traffic, including update checks and remote AI endpoints.
 
 ---
 

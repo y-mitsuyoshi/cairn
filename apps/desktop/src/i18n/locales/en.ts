@@ -135,7 +135,7 @@ export const en = {
   "schema.import": "Import",
   "schema.copyName": "Copy name",
 
-  // Sequel Ace Workspace Mode Bar
+  // Workspace Mode Bar
   "mode.content": "Content",
   "mode.structure": "Structure",
   "mode.relations": "Relations",
@@ -159,7 +159,7 @@ export const en = {
   "editor.pinnedTab": "Pinned {index}",
   "editor.compareResults": "Compare",
 
-  // Data Grid & TablePlus / DataGrip Tools
+  // Data Grid & Export Tools
   "grid.rowsSummary": "{shown} / {total} rows",
   "grid.pageSummary": "Page {page} of {pages}",
   "grid.prev": "Prev",
@@ -200,7 +200,7 @@ export const en = {
   "grid.nextRow": "Next Row",
   "grid.noPkWarning": "No primary key detected — staged updates/deletes use the first column as fallback.",
 
-  // Pending Changes Dock (TablePlus)
+  // Pending Changes Dock
   "staging.pending": "{count} staged change(s) on {table}",
   "staging.previewSql": "Preview SQL",
   "staging.discard": "Discard",
@@ -527,7 +527,7 @@ export const en = {
   "ai.permBadgeSchema": "SCHEMA READ",
   "ai.permSettingsTitle": "AI Permissions",
 
-  // DataGrip Workflow: Smart Run, Tx, Outline, Local History, Notebook, Compare, Explain Table
+  // Query Workflow: Smart Run, Tx, Outline, Local History, Notebook, Compare, Explain Table
   "header.switchSchema": "Switch schema",
   "editor.modeEditor": "Editor",
   "editor.modeNotebook": "Notebook",
@@ -647,6 +647,53 @@ export const en = {
   "cloud.discovering": "Discovering…",
   "cloud.explorerHint": "Select a provider and click Discover to list databases.",
   "cloud.noResources": "No database resources found for this scope.",
+
+  // Power Features: Schema Diff, Database Search, Export Formats, SQL Diagnostics & Params
+  "grid.exportXlsx": "Excel (.xlsx)",
+  "grid.exportMarkdown": "Markdown (.md)",
+  "tools.databaseSearch": "Search Database",
+  "diff.dialect": "Target Dialect",
+  "diff.includeDestructive": "Include destructive DROP statements",
+  "diff.destructiveWarning": "DROP enabled — review carefully before running.",
+  "diff.destructiveBadge": "DROP",
+  "diff.pasteSnapshot": "Paste JSON snapshot",
+  "diff.snapshotPlaceholder": "{\"namespaces\":[{\"name\":\"public\",\"tables\":[]}]}",
+  "diff.invalidSnapshot": "Invalid schema JSON snapshot.",
+  "diff.openInNewTab": "Open in New SQL Tab",
+  "diff.summaryTablesAdded": "+Tables",
+  "diff.summaryTablesRemoved": "-Tables",
+  "diff.summaryTablesModified": "~Tables",
+  "diff.summaryColsAdded": "+Cols",
+  "diff.summaryColsRemoved": "-Cols",
+  "diff.summaryDestructive": "Destructive",
+  "diff.comparing": "Comparing…",
+  "diff.compareNow": "Compare",
+  "searchDb.title": "Search Database",
+  "searchDb.placeholder": "Search tables, columns, indexes, or row values…",
+  "searchDb.scopeAll": "All",
+  "searchDb.scopeObjects": "Objects",
+  "searchDb.scopeData": "Data",
+  "searchDb.caseSensitive": "Case sensitive",
+  "searchDb.search": "Search",
+  "searchDb.searching": "Searching…",
+  "searchDb.objectsGroup": "Objects ({count})",
+  "searchDb.dataGroup": "Data Matches ({count})",
+  "searchDb.emptyHint": "Enter a keyword to search schema objects and table rows.",
+  "searchDb.noResults": "No matching objects or rows found.",
+  "searchDb.notConnected": "Connect to a SQL database to search objects and rows.",
+  "searchDb.stats": "{matches} matches · {tables} tables · {ms}ms",
+  "searchDb.truncated": "Showing top results — narrow your query for more.",
+  "editor.schemaDiagnosticsCount": "{count} issue(s)",
+  "params.title": "Query Parameters",
+  "params.subtitle": "{count} parameter(s)",
+  "params.execute": "Run Query",
+  "params.preview": "Preview",
+  "params.showPreview": "Show preview",
+  "params.hidePreview": "Hide preview",
+  "params.typeText": "Text",
+  "params.typeNumber": "Number",
+  "params.typeBoolean": "Boolean",
+  "params.typeNull": "NULL",
 
   // Common
   "common.close": "Close",

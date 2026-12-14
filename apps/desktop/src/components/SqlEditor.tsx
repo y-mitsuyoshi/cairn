@@ -36,9 +36,24 @@ import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } f
 
 import { useI18n } from "../i18n";
 import type { EngineId, RelationalSchema } from "../ipc/tauriClient";
-import { type SqlDiagnostic, lintSqlText } from "../utils/sqlDiagnostics";
-import type { SpannerDialectKind } from "../utils/sqlUtils";
+import {
+  type RenameAliasResult,
+  type SqlDiagnostic,
+  type SqlQuickFix,
+  analyzeSqlAgainstSchema,
+  renameAliasInStatement,
+  resolveSymbolAtOffset,
+} from "../utils/sqlAnalysis";
+import { lintSqlText } from "../utils/sqlDiagnostics";
+import { type SpannerDialectKind, engineToSqlDialect } from "../utils/sqlUtils";
 import { IconAlertTriangle, IconCheck, IconClose } from "./ui/Icons";
+
+export interface SqlGoToDefinitionTarget {
+  kind: "table" | "column";
+  schemaName?: string | undefined;
+  tableName: string;
+  columnName?: string | undefined;
+}
 
 export interface SqlEditorHandle {
   getSelectedSql(): string;
@@ -47,6 +62,8 @@ export interface SqlEditorHandle {
   selectRange(start: number, end?: number): void;
   focus(): void;
   openFind(): void;
+  applyQuickFix(fix: SqlQuickFix): void;
+  renameAliasAtCursor(newAlias: string): RenameAliasResult | null;
 }
 
 export interface SqlEditorProps {
@@ -65,6 +82,8 @@ export interface SqlEditorProps {
   onRunCurrent?: ((byteOffset: number) => void) | undefined;
   onCursorOffsetChange?: ((byteOffset: number) => void) | undefined;
   onSaveSnippet?: (() => void) | undefined;
+  onGoToDefinition?: ((target: SqlGoToDefinitionTarget) => void) | undefined;
+  onDiagnosticsChange?: ((diagnostics: SqlDiagnostic[]) => void) | undefined;
 }
 
 const setDiagnosticsEffect = StateEffect.define<SqlDiagnostic[]>();
@@ -121,9 +140,50 @@ const diagnosticsHoverTooltip = hoverTooltip((view, pos) => {
       const dom = document.createElement("div");
       dom.style.padding = "6px 10px";
       dom.style.fontSize = "11px";
-      dom.style.maxWidth = "320px";
+      dom.style.maxWidth = "340px";
       dom.style.lineHeight = "1.45";
-      dom.textContent = `[${hit.severity.toUpperCase()}] ${hit.message}`;
+      dom.style.display = "flex";
+      dom.style.flexDirection = "column";
+      dom.style.gap = "6px";
+
+      const msgEl = document.createElement("div");
+      msgEl.textContent = hit.message;
+      dom.appendChild(msgEl);
+
+      if (hit.quickFix) {
+        const fix = hit.quickFix;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = fix.label;
+        btn.setAttribute("data-testid", "cm-quickfix-btn");
+        btn.style.alignSelf = "flex-start";
+        btn.style.padding = "2px 8px";
+        btn.style.borderRadius = "5px";
+        btn.style.border = "1px solid var(--border-strong)";
+        btn.style.backgroundColor = "var(--accent-soft)";
+        btn.style.color = "var(--accent)";
+        btn.style.fontSize = "11px";
+        btn.style.fontWeight = "600";
+        btn.style.cursor = "pointer";
+        btn.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        });
+        btn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const docLen = view.state.doc.length;
+          if (fix.from >= 0 && fix.to <= docLen && fix.from <= fix.to) {
+            view.dispatch({
+              changes: { from: fix.from, to: fix.to, insert: fix.replacement },
+              selection: { anchor: fix.from + fix.replacement.length },
+            });
+            view.focus();
+          }
+        });
+        dom.appendChild(btn);
+      }
+
       return { dom };
     },
   };
@@ -289,6 +349,8 @@ export function SqlEditor({
   onRunCurrent,
   onCursorOffsetChange,
   onSaveSnippet,
+  onGoToDefinition,
+  onDiagnosticsChange,
 }: SqlEditorProps) {
   const { t } = useI18n();
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -303,11 +365,21 @@ export function SqlEditor({
   const onRunCurrentRef = useRef(onRunCurrent);
   const onCursorOffsetChangeRef = useRef(onCursorOffsetChange);
   const onSaveSnippetRef = useRef(onSaveSnippet);
+  const onGoToDefinitionRef = useRef(onGoToDefinition);
+  const onDiagnosticsChangeRef = useRef(onDiagnosticsChange);
+  const schemaRef = useRef(schema);
+  const sqlDialect = useMemo(
+    () => engineToSqlDialect(engine, spannerDialect),
+    [engine, spannerDialect],
+  );
+  const sqlDialectRef = useRef(sqlDialect);
 
   const [findOpen, setFindOpen] = useState(false);
   const [findText, setFindText] = useState("");
   const [replaceText, setReplaceText] = useState("");
   const [diagnostics, setDiagnostics] = useState<SqlDiagnostic[]>([]);
+  const [cursorCharOffset, setCursorCharOffset] = useState(0);
+  const [modKeyHeld, setModKeyHeld] = useState(false);
   const findInputRef = useRef<HTMLInputElement | null>(null);
 
   onChangeRef.current = onChange;
@@ -315,6 +387,10 @@ export function SqlEditor({
   onRunCurrentRef.current = onRunCurrent;
   onCursorOffsetChangeRef.current = onCursorOffsetChange;
   onSaveSnippetRef.current = onSaveSnippet;
+  onGoToDefinitionRef.current = onGoToDefinition;
+  onDiagnosticsChangeRef.current = onDiagnosticsChange;
+  schemaRef.current = schema;
+  sqlDialectRef.current = sqlDialect;
 
   const schemaMap = useMemo(() => buildSqlSchemaMap(schema), [schema]);
   const isLight = theme === "light";
@@ -396,12 +472,47 @@ export function SqlEditor({
           ...defaultKeymap,
           ...historyKeymap,
         ]),
+        EditorView.domEventHandlers({
+          mousedown(event, view) {
+            if (!(event.metaKey || event.ctrlKey) || event.button !== 0) {
+              return false;
+            }
+            const handler = onGoToDefinitionRef.current;
+            if (!handler) {
+              return false;
+            }
+            const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+            if (pos === null) {
+              return false;
+            }
+            const resolved = resolveSymbolAtOffset(
+              view.state.doc.toString(),
+              pos,
+              schemaRef.current ?? null,
+              sqlDialectRef.current,
+            );
+            if (!resolved) {
+              return false;
+            }
+            event.preventDefault();
+            handler({
+              kind: resolved.kind,
+              ...(resolved.schemaName ? { schemaName: resolved.schemaName } : {}),
+              tableName: resolved.tableName,
+              ...(resolved.columnName ? { columnName: resolved.columnName } : {}),
+            });
+            return true;
+          },
+        }),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
             onChangeRef.current(update.state.doc.toString());
           }
-          if ((update.selectionSet || update.docChanged) && onCursorOffsetChangeRef.current) {
-            onCursorOffsetChangeRef.current(computeByteOffset(update.view));
+          if (update.selectionSet || update.docChanged) {
+            setCursorCharOffset(update.state.selection.main.head);
+            if (onCursorOffsetChangeRef.current) {
+              onCursorOffsetChangeRef.current(computeByteOffset(update.view));
+            }
           }
         }),
       ],
@@ -444,6 +555,32 @@ export function SqlEditor({
     openFind() {
       setFindOpen(true);
       requestAnimationFrame(() => findInputRef.current?.focus());
+    },
+    applyQuickFix(fix: SqlQuickFix) {
+      const view = viewRef.current;
+      if (!view) return;
+      const docLen = view.state.doc.length;
+      if (fix.from < 0 || fix.to > docLen || fix.from > fix.to) return;
+      view.dispatch({
+        changes: { from: fix.from, to: fix.to, insert: fix.replacement },
+        selection: { anchor: fix.from + fix.replacement.length },
+      });
+      view.focus();
+    },
+    renameAliasAtCursor(newAlias: string): RenameAliasResult | null {
+      const view = viewRef.current;
+      if (!view) return null;
+      const doc = view.state.doc.toString();
+      const cursor = view.state.selection.main.head;
+      const result = renameAliasInStatement(doc, cursor, newAlias, sqlDialectRef.current);
+      if (!result || result.edits.length === 0) {
+        return result;
+      }
+      view.dispatch({
+        changes: result.edits.map((e) => ({ from: e.from, to: e.to, insert: e.replacement })),
+      });
+      view.focus();
+      return result;
     },
   }));
 
@@ -561,21 +698,79 @@ export function SqlEditor({
     }
   }, [value]);
 
-  // Debounced live SQL diagnostics (DataGrip-style inline linter)
+  // Subtle pointer-cursor hint when Cmd/Ctrl is held and Go-to-Definition is wired
+  useEffect(() => {
+    if (!onGoToDefinition) {
+      setModKeyHeld(false);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Meta" || e.key === "Control") {
+        setModKeyHeld(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === "Meta" || e.key === "Control") {
+        setModKeyHeld(false);
+      }
+    };
+    const onBlur = () => setModKeyHeld(false);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [onGoToDefinition]);
+
+  // Debounced live SQL diagnostics (syntax linter + schema intelligence + 1-click Quick-Fixes)
   useEffect(() => {
     const timer = setTimeout(() => {
-      const next = lintSqlText(value, schema, engine, spannerDialect);
+      const syntaxDiags: SqlDiagnostic[] = lintSqlText(
+        value,
+        schema,
+        engine,
+        spannerDialect,
+      ).filter((d) => d.code !== "UNKNOWN_TABLE");
+      const schemaDiags = analyzeSqlAgainstSchema(value, schema ?? null, sqlDialect);
+      const next = [...syntaxDiags, ...schemaDiags].sort(
+        (a, b) => a.from - b.from || a.to - b.to,
+      );
       setDiagnostics(next);
+      onDiagnosticsChangeRef.current?.(next);
       const view = viewRef.current;
       if (view) {
         view.dispatch({ effects: setDiagnosticsEffect.of(next) });
       }
     }, 180);
     return () => clearTimeout(timer);
-  }, [value, schema, engine, spannerDialect]);
+  }, [value, schema, engine, spannerDialect, sqlDialect]);
 
   const errorCount = diagnostics.filter((d) => d.severity === "error").length;
-  const warnCount = diagnostics.filter((d) => d.severity !== "error").length;
+  const warnCount = diagnostics.filter((d) => d.severity === "warning").length;
+
+  const activeQuickFix = useMemo<SqlQuickFix | null>(() => {
+    const underCursor = diagnostics.find(
+      (d) => d.quickFix && cursorCharOffset >= d.from && cursorCharOffset <= d.to,
+    );
+    if (underCursor?.quickFix) return underCursor.quickFix;
+    const firstFixable = diagnostics.find((d) => d.quickFix);
+    return firstFixable?.quickFix ?? null;
+  }, [diagnostics, cursorCharOffset]);
+
+  const applyInlineQuickFix = (fix: SqlQuickFix) => {
+    const view = viewRef.current;
+    if (!view) return;
+    const docLen = view.state.doc.length;
+    if (fix.from < 0 || fix.to > docLen || fix.from > fix.to) return;
+    view.dispatch({
+      changes: { from: fix.from, to: fix.to, insert: fix.replacement },
+      selection: { anchor: fix.from + fix.replacement.length },
+    });
+    view.focus();
+  };
 
   const jumpToFirstDiagnostic = () => {
     const first = diagnostics[0];
@@ -697,29 +892,49 @@ export function SqlEditor({
         </div>
       ) : null}
 
-      <div ref={hostRef} className="min-h-0 flex-1 overflow-auto" />
+      <div
+        ref={hostRef}
+        className={`min-h-0 flex-1 overflow-auto ${modKeyHeld && onGoToDefinition ? "[&_.cm-content]:cursor-pointer" : ""}`}
+      />
 
-      {/* Quiet bottom-right diagnostic indicator pill */}
+      {/* Quiet bottom-right quick-fix + diagnostic indicator pills */}
       {value.trim().length > 0 && (
-        <button
-          type="button"
-          onClick={diagnostics.length > 0 ? jumpToFirstDiagnostic : undefined}
-          title={diagnostics[0]?.message ?? t("editor.diagnosticsOk")}
-          className={`absolute right-3 bottom-2 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium backdrop-blur-sm transition ${
-            errorCount > 0
-              ? "border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] text-[var(--env-prod)]"
-              : warnCount > 0
-                ? "border-[var(--env-staging)]/40 bg-[var(--env-staging-soft)] text-[var(--env-staging)]"
-                : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/90 text-[var(--text-muted)]"
-          }`}
-        >
-          {diagnostics.length > 0 ? <IconAlertTriangle size={11} /> : <IconCheck size={11} />}
-          <span>
-            {diagnostics.length > 0
-              ? t("editor.diagnosticsCount", { errors: errorCount, warnings: warnCount })
-              : t("editor.diagnosticsOk")}
-          </span>
-        </button>
+        <div className="absolute right-3 bottom-2 flex items-center gap-1.5">
+          {activeQuickFix ? (
+            <button
+              type="button"
+              data-testid="sql-quickfix-pill"
+              onClick={() => applyInlineQuickFix(activeQuickFix)}
+              title={`Quick fix: ${activeQuickFix.label}`}
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--accent)]/40 bg-[var(--bg-surface)]/95 px-2 py-0.5 text-[10px] font-medium text-[var(--accent)] backdrop-blur-sm transition hover:bg-[var(--accent-soft)]"
+            >
+              <span>{activeQuickFix.label}</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={diagnostics.length > 0 ? jumpToFirstDiagnostic : undefined}
+            title={diagnostics[0]?.message ?? t("editor.diagnosticsOk")}
+            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium backdrop-blur-sm transition ${
+              errorCount > 0
+                ? "border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] text-[var(--env-prod)]"
+                : warnCount > 0
+                  ? "border-[var(--env-staging)]/40 bg-[var(--env-staging-soft)] text-[var(--env-staging)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/90 text-[var(--text-muted)]"
+            }`}
+          >
+            {errorCount > 0 || warnCount > 0 ? (
+              <IconAlertTriangle size={11} />
+            ) : (
+              <IconCheck size={11} />
+            )}
+            <span>
+              {errorCount > 0 || warnCount > 0
+                ? t("editor.diagnosticsCount", { errors: errorCount, warnings: warnCount })
+                : t("editor.diagnosticsOk")}
+            </span>
+          </button>
+        </div>
       )}
     </div>
   );

@@ -45,7 +45,10 @@ import {
   type ConnectSqlServerRequest,
   type ConnectionConfig,
   type CredentialKindKey,
+  type DatabaseSearchRequest,
+  type DatabaseSearchResponse,
   type DecodedArrowPage,
+  type DiffSchemasIpcRequest,
   type DiscoverCloudResourcesRequest,
   type EffectiveSecurityPolicy,
   type EngineId,
@@ -74,6 +77,7 @@ import {
   type SaveProfileRequest,
   type SaveQuerySnippetInput,
   type SavedQuery,
+  type SchemaDiffReport,
   type ServerMetricsSnapshot,
   type ServerProcessEntry,
   type SqlitePathHints,
@@ -90,9 +94,11 @@ import {
   type UpdateProgressEvent,
   buildPreviewAiConfig,
   decodeArrowIpcBytesLazy,
+  diffSchemasLocal,
   isIpcError,
   isTauriRuntime,
   listenUpdateProgress,
+  searchSchemaObjectsLocal,
   tauriIpcClient,
 } from "../ipc/tauriClient";
 import { computeBoundedPageWindow } from "../utils/documentUtils";
@@ -103,7 +109,7 @@ import {
   mergeProfileExtra,
   parseProfileExtra,
 } from "../utils/engineCatalog";
-import type { ExportFormat } from "../utils/exportData";
+import type { BackendExportFormat, ExportFormat } from "../utils/exportData";
 import { quoteSqlIdentifier } from "../utils/exportData";
 import { clearLocalHistory, recordLocalHistorySnapshot } from "../utils/localHistory";
 import {
@@ -323,7 +329,7 @@ export interface WorkspaceTab {
   isRefreshingSchema: boolean;
   activeRequestId: string | null;
 
-  // Sequel Ace / TablePlus / DataGrip relational workspace modes
+  // Relational workspace modes
   workspaceMode: WorkspaceMode;
   sqlViewMode: SqlEditorViewMode;
   sqlExecutionMode: SqlExecutionMode;
@@ -846,10 +852,12 @@ export interface SessionState {
     options?: { tableName?: string; csvFormulaGuard?: boolean },
   ): Promise<void>;
   exportCurrentResultToFile(
-    format: ExportFormat,
+    format: BackendExportFormat,
     fileName: string,
     options?: { tableName?: string; csvFormulaGuard?: boolean },
   ): Promise<string | null>;
+  diffSchemas(request: DiffSchemasIpcRequest): Promise<SchemaDiffReport>;
+  searchDatabase(request: DatabaseSearchRequest): Promise<DatabaseSearchResponse>;
   previewImportContent(content: string, format?: string): Promise<ImportPreview | null>;
   importDataToTable(
     req: Omit<ImportDataToTableRequest, "connectionId">,
@@ -6562,8 +6570,15 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         const tableName = options?.tableName ?? useStagingStore.getState().tableName;
         // Security (M7): Formula guard defaults to ON
         const csvFormulaGuard = options?.csvFormulaGuard ?? true;
+        const isBackendFmt = (fmt: ExportFormat): fmt is BackendExportFormat =>
+          fmt === "csv" || fmt === "json" || fmt === "ndjson" || fmt === "sql";
 
-        if (scope === "all" && resultMeta?.session_id && ipc.exportResultSession) {
+        if (
+          isBackendFmt(format) &&
+          scope === "all" &&
+          resultMeta?.session_id &&
+          ipc.exportResultSession
+        ) {
           try {
             const resp = await ipc.exportResultSession({
               resultId: resultMeta.session_id,
@@ -6588,20 +6603,80 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
 
         if (!pageData) {
+          useToastStore
+            .getState()
+            .pushToast("Run a query first to export results.", "warning", 2500);
           return;
         }
+
+        let effectivePage = pageData;
+        if (
+          (format === "xlsx" || format === "md") &&
+          scope === "all" &&
+          resultMeta?.session_id &&
+          resultMeta.total_rows > pageData.rowCount &&
+          ipc.fetchArrowPage
+        ) {
+          try {
+            const maxRows = Math.min(resultMeta.total_rows, 50_000);
+            const allRows: (string | null)[][] = [];
+            const chunkSize = 2000;
+            for (let off = 0; off < maxRows; off += chunkSize) {
+              const bytes = await ipc.fetchArrowPage(
+                resultMeta.session_id,
+                off,
+                Math.min(chunkSize, maxRows - off),
+              );
+              const decoded = await decodeArrowIpcBytesLazy(bytes);
+              if (decoded.rows.length === 0) break;
+              allRows.push(...decoded.rows);
+            }
+            if (allRows.length > 0) {
+              effectivePage = {
+                columns: pageData.columns,
+                rows: allRows,
+                rowCount: allRows.length,
+              };
+            }
+          } catch {
+            // Fall back cleanly to currently loaded page
+          }
+        }
+
+        const safeBase = sanitizeExportFileName(tableName || `cairn-export-${scope}`, format).replace(
+          new RegExp(`\\.${format}$`, "i"),
+          "",
+        );
+
+        if (format === "xlsx") {
+          const { downloadBinaryFile, exportArrowPageXlsx } = await import("../utils/exportData");
+          const bytes = exportArrowPageXlsx(effectivePage, tableName || "Sheet1");
+          downloadBinaryFile(bytes, `${safeBase}.xlsx`);
+          useToastStore
+            .getState()
+            .pushToast(
+              `Exported ${effectivePage.rowCount.toLocaleString()} rows (XLSX)`,
+              "success",
+            );
+          return;
+        }
+
         const { downloadTextFile, exportArrowPage } = await import("../utils/exportData");
-        const content = exportArrowPage(pageData, format, {
+        const content = exportArrowPage(effectivePage, format, {
           engine: targetEngine,
           spannerDialect,
           tableName,
           csvFormulaGuard,
         });
-        downloadTextFile(content, `cairn-export-page.${format}`);
+        downloadTextFile(
+          content,
+          `${safeBase}.${format}`,
+          format === "md" ? "text/markdown;charset=utf-8" : "text/plain;charset=utf-8",
+        );
         useToastStore
           .getState()
           .pushToast(
-            `Exported ${pageData.rowCount.toLocaleString()} page rows (${format.toUpperCase()})`,
+            `Exported ${effectivePage.rowCount.toLocaleString()} ${scope === "all" ? "" : "page "}rows (${format.toUpperCase()})`,
             "success",
           );
       },
@@ -6632,6 +6707,29 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
           return null;
         }
+      },
+
+      async diffSchemas(request) {
+        if (ipc.diffSchemasIpc) {
+          return await ipc.diffSchemasIpc(request);
+        }
+        return diffSchemasLocal(
+          request.sourceSnapshot ?? { namespaces: [] },
+          request.targetSnapshot ?? { namespaces: [] },
+          request.dialect ?? "postgres",
+          Boolean(request.includeDestructive),
+        );
+      },
+
+      async searchDatabase(request) {
+        if (ipc.searchDatabaseFulltext && (isTauriRuntime() || ipc !== tauriIpcClient)) {
+          return await ipc.searchDatabaseFulltext(request);
+        }
+        return searchSchemaObjectsLocal(get().schema, request.query, {
+          scope: request.scope ?? "all",
+          caseSensitive: Boolean(request.caseSensitive),
+          maxTotalMatches: request.maxTotalMatches ?? 200,
+        });
       },
 
       async previewImportContent(content, format) {

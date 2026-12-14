@@ -1,8 +1,16 @@
 import type { DecodedArrowPage, EngineId } from "../ipc/tauriClient";
 import { flattenDocuments } from "./documentUtils";
+import { buildXlsxBytes, formatMarkdownTable } from "./exportFormats";
 import type { SpannerDialectKind } from "./sqlUtils";
 
-export type ExportFormat = "csv" | "json" | "ndjson" | "sql";
+export { buildXlsxBytes, formatMarkdownTable };
+
+export type ExportFormat = "csv" | "json" | "ndjson" | "sql" | "xlsx" | "md";
+export type TextExportFormat = "csv" | "json" | "ndjson" | "sql" | "md";
+export type BackendExportFormat = "csv" | "json" | "ndjson" | "sql";
+
+export const XLSX_MIME_TYPE =
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 /** Warn users before attempting to copy huge result buffers to the clipboard. */
 export const COPY_ROW_WARN_LIMIT = 10_000;
@@ -168,6 +176,15 @@ export function exportArrowPage(
       .join("\n");
   }
 
+  if (format === "md") {
+    return formatMarkdownTable(cols, page.rows);
+  }
+
+  if (format === "xlsx") {
+    // Text fallback for callers expecting a string; binary callers should use exportArrowPageXlsx.
+    return formatMarkdownTable(cols, page.rows);
+  }
+
   const engine = options?.engine ?? "sqlite";
   const spannerDialect = options?.spannerDialect;
   const tableIdent = quoteQualifiedTableName(
@@ -186,7 +203,41 @@ export function exportArrowPage(
     .join("\n");
 }
 
-/** DataGrip Copy As: TSV with spreadsheet formula guard (defaults ON). */
+const NUMERIC_ARROW_TYPE_RE = /(?:^|\b)(?:u?int\d*|float\d*|double|real|decimal|numeric|number)\b/i;
+
+/**
+ * Export a decoded Arrow page to a valid ECMA-376 `.xlsx` workbook buffer.
+ * Safe finite numbers (<= 15 significant digits) in numeric Arrow columns are written as
+ * native Excel numbers; long integer IDs and all strings remain lossless inline strings
+ * with formula-injection neutralization.
+ */
+export function exportArrowPageXlsx(page: DecodedArrowPage, sheetName = "Sheet1"): Uint8Array {
+  const cols = page.columns.map((c) => c.name);
+  const isNumericCol = page.columns.map((c) => NUMERIC_ARROW_TYPE_RE.test(c.typeLabel));
+  const typedRows: unknown[][] = page.rows.map((row) =>
+    cols.map((_, idx) => {
+      const cell = row[idx] ?? null;
+      if (cell === null) return null;
+      if (isNumericCol[idx]) {
+        const trimmed = cell.trim();
+        if (
+          trimmed.length > 0 &&
+          trimmed.length <= 15 &&
+          PURE_NUMERIC_LITERAL_RE.test(trimmed)
+        ) {
+          const parsed = Number(trimmed);
+          if (Number.isFinite(parsed)) {
+            return parsed;
+          }
+        }
+      }
+      return cell;
+    }),
+  );
+  return buildXlsxBytes(cols, typedRows, sheetName);
+}
+
+/** Grid Copy As: TSV with spreadsheet formula guard (defaults ON). */
 export function formatAsTsv(
   columns: string[],
   rows: (string | null)[][],
@@ -204,21 +255,14 @@ export function formatAsTsv(
   return lines.join("\n");
 }
 
-/** DataGrip Copy As: GitHub-Flavored Markdown table with pipe & newline escaping. */
+/** Grid Copy As: GitHub-Flavored Markdown table with pipe & newline escaping. */
 export function formatAsMarkdownTable(columns: string[], rows: (string | null)[][]): string {
-  const escMd = (v: string | null): string => {
-    if (v === null) return "NULL";
-    return v.replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
-  };
-  const header = `| ${columns.map((c) => escMd(c)).join(" | ")} |`;
-  const sep = `| ${columns.map(() => "---").join(" | ")} |`;
-  const body = rows.map((row) => `| ${columns.map((_, idx) => escMd(row[idx] ?? null)).join(" | ")} |`);
-  return [header, sep, ...body].join("\n");
+  return formatMarkdownTable(columns, rows);
 }
 
 const PURE_NUMERIC_LITERAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 
-/** DataGrip Copy As: deduplicated SQL `IN (...)` list with unquoted numbers and NULL warning count. */
+/** Grid Copy As: deduplicated SQL `IN (...)` list with unquoted numbers and NULL warning count. */
 export function formatAsSqlInClause(
   values: (string | null)[],
   engine: EngineId = "postgres",
@@ -287,6 +331,32 @@ export function downloadTextFile(
     return;
   }
   const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, 1000);
+}
+
+/**
+ * Trigger a browser/WebView binary file download (e.g. `.xlsx`) with deferred Object URL revocation.
+ */
+export function downloadBinaryFile(
+  bytes: Uint8Array,
+  filename: string,
+  mimeType = XLSX_MIME_TYPE,
+): void {
+  if (typeof Blob === "undefined" || typeof URL.createObjectURL !== "function") {
+    return;
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

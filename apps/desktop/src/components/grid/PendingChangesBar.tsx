@@ -10,7 +10,7 @@ export interface PendingChangesBarProps {
 }
 
 /**
- * TablePlus-inspired slim warm-ochre Pending Changes dock mounted right above StatusBar
+ * Slim warm-ochre Pending Changes dock mounted right above StatusBar
  * whenever local staged edits, inserts, or deletes exist.
  */
 export function PendingChangesBar({

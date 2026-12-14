@@ -84,18 +84,24 @@ export const es: Messages = {
   "features.cloudIam.body":
     "Descubre y conéctate en un clic a instancias gestionadas sin contraseñas estáticas. Compatible con AWS (~/.aws/config, AWS SSO y tokens IAM de RDS/Aurora), GCP (renovación automática de ADC y Cloud SQL IAM) y Azure (Microsoft Entra ID OAuth2 / Device Code), bloqueado estrictamente en modo Air-Gapped.",
   "features.cloudIam.badge": "Cloud IAM y Explorer",
-  "features.multiTab.title": "Pestañas multi-DB y Cmd/Ctrl+K",
+  "features.gridInsights.title": "Cuadrícula de datos e insights",
+  "features.gridInsights.body":
+    "Salta por claves foráneas en un clic, transpone filas anchas, fija columnas y consulta Sum/Avg/Min/Max en vivo sobre cualquier selección. Crea gráficos rápidos de barras, líneas o pastel y compara salidas con Result Set Diff con tolerancia numérica.",
+  "features.schemaSql.title": "Schema Diff e inteligencia SQL",
+  "features.schemaSql.body":
+    "Compara esquemas entre entornos para generar DDL de migración, recibe diagnósticos SQL en tiempo real (Expand *, avisos de columnas desconocidas, Ctrl+Click para ir a la definición y enlace :param), busca en toda la base y exporta a .xlsx nativo, Markdown, CSV, JSON o SQL.",
+  "features.multiTab.title": "Flujo de consola, Notebook e historial local",
   "features.multiTab.body":
-    "Trabaja con producción, staging y local en paralelo con etiquetas de color, carpetas, túneles SSH integrados y atajos de teclado.",
+    "Ejecuta el alcance exacto con Smart Run, alterna entre Auto y Manual Tx, combina SQL y notas en modo Notebook estilo Jupyter y recupera cambios con Local History entre pestañas multi-DB con etiquetas de color, túneles SSH y Cmd/Ctrl+K.",
   "features.nosql.title": "Herramientas reales para NoSQL",
   "features.nosql.body":
     "Alterna MongoDB entre árbol JSON y tabla plana, navega Redis/Valkey con SCAN seguro y consulta DynamoDB, Elasticsearch o CouchDB.",
   "features.updates.title": "Actualizaciones integradas y modo offline",
   "features.updates.body":
     "Recibe avisos discretos dentro de la app con verificación Ed25519, o corta todo tráfico externo en un clic con el modo Air-Gapped.",
-  "features.aiByok.title": "Asistente AI opcional (BYOK)",
+  "features.aiByok.title": "Asistente AI opcional (BYOK) con controles de permiso",
   "features.aiByok.body":
-    "Usa tu propia clave de Bedrock, Claude, OpenAI, Gemini o LLM local para redactar consultas, corregir errores y revisar esquemas. Solo se envían metadatos de esquema y las claves quedan en el llavero del sistema.",
+    "Usa tu propia clave de Bedrock, Claude, OpenAI, Gemini o LLM local para redactar consultas y corregir errores bajo controles explícitos de permiso. Solo se envían metadatos de esquema y las claves quedan en el llavero del sistema.",
 
   "databases.title": "SQL y NoSQL con controladores nativos en Rust.",
   "databases.subtitle":
@@ -137,4 +143,7 @@ export const es: Messages = {
   "footer.checksums": "SHA256SUMS.txt",
   "footer.codeSigningPolicy": "Política de firma de código",
   "footer.privacyPolicy": "Política de privacidad",
+  "footer.trademarks": "Marcas",
+  "footer.trademarkNotice":
+    "Todos los nombres de bases de datos, plataformas en la nube y proveedores de IA de terceros son marcas comerciales de sus respectivos propietarios. cairn es un proyecto independiente de código abierto Apache-2.0 y no está afiliado ni respaldado por ellos.",
 };

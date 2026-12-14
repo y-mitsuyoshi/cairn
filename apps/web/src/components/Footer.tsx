@@ -55,12 +55,34 @@ export function Footer({ repoUrl, releaseNotesUrl, checksumsUrl, t }: FooterProp
             {t("footer.privacyPolicy")}
           </a>
           <a
+            href={`${repoUrl}/blob/main/TRADEMARKS.md`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="transition-colors hover:text-[var(--text-primary)]"
+          >
+            {t("footer.trademarks")}
+          </a>
+          <a
             href={checksumsUrl}
             className="font-mono transition-colors hover:text-[var(--text-primary)]"
           >
             {t("footer.checksums")}
           </a>
         </div>
+      </div>
+
+      <div className="mx-auto mt-5 max-w-5xl border-t border-[var(--border-subtle)]/60 px-4 pt-4 text-[11px] leading-relaxed text-[var(--text-muted)] sm:px-6">
+        <p data-testid="footer-trademark-notice">
+          {t("footer.trademarkNotice")}{" "}
+          <a
+            href={`${repoUrl}/blob/main/TRADEMARKS.md`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline decoration-[var(--border-strong)] underline-offset-2 transition-colors hover:text-[var(--text-secondary)]"
+          >
+            TRADEMARKS.md
+          </a>
+        </p>
       </div>
     </footer>
   );

@@ -940,6 +940,52 @@ impl ArrowPageHandle {
             bytes_written: cw.bytes_written,
         })
     }
+
+    /// Read up to `max_rows` rows from the Arrow IPC spill file as stringified cells.
+    ///
+    /// Intended for bounded internal scans (such as full-text database search) without
+    /// allocating unbounded memory or leaking spill files.
+    pub fn read_rows_as_text(
+        &self,
+        max_rows: usize,
+        cancel: &CancellationToken,
+    ) -> CairnResult<Vec<Vec<Option<String>>>> {
+        if cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        if max_rows == 0 || !self.has_batches() {
+            return Ok(Vec::new());
+        }
+
+        let file = File::open(&self.file_path)?;
+        let reader = FileReader::try_new(file, None)?;
+        let mut rows = Vec::with_capacity(max_rows.min(self.total_rows as usize));
+
+        for batch_res in reader {
+            if cancel.is_cancelled() {
+                return Err(CairnError::Cancelled);
+            }
+            let batch = batch_res?;
+            let num_rows = batch.num_rows();
+            let num_cols = batch.num_columns();
+
+            for row_idx in 0..num_rows {
+                if rows.len() >= max_rows {
+                    return Ok(rows);
+                }
+                if row_idx % 256 == 0 && cancel.is_cancelled() {
+                    return Err(CairnError::Cancelled);
+                }
+                let mut row = Vec::with_capacity(num_cols);
+                for col_idx in 0..num_cols {
+                    row.push(arrow_cell_to_text(batch.column(col_idx).as_ref(), row_idx));
+                }
+                rows.push(row);
+            }
+        }
+
+        Ok(rows)
+    }
 }
 
 impl Drop for ArrowPageHandle {

@@ -72,7 +72,7 @@ function usesBackslashStringEscapes(
 }
 
 /**
- * DataGrip-inspired zero-dependency live SQL linter.
+ * Zero-dependency live SQL linter.
  * Quote/comment/dollar-quote aware; skipped on huge buffers (>100KB) for 60fps typing.
  */
 export function lintSqlText(

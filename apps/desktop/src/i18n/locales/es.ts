@@ -137,7 +137,7 @@ export const es: Record<TranslationKey, string> = {
   "schema.import": "Importar",
   "schema.copyName": "Copiar nombre",
 
-  // Sequel Ace Workspace Mode Bar
+  // Workspace Mode Bar
   "mode.content": "Datos",
   "mode.structure": "Estructura",
   "mode.relations": "Relaciones",
@@ -161,7 +161,7 @@ export const es: Record<TranslationKey, string> = {
   "editor.pinnedTab": "Fijado {index}",
   "editor.compareResults": "Comparar",
 
-  // Data Grid & TablePlus / DataGrip Tools
+  // Data Grid & Export Tools
   "grid.rowsSummary": "{shown} / {total} filas",
   "grid.pageSummary": "Pág. {page} de {pages}",
   "grid.prev": "Ant.",
@@ -202,7 +202,7 @@ export const es: Record<TranslationKey, string> = {
   "grid.nextRow": "Fila sig.",
   "grid.noPkWarning": "Sin clave primaria: las ediciones usan la primera columna como respaldo.",
 
-  // Pending Changes Dock (TablePlus)
+  // Pending Changes Dock
   "staging.pending": "{count} cambio(s) pendientes en {table}",
   "staging.previewSql": "Ver SQL",
   "staging.discard": "Descartar",
@@ -529,7 +529,7 @@ export const es: Record<TranslationKey, string> = {
   "ai.permBadgeSchema": "SCHEMA READ",
   "ai.permSettingsTitle": "Permisos de IA",
 
-  // DataGrip Workflow: Smart Run, Tx, Outline, Local History, Notebook, Compare, Explain Table
+  // Query Workflow: Smart Run, Tx, Outline, Local History, Notebook, Compare, Explain Table
   "header.switchSchema": "Cambiar esquema",
   "editor.modeEditor": "Editor",
   "editor.modeNotebook": "Cuaderno",
@@ -649,6 +649,53 @@ export const es: Record<TranslationKey, string> = {
   "cloud.discovering": "Descubriendo…",
   "cloud.explorerHint": "Elige un proveedor y pulsa Descubrir para listar bases de datos.",
   "cloud.noResources": "No se encontraron recursos de base de datos.",
+
+  // Power Features: Schema Diff, Database Search, Export Formats, SQL Diagnostics & Params
+  "grid.exportXlsx": "Excel (.xlsx)",
+  "grid.exportMarkdown": "Markdown (.md)",
+  "tools.databaseSearch": "Buscar en BD",
+  "diff.dialect": "Dialecto destino",
+  "diff.includeDestructive": "Incluir sentencias DROP destructivas",
+  "diff.destructiveWarning": "DROP activo — revise con cuidado antes de ejecutar.",
+  "diff.destructiveBadge": "DROP",
+  "diff.pasteSnapshot": "Pegar instantánea JSON",
+  "diff.snapshotPlaceholder": "{\"namespaces\":[{\"name\":\"public\",\"tables\":[]}]}",
+  "diff.invalidSnapshot": "Instantánea JSON de esquema inválida.",
+  "diff.openInNewTab": "Abrir en nueva pestaña SQL",
+  "diff.summaryTablesAdded": "+Tablas",
+  "diff.summaryTablesRemoved": "-Tablas",
+  "diff.summaryTablesModified": "~Tablas",
+  "diff.summaryColsAdded": "+Cols",
+  "diff.summaryColsRemoved": "-Cols",
+  "diff.summaryDestructive": "Destructivas",
+  "diff.comparing": "Comparando…",
+  "diff.compareNow": "Comparar",
+  "searchDb.title": "Buscar en Base de Datos",
+  "searchDb.placeholder": "Buscar tablas, columnas, índices o filas…",
+  "searchDb.scopeAll": "Todo",
+  "searchDb.scopeObjects": "Objetos",
+  "searchDb.scopeData": "Datos",
+  "searchDb.caseSensitive": "Distinguir mayúsculas",
+  "searchDb.search": "Buscar",
+  "searchDb.searching": "Buscando…",
+  "searchDb.objectsGroup": "Objetos ({count})",
+  "searchDb.dataGroup": "Coincidencias ({count})",
+  "searchDb.emptyHint": "Ingrese un término para buscar objetos y filas.",
+  "searchDb.noResults": "No se encontraron objetos ni filas.",
+  "searchDb.notConnected": "Conéctese a una base de datos SQL para buscar.",
+  "searchDb.stats": "{matches} coincidencias · {tables} tablas · {ms}ms",
+  "searchDb.truncated": "Mostrando los primeros resultados — refine la búsqueda.",
+  "editor.schemaDiagnosticsCount": "{count} aviso(s)",
+  "params.title": "Parámetros de consulta",
+  "params.subtitle": "{count} parámetro(s)",
+  "params.execute": "Ejecutar consulta",
+  "params.preview": "Vista previa",
+  "params.showPreview": "Mostrar vista previa",
+  "params.hidePreview": "Ocultar vista previa",
+  "params.typeText": "Texto",
+  "params.typeNumber": "Número",
+  "params.typeBoolean": "Booleano",
+  "params.typeNull": "NULL",
 
   // Common
   "common.close": "Cerrar",
