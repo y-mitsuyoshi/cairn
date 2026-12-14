@@ -974,6 +974,9 @@ fn extract_sqlite_index_name(detail: &str) -> Option<String> {
             }
         }
     }
+    if upper.contains("USING INTEGER PRIMARY KEY") {
+        return Some("INTEGER PRIMARY KEY".to_string());
+    }
     None
 }
 

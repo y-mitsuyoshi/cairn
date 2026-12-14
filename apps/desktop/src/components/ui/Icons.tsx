@@ -19,22 +19,34 @@ function baseProps(size: number, props: IconProps): SVGProps<SVGSVGElement> {
   };
 }
 
-/** Stacked river-stone cairn emblem representing calm balance and durability. */
+/** Stacked stone cairn emblem matching the Microsoft Store & LP app icon (navy squircle + slate stones + emerald capstone). */
 export function CairnLogoMark(props: IconProps) {
   const { size = 20, className, ...rest } = props;
   return (
     <svg
       width={size}
       height={size}
-      viewBox="0 0 24 24"
+      viewBox="0 0 64 64"
       fill="none"
       aria-hidden="true"
       className={className ?? "shrink-0"}
       {...rest}
     >
-      <rect x="4" y="16" width="16" height="4.5" rx="2.25" fill="var(--accent)" />
-      <rect x="6.5" y="10.25" width="11" height="4.25" rx="2.1" fill="var(--accent)" fillOpacity="0.78" />
-      <rect x="9.25" y="4.75" width="5.5" height="4" rx="2" fill="var(--accent)" fillOpacity="0.54" />
+      <rect
+        x="2"
+        y="2"
+        width="60"
+        height="60"
+        rx="15"
+        fill="#0d1526"
+        stroke="#223047"
+        strokeWidth="1.75"
+      />
+      <rect x="12" y="42.5" width="40" height="9.5" rx="4.75" fill="#73859c" />
+      <rect x="17" y="33.5" width="30" height="8.5" rx="4.25" fill="#92a3b8" />
+      <rect x="21.5" y="25" width="21" height="7.5" rx="3.75" fill="#b8c6d6" />
+      <rect x="25.5" y="15.5" width="13" height="7.25" rx="3.6" fill="#14b885" />
+      <rect x="21" y="54.2" width="22" height="1.6" rx="0.8" fill="#10b981" fillOpacity="0.88" />
     </svg>
   );
 }

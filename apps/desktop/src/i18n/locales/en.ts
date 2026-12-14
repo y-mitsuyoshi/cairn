@@ -487,7 +487,7 @@ export const en = {
   "ai.safetyUnknown": "QUERY",
   "ai.providerLabel": "Provider",
   "ai.modelLabel": "Model",
-  "ai.customModelPlaceholder": "Or enter custom model ID…",
+  "ai.customModelPlaceholder": "Enter any model ID directly",
   "ai.baseUrlLabel": "Custom Base URL",
   "ai.baseUrlHint": "HTTPS for remote gateways, or http://127.0.0.1:11434/v1 for local Ollama.",
   "ai.apiKeyLabel": "API Key",

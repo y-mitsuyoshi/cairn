@@ -163,14 +163,14 @@ describe("ER Diagram Layout, Cardinality & Export Engine", () => {
 
     const lightSvg = buildErSvgMarkup({ nodes, edges, density: "all", isDark: false });
     expect(lightSvg.svg).toContain('xmlns="http://www.w3.org/2000/svg"');
-    expect(lightSvg.svg).toContain('fill="#F7F4EE"');
+    expect(lightSvg.svg).toContain('fill="#F6F7F5"');
     expect(lightSvg.svg).toContain('id="cairn-svg-0-n-start"');
     expect(lightSvg.svg).toContain('marker-end="url(#cairn-svg-1-end)"');
     expect(lightSvg.svg).toContain("customers");
     expect(lightSvg.svg).toContain("orders");
 
     const darkSvg = buildErSvgMarkup({ nodes, edges, density: "all", isDark: true });
-    expect(darkSvg.svg).toContain('fill="#151412"');
+    expect(darkSvg.svg).toContain('fill="#0E131A"');
 
     const mermaid = buildMermaidErDiagram(nodes, edges);
     expect(mermaid.startsWith("erDiagram")).toBe(true);

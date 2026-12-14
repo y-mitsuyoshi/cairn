@@ -643,42 +643,31 @@ export function AiAssistantDrawer({
               </div>
             </div>
 
-            {/* Model Selection */}
+            {/* Model ID (Free-text input — supports any provider model or Bedrock ARN/inference profile) */}
             <div className="space-y-1.5">
               <label
-                htmlFor="ai-model-select"
+                htmlFor="ai-model-input"
                 className="block text-[11px] font-semibold tracking-wide text-[var(--text-muted)] uppercase"
               >
                 {t("ai.modelLabel")}
               </label>
-              <select
-                id="ai-model-select"
-                aria-label={t("ai.modelLabel")}
-                value={selectedPreset.models.includes(formModel) ? formModel : "__custom__"}
-                onChange={(e) => {
-                  if (e.target.value !== "__custom__") {
-                    setFormModel(e.target.value);
-                  }
-                }}
-                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-              >
-                {selectedPreset.models.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-                {!selectedPreset.models.includes(formModel) ? (
-                  <option value="__custom__">{formModel || selectedPreset.defaultModel}</option>
-                ) : null}
-              </select>
               <input
+                id="ai-model-input"
                 type="text"
-                aria-label="Custom model ID"
+                autoComplete="off"
+                spellCheck={false}
+                aria-label={t("ai.modelLabel")}
                 value={formModel}
                 onChange={(e) => setFormModel(e.target.value)}
-                placeholder={t("ai.customModelPlaceholder")}
+                placeholder={selectedPreset.defaultModel || t("ai.customModelPlaceholder")}
                 className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
               />
+              <p className="text-[10px] text-[var(--text-muted)]">
+                {t("ai.customModelPlaceholder")}{" "}
+                <span className="font-mono text-[var(--text-secondary)]">
+                  ({selectedPreset.defaultModel})
+                </span>
+              </p>
             </div>
 
             {/* Keychain Status Pill */}

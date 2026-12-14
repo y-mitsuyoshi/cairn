@@ -35,7 +35,7 @@ const DEMO_SNIPPET_IDS: [Uuid; 5] = [
     Uuid::from_u128(0xca12_de01_0005_4000_8000_0000_0000_0005),
 ];
 
-const STARTER_SQL: &str = "SELECT\n  o.id,\n  o.order_number,\n  c.full_name,\n  c.tier,\n  c.external_snowflake_id,\n  o.status,\n  o.total_amount,\n  o.shipping_json,\n  o.ordered_at\nFROM orders o\nJOIN customers c ON c.id = o.customer_id\nORDER BY o.id DESC;";
+const STARTER_SQL: &str = "SELECT\n  o.id,\n  o.order_number,\n  c.full_name,\n  c.tier,\n  c.external_snowflake_id,\n  o.status,\n  o.total_amount,\n  o.shipping_json,\n  o.ordered_at\nFROM orders o\nJOIN customers c ON c.id = o.customer_id\nWHERE o.id >= 1\nORDER BY o.id DESC;";
 
 /// Optional request payload for `connect_demo_sqlite`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -530,6 +530,7 @@ async fn seed_demo_schema_and_data(driver: &SqliteDriver) -> CairnResult<()> {
         driver.execute_query(&ctx, &products_sql).await?;
         driver.execute_query(&ctx, &orders_sql).await?;
         driver.execute_query(&ctx, &order_items_sql).await?;
+        driver.execute_query(&ctx, "ANALYZE").await?;
         driver.execute_query(&ctx, "COMMIT").await?;
         Ok(())
     }

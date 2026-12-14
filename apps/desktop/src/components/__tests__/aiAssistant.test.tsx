@@ -353,9 +353,13 @@ describe("Round-6 BYOK AI Assistant UI & Store", () => {
     await clickProvider("openai_compatible");
     expect(container.querySelector("#ai-base-url")).not.toBeNull();
 
-    // Switch back to Bedrock and save credentials
+    // Switch back to Bedrock and save credentials with a custom typed model ID (no <select> dropdown)
     await clickProvider("bedrock");
+    expect(container.querySelector("select#ai-model-select")).toBeNull();
+    const modelInput = container.querySelector<HTMLInputElement>("#ai-model-input");
+    expect(modelInput).not.toBeNull();
     await act(async () => {
+      setInputValue(modelInput!, "us.anthropic.claude-custom-v2:0");
       setInputValue(container.querySelector<HTMLInputElement>("#ai-aws-region")!, "ap-northeast-1");
       setInputValue(
         container.querySelector<HTMLInputElement>("#ai-aws-access-key")!,
@@ -377,6 +381,7 @@ describe("Round-6 BYOK AI Assistant UI & Store", () => {
 
     expect(savedCalls).toHaveLength(1);
     expect(savedCalls[0]?.provider).toBe("bedrock");
+    expect(savedCalls[0]?.model).toBe("us.anthropic.claude-custom-v2:0");
     expect(savedCalls[0]?.awsRegion).toBe("ap-northeast-1");
     expect(savedCalls[0]?.awsAccessKeyId).toBe("AKIAIOSFODNN7EXAMPLE");
     expect(savedCalls[0]?.awsSecretAccessKey).toBe("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");

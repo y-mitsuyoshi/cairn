@@ -2838,6 +2838,39 @@ async fn tauri_ipc_round3_demo_sqlite_path_hints_strict_import_and_param_explain
     .unwrap();
     assert_eq!(starter_res.result.total_rows, 220);
 
+    // 2b. Starter SQL produces an indexed plan with zero full-table-scan warnings for EXPLAIN & EXPLAIN ANALYZE
+    for analyze_flag in [false, true] {
+        let starter_plan = explain_sql_structured_impl(
+            &state,
+            demo1.connection.connection_id,
+            demo1.starter_sql.clone(),
+            Some(analyze_flag),
+            Some(false),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(starter_plan.engine, EngineId::Sqlite);
+        assert!(
+            !starter_plan
+                .warnings
+                .iter()
+                .any(|w| w.code == "FULL_TABLE_SCAN"),
+            "starter SQL should use indexed search without FULL_TABLE_SCAN warning (analyze={analyze_flag}): {:?}",
+            starter_plan.warnings
+        );
+        assert!(
+            starter_plan
+                .root_nodes
+                .iter()
+                .any(|n| n.node_type == "Index Search"
+                    && n.index_name.as_deref() == Some("INTEGER PRIMARY KEY")),
+            "starter SQL plan should display Index Search using INTEGER PRIMARY KEY: {:?}",
+            starter_plan.root_nodes
+        );
+    }
+
     let saved = list_saved_queries_impl(
         &state,
         Some("Demo Showcase".to_string()),

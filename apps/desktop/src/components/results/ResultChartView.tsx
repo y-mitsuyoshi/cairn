@@ -24,7 +24,7 @@ export interface ResultChartViewProps {
 }
 
 const PIE_PALETTE_VARS = [
-  "var(--tag-terracotta, #c25934)",
+  "var(--accent, #0b7a58)",
   "var(--tag-ocean, #2f6f8f)",
   "var(--tag-sage, #2f7d57)",
   "var(--tag-ochre, #b7791f)",
@@ -504,7 +504,7 @@ export function ResultChartView({
                     x="180"
                     y="174"
                     textAnchor="middle"
-                    fill="var(--text-primary, #1f1c18)"
+                    fill="var(--text-primary, #111820)"
                     fontSize="13"
                     fontWeight="600"
                   >
@@ -647,7 +647,7 @@ export function ResultChartView({
                           width={barW}
                           height={h}
                           rx="3"
-                          fill="var(--accent, #c25934)"
+                          fill="var(--accent, #0b7a58)"
                           opacity={hovered && !isActive ? 0.55 : isActive ? 1 : 0.88}
                         />
                         {idx % labelStep === 0 ? (
@@ -693,14 +693,14 @@ export function ResultChartView({
                       {coords.length > 1 ? (
                         <path
                           d={areaPath}
-                          fill="var(--accent, #c25934)"
+                          fill="var(--accent, #0b7a58)"
                           fillOpacity="0.14"
                         />
                       ) : null}
                       {coords.length > 1 ? (
                         <polyline
                           fill="none"
-                          stroke="var(--accent, #c25934)"
+                          stroke="var(--accent, #0b7a58)"
                           strokeWidth="2.2"
                           strokeLinejoin="round"
                           strokeLinecap="round"
@@ -726,7 +726,7 @@ export function ResultChartView({
                               cx={c.x}
                               cy={c.y}
                               r={isActive ? 6 : 3.5}
-                              fill="var(--accent, #c25934)"
+                              fill="var(--accent, #0b7a58)"
                               stroke="var(--bg-surface, #ffffff)"
                               strokeWidth="1.5"
                             />

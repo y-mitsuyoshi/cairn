@@ -489,7 +489,7 @@ export const es: Record<TranslationKey, string> = {
   "ai.safetyUnknown": "QUERY",
   "ai.providerLabel": "Proveedor",
   "ai.modelLabel": "Modelo",
-  "ai.customModelPlaceholder": "O escribe un ID de modelo personalizado…",
+  "ai.customModelPlaceholder": "Escribe directamente el ID del modelo",
   "ai.baseUrlLabel": "Base URL personalizada",
   "ai.baseUrlHint": "HTTPS para gateways remotos, o http://127.0.0.1:11434/v1 para Ollama local.",
   "ai.apiKeyLabel": "Clave API",

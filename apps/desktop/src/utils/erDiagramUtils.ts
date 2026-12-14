@@ -525,17 +525,17 @@ export function buildErSvgMarkup(opts: {
   const width = Math.max(480, Math.ceil(maxX - minX));
   const height = Math.max(320, Math.ceil(maxY - minY));
 
-  const bg = isDark ? "#151412" : "#F7F4EE";
-  const cardBg = isDark ? "#1E1C19" : "#FFFFFF";
-  const cardHeaderBg = isDark ? "#272420" : "#EFECE4";
-  const border = isDark ? "#4A433B" : "#CFC7B8";
-  const subtle = isDark ? "#35302A" : "#E4DFD4";
-  const accent = isDark ? "#E27B52" : "#C25934";
+  const bg = isDark ? "#0E131A" : "#F6F7F5";
+  const cardBg = isDark ? "#151C26" : "#FFFFFF";
+  const cardHeaderBg = isDark ? "#1C2532" : "#ECEFE9";
+  const border = isDark ? "#34445A" : "#C5CEC2";
+  const subtle = isDark ? "#243041" : "#DFE4DC";
+  const accent = isDark ? "#10B981" : "#0B7A58";
   const plum = isDark ? "#C48BB2" : "#7D4B6E";
-  const textPrimary = isDark ? "#F2EEE7" : "#1F1C18";
-  const textMuted = isDark ? "#A8A095" : "#7D756A";
-  const pkColor = isDark ? "#E6B465" : "#A66A15";
-  const fkColor = isDark ? "#7DB8C7" : "#2E6D7C";
+  const textPrimary = isDark ? "#F1F5F9" : "#111820";
+  const textMuted = isDark ? "#9FB0C3" : "#6C7986";
+  const pkColor = isDark ? "#FBBF24" : "#A16207";
+  const fkColor = isDark ? "#5EEAD4" : "#0F766E";
 
   const lines: string[] = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${minX} ${minY} ${width} ${height}">`,

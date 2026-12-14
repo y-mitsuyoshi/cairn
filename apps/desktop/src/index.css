@@ -2,68 +2,69 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ==========================================================================
-   Warm Cairn Studio Design System (Light + Dark)
-   Inspired by tactile sand-stone / warm obsidian surfaces & terracotta accents
+   cairn Studio Design System (Light + Dark)
+   Harmonized with the Microsoft Store & desktop app icon
+   (deep slate-navy surfaces, crisp stone-paper light mode, emerald capstone)
    ========================================================================== */
 
 :root {
   color-scheme: light;
 
-  /* Surfaces */
-  --bg-canvas: #f7f4ee;
+  /* Surfaces (crisp stone-paper light palette harmonized with navy/emerald app icon) */
+  --bg-canvas: #f6f7f5;
   --bg-surface: #ffffff;
-  --bg-elevated: #efece4;
-  --bg-hover: #eae6dc;
+  --bg-elevated: #ecefe9;
+  --bg-hover: #e4e9e1;
   --bg-editor: #ffffff;
-  --bg-editor-gutter: #f7f4ee;
-  --bg-editor-active: #f5f1e9;
-  --bg-zebra: #faf8f4;
+  --bg-editor-gutter: #f6f7f5;
+  --bg-editor-active: #f1f4ef;
+  --bg-zebra: #f9faf8;
 
   /* Borders */
-  --border-subtle: #e4dfd4;
-  --border-strong: #cfc7b8;
+  --border-subtle: #dfe4dc;
+  --border-strong: #c5cec2;
 
   /* Text */
-  --text-primary: #1f1c18;
-  --text-secondary: #665f56;
-  --text-muted: #7d756a;
+  --text-primary: #111820;
+  --text-secondary: #4c5864;
+  --text-muted: #6c7986;
 
-  /* Brand Accent (Terracotta / Warm Amber-Clay) */
-  --accent: #c25934;
-  --accent-hover: #a94a29;
-  --accent-solid: #c25934;
-  --accent-solid-hover: #a94a29;
-  --accent-soft: rgba(194, 89, 52, 0.12);
-  --accent-fg: #fffbf7;
+  /* Brand Accent (Emerald Capstone — matched to cairn Microsoft Store icon) */
+  --accent: #0b7a58;
+  --accent-hover: #086246;
+  --accent-solid: #0b7a58;
+  --accent-solid-hover: #086246;
+  --accent-soft: rgba(11, 122, 88, 0.11);
+  --accent-fg: #ffffff;
 
   /* Semantic / Environment */
-  --env-dev: #2f7d57;
-  --env-dev-soft: rgba(47, 125, 87, 0.12);
-  --env-staging: #b7791f;
-  --env-staging-soft: rgba(183, 121, 31, 0.12);
-  --env-prod: #c53b3b;
-  --env-prod-soft: rgba(197, 59, 59, 0.12);
+  --env-dev: #2a7852;
+  --env-dev-soft: rgba(42, 120, 82, 0.11);
+  --env-staging: #b3741c;
+  --env-staging-soft: rgba(179, 116, 28, 0.11);
+  --env-prod: #c23a3a;
+  --env-prod-soft: rgba(194, 58, 58, 0.11);
 
   /* Status */
-  --status-info: #2f6f8f;
-  --status-info-soft: rgba(47, 111, 143, 0.12);
+  --status-info: #2d6c8c;
+  --status-info-soft: rgba(45, 108, 140, 0.11);
 
   /* 8 Harmonized Connection Color Tags */
   --tag-terracotta: #c25934;
-  --tag-sage: #2f7d57;
-  --tag-ocean: #2f6f8f;
-  --tag-ochre: #b7791f;
+  --tag-sage: #0b7a58;
+  --tag-ocean: #2d6c8c;
+  --tag-ochre: #b3741c;
   --tag-plum: #7d4b6e;
   --tag-teal: #2a7a76;
-  --tag-crimson: #c53b3b;
-  --tag-stone: #665f56;
+  --tag-crimson: #c23a3a;
+  --tag-stone: #5e574e;
 
   /* Elevation & Scrollbars */
-  --shadow-popover: 0 12px 30px -8px rgba(31, 28, 24, 0.14), 0 4px 12px -4px rgba(31, 28, 24, 0.08);
-  --shadow-modal: 0 24px 48px -12px rgba(31, 28, 24, 0.22), 0 8px 20px -6px rgba(31, 28, 24, 0.1);
-  --cairn-scrollbar-track: #f1ede5;
-  --cairn-scrollbar-thumb: #d1c9ba;
-  --canvas-dot: rgba(125, 117, 106, 0.22);
+  --shadow-popover: 0 12px 30px -8px rgba(13, 21, 38, 0.14), 0 4px 12px -4px rgba(13, 21, 38, 0.08);
+  --shadow-modal: 0 24px 48px -12px rgba(13, 21, 38, 0.22), 0 8px 20px -6px rgba(13, 21, 38, 0.1);
+  --cairn-scrollbar-track: #edf0eb;
+  --cairn-scrollbar-thumb: #c4cdc2;
+  --canvas-dot: rgba(108, 121, 134, 0.2);
 
   /* Back-compat aliases */
   --cairn-bg: var(--bg-canvas);
@@ -84,32 +85,32 @@
 .dark {
   color-scheme: dark;
 
-  /* Surfaces */
-  --bg-canvas: #151412;
-  --bg-surface: #1e1c19;
-  --bg-elevated: #272420;
-  --bg-hover: #2f2b26;
-  --bg-editor: #1a1815;
-  --bg-editor-gutter: #151412;
-  --bg-editor-active: rgba(242, 238, 231, 0.045);
-  --bg-zebra: #1b1916;
+  /* Surfaces (deep slate-navy harmonized with cairn Microsoft Store icon) */
+  --bg-canvas: #0e131a;
+  --bg-surface: #151c26;
+  --bg-elevated: #1c2532;
+  --bg-hover: #243040;
+  --bg-editor: #121821;
+  --bg-editor-gutter: #0e131a;
+  --bg-editor-active: rgba(226, 232, 240, 0.05);
+  --bg-zebra: #131922;
 
   /* Borders */
-  --border-subtle: #35302a;
-  --border-strong: #4a433b;
+  --border-subtle: #243041;
+  --border-strong: #34445a;
 
   /* Text */
-  --text-primary: #f2eee7;
-  --text-secondary: #a8a095;
-  --text-muted: #8b8378;
+  --text-primary: #f1f5f9;
+  --text-secondary: #9fb0c3;
+  --text-muted: #76889c;
 
-  /* Brand Accent */
-  --accent: #e27b52;
-  --accent-hover: #eb8d67;
-  --accent-solid: #c85e37;
-  --accent-solid-hover: #d66b43;
-  --accent-soft: rgba(226, 123, 82, 0.15);
-  --accent-fg: #fffbf7;
+  /* Brand Accent (Emerald Capstone) */
+  --accent: #10b981;
+  --accent-hover: #22c58b;
+  --accent-solid: #10b981;
+  --accent-solid-hover: #22c58b;
+  --accent-soft: rgba(16, 185, 129, 0.15);
+  --accent-fg: #061812;
 
   /* Semantic / Environment */
   --env-dev: #5eb384;
@@ -124,21 +125,21 @@
   --status-info-soft: rgba(98, 168, 201, 0.15);
 
   /* 8 Harmonized Connection Color Tags */
-  --tag-terracotta: #e27b52;
-  --tag-sage: #5eb384;
+  --tag-terracotta: #e0784f;
+  --tag-sage: #10b981;
   --tag-ocean: #62a8c9;
   --tag-ochre: #e0a44b;
   --tag-plum: #c48bb2;
   --tag-teal: #5cbab5;
   --tag-crimson: #e86464;
-  --tag-stone: #a8a095;
+  --tag-stone: #94a3b8;
 
   /* Elevation & Scrollbars */
-  --shadow-popover: 0 14px 32px -8px rgba(0, 0, 0, 0.55), 0 4px 12px -4px rgba(0, 0, 0, 0.35);
-  --shadow-modal: 0 28px 56px -12px rgba(0, 0, 0, 0.7), 0 8px 24px -6px rgba(0, 0, 0, 0.45);
-  --cairn-scrollbar-track: #151412;
-  --cairn-scrollbar-thumb: #3f3932;
-  --canvas-dot: rgba(168, 160, 149, 0.16);
+  --shadow-popover: 0 14px 32px -8px rgba(0, 0, 0, 0.58), 0 4px 12px -4px rgba(0, 0, 0, 0.38);
+  --shadow-modal: 0 28px 56px -12px rgba(0, 0, 0, 0.72), 0 8px 24px -6px rgba(0, 0, 0, 0.48);
+  --cairn-scrollbar-track: #0e131a;
+  --cairn-scrollbar-thumb: #2b384a;
+  --canvas-dot: rgba(148, 163, 184, 0.14);
 
   /* Back-compat aliases */
   --cairn-bg: var(--bg-canvas);

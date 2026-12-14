@@ -317,60 +317,60 @@ export function selectSqlDialect(
   }
 }
 
-/** Warm Editorial syntax highlighting for Warm Dark Mode (#1A1815 surface). */
+/** Slate-Navy + Emerald syntax highlighting for Dark Mode (#121821 surface). */
 export const darkHighlightStyle = HighlightStyle.define([
-  { tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword], color: "#E88B63", fontWeight: "600" },
-  { tag: [tags.string, tags.special(tags.string)], color: "#7BC79A" },
-  { tag: [tags.number, tags.integer, tags.float], color: "#E6B465" },
-  { tag: [tags.bool, tags.null, tags.atom], color: "#D494B8", fontWeight: "600" },
-  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: "#8B8378", fontStyle: "italic" },
-  { tag: [tags.typeName, tags.standard(tags.name)], color: "#7DB8C7" },
-  { tag: [tags.operator, tags.punctuation, tags.bracket], color: "#B8B0A4" },
-  { tag: [tags.variableName, tags.propertyName, tags.name], color: "#F2EEE7" },
-  { tag: [tags.invalid], color: "#F07878", textDecoration: "underline" },
+  { tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword], color: "#34D399", fontWeight: "600" },
+  { tag: [tags.string, tags.special(tags.string)], color: "#7DD3FC" },
+  { tag: [tags.number, tags.integer, tags.float], color: "#FBBF24" },
+  { tag: [tags.bool, tags.null, tags.atom], color: "#C4B5FD", fontWeight: "600" },
+  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: "#76889C", fontStyle: "italic" },
+  { tag: [tags.typeName, tags.standard(tags.name)], color: "#5EEAD4" },
+  { tag: [tags.operator, tags.punctuation, tags.bracket], color: "#9FB0C3" },
+  { tag: [tags.variableName, tags.propertyName, tags.name], color: "#F1F5F9" },
+  { tag: [tags.invalid], color: "#F87171", textDecoration: "underline" },
 ]);
 
-/** Warm Editorial syntax highlighting for Warm Light Mode (#FFFFFF surface). */
+/** Crisp Stone-Paper + Emerald syntax highlighting for Light Mode (#FFFFFF surface). */
 export const lightHighlightStyle = HighlightStyle.define([
-  { tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword], color: "#A94424", fontWeight: "600" },
-  { tag: [tags.string, tags.special(tags.string)], color: "#276B49" },
-  { tag: [tags.number, tags.integer, tags.float], color: "#9A5B13" },
-  { tag: [tags.bool, tags.null, tags.atom], color: "#7A3E65", fontWeight: "600" },
-  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: "#7D756A", fontStyle: "italic" },
-  { tag: [tags.typeName, tags.standard(tags.name)], color: "#2C6473" },
-  { tag: [tags.operator, tags.punctuation, tags.bracket], color: "#5A5248" },
-  { tag: [tags.variableName, tags.propertyName, tags.name], color: "#1F1C18" },
-  { tag: [tags.invalid], color: "#C53B3B", textDecoration: "underline" },
+  { tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword], color: "#0B7A58", fontWeight: "600" },
+  { tag: [tags.string, tags.special(tags.string)], color: "#1D6F96" },
+  { tag: [tags.number, tags.integer, tags.float], color: "#A16207" },
+  { tag: [tags.bool, tags.null, tags.atom], color: "#6D3B8E", fontWeight: "600" },
+  { tag: [tags.comment, tags.lineComment, tags.blockComment], color: "#6C7986", fontStyle: "italic" },
+  { tag: [tags.typeName, tags.standard(tags.name)], color: "#0F766E" },
+  { tag: [tags.operator, tags.punctuation, tags.bracket], color: "#4C5864" },
+  { tag: [tags.variableName, tags.propertyName, tags.name], color: "#111820" },
+  { tag: [tags.invalid], color: "#C23A3A", textDecoration: "underline" },
 ]);
 
 const darkEditorTheme = EditorView.theme(
   {
     "&": {
-      backgroundColor: "#1A1815",
-      color: "#F2EEE7",
+      backgroundColor: "#121821",
+      color: "#F1F5F9",
       height: "100%",
       fontSize: "13px",
       lineHeight: "1.55",
       fontFamily: "var(--font-mono)",
     },
     ".cm-content": {
-      caretColor: "#E27B52",
+      caretColor: "#10B981",
       padding: "10px 0",
     },
     ".cm-gutters": {
-      backgroundColor: "#151412",
-      color: "#7D756A",
-      borderRight: "1px solid #35302A",
+      backgroundColor: "#0E131A",
+      color: "#76889C",
+      borderRight: "1px solid #243041",
     },
     ".cm-activeLine": {
-      backgroundColor: "rgba(242, 238, 231, 0.045)",
+      backgroundColor: "rgba(226, 232, 240, 0.05)",
     },
     ".cm-activeLineGutter": {
-      backgroundColor: "#272420",
-      color: "#F2EEE7",
+      backgroundColor: "#1C2532",
+      color: "#F1F5F9",
     },
     ".cm-selectionBackground, ::selection": {
-      backgroundColor: "rgba(226, 123, 82, 0.24) !important",
+      backgroundColor: "rgba(16, 185, 129, 0.24) !important",
     },
     "&.cm-focused": {
       outline: "none",
@@ -383,30 +383,30 @@ const lightEditorTheme = EditorView.theme(
   {
     "&": {
       backgroundColor: "#FFFFFF",
-      color: "#1F1C18",
+      color: "#111820",
       height: "100%",
       fontSize: "13px",
       lineHeight: "1.55",
       fontFamily: "var(--font-mono)",
     },
     ".cm-content": {
-      caretColor: "#C25934",
+      caretColor: "#0B7A58",
       padding: "10px 0",
     },
     ".cm-gutters": {
-      backgroundColor: "#F7F4EE",
-      color: "#7D756A",
-      borderRight: "1px solid #E4DFD4",
+      backgroundColor: "#F6F7F5",
+      color: "#6C7986",
+      borderRight: "1px solid #DFE4DC",
     },
     ".cm-activeLine": {
-      backgroundColor: "#F5F1E9",
+      backgroundColor: "#F1F4EF",
     },
     ".cm-activeLineGutter": {
-      backgroundColor: "#EFECE4",
-      color: "#1F1C18",
+      backgroundColor: "#ECEFE9",
+      color: "#111820",
     },
     ".cm-selectionBackground, ::selection": {
-      backgroundColor: "rgba(194, 89, 52, 0.18) !important",
+      backgroundColor: "rgba(11, 122, 88, 0.16) !important",
     },
     "&.cm-focused": {
       outline: "none",

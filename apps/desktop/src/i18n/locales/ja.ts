@@ -489,7 +489,7 @@ export const ja: Record<TranslationKey, string> = {
   "ai.safetyUnknown": "QUERY",
   "ai.providerLabel": "プロバイダ",
   "ai.modelLabel": "モデル",
-  "ai.customModelPlaceholder": "カスタムモデル ID を入力…",
+  "ai.customModelPlaceholder": "使用するモデル ID を直接入力してください",
   "ai.baseUrlLabel": "カスタム Base URL",
   "ai.baseUrlHint": "外部ゲートウェイは HTTPS、ローカル Ollama は http://127.0.0.1:11434/v1 を指定。",
   "ai.apiKeyLabel": "API キー",

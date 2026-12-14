@@ -489,7 +489,7 @@ export const zhCN: Record<TranslationKey, string> = {
   "ai.safetyUnknown": "QUERY",
   "ai.providerLabel": "提供商",
   "ai.modelLabel": "模型",
-  "ai.customModelPlaceholder": "或输入自定义模型 ID…",
+  "ai.customModelPlaceholder": "请直接输入要使用的模型 ID",
   "ai.baseUrlLabel": "自定义 Base URL",
   "ai.baseUrlHint": "远程网关需使用 HTTPS，本地 Ollama 可填 http://127.0.0.1:11434/v1。",
   "ai.apiKeyLabel": "API 密钥",
