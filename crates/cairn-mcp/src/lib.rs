@@ -29,10 +29,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub use driver_bridge::{McpDriverResolver, StoreDriverResolver};
+pub use driver_bridge::{
+    build_profile_tls_config, profile_tls_strict_tds8, McpDriverResolver, StoreDriverResolver,
+};
 pub use http::{
     is_allowed_mcp_origin, start_http_server, McpHttpServerConfig, McpHttpServerHandle,
-    DEFAULT_MCP_HTTP_PORT, MAX_MCP_HTTP_BODY_BYTES,
+    DEFAULT_MCP_HTTP_PORT, MAX_MCP_HTTP_BODY_BYTES, MAX_MCP_HTTP_CONCURRENT_CONNECTIONS,
 };
 pub use protocol::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpPromptDefinition, McpResourceDefinition,

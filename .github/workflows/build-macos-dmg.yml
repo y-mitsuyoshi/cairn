@@ -51,7 +51,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build and stage Cloud Spanner sidecar binary
+      - name: Build, ad-hoc sign & stage Cloud Spanner sidecar binary
         shell: bash
         run: |
           set -euo pipefail
@@ -63,10 +63,17 @@ jobs:
           fi
           cargo build --release -p cairn-plugin-spanner
           mkdir -p apps/desktop/src-tauri/binaries
-          cp "${CARGO_TARGET_DIR:-target}/release/cairn-plugin-spanner" \
-            "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}"
-          chmod +x "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}"
-          ls -lh "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}"
+          STAGED_SIDECAR="apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}"
+          cp "${CARGO_TARGET_DIR:-target}/release/cairn-plugin-spanner" "${STAGED_SIDECAR}"
+          chmod +x "${STAGED_SIDECAR}"
+          # Ad-hoc sign the Mach-O sidecar BEFORE compiling cairn-desktop so build.rs pins the
+          # exact signed SHA-256 and subsequent .app bundle signing never mutates it.
+          codesign --force --sign - "${STAGED_SIDECAR}"
+          codesign --verify --strict --verbose=2 "${STAGED_SIDECAR}"
+          SPANNER_PINNED_SHA256=$(shasum -a 256 "${STAGED_SIDECAR}" | awk '{print $1}')
+          echo "SPANNER_PINNED_SHA256=${SPANNER_PINNED_SHA256}" >> "${GITHUB_ENV}"
+          echo "Pre-build ad-hoc signed sidecar SHA-256: ${SPANNER_PINNED_SHA256}"
+          ls -lh "${STAGED_SIDECAR}"
 
       - name: Build Tauri v2 macOS .app bundle
         shell: bash
@@ -112,9 +119,47 @@ jobs:
           done
           echo "OK: 0 libssl/libcrypto/openssl links verified on main binary (${MAIN_EXEC_NAME}) and cairn-plugin-spanner"
 
-          echo "=== Deep ad-hoc signing cairn.app (Apple Silicon arm64 requirement) ==="
-          codesign --force --deep --sign - "${APP_DIR}"
+          echo "=== Inside-out ad-hoc signing cairn.app without mutating pre-signed sidecar ==="
+          SPANNER_BEFORE_SHA256=$(shasum -a 256 "${SIDECAR_BIN}" | awk '{print $1}')
+          echo "Bundled sidecar SHA-256 before .app signing: ${SPANNER_BEFORE_SHA256}"
+          if [ -n "${SPANNER_PINNED_SHA256:-}" ] && [ "${SPANNER_BEFORE_SHA256}" != "${SPANNER_PINNED_SHA256}" ]; then
+            echo "FAIL: bundled sidecar SHA-256 (${SPANNER_BEFORE_SHA256}) != pre-build pinned SHA-256 (${SPANNER_PINNED_SHA256})" >&2
+            exit 1
+          fi
+          codesign --verify --strict --verbose=2 "${SIDECAR_BIN}"
+
+          if [ -d "${APP_DIR}/Contents/Frameworks" ]; then
+            find "${APP_DIR}/Contents/Frameworks" -type f \( -name "*.dylib" -o -perm -111 \) -print0 | \
+              while IFS= read -r -d '' item; do
+                codesign --force --sign - "${item}"
+              done
+            find "${APP_DIR}/Contents/Frameworks" -maxdepth 2 -name "*.framework" -print0 | \
+              while IFS= read -r -d '' fw; do
+                codesign --force --sign - "${fw}"
+              done
+          fi
+          for exe in "${MACOS_DIR}"/*; do
+            if [ -f "${exe}" ] && [ -x "${exe}" ] && [ "${exe}" != "${SIDECAR_BIN}" ] && [ "${exe}" != "${MAIN_BIN}" ]; then
+              codesign --force --sign - "${exe}"
+            fi
+          done
+
+          # Sign the .app bundle (main binary + bundle seal) WITHOUT --deep so the already-signed
+          # cairn-plugin-spanner binary keeps its build-pinned SHA-256 intact.
+          codesign --force --sign - "${APP_DIR}"
           codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+
+          SPANNER_AFTER_SHA256=$(shasum -a 256 "${SIDECAR_BIN}" | awk '{print $1}')
+          echo "Bundled sidecar SHA-256 after .app signing:  ${SPANNER_AFTER_SHA256}"
+          if [ "${SPANNER_AFTER_SHA256}" != "${SPANNER_BEFORE_SHA256}" ]; then
+            echo "FAIL: codesign mutated cairn-plugin-spanner SHA-256 (before=${SPANNER_BEFORE_SHA256}, after=${SPANNER_AFTER_SHA256})" >&2
+            exit 1
+          fi
+          if ! strings "${MAIN_BIN}" | grep -Fq "${SPANNER_AFTER_SHA256}"; then
+            echo "FAIL: pinned sidecar SHA-256 (${SPANNER_AFTER_SHA256}) not found embedded in ${MAIN_BIN}" >&2
+            exit 1
+          fi
+          echo "OK: cairn-plugin-spanner SHA-256 verified identical before/after codesign and pinned in ${MAIN_EXEC_NAME}"
 
           echo "=== Packaging clean UDZO DMG with /Applications symlink ==="
           mkdir -p macos-out

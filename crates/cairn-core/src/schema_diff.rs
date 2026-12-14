@@ -170,6 +170,49 @@ pub fn diff_schemas(
                         migration_sql: sql,
                     },
                 );
+                // Defer foreign keys on newly added tables to Phase 5 (`phase_add_fks`) for
+                // dialects that support `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY` so
+                // alphabetical table creation order (e.g. `accounts` -> `users`) never fails.
+                if !is_view
+                    && !src_table.foreign_keys.is_empty()
+                    && !matches!(
+                        dialect,
+                        SqlDialect::Sqlite
+                            | SqlDialect::DuckDb
+                            | SqlDialect::ClickHouse
+                            | SqlDialect::Cql
+                            | SqlDialect::Athena
+                            | SqlDialect::BigQuery
+                    )
+                {
+                    let qual_table = format_qualified_table(src_ns, &src_table.name, dialect);
+                    for fk in &src_table.foreign_keys {
+                        if fk.columns.is_empty() || fk.referenced_columns.is_empty() {
+                            continue;
+                        }
+                        let fk_sql = build_add_fk_sql(&qual_table, fk, dialect, &mut warnings);
+                        record_item(
+                            5,
+                            SchemaDiffItem {
+                                object_kind: SchemaDiffObjectKind::ForeignKey,
+                                change: DiffChangeKind::Added,
+                                namespace: (*src_ns).to_string(),
+                                table_name: src_table.name.clone(),
+                                object_name: Some(fk.name.clone()),
+                                detail: format!(
+                                    "Add foreign key `{}` on newly created table `{}` ({})",
+                                    fk.name,
+                                    display_qualified(src_ns, &src_table.name),
+                                    summarize_fk(fk)
+                                ),
+                                source_definition: Some(summarize_fk(fk)),
+                                target_definition: None,
+                                destructive: false,
+                                migration_sql: fk_sql,
+                            },
+                        );
+                    }
+                }
             }
             Some((_tgt_ns, tgt_table)) => {
                 let mut table_changed = false;
@@ -857,12 +900,10 @@ fn build_added_table_sql(
         }
     }
 
-    if !table.foreign_keys.is_empty()
-        && !matches!(
-            dialect,
-            SqlDialect::ClickHouse | SqlDialect::Cql | SqlDialect::Athena | SqlDialect::BigQuery
-        )
+    if !table.foreign_keys.is_empty() && matches!(dialect, SqlDialect::Sqlite | SqlDialect::DuckDb)
     {
+        // SQLite and DuckDB do not support `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`,
+        // so foreign keys on newly added tables must be declared inline inside `CREATE TABLE`.
         for fk in &table.foreign_keys {
             if fk.columns.is_empty() || fk.referenced_columns.is_empty() {
                 continue;
@@ -885,7 +926,12 @@ fn build_added_table_sql(
                 q_ref_cols.join(", ")
             ));
         }
-    } else if !table.foreign_keys.is_empty() {
+    } else if !table.foreign_keys.is_empty()
+        && matches!(
+            dialect,
+            SqlDialect::ClickHouse | SqlDialect::Cql | SqlDialect::Athena | SqlDialect::BigQuery
+        )
+    {
         warnings.push(format!(
             "{dialect:?} does not enforce FOREIGN KEY constraints on newly created table `{}`.",
             table.name
@@ -2198,5 +2244,71 @@ mod tests {
         assert!(json["items"][0].get("migrationSql").is_some());
         assert!(json["items"][0].get("objectKind").is_some());
         assert!(json["items"][0].get("tableName").is_some());
+    }
+
+    #[test]
+    fn added_tables_defer_foreign_keys_to_phase_5_for_non_sqlite_dialects() {
+        let source = snapshot(
+            "public",
+            vec![
+                table(
+                    "accounts",
+                    vec![
+                        col("id", "BIGINT", false, true, None),
+                        col("user_id", "BIGINT", false, false, None),
+                    ],
+                    vec![],
+                    vec![fk(
+                        "fk_accounts_user",
+                        &["user_id"],
+                        "public.users",
+                        &["id"],
+                    )],
+                ),
+                table(
+                    "users",
+                    vec![col("id", "BIGINT", false, true, None)],
+                    vec![],
+                    vec![],
+                ),
+            ],
+        );
+        let empty = SchemaSnapshot { namespaces: vec![] };
+
+        let pg = diff_schemas(
+            &source,
+            &empty,
+            SqlDialect::Postgres,
+            &SchemaDiffOptions::default(),
+        );
+        let create_accounts = pg
+            .combined_sql
+            .find("CREATE TABLE \"public\".\"accounts\"")
+            .expect("accounts CREATE TABLE");
+        let create_users = pg
+            .combined_sql
+            .find("CREATE TABLE \"public\".\"users\"")
+            .expect("users CREATE TABLE");
+        let add_fk = pg
+            .combined_sql
+            .find("ALTER TABLE \"public\".\"accounts\" ADD CONSTRAINT \"fk_accounts_user\" FOREIGN KEY")
+            .expect("deferred ADD CONSTRAINT FOREIGN KEY");
+        assert!(
+            create_accounts < add_fk && create_users < add_fk,
+            "expected both CREATE TABLEs before deferred FK:\n{}",
+            pg.combined_sql
+        );
+
+        // SQLite retains inline FK inside CREATE TABLE
+        let sqlite = diff_schemas(
+            &source,
+            &empty,
+            SqlDialect::Sqlite,
+            &SchemaDiffOptions::default(),
+        );
+        assert!(sqlite
+            .combined_sql
+            .contains("CONSTRAINT \"fk_accounts_user\" FOREIGN KEY"));
+        assert!(!sqlite.combined_sql.contains("ALTER TABLE"));
     }
 }

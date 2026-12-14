@@ -379,6 +379,7 @@ pub struct CosmosDbDriver {
     active_database: RwLock<Option<String>>,
     partition_key_cache: RwLock<HashMap<(String, String), Vec<String>>>,
     token_cache: CloudTokenCache,
+    active_refresh_token: RwLock<Option<SecretString>>,
     policy: Arc<dyn PreExecutionPolicy>,
     spill_dir: PathBuf,
     active_requests: Arc<Mutex<HashMap<Uuid, CancellationToken>>>,
@@ -417,6 +418,11 @@ impl CosmosDbDriver {
             .map(str::to_string);
         let spill_dir = opts.spill_dir.clone().unwrap_or_else(default_spill_dir);
 
+        let initial_refresh_token = match &opts.auth {
+            CosmosDbAuth::EntraRefreshToken { refresh_token, .. } => Some(refresh_token.clone()),
+            _ => None,
+        };
+
         let driver = Self {
             opts,
             client,
@@ -424,6 +430,7 @@ impl CosmosDbDriver {
             active_database: RwLock::new(default_db),
             partition_key_cache: RwLock::new(HashMap::new()),
             token_cache: CloudTokenCache::new(),
+            active_refresh_token: RwLock::new(initial_refresh_token),
             policy,
             spill_dir,
             active_requests: Arc::new(Mutex::new(HashMap::new())),
@@ -685,6 +692,12 @@ impl CosmosDbDriver {
                 if let Some(cached) = self.token_cache.get_valid(ENTRA_TOKEN_CACHE_KEY) {
                     return build_cosmos_aad_auth(&cached);
                 }
+                let current_refresh = self
+                    .active_refresh_token
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .unwrap_or_else(|| refresh_token.clone());
                 let effective_scope = scope
                     .as_deref()
                     .map(str::trim)
@@ -693,13 +706,22 @@ impl CosmosDbDriver {
                 let resp = refresh_azure_token(
                     tenant_id,
                     client_id,
-                    refresh_token,
+                    &current_refresh,
                     effective_scope,
                     authority_url_override.as_deref(),
                     self.opts.air_gapped,
                     cancel,
                 )
                 .await?;
+                // Preserve rotated rolling Entra ID refresh token so subsequent refreshes succeed.
+                if let Some(rotated_rt) = resp
+                    .refresh_token
+                    .filter(|rt| !rt.expose().trim().is_empty())
+                {
+                    if let Ok(mut guard) = self.active_refresh_token.write() {
+                        *guard = Some(rotated_rt);
+                    }
+                }
                 self.token_cache.insert_with_ttl(
                     ENTRA_TOKEN_CACHE_KEY,
                     resp.access_token.clone(),
@@ -708,6 +730,13 @@ impl CosmosDbDriver {
                 build_cosmos_aad_auth(&resp.access_token)
             }
         }
+    }
+
+    fn uses_cached_entra_token(&self) -> bool {
+        matches!(
+            self.opts.auth,
+            CosmosDbAuth::EntraClientCredentials { .. } | CosmosDbAuth::EntraRefreshToken { .. }
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -729,41 +758,59 @@ impl CosmosDbDriver {
         }
         enforce_air_gap_policy(self.opts.air_gapped, &self.opts.endpoint_url)?;
 
-        let rfc1123_date = format_rfc1123_date_now();
-        let auth_header = self
-            .resolve_authorization_header(
-                method,
-                resource_type,
-                resource_link,
-                &rfc1123_date,
-                cancel,
-            )
-            .await?;
-
         let path = if self.base_path.is_empty() {
             relative_path.to_string()
         } else {
             format!("{}{}", self.base_path, relative_path)
         };
 
-        let mut req = HttpRequest::new(method, path)
-            .header("x-ms-version", COSMOS_API_VERSION)
-            .header("x-ms-date", rfc1123_date)
-            .header("Authorization", auth_header)
-            .header("Accept", "application/json");
-        for (k, v) in extra_headers {
-            req = req.header(*k, *v);
-        }
-        req = req.body(body);
+        let can_retry_auth = self.uses_cached_entra_token();
+        let mut body_opt = Some(body);
+        for attempt in 0..2 {
+            let rfc1123_date = format_rfc1123_date_now();
+            let auth_header = self
+                .resolve_authorization_header(
+                    method,
+                    resource_type,
+                    resource_link,
+                    &rfc1123_date,
+                    cancel,
+                )
+                .await?;
 
-        let resp = self.client.send(&req, cancel).await?;
-        if !resp.is_success() {
-            return Err(map_cosmos_http_error(
-                resp.status,
-                &resp.body_string_lossy(),
-            ));
+            let mut req = HttpRequest::new(method, path.clone())
+                .header("x-ms-version", COSMOS_API_VERSION)
+                .header("x-ms-date", rfc1123_date)
+                .header("Authorization", auth_header)
+                .header("Accept", "application/json");
+            for (k, v) in extra_headers {
+                req = req.header(*k, *v);
+            }
+            let req_body = if attempt == 0 && can_retry_auth {
+                body_opt.clone().unwrap_or_default()
+            } else {
+                body_opt.take().unwrap_or_default()
+            };
+            req = req.body(req_body);
+
+            let resp = self.client.send(&req, cancel).await?;
+            if resp.status == 401 && attempt == 0 && can_retry_auth {
+                // Evict stale/revoked cached Entra token and retry once with a fresh token.
+                self.token_cache.invalidate(ENTRA_TOKEN_CACHE_KEY);
+                continue;
+            }
+            if !resp.is_success() {
+                return Err(map_cosmos_http_error(
+                    resp.status,
+                    &resp.body_string_lossy(),
+                ));
+            }
+            return Ok(resp);
         }
-        Ok(resp)
+
+        Err(CairnError::auth_failed(
+            "Cosmos DB authentication failed after refreshing token",
+        ))
     }
 
     async fn list_all_database_ids(&self, cancel: &CancellationToken) -> CairnResult<Vec<String>> {

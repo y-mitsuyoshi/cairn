@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
-import type { EngineId, RelationalSchema } from "../../ipc/tauriClient";
+import type { DecodedArrowColumn, EngineId, RelationalSchema } from "../../ipc/tauriClient";
 import type { ExecuteSqlTextResult } from "../../store/sessionStore";
-import { useStagingStore } from "../../store/stagingStore";
+import { resolveTableColumnTypes, useStagingStore } from "../../store/stagingStore";
 import { useToastStore } from "../../store/toastStore";
 import { type SpannerDialectKind, listSchemaTableNames } from "../../utils/sqlUtils";
 import { IconCopy } from "../ui/Icons";
@@ -13,6 +13,8 @@ interface StagingDiffModalProps {
   engine: EngineId;
   spannerDialect?: SpannerDialectKind | undefined;
   schema?: RelationalSchema | null | undefined;
+  pageColumns?: readonly DecodedArrowColumn[] | null | undefined;
+  inManualTx?: boolean | undefined;
   readOnly: boolean;
   onClose: () => void;
   onCommitSql: (sql: string) => Promise<ExecuteSqlTextResult> | void;
@@ -23,6 +25,8 @@ export function StagingDiffModal({
   engine,
   spannerDialect,
   schema,
+  pageColumns,
+  inManualTx = false,
   readOnly,
   onClose,
   onCommitSql,
@@ -39,7 +43,14 @@ export function StagingDiffModal({
   const [isCommitting, setIsCommitting] = useState(false);
   const [commitError, setCommitError] = useState<string | null>(null);
 
-  const sqlPreview = buildTransactionSql(engine, spannerDialect);
+  const columnTypes = useMemo(
+    () => resolveTableColumnTypes(tableName, schema, pageColumns),
+    [tableName, schema, pageColumns],
+  );
+  const sqlPreview = buildTransactionSql(engine, spannerDialect, {
+    inManualTx,
+    columnTypes,
+  });
   const totalChanges =
     Object.keys(updates).length + inserts.length + Object.keys(deletes).length;
   const schemaTables = listSchemaTableNames(schema);

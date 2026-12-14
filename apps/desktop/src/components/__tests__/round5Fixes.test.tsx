@@ -883,6 +883,7 @@ describe("Round-5 UI Modals, Memcached Restrictions & Non-Intrusive Updater", ()
             onCheckUpdates={async () => null}
           />,
         );
+        await Promise.resolve();
       });
       expect(container.textContent).not.toContain("読み込み中");
       expect(container.textContent).toContain("エアギャップモード");

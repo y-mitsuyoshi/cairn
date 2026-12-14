@@ -108,6 +108,7 @@ import { computeBoundedPageWindow } from "../utils/documentUtils";
 import {
   type ConnectionColorTag,
   engineToParadigm,
+  getBeginTransactionSql,
   getEngineMeta,
   mergeProfileExtra,
   parseProfileExtra,
@@ -159,12 +160,17 @@ import { useToastStore } from "./toastStore";
 
 export const DEFAULT_PAGE_SIZE = 200;
 export const DEFAULT_KV_SCAN_COUNT = 200;
-export const MAX_CACHED_ARROW_PAGES = 16;
+export const MAX_CACHED_ARROW_PAGES = 6;
+export const MAX_TOTAL_CACHED_GRID_ROWS = 4_000;
 export const MAX_PINNED_RESULTS_PER_TAB = 5;
-export const MAX_RESULT_SNAPSHOTS_PER_TAB = 8;
+export const MAX_RESULT_SNAPSHOTS_PER_TAB = 4;
 export const MAX_PINNED_ROWS = 2000;
-export const MAX_ACTIVITY_CONSOLE_ENTRIES = 500;
-export const MAX_KV_CLI_LINES = 500;
+export const MAX_AUTO_SNAPSHOT_ROWS = 200;
+export const MAX_ACTIVITY_CONSOLE_ENTRIES = 200;
+export const MAX_ACTIVITY_RAW_SQL_CHARS = 16_000;
+export const MAX_KV_CLI_LINES = 200;
+export const MAX_KV_LOADED_KEYS = 10_000;
+export const MAX_QUERY_HISTORY_ENTRIES = 200;
 export const MAX_FK_HISTORY = 10;
 export const MAX_AI_MESSAGES_PER_TAB = 24;
 
@@ -790,7 +796,7 @@ export interface SessionState {
   setWorkspaceMode(mode: WorkspaceMode): void;
   setSqlViewMode(mode: SqlEditorViewMode): void;
   setSqlExecutionMode(mode: SqlExecutionMode): void;
-  setTxMode(mode: TransactionMode): Promise<void>;
+  setTxMode(mode: TransactionMode, onOpenTx?: "rollback" | "commit"): Promise<void>;
   commitManualTx(): Promise<boolean>;
   rollbackManualTx(): Promise<boolean>;
   switchSchema(schemaName: string): Promise<boolean>;
@@ -881,6 +887,7 @@ export interface SessionState {
       fromStaging?: boolean;
       tabIdOverride?: string;
       params?: Record<string, ParamBindValue>;
+      skipAutoBeginTx?: boolean;
     },
   ): Promise<ExecuteSqlTextResult>;
   formatActiveSql(): Promise<void>;
@@ -913,7 +920,7 @@ export interface SessionState {
     req: Omit<ImportDocumentsRequest, "connectionId">,
   ): Promise<{ outcome?: ImportOutcome; needsConfirmation?: boolean; error?: string }>;
   cancelActiveQuery(): Promise<void>;
-  closeResultSession(): Promise<void>;
+  closeResultSession(tabIdOverride?: string): Promise<void>;
 
   // Document actions
   refreshCollections(databaseOverride?: string | null, tabIdOverride?: string): Promise<void>;
@@ -948,7 +955,7 @@ export interface SessionState {
     fileName: string,
     csvFormulaGuard?: boolean,
   ): Promise<string | null>;
-  closeNdjsonSession(): Promise<void>;
+  closeNdjsonSession(tabIdOverride?: string): Promise<void>;
 
   // Key-Value actions
   scanKvKeys(cursor?: number, cursorToken?: string | null, tabIdOverride?: string): Promise<void>;
@@ -2226,6 +2233,181 @@ function insertLruPage(
   return { pageCache: nextCache, pageCacheOrder: nextOrder };
 }
 
+function touchLruPage(order: number[], pageIndex: number): number[] {
+  if (order[order.length - 1] === pageIndex) {
+    return order;
+  }
+  const next = order.filter((idx) => idx !== pageIndex);
+  next.push(pageIndex);
+  return next;
+}
+
+function countTabCachedRows(tab: WorkspaceTab): number {
+  const seen = new Set<DecodedArrowPage>();
+  let total = 0;
+  if (tab.pageData) {
+    seen.add(tab.pageData);
+    total += tab.pageData.rows.length;
+  }
+  for (const page of Object.values(tab.pageCache)) {
+    if (!seen.has(page)) {
+      seen.add(page);
+      total += page.rows.length;
+    }
+  }
+  return total;
+}
+
+/**
+ * Aggressively trim decoded Arrow row caches on inactive background tabs:
+ * 1. Evict multi-page `pageCache` buffers from background tabs that have a live local Arrow IPC spill file.
+ * 2. If total cached grid rows across all tabs still exceed `maxTotalRows`, evict `pageData` from
+ *    background tabs with a live Arrow spill file (transparently re-fetched on `switchTab`).
+ */
+export function evictBackgroundTabCaches(
+  tabs: WorkspaceTab[],
+  activeTabId: string,
+  maxTotalRows = MAX_TOTAL_CACHED_GRID_ROWS,
+): WorkspaceTab[] {
+  let changed = false;
+  const trimmed = tabs.map((t) => {
+    if (t.id === activeTabId) {
+      return t;
+    }
+    const canRefetch = Boolean(t.resultMeta?.is_result_set && t.resultMeta?.session_id);
+    if (canRefetch && (t.pageCacheOrder.length > 0 || Object.keys(t.pageCache).length > 0)) {
+      changed = true;
+      return {
+        ...t,
+        pageCache: {},
+        pageCacheOrder: [],
+      };
+    }
+    return t;
+  });
+
+  let totalRows = trimmed.reduce((sum, t) => sum + countTabCachedRows(t), 0);
+  if (totalRows <= maxTotalRows) {
+    return changed ? trimmed : tabs;
+  }
+
+  const finalTabs = trimmed.map((t) => {
+    if (totalRows <= maxTotalRows || t.id === activeTabId) {
+      return t;
+    }
+    const canRefetch = Boolean(t.resultMeta?.is_result_set && t.resultMeta?.session_id);
+    if (canRefetch && t.pageData) {
+      totalRows -= t.pageData.rows.length;
+      changed = true;
+      return {
+        ...t,
+        pageData: null,
+        pageCache: {},
+        pageCacheOrder: [],
+      };
+    }
+    return t;
+  });
+
+  return changed ? finalTabs : tabs;
+}
+
+function stripLeadingSqlComments(sql: string): string {
+  let s = sql.trimStart();
+  let progressed = true;
+  while (progressed) {
+    progressed = false;
+    if (s.startsWith("--")) {
+      const nl = s.indexOf("\n");
+      s = nl === -1 ? "" : s.slice(nl + 1).trimStart();
+      progressed = true;
+    } else if (s.startsWith("/*")) {
+      const end = s.indexOf("*/");
+      s = end === -1 ? "" : s.slice(end + 2).trimStart();
+      progressed = true;
+    }
+  }
+  return s;
+}
+
+function classifyLeadingTxStatement(sql: string): "begin" | "commit" | "rollback" | null {
+  const s = stripLeadingSqlComments(sql);
+  if (/^(?:BEGIN(?:\s+(?:TRANSACTION|TRAN|WORK|DEFERRED|IMMEDIATE|EXCLUSIVE))?|START\s+TRANSACTION)\b/i.test(s)) {
+    return "begin";
+  }
+  if (/^COMMIT(?:\s+(?:TRANSACTION|TRAN|WORK))?\b/i.test(s)) {
+    return "commit";
+  }
+  if (/^ROLLBACK(?:\s+(?:TRANSACTION|TRAN|WORK))?\b/i.test(s)) {
+    return "rollback";
+  }
+  return null;
+}
+
+function isStandaloneTxControl(sql: string): "begin" | "commit" | "rollback" | null {
+  const s = stripLeadingSqlComments(sql).replace(/;\s*$/, "").trim();
+  if (/^(?:BEGIN(?:\s+(?:TRANSACTION|TRAN|WORK|DEFERRED|IMMEDIATE|EXCLUSIVE))?|START\s+TRANSACTION)$/i.test(s)) {
+    return "begin";
+  }
+  if (/^COMMIT(?:\s+(?:TRANSACTION|TRAN|WORK))?$/i.test(s)) {
+    return "commit";
+  }
+  if (/^ROLLBACK(?:\s+(?:TRANSACTION|TRAN|WORK))?$/i.test(s)) {
+    return "rollback";
+  }
+  return null;
+}
+
+/**
+ * Build a strictly alternating `[user, assistant, ...]` conversation history payload for
+ * Anthropic / Bedrock / OpenAI / Gemini providers:
+ * - Excludes failed turns (`failed === true`) and any trailing unanswered `user` turn.
+ * - Guarantees no consecutive identical roles and always starts with `user` and ends with `assistant`
+ *   so appending the next user prompt never triggers consecutive-role HTTP 400 errors.
+ */
+export function buildAlternatingAiHistory(
+  entries: readonly AiChatEntry[],
+  maxMessages = 12,
+): AiChatMessage[] {
+  const alternating: AiChatMessage[] = [];
+  for (const entry of entries) {
+    if (entry.failed) {
+      continue;
+    }
+    const content = entry.content.trim();
+    if (!content) {
+      continue;
+    }
+    const lastRole = alternating[alternating.length - 1]?.role;
+    if (entry.role === "user") {
+      if (lastRole === "user") {
+        // Replace an earlier unanswered user turn rather than emitting consecutive user messages
+        alternating[alternating.length - 1] = { role: "user", content };
+      } else {
+        alternating.push({ role: "user", content });
+      }
+    } else if (entry.role === "assistant") {
+      // Only accept an assistant turn that pairs with a preceding user turn
+      if (lastRole === "user") {
+        alternating.push({ role: "assistant", content });
+      }
+    }
+  }
+
+  // Drop any trailing unanswered user turn before appending the new user prompt
+  while (alternating.length > 0 && alternating[alternating.length - 1]?.role === "user") {
+    alternating.pop();
+  }
+
+  const limit = Math.max(0, maxMessages);
+  const sliced = limit > 0 ? alternating.slice(-limit) : [];
+  // Ensure sliced window begins with `user` (required by Anthropic / Bedrock / Gemini)
+  while (sliced.length > 0 && sliced[0]?.role !== "user") {
+    sliced.shift();
+  }
+  return sliced;
+}
+
 /** Build a sorted hierarchical prefix tree client-side when appending keys across SCAN batches. */
 function buildClientPrefixTree(keys: string[], delimiter: string): KvTreeNode[] {
   interface MutableNode {
@@ -2372,9 +2554,17 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         ...entry,
         id: `act-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
         timestampMs: Date.now(),
-        summary: redactSqlForClientStorage(entry.summary),
+        summary: redactSqlForClientStorage(entry.summary).slice(0, 240),
+        ...(entry.rawSql !== undefined
+          ? {
+              rawSql: redactSqlForClientStorage(entry.rawSql).slice(
+                0,
+                MAX_ACTIVITY_RAW_SQL_CHARS,
+              ),
+            }
+          : {}),
         ...(entry.detail !== undefined
-          ? { detail: redactSqlForClientStorage(entry.detail) }
+          ? { detail: redactSqlForClientStorage(entry.detail).slice(0, 1000) }
           : {}),
       };
       set((state) => ({
@@ -2628,9 +2818,12 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         newTab.docDatabase = state.docDatabase;
         newTab.docCollection = state.docCollection;
 
-        const updatedTabs = state.tabs
-          .map((t) => (t.id === state.activeTabId ? savedCurrent : t))
-          .concat(newTab);
+        const updatedTabs = evictBackgroundTabCaches(
+          state.tabs
+            .map((t) => (t.id === state.activeTabId ? savedCurrent : t))
+            .concat(newTab),
+          newTab.id,
+        );
 
         useStagingStore.getState().loadSnapshot(newTab.staging);
         set({
@@ -2721,26 +2914,53 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           }
         }
 
-        // Prune closed tab AI conversation history so closed tabs never leak memory
+        // Prune closed tab AI conversation history & unshared DB object metadata so closed tabs never leak memory
         const nextAiMessagesByTab = { ...fresh.aiMessagesByTab };
         delete nextAiMessagesByTab[tabId];
         clearLocalHistory(tabId);
 
+        const nextDbObjectsByConnection = { ...fresh.dbObjectsByConnection };
+        const nextDbObjectsLoading = { ...fresh.dbObjectsLoadingByConnection };
+        if (
+          closingConnId &&
+          !remaining.some((t) => t.connection?.connectionId === closingConnId)
+        ) {
+          delete nextDbObjectsByConnection[closingConnId];
+          delete nextDbObjectsLoading[closingConnId];
+        }
+
         if (fresh.activeTabId === tabId) {
           const nextActive = remaining[Math.max(0, closedIdx - 1)] ?? remaining[0];
           if (nextActive) {
-            useStagingStore.getState().loadSnapshot(nextActive.staging);
+            const trimmedRemaining = evictBackgroundTabCaches(remaining, nextActive.id);
+            const hydratedNext =
+              trimmedRemaining.find((t) => t.id === nextActive.id) ?? nextActive;
+            useStagingStore.getState().loadSnapshot(hydratedNext.staging);
             set({
-              tabs: remaining,
+              tabs: trimmedRemaining,
               aiMessagesByTab: nextAiMessagesByTab,
-              ...hydrateStateFromTab(nextActive),
+              dbObjectsByConnection: nextDbObjectsByConnection,
+              dbObjectsLoadingByConnection: nextDbObjectsLoading,
+              ...hydrateStateFromTab(hydratedNext),
             });
-            persistTabsLayoutSafe(remaining, nextActive.id);
+            persistTabsLayoutSafe(trimmedRemaining, hydratedNext.id);
+            if (
+              !hydratedNext.pageData &&
+              hydratedNext.resultMeta?.is_result_set &&
+              hydratedNext.resultMeta?.session_id
+            ) {
+              void get().loadPage(hydratedNext.pageOffset);
+            }
             return;
           }
         }
 
-        set({ tabs: remaining, aiMessagesByTab: nextAiMessagesByTab });
+        set({
+          tabs: remaining,
+          aiMessagesByTab: nextAiMessagesByTab,
+          dbObjectsByConnection: nextDbObjectsByConnection,
+          dbObjectsLoadingByConnection: nextDbObjectsLoading,
+        });
         persistTabsLayoutSafe(remaining, fresh.activeTabId);
       },
 
@@ -2770,7 +2990,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           kvPattern: src.kvPattern,
           kvDelimiter: src.kvDelimiter,
         };
-        const updatedTabs = [...syncedTabs, copy];
+        const updatedTabs = evictBackgroundTabCaches([...syncedTabs, copy], copy.id);
         useStagingStore.getState().loadSnapshot(copy.staging);
         set({
           tabs: updatedTabs,
@@ -2790,15 +3010,25 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           return;
         }
         const savedCurrent = snapshotActiveTabFromState(state);
-        const updatedTabs = state.tabs.map((t) =>
-          t.id === state.activeTabId ? savedCurrent : t,
+        const updatedTabs = evictBackgroundTabCaches(
+          state.tabs.map((t) => (t.id === state.activeTabId ? savedCurrent : t)),
+          target.id,
         );
-        useStagingStore.getState().loadSnapshot(target.staging);
+        const hydratedTarget = updatedTabs.find((t) => t.id === target.id) ?? target;
+        useStagingStore.getState().loadSnapshot(hydratedTarget.staging);
         set({
           tabs: updatedTabs,
-          ...hydrateStateFromTab(target),
+          ...hydrateStateFromTab(hydratedTarget),
         });
-        persistTabsLayoutSafe(updatedTabs, target.id);
+        persistTabsLayoutSafe(updatedTabs, hydratedTarget.id);
+        // Transparently re-fetch page from local Arrow IPC file if evicted while in background
+        if (
+          !hydratedTarget.pageData &&
+          hydratedTarget.resultMeta?.is_result_set &&
+          hydratedTarget.resultMeta?.session_id
+        ) {
+          void get().loadPage(hydratedTarget.pageOffset);
+        }
       },
 
       renameTab(tabId, title) {
@@ -3010,20 +3240,54 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         applyTabPatch(get().activeTabId, { sqlExecutionMode });
       },
 
-      async setTxMode(txMode) {
+      async setTxMode(txMode, onOpenTx = "rollback") {
         const originTabId = get().activeTabId;
         const tab = getTabById(originTabId);
         if (!tab) return;
         if (txMode === "manual") {
-          applyTabPatch(originTabId, { txMode: "manual" });
-          if (tab.connection && !tab.inManualTx) {
-            const beginSql =
-              tab.connection.engine === "sql_server" ? "BEGIN TRANSACTION;" : "BEGIN;";
-            const res = await get().executeSqlText(beginSql, { tabIdOverride: originTabId });
-            if (res.ok) {
-              applyTabPatch(originTabId, { inManualTx: true });
+          if (tab.connection) {
+            const beginSql = getBeginTransactionSql(tab.connection.engine);
+            if (!beginSql) {
+              useToastStore
+                .getState()
+                .pushToast("Manual transactions are not supported for this engine", "warning");
+              applyTabPatch(originTabId, { txMode: "auto", inManualTx: false });
+              return;
             }
+            applyTabPatch(originTabId, { txMode: "manual" });
+            if (!tab.inManualTx) {
+              const res = await get().executeSqlText(beginSql, {
+                tabIdOverride: originTabId,
+                skipAutoBeginTx: true,
+              });
+              if (res.ok) {
+                applyTabPatch(originTabId, { inManualTx: true });
+              }
+            }
+            return;
           }
+          applyTabPatch(originTabId, { txMode: "manual", inManualTx: false });
+          return;
+        }
+        // Switching Manual -> Auto: cleanly close any open transaction instead of stranding it
+        if (tab.connection && tab.inManualTx) {
+          const closeSql = onOpenTx === "commit" ? "COMMIT;" : "ROLLBACK;";
+          const res = await get().executeSqlText(closeSql, {
+            tabIdOverride: originTabId,
+            skipAutoBeginTx: true,
+          });
+          if (!res.ok) {
+            return;
+          }
+          applyTabPatch(originTabId, { txMode: "auto", inManualTx: false });
+          useToastStore
+            .getState()
+            .pushToast(
+              onOpenTx === "commit"
+                ? "Transaction committed; switched to Auto-commit"
+                : "Open transaction rolled back; switched to Auto-commit",
+              "info",
+            );
           return;
         }
         applyTabPatch(originTabId, { txMode: "auto", inManualTx: false });
@@ -3033,10 +3297,20 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         const originTabId = get().activeTabId;
         const tab = getTabById(originTabId);
         if (!tab?.connection) return false;
-        const res = await get().executeSqlText("COMMIT;", { tabIdOverride: originTabId });
+        const res = await get().executeSqlText("COMMIT;", {
+          tabIdOverride: originTabId,
+          skipAutoBeginTx: true,
+        });
         if (res.ok) {
           applyTabPatch(originTabId, { inManualTx: false });
-          useToastStore.getState().pushToast("Transaction committed", "success");
+          useToastStore
+            .getState()
+            .pushToast(
+              tab.txMode === "manual"
+                ? "Transaction committed — next query will start a new transaction"
+                : "Transaction committed",
+              "success",
+            );
           return true;
         }
         return false;
@@ -3046,10 +3320,20 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         const originTabId = get().activeTabId;
         const tab = getTabById(originTabId);
         if (!tab?.connection) return false;
-        const res = await get().executeSqlText("ROLLBACK;", { tabIdOverride: originTabId });
+        const res = await get().executeSqlText("ROLLBACK;", {
+          tabIdOverride: originTabId,
+          skipAutoBeginTx: true,
+        });
         if (res.ok) {
           applyTabPatch(originTabId, { inManualTx: false });
-          useToastStore.getState().pushToast("Transaction rolled back", "info");
+          useToastStore
+            .getState()
+            .pushToast(
+              tab.txMode === "manual"
+                ? "Transaction rolled back — next query will start a new transaction"
+                : "Transaction rolled back",
+              "info",
+            );
           return true;
         }
         return false;
@@ -3146,7 +3430,8 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           const fallbackInfo: TableInfoSummary = {
             namespace,
             tableName,
-            engine: getEngineMeta(conn.engine).label,
+            tableType: "table",
+            engineName: getEngineMeta(conn.engine).label,
             ddl,
           };
           applyTabPatch(originTabId, { tableInfo: fallbackInfo, isLoadingTableInfo: false });
@@ -4414,8 +4699,8 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
 
         const originTab = getTabById(originTabId);
         const conn = originTab?.connection ?? null;
-        await get().closeResultSession();
-        await get().closeNdjsonSession();
+        await get().closeResultSession(originTabId);
+        await get().closeNdjsonSession(originTabId);
 
         if (conn) {
           try {
@@ -4430,58 +4715,94 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           useStagingStore.getState().setTableName("untitled_table");
         }
 
-        applyTabPatch(originTabId, {
-          connection: null,
-          connectedMeta: null,
-          schema: null,
-          databases: [],
-          activeDatabase: null,
-          activeSchema: null,
-          workspaceMode: "query",
-          txMode: "auto",
-          inManualTx: false,
-          activeTable: null,
-          tableInfo: null,
-          isLoadingTableInfo: false,
-          fkNavHistory: [],
-          pinnedResults: [],
-          resultSnapshots: [],
-          isConnecting: false,
-          isExecuting: false,
-          isLoadingPage: false,
-          activeRequestId: null,
-          resultSets: [],
-          activeResultIndex: 0,
-          resultMeta: null,
-          pageData: null,
-          pageOffset: 0,
-          pageCache: {},
-          pageCacheOrder: [],
-          explainPlan: null,
-          pendingConfirmation: null,
-          staging: createEmptyStagingSnapshot("untitled_table"),
-          docDatabases: [],
-          collections: [],
-          docDatabase: "",
-          docCollection: "",
-          docSessionId: null,
-          docTotalItems: 0,
-          docPageOffset: 0,
-          documents: [],
-          docElapsedMs: null,
-          isDocLoading: false,
-          activeDocRequestId: null,
-          pendingDocConfirmation: null,
-          kvTree: [],
-          kvKeyMetadata: {},
-          kvNextCursor: 0,
-          kvNextCursorToken: null,
-          kvScanComplete: false,
-          kvSelectedValue: null,
-          kvCliOutput: [],
-          isKvLoading: false,
-          pendingKvConfirmation: null,
-        });
+        const freshBeforeClear = get();
+        const nextAiMessagesByTab = { ...freshBeforeClear.aiMessagesByTab };
+        delete nextAiMessagesByTab[originTabId];
+        clearLocalHistory(originTabId);
+
+        const nextDbObjects = { ...freshBeforeClear.dbObjectsByConnection };
+        const nextDbObjectsLoading = { ...freshBeforeClear.dbObjectsLoadingByConnection };
+        const otherUsesConn =
+          conn !== null &&
+          freshBeforeClear.tabs.some(
+            (t) => t.id !== originTabId && t.connection?.connectionId === conn.connectionId,
+          );
+        if (conn && !otherUsesConn) {
+          delete nextDbObjects[conn.connectionId];
+          delete nextDbObjectsLoading[conn.connectionId];
+        }
+        const anyOtherConnected = freshBeforeClear.tabs.some(
+          (t) => t.id !== originTabId && t.connection !== null,
+        );
+
+        applyTabPatch(
+          originTabId,
+          {
+            connection: null,
+            connectedMeta: null,
+            schema: null,
+            databases: [],
+            activeDatabase: null,
+            activeSchema: null,
+            workspaceMode: "query",
+            txMode: "auto",
+            inManualTx: false,
+            activeTable: null,
+            tableInfo: null,
+            isLoadingTableInfo: false,
+            fkNavHistory: [],
+            pinnedResults: [],
+            resultSnapshots: [],
+            isConnecting: false,
+            isExecuting: false,
+            isLoadingPage: false,
+            activeRequestId: null,
+            resultSets: [],
+            activeResultIndex: 0,
+            resultMeta: null,
+            pageData: null,
+            pageOffset: 0,
+            pageCache: {},
+            pageCacheOrder: [],
+            explainPlan: null,
+            pendingConfirmation: null,
+            staging: createEmptyStagingSnapshot("untitled_table"),
+            docDatabases: [],
+            collections: [],
+            docDatabase: "",
+            docCollection: "",
+            docSessionId: null,
+            docTotalItems: 0,
+            docPageOffset: 0,
+            documents: [],
+            docElapsedMs: null,
+            isDocLoading: false,
+            activeDocRequestId: null,
+            pendingDocConfirmation: null,
+            kvTree: [],
+            kvKeyMetadata: {},
+            kvNextCursor: 0,
+            kvNextCursorToken: null,
+            kvScanComplete: false,
+            kvSelectedValue: null,
+            kvCliOutput: [],
+            isKvLoading: false,
+            pendingKvConfirmation: null,
+          },
+          {
+            aiMessagesByTab: nextAiMessagesByTab,
+            dbObjectsByConnection: nextDbObjects,
+            dbObjectsLoadingByConnection: nextDbObjectsLoading,
+            ...(!anyOtherConnected
+              ? {
+                  serverProcesses: [],
+                  serverMetrics: null,
+                  activeSessions: [],
+                  activeSessionsWarnings: [],
+                }
+              : {}),
+          },
+        );
       },
 
       async pingActiveConnection() {
@@ -5856,12 +6177,13 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           const profileId = allProfiles
             ? undefined
             : (get().connection?.profileId ?? get().selectedProfileId ?? undefined);
+          const cappedLimit = Math.max(1, Math.min(limit, MAX_QUERY_HISTORY_ENTRIES));
           const entries = await ipc.listQueryHistory({
             ...(profileId ? { profileId } : {}),
             ...(search?.trim() ? { search: search.trim() } : {}),
-            limit,
+            limit: cappedLimit,
           });
-          set({ queryHistory: entries });
+          set({ queryHistory: entries.slice(0, MAX_QUERY_HISTORY_ENTRIES) });
         } catch (err) {
           applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
         }
@@ -6139,7 +6461,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           tabTitle: originTab?.title,
         });
 
-        await get().closeResultSession();
+        await get().closeResultSession(originTabId);
         const opId = bumpTabSeq(originTabId, "query");
         const requestId = generateUuid();
 
@@ -6151,7 +6473,57 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           explainPlan: null,
         });
 
+        const closeLeakedRespSessions = (
+          respObj: {
+            result: { session_id: string | null };
+            results?: StatementResultMeta[] | undefined;
+          },
+          extraSessionId?: string | null,
+        ) => {
+          const ids = new Set<string>();
+          if (respObj.result.session_id) ids.add(respObj.result.session_id);
+          if (extraSessionId) ids.add(extraSessionId);
+          if (respObj.results) {
+            for (const rs of respObj.results) {
+              if (rs.resultId) ids.add(rs.resultId);
+            }
+          }
+          for (const sid of ids) {
+            void ipc.closeResultSession(sid).catch(() => undefined);
+          }
+        };
+
         try {
+          // Tx: Manual invariant — after COMMIT or ROLLBACK while still in manual mode,
+          // automatically begin a new transaction before running the next non-tx-control query
+          // so Tx: Manual NEVER silently reverts to auto-commit!
+          const preTab = getTabById(originTabId);
+          if (
+            !options?.skipAutoBeginTx &&
+            preTab?.txMode === "manual" &&
+            !preTab.inManualTx &&
+            classifyLeadingTxStatement(sqlText) === null
+          ) {
+            const beginSql = getBeginTransactionSql(conn.engine);
+            if (beginSql) {
+              await ipc.executeSql({
+                connectionId: conn.connectionId,
+                sql: beginSql,
+                confirmedDangerous: false,
+                requestId: generateUuid(),
+              });
+              const afterBeginTab = getTabById(originTabId);
+              if (
+                opId !== getTabSeq(originTabId, "query") ||
+                !afterBeginTab?.connection ||
+                afterBeginTab.connection.connectionId !== conn.connectionId
+              ) {
+                return { ok: false };
+              }
+              applyTabPatch(originTabId, { inManualTx: true });
+            }
+          }
+
           const resp = await ipc.executeSql({
             connectionId: conn.connectionId,
             sql: sqlText,
@@ -6169,18 +6541,17 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             !liveTab?.connection ||
             liveTab.connection.connectionId !== conn.connectionId
           ) {
-            if (resp.result.session_id) {
-              void ipc.closeResultSession(resp.result.session_id).catch(() => undefined);
-            }
-            if (resp.results) {
-              for (const rs of resp.results) {
-                if (rs.resultId) {
-                  void ipc.closeResultSession(rs.resultId).catch(() => undefined);
-                }
-              }
-            }
+            closeLeakedRespSessions(resp);
             return { ok: false };
           }
+
+          const standaloneTx = isStandaloneTxControl(sqlText);
+          const txStatePatch: Partial<WorkspaceTab> =
+            standaloneTx === "commit" || standaloneTx === "rollback"
+              ? { inManualTx: false }
+              : standaloneTx === "begin" && liveTab.txMode === "manual"
+                ? { inManualTx: true }
+                : {};
 
           const resultsList: StatementResultMeta[] =
             resp.results && resp.results.length > 0
@@ -6248,12 +6619,14 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               !afterDecodeTab?.connection ||
               afterDecodeTab.connection.connectionId !== conn.connectionId
             ) {
+              // Close all Rust ArrowPageHandle spill sessions so interrupted queries never leak FDs/temp files!
+              closeLeakedRespSessions(resp, primaryMeta.session_id);
               return { ok: false };
             }
             decodedForReturn = decoded;
             const lru = insertLruPage({}, [], 0, decoded);
             const existingSnaps = afterDecodeTab.resultSnapshots;
-            const cappedRows = decoded.rows.slice(0, MAX_PINNED_ROWS);
+            const cappedRows = decoded.rows.slice(0, MAX_AUTO_SNAPSHOT_ROWS);
             const snapLabel = extractResultTabName(sqlText, existingSnaps.length);
             const nextSnap: NamedResultSnapshot = {
               id: `res-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
@@ -6267,7 +6640,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               },
               totalRows: primaryMeta.total_rows,
               elapsedMs: primaryMeta.elapsed_ms,
-              truncated: decoded.rows.length > MAX_PINNED_ROWS,
+              truncated: decoded.rows.length > MAX_AUTO_SNAPSHOT_ROWS,
             };
             const nextSnapshots = [
               ...existingSnaps.slice(-(MAX_RESULT_SNAPSHOTS_PER_TAB - 1)),
@@ -6275,6 +6648,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             ];
             applyTabPatch(originTabId, {
               ...nextStagingPatch,
+              ...txStatePatch,
               resultSets: resultsList,
               activeResultIndex: activeIdx,
               resultMeta: primaryMeta,
@@ -6286,9 +6660,14 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               isExecuting: false,
               activeRequestId: null,
             });
+            set((s) => {
+              const evicted = evictBackgroundTabCaches(s.tabs, s.activeTabId);
+              return evicted === s.tabs ? s : { tabs: evicted };
+            });
           } else {
             applyTabPatch(originTabId, {
               ...nextStagingPatch,
+              ...txStatePatch,
               resultSets: resultsList,
               activeResultIndex: activeIdx,
               resultMeta: primaryMeta,
@@ -6440,11 +6819,14 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
 
         if (!ipc.explainSql) {
           const prefix = analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ";
-          await get().executeSqlText(`${prefix}${sql.trim()}`, { confirmedDangerous });
+          await get().executeSqlText(`${prefix}${sql.trim()}`, {
+            confirmedDangerous,
+            ...(params && Object.keys(params).length > 0 ? { params } : {}),
+          });
           return;
         }
 
-        await get().closeResultSession();
+        await get().closeResultSession(originTabId);
         try {
           const resp = await ipc.explainSql({
             connectionId: targetConnId,
@@ -6452,6 +6834,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             analyze,
             confirmedDangerous,
             requestId,
+            ...(params && Object.keys(params).length > 0 ? { params } : {}),
           });
           if (opId !== getTabSeq(originTabId, "query")) {
             if (resp.result.session_id) {
@@ -6496,6 +6879,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 reason: err.message,
                 isExplain: true,
                 explainAnalyze: analyze,
+                ...(params ? { params } : {}),
               },
             });
             return;
@@ -6597,6 +6981,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
         const existing = tab.pageCache[pageIndex];
         if (existing) {
+          const touchedOrder = touchLruPage(tab.pageCacheOrder, pageIndex);
+          if (touchedOrder !== tab.pageCacheOrder) {
+            applyTabPatch(originTabId, { pageCacheOrder: touchedOrder });
+          }
           return existing;
         }
         try {
@@ -6882,9 +7270,11 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
       },
 
-      async closeResultSession() {
-        const originTabId = get().activeTabId;
-        const { resultMeta, resultSets } = get();
+      async closeResultSession(tabIdOverride) {
+        const originTabId = tabIdOverride ?? get().activeTabId;
+        const targetTab = getTabById(originTabId);
+        const resultMeta = targetTab?.resultMeta ?? null;
+        const resultSets = targetTab?.resultSets ?? [];
         const sessionIds = new Set<string>();
         if (resultMeta?.session_id) {
           sessionIds.add(resultMeta.session_id);
@@ -7433,9 +7823,9 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
       },
 
-      async closeNdjsonSession() {
-        const originTabId = get().activeTabId;
-        const prevSession = get().docSessionId;
+      async closeNdjsonSession(tabIdOverride) {
+        const originTabId = tabIdOverride ?? get().activeTabId;
+        const prevSession = getTabById(originTabId)?.docSessionId ?? null;
         if (prevSession && ipc.closeNdjsonSession) {
           try {
             await ipc.closeNdjsonSession(prevSession);
@@ -7504,8 +7894,25 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           const isContinuation = cursor > 0 || Boolean(activeToken);
           const nextMeta: Record<string, KvKeySummary> =
             kvScanAppend && isContinuation ? { ...kvKeyMetadata } : {};
+          let currentCount = Object.keys(nextMeta).length;
+          let cappedKeys = false;
           for (const k of resp.page.keys) {
+            if (!(k.key in nextMeta)) {
+              if (currentCount >= MAX_KV_LOADED_KEYS) {
+                cappedKeys = true;
+                break;
+              }
+              currentCount += 1;
+            }
             nextMeta[k.key] = k;
+          }
+          if (cappedKeys) {
+            useToastStore
+              .getState()
+              .pushToast(
+                `Loaded key cache capped at ${MAX_KV_LOADED_KEYS.toLocaleString()} keys to conserve memory. Narrow the SCAN pattern to inspect specific prefixes.`,
+                "warning",
+              );
           }
           const nextTree =
             kvScanAppend && isContinuation
@@ -7943,10 +8350,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
 
         const existingMessages = state.aiMessagesByTab[originTabId] ?? [];
-        const history: AiChatMessage[] = existingMessages.slice(-12).map((m) => ({
-          role: m.role,
-          content: m.content,
-        }));
+        const history: AiChatMessage[] = buildAlternatingAiHistory(existingMessages, 12);
 
         const userEntry: AiChatEntry = {
           id: `ai-u-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
@@ -8047,9 +8451,23 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
 
           return resp;
         } catch (err) {
-          set({
-            aiLoading: false,
-            aiError: formatError(err),
+          const msg = formatError(err);
+          // Keep the error visible and mark the failed unanswered user turn so retries never send consecutive user roles
+          set((prev) => {
+            const tabMsgs = prev.aiMessagesByTab[originTabId];
+            if (!tabMsgs) {
+              return { aiLoading: false, aiError: msg };
+            }
+            return {
+              aiLoading: false,
+              aiError: msg,
+              aiMessagesByTab: {
+                ...prev.aiMessagesByTab,
+                [originTabId]: tabMsgs.map((m) =>
+                  m.id === userEntry.id ? { ...m, failed: true, errorText: msg } : m,
+                ),
+              },
+            };
           });
           return null;
         }

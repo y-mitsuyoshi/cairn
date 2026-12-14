@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Once};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairn_core::{
     default_spill_dir, ArrowPageHandle, AuditSink, CairnResult, CloudTokenCache,
@@ -35,6 +35,15 @@ pub fn ensure_rustls_crypto_provider() {
 
 /// Maximum concurrent pending Microsoft Entra ID device-code login flows cached in memory.
 pub const MAX_PENDING_AZURE_DEVICE_FLOWS: usize = 128;
+
+/// Maximum concurrent live Arrow IPC result sessions retained per app instance (LRU evicted).
+pub const MAX_LIVE_ARROW_SESSIONS: usize = 16;
+
+/// Maximum concurrent live NDJSON document result sessions retained per app instance (LRU evicted).
+pub const MAX_LIVE_NDJSON_SESSIONS: usize = 16;
+
+/// Idle eviction timeout for unreferenced Arrow / NDJSON result sessions (30 minutes).
+pub const RESULT_SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Backend-only state for an in-flight Microsoft Entra ID OAuth 2.0 Device Code flow.
 ///
@@ -110,6 +119,12 @@ pub struct AppState {
     pub connections: RwLock<HashMap<Uuid, ActiveConnection>>,
     pub result_sessions: RwLock<HashMap<Uuid, Arc<ArrowPageHandle>>>,
     pub ndjson_sessions: RwLock<HashMap<Uuid, Arc<NdjsonPageHandle>>>,
+    pub result_session_last_used: RwLock<HashMap<Uuid, (Instant, u64)>>,
+    pub ndjson_session_last_used: RwLock<HashMap<Uuid, (Instant, u64)>>,
+    session_access_seq: AtomicU64,
+    max_arrow_sessions: usize,
+    max_ndjson_sessions: usize,
+    result_session_idle_ttl: Duration,
     pub session_owners: RwLock<HashMap<Uuid, Uuid>>,
     pub active_cancels: RwLock<HashMap<Uuid, CancellationToken>>,
     pub cancel_owners: RwLock<HashMap<Uuid, Uuid>>,
@@ -141,6 +156,12 @@ impl AppState {
             connections: RwLock::new(HashMap::new()),
             result_sessions: RwLock::new(HashMap::new()),
             ndjson_sessions: RwLock::new(HashMap::new()),
+            result_session_last_used: RwLock::new(HashMap::new()),
+            ndjson_session_last_used: RwLock::new(HashMap::new()),
+            session_access_seq: AtomicU64::new(1),
+            max_arrow_sessions: MAX_LIVE_ARROW_SESSIONS,
+            max_ndjson_sessions: MAX_LIVE_NDJSON_SESSIONS,
+            result_session_idle_ttl: RESULT_SESSION_IDLE_TTL,
             session_owners: RwLock::new(HashMap::new()),
             active_cancels: RwLock::new(HashMap::new()),
             cancel_owners: RwLock::new(HashMap::new()),
@@ -159,6 +180,25 @@ impl AppState {
                 &initial_mcp,
             ))),
         }
+    }
+
+    /// Override the maximum retained live Arrow / NDJSON result sessions (clamped to `>= 1`).
+    pub fn with_max_result_sessions(mut self, max_sessions: usize) -> Self {
+        let clamped = max_sessions.max(1);
+        self.max_arrow_sessions = clamped;
+        self.max_ndjson_sessions = clamped;
+        self
+    }
+
+    /// Override the idle eviction TTL for Arrow / NDJSON result sessions.
+    pub fn with_result_session_idle_ttl(mut self, ttl: Duration) -> Self {
+        self.result_session_idle_ttl = ttl;
+        self
+    }
+
+    fn next_session_access(&self) -> (Instant, u64) {
+        let seq = self.session_access_seq.fetch_add(1, Ordering::Relaxed);
+        (Instant::now(), seq)
     }
 
     pub fn set_updater_registered(&self, registered: bool) {
@@ -235,20 +275,142 @@ impl AppState {
         ))
     }
 
+    /// Look up an active Arrow result session and refresh its LRU access timestamp.
+    pub async fn get_arrow_session(&self, session_id: Uuid) -> Option<Arc<ArrowPageHandle>> {
+        let handle = {
+            let sessions = self.result_sessions.read().await;
+            sessions.get(&session_id).cloned()
+        };
+        if handle.is_some() {
+            let stamp = self.next_session_access();
+            let mut last_used = self.result_session_last_used.write().await;
+            last_used.insert(session_id, stamp);
+        }
+        handle
+    }
+
+    /// Look up an active NDJSON result session and refresh its LRU access timestamp.
+    pub async fn get_ndjson_session(&self, session_id: Uuid) -> Option<Arc<NdjsonPageHandle>> {
+        let handle = {
+            let sessions = self.ndjson_sessions.read().await;
+            sessions.get(&session_id).cloned()
+        };
+        if handle.is_some() {
+            let stamp = self.next_session_access();
+            let mut last_used = self.ndjson_session_last_used.write().await;
+            last_used.insert(session_id, stamp);
+        }
+        handle
+    }
+
+    /// Evict Arrow and NDJSON result sessions that have been idle longer than `result_session_idle_ttl`,
+    /// closing file descriptors and deleting temp spill files on drop.
+    pub async fn evict_idle_result_sessions(&self) -> usize {
+        let now = Instant::now();
+        let ttl = self.result_session_idle_ttl;
+
+        let expired_arrow: Vec<Uuid> = {
+            let last_used = self.result_session_last_used.read().await;
+            last_used
+                .iter()
+                .filter_map(|(&id, &(ts, _))| {
+                    (now.saturating_duration_since(ts) >= ttl).then_some(id)
+                })
+                .collect()
+        };
+        let expired_ndjson: Vec<Uuid> = {
+            let last_used = self.ndjson_session_last_used.read().await;
+            last_used
+                .iter()
+                .filter_map(|(&id, &(ts, _))| {
+                    (now.saturating_duration_since(ts) >= ttl).then_some(id)
+                })
+                .collect()
+        };
+
+        let mut evicted_count = 0usize;
+        if !expired_arrow.is_empty() {
+            let mut dropped_handles = Vec::with_capacity(expired_arrow.len());
+            {
+                let mut sessions = self.result_sessions.write().await;
+                let mut last_used = self.result_session_last_used.write().await;
+                let mut owners = self.session_owners.write().await;
+                for id in expired_arrow {
+                    let still_expired = last_used
+                        .get(&id)
+                        .is_none_or(|&(ts, _)| now.saturating_duration_since(ts) >= ttl);
+                    if still_expired {
+                        if let Some(h) = sessions.remove(&id) {
+                            dropped_handles.push(h);
+                            evicted_count = evicted_count.saturating_add(1);
+                        }
+                        last_used.remove(&id);
+                        owners.remove(&id);
+                    }
+                }
+            }
+            drop(dropped_handles);
+        }
+
+        if !expired_ndjson.is_empty() {
+            let mut dropped_handles = Vec::with_capacity(expired_ndjson.len());
+            {
+                let mut sessions = self.ndjson_sessions.write().await;
+                let mut last_used = self.ndjson_session_last_used.write().await;
+                let mut owners = self.session_owners.write().await;
+                for id in expired_ndjson {
+                    let still_expired = last_used
+                        .get(&id)
+                        .is_none_or(|&(ts, _)| now.saturating_duration_since(ts) >= ttl);
+                    if still_expired {
+                        if let Some(h) = sessions.remove(&id) {
+                            dropped_handles.push(h);
+                            evicted_count = evicted_count.saturating_add(1);
+                        }
+                        last_used.remove(&id);
+                        owners.remove(&id);
+                    }
+                }
+            }
+            drop(dropped_handles);
+        }
+
+        evicted_count
+    }
+
     pub async fn register_arrow_session(
         &self,
         connection_id: Uuid,
         handle: ArrowPageHandle,
     ) -> Uuid {
+        let _ = self.evict_idle_result_sessions().await;
         let session_id = handle.session_id;
+        let stamp = self.next_session_access();
+        let mut evicted_handles = Vec::new();
         {
             let mut sessions = self.result_sessions.write().await;
-            sessions.insert(session_id, Arc::new(handle));
-        }
-        {
+            let mut last_used = self.result_session_last_used.write().await;
             let mut owners = self.session_owners.write().await;
+            while sessions.len() >= self.max_arrow_sessions && !sessions.contains_key(&session_id) {
+                let victim = sessions
+                    .keys()
+                    .copied()
+                    .min_by_key(|id| last_used.get(id).copied().unwrap_or((stamp.0, 0)));
+                let Some(evict_id) = victim else {
+                    break;
+                };
+                if let Some(old) = sessions.remove(&evict_id) {
+                    evicted_handles.push(old);
+                }
+                last_used.remove(&evict_id);
+                owners.remove(&evict_id);
+            }
+            sessions.insert(session_id, Arc::new(handle));
+            last_used.insert(session_id, stamp);
             owners.insert(session_id, connection_id);
         }
+        // Drop evicted handles outside locks so temp Arrow IPC spill files unlink immediately.
+        drop(evicted_handles);
         session_id
     }
 
@@ -257,38 +419,60 @@ impl AppState {
         connection_id: Uuid,
         handle: NdjsonPageHandle,
     ) -> Uuid {
+        let _ = self.evict_idle_result_sessions().await;
         let session_id = handle.session_id;
+        let stamp = self.next_session_access();
+        let mut evicted_handles = Vec::new();
         {
             let mut sessions = self.ndjson_sessions.write().await;
-            sessions.insert(session_id, Arc::new(handle));
-        }
-        {
+            let mut last_used = self.ndjson_session_last_used.write().await;
             let mut owners = self.session_owners.write().await;
+            while sessions.len() >= self.max_ndjson_sessions && !sessions.contains_key(&session_id)
+            {
+                let victim = sessions
+                    .keys()
+                    .copied()
+                    .min_by_key(|id| last_used.get(id).copied().unwrap_or((stamp.0, 0)));
+                let Some(evict_id) = victim else {
+                    break;
+                };
+                if let Some(old) = sessions.remove(&evict_id) {
+                    evicted_handles.push(old);
+                }
+                last_used.remove(&evict_id);
+                owners.remove(&evict_id);
+            }
+            sessions.insert(session_id, Arc::new(handle));
+            last_used.insert(session_id, stamp);
             owners.insert(session_id, connection_id);
         }
+        // Drop evicted handles outside locks so temp NDJSON spill files unlink immediately.
+        drop(evicted_handles);
         session_id
     }
 
     pub async fn remove_arrow_session(&self, session_id: Uuid) {
-        {
+        let removed = {
             let mut sessions = self.result_sessions.write().await;
-            sessions.remove(&session_id);
-        }
-        {
+            let mut last_used = self.result_session_last_used.write().await;
             let mut owners = self.session_owners.write().await;
+            last_used.remove(&session_id);
             owners.remove(&session_id);
-        }
+            sessions.remove(&session_id)
+        };
+        drop(removed);
     }
 
     pub async fn remove_ndjson_session(&self, session_id: Uuid) {
-        {
+        let removed = {
             let mut sessions = self.ndjson_sessions.write().await;
-            sessions.remove(&session_id);
-        }
-        {
+            let mut last_used = self.ndjson_session_last_used.write().await;
             let mut owners = self.session_owners.write().await;
+            last_used.remove(&session_id);
             owners.remove(&session_id);
-        }
+            sessions.remove(&session_id)
+        };
+        drop(removed);
     }
 
     pub async fn register_cancel(
@@ -411,18 +595,30 @@ impl AppState {
         };
 
         if !owned_sessions.is_empty() {
+            let mut dropped_arrow = Vec::new();
+            let mut dropped_ndjson = Vec::new();
             {
                 let mut arrow = self.result_sessions.write().await;
+                let mut arrow_ts = self.result_session_last_used.write().await;
                 for sid in &owned_sessions {
-                    arrow.remove(sid);
+                    if let Some(h) = arrow.remove(sid) {
+                        dropped_arrow.push(h);
+                    }
+                    arrow_ts.remove(sid);
                 }
             }
             {
                 let mut ndjson = self.ndjson_sessions.write().await;
+                let mut ndjson_ts = self.ndjson_session_last_used.write().await;
                 for sid in &owned_sessions {
-                    ndjson.remove(sid);
+                    if let Some(h) = ndjson.remove(sid) {
+                        dropped_ndjson.push(h);
+                    }
+                    ndjson_ts.remove(sid);
                 }
             }
+            drop(dropped_arrow);
+            drop(dropped_ndjson);
         }
 
         cancel_ids
@@ -528,4 +724,86 @@ pub fn default_app_data_dir() -> PathBuf {
         }
     }
     std::env::temp_dir().join("cairn-data")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use cairn_core::ArrowPageWriter;
+    use tempfile::tempdir;
+    use uuid::Uuid;
+
+    use super::AppState;
+
+    fn make_arrow_handle(spill_dir: &std::path::Path, val: i64) -> cairn_core::ArrowPageHandle {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let mut writer =
+            ArrowPageWriter::create(spill_dir, Arc::clone(&schema)).expect("create arrow writer");
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![val]))])
+            .expect("build batch");
+        writer.write_batch(&batch).expect("write batch");
+        writer.finish().expect("finish arrow writer")
+    }
+
+    #[tokio::test]
+    async fn arrow_result_sessions_evict_lru_and_delete_temp_spill_files() {
+        let dir = tempdir().expect("tempdir");
+        let state = AppState::in_memory_for_test(dir.path().join("spill"))
+            .expect("in_memory_for_test")
+            .with_max_result_sessions(2);
+        let conn_id = Uuid::new_v4();
+
+        let h1 = make_arrow_handle(&state.spill_dir, 1);
+        let p1 = h1.file_path.clone();
+        let id1 = state.register_arrow_session(conn_id, h1).await;
+
+        let h2 = make_arrow_handle(&state.spill_dir, 2);
+        let p2 = h2.file_path.clone();
+        let id2 = state.register_arrow_session(conn_id, h2).await;
+
+        assert!(p1.exists());
+        assert!(p2.exists());
+
+        // Touch session 1 so session 2 becomes the least-recently-used victim.
+        assert!(state.get_arrow_session(id1).await.is_some());
+
+        let h3 = make_arrow_handle(&state.spill_dir, 3);
+        let p3 = h3.file_path.clone();
+        let id3 = state.register_arrow_session(conn_id, h3).await;
+
+        assert_eq!(state.result_sessions.read().await.len(), 2);
+        assert!(state.get_arrow_session(id1).await.is_some());
+        assert!(state.get_arrow_session(id2).await.is_none());
+        assert!(state.get_arrow_session(id3).await.is_some());
+        assert!(p1.exists());
+        assert!(
+            !p2.exists(),
+            "evicted LRU Arrow IPC spill file must be deleted"
+        );
+        assert!(p3.exists());
+    }
+
+    #[tokio::test]
+    async fn arrow_result_sessions_evict_after_idle_ttl() {
+        let dir = tempdir().expect("tempdir");
+        let state = AppState::in_memory_for_test(dir.path().join("spill"))
+            .expect("in_memory_for_test")
+            .with_result_session_idle_ttl(Duration::from_millis(20));
+        let conn_id = Uuid::new_v4();
+
+        let h1 = make_arrow_handle(&state.spill_dir, 42);
+        let p1 = h1.file_path.clone();
+        let id1 = state.register_arrow_session(conn_id, h1).await;
+        assert!(p1.exists());
+
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let evicted = state.evict_idle_result_sessions().await;
+        assert_eq!(evicted, 1);
+        assert!(state.get_arrow_session(id1).await.is_none());
+        assert!(!p1.exists(), "idle-evicted spill file must be deleted");
+    }
 }

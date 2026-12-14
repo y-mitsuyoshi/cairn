@@ -313,6 +313,11 @@ pub fn default_enterprise_policy_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/etc/cairn/policy.json"))
 }
 
+/// Check whether `meta` (obtained via `fs::symlink_metadata`) represents a symlink or
+/// Windows NTFS directory junction without falsely rejecting benign Windows reparse points
+/// (MSIX WOF/AppExecLink, CompactOS `System32` binaries, or OneDrive cloud placeholders).
+///
+/// Delegates to `cairn_core::is_symlink_or_reparse_point` so all crates share a single guard.
 pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
     cairn_core::is_symlink_or_reparse_point(meta)
 }

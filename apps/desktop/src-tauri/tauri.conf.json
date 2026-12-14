@@ -46,7 +46,7 @@
     "licenseFile": "../../../LICENSE",
     "category": "DeveloperTool",
     "shortDescription": "Secure, high-performance multi-paradigm database client",
-    "longDescription": "cairn is a cross-platform, Apache-2.0 open-core multi-paradigm database client supporting 20 RDB and NoSQL engines (PostgreSQL, CockroachDB, Redshift, MySQL, MariaDB, TiDB, SQLite, LibSQL/Turso, ClickHouse, BigQuery, Cloud Spanner, Cassandra/ScyllaDB, SQL Server, MongoDB, Elasticsearch/OpenSearch, DynamoDB, CouchDB, Redis, Valkey, and Memcached) with Apache Arrow Binary IPC and pure-Rust TLS.",
+    "longDescription": "cairn is a cross-platform, Apache-2.0 open-core multi-paradigm database client supporting Relational, Analytics, Document, and Key-Value engines (including PostgreSQL, MySQL, MariaDB, TiDB, SQLite, DuckDB, SQL Server, Oracle, Snowflake, BigQuery, Amazon Athena, ClickHouse, Cloud Spanner, CockroachDB, Redshift, LibSQL/Turso, Cassandra/ScyllaDB, MongoDB, Cosmos DB, Firestore, DynamoDB, Elasticsearch/OpenSearch, CouchDB, Redis, Valkey, and Memcached) with Apache Arrow Binary IPC, pure-Rust TLS, schema-only BYOK AI, and a read-only MCP server.",
     "externalBin": [
       "binaries/cairn-plugin-spanner"
     ],

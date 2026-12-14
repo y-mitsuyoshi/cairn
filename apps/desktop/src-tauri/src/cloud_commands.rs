@@ -788,7 +788,7 @@ pub async fn discover_cloud_resources_impl(
                 )
                 .map_err(redact_cairn_error)?;
                 let cfg = ConnectionConfig {
-                    profile_id: request.profile_id.unwrap_or_else(Uuid::new_v4),
+                    profile_id: request.profile_id.unwrap_or_else(Uuid::nil),
                     name: "azure-explorer-cli".to_string(),
                     engine: EngineId::SqlServer,
                     environment: EnvironmentTag::Development,
@@ -917,29 +917,50 @@ pub async fn discover_cloud_resources_impl(
                         .access_token
                     }
                 } else if let Some(pid) = request.profile_id.filter(|_| allow_keychain) {
-                    let refresh_token = state
-                        .credentials
-                        .resolve_secret(pid, CredentialKind::AzureRefreshToken)
+                    let cache_key = format!(
+                        "azure_explorer:refresh:{pid}:{tenant_id}:{client_id}:{}",
+                        AzureScope::Management.as_str()
+                    );
+                    if let Some(cached) = state.cloud_tokens.get_valid(&cache_key) {
+                        cached
+                    } else {
+                        let refresh_token = state
+                            .credentials
+                            .resolve_secret(pid, CredentialKind::AzureRefreshToken)
+                            .await
+                            .map_err(redact_cairn_error)?
+                            .filter(|s| !s.expose().trim().is_empty())
+                            .ok_or_else(|| {
+                                CairnError::auth_failed(
+                                    "Sign in with Microsoft Entra ID Device Code or provide a Service Principal secret before discovering Azure resources",
+                                )
+                            })?;
+                        let resp = refresh_azure_token(
+                            tenant_id,
+                            client_id,
+                            &refresh_token,
+                            AzureScope::Management.as_str(),
+                            authority_override,
+                            air_gapped,
+                            &cancel,
+                        )
                         .await
-                        .map_err(redact_cairn_error)?
-                        .filter(|s| !s.expose().trim().is_empty())
-                        .ok_or_else(|| {
-                            CairnError::auth_failed(
-                                "Sign in with Microsoft Entra ID Device Code or provide a Service Principal secret before discovering Azure resources",
-                            )
-                        })?;
-                    let resp = refresh_azure_token(
-                        tenant_id,
-                        client_id,
-                        &refresh_token,
-                        AzureScope::Management.as_str(),
-                        authority_override,
-                        air_gapped,
-                        &cancel,
-                    )
-                    .await
-                    .map_err(redact_cairn_error)?;
-                    resp.access_token
+                        .map_err(redact_cairn_error)?;
+                        if let Some(rotated) =
+                            resp.refresh_token.filter(|s| !s.expose().trim().is_empty())
+                        {
+                            let _ = state
+                                .credentials
+                                .store_secret(pid, CredentialKind::AzureRefreshToken, rotated)
+                                .await;
+                        }
+                        state.cloud_tokens.insert_with_ttl(
+                            cache_key,
+                            resp.access_token.clone(),
+                            resp.expires_in,
+                        );
+                        resp.access_token
+                    }
                 } else {
                     return Err(CairnError::auth_failed(
                         "Sign in with Microsoft Entra ID Device Code, Azure CLI, or provide a Service Principal secret before discovering Azure resources",

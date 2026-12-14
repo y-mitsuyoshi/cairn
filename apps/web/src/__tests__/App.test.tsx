@@ -17,6 +17,7 @@ const SIGNED_MANIFEST: DownloadsManifest = {
   ...FALLBACK_MANIFEST,
   version: "0.2.0",
   tag: "v0.2.0",
+  microsoftStoreUrl: undefined,
   platforms: {
     ...FALLBACK_MANIFEST.platforms,
     "windows-x64-nsis": {
@@ -699,5 +700,29 @@ describe("cairn Landing Page (App.tsx)", () => {
         Reflect.deleteProperty(navigator, "clipboard");
       }
     }
+  });
+
+  it("ships up-to-date v0.2.0 FALLBACK_MANIFEST with Microsoft Store URL and preserves OS badge for Linux/macOS", () => {
+    expect(FALLBACK_MANIFEST.version).toBe("0.2.0");
+    expect(FALLBACK_MANIFEST.tag).toBe("v0.2.0");
+    expect(FALLBACK_MANIFEST.microsoftStoreUrl).toBe(
+      "https://apps.microsoft.com/detail/9NBF1X9TBDKD",
+    );
+
+    act(() => {
+      root.render(
+        <App
+          initialLocale="en"
+          initialTheme="light"
+          initialOs="linux"
+          initialManifest={FALLBACK_MANIFEST}
+          skipManifestFetch
+        />,
+      );
+    });
+
+    const downloadsSection = container.querySelector("#downloads");
+    expect(downloadsSection?.textContent).toContain("For your OS");
+    expect(downloadsSection?.textContent).toContain("Debian / Ubuntu (.deb)");
   });
 });

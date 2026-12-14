@@ -337,7 +337,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build and stage Cloud Spanner Sidecar binary
         shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
+          set -euo pipefail
           cargo build --release -p cairn-plugin-spanner
           TARGET_TRIPLE=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
           EXT=""
@@ -345,9 +349,18 @@ jobs:
             EXT=".exe"
           fi
           mkdir -p apps/desktop/src-tauri/binaries
-          cp "${CARGO_TARGET_DIR:-target}/release/cairn-plugin-spanner${EXT}" \
-            "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}${EXT}"
-          chmod +x "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}${EXT}" || true
+          STAGED_SIDECAR="apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}${EXT}"
+          cp "${CARGO_TARGET_DIR:-target}/release/cairn-plugin-spanner${EXT}" "${STAGED_SIDECAR}"
+          chmod +x "${STAGED_SIDECAR}" || true
+          if [ "${{ runner.os }}" = "macOS" ] && [ -z "${APPLE_CERTIFICATE:-}" ] && [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            # Ad-hoc sign the Mach-O sidecar BEFORE compiling cairn-desktop so build.rs pins the
+            # signed SHA-256 and subsequent .app signing never mutates it.
+            codesign --force --sign - "${STAGED_SIDECAR}"
+            codesign --verify --strict --verbose=2 "${STAGED_SIDECAR}"
+            SPANNER_PINNED_SHA256=$(shasum -a 256 "${STAGED_SIDECAR}" | awk '{print $1}')
+            echo "SPANNER_PINNED_SHA256=${SPANNER_PINNED_SHA256}" >> "${GITHUB_ENV}"
+            echo "Pre-build ad-hoc signed macOS sidecar SHA-256: ${SPANNER_PINNED_SHA256}"
+          fi
       - name: Detect optional SignPath Foundation signing configuration
         id: signpath_cfg
         shell: bash
@@ -570,12 +583,49 @@ jobs:
             exit 1
           fi
           APP_DIR="target/release/bundle/macos/cairn.app"
-          test -x "${APP_DIR}/Contents/MacOS/cairn-plugin-spanner"
+          MACOS_DIR="${APP_DIR}/Contents/MacOS"
+          SIDECAR_BIN="${MACOS_DIR}/cairn-plugin-spanner"
+          test -x "${SIDECAR_BIN}"
+          MAIN_EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "${APP_DIR}/Contents/Info.plist")
+          MAIN_BIN="${MACOS_DIR}/${MAIN_EXEC_NAME}"
+          test -x "${MAIN_BIN}"
           mkdir -p release-assets
           if [ -z "${APPLE_CERTIFICATE:-}" ] && [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
-            echo "Unsigned OSS macOS build: deep ad-hoc signing cairn.app and packaging UDZO DMG"
-            codesign --force --deep --sign - "${APP_DIR}"
+            echo "Unsigned OSS macOS build: inside-out ad-hoc signing cairn.app without mutating pre-signed sidecar"
+            SPANNER_BEFORE_SHA256=$(shasum -a 256 "${SIDECAR_BIN}" | awk '{print $1}')
+            echo "Bundled sidecar SHA-256 before .app signing: ${SPANNER_BEFORE_SHA256}"
+            if [ -n "${SPANNER_PINNED_SHA256:-}" ] && [ "${SPANNER_BEFORE_SHA256}" != "${SPANNER_PINNED_SHA256}" ]; then
+              echo "FAIL: bundled sidecar SHA-256 (${SPANNER_BEFORE_SHA256}) != pre-build pinned SHA-256 (${SPANNER_PINNED_SHA256})" >&2
+              exit 1
+            fi
+            codesign --verify --strict --verbose=2 "${SIDECAR_BIN}"
+            if [ -d "${APP_DIR}/Contents/Frameworks" ]; then
+              find "${APP_DIR}/Contents/Frameworks" -type f \( -name "*.dylib" -o -perm -111 \) -print0 | \
+                while IFS= read -r -d '' item; do
+                  codesign --force --sign - "${item}"
+                done
+              find "${APP_DIR}/Contents/Frameworks" -maxdepth 2 -name "*.framework" -print0 | \
+                while IFS= read -r -d '' fw; do
+                  codesign --force --sign - "${fw}"
+                done
+            fi
+            for exe in "${MACOS_DIR}"/*; do
+              if [ -f "${exe}" ] && [ -x "${exe}" ] && [ "${exe}" != "${SIDECAR_BIN}" ] && [ "${exe}" != "${MAIN_BIN}" ]; then
+                codesign --force --sign - "${exe}"
+              fi
+            done
+            codesign --force --sign - "${APP_DIR}"
             codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+            SPANNER_AFTER_SHA256=$(shasum -a 256 "${SIDECAR_BIN}" | awk '{print $1}')
+            echo "Bundled sidecar SHA-256 after .app signing:  ${SPANNER_AFTER_SHA256}"
+            if [ "${SPANNER_AFTER_SHA256}" != "${SPANNER_BEFORE_SHA256}" ]; then
+              echo "FAIL: codesign mutated cairn-plugin-spanner SHA-256 (before=${SPANNER_BEFORE_SHA256}, after=${SPANNER_AFTER_SHA256})" >&2
+              exit 1
+            fi
+            if ! strings "${MAIN_BIN}" | grep -Fq "${SPANNER_AFTER_SHA256}"; then
+              echo "FAIL: pinned sidecar SHA-256 (${SPANNER_AFTER_SHA256}) not found embedded in ${MAIN_BIN}" >&2
+              exit 1
+            fi
             DMG_STAGE=$(mktemp -d)
             trap 'rm -rf "${DMG_STAGE}"' EXIT
             cp -R "${APP_DIR}" "${DMG_STAGE}/cairn.app"

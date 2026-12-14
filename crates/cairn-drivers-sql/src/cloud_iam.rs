@@ -288,18 +288,41 @@ pub async fn resolve_aws_credentials(
     Ok(base_creds)
 }
 
-fn cache_key_for_config(config: &ConnectionConfig, cloud_auth: &CloudAuthConfig) -> String {
+pub fn cache_key_for_config(config: &ConnectionConfig, cloud_auth: &CloudAuthConfig) -> String {
     format!(
-        "sql-iam:{}:{:?}:{:?}:{}:{}:{}:{}:{}",
+        "sql-iam:{}:{:?}:{:?}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
         config.profile_id,
         config.engine,
         cloud_auth.auth_mode,
         config.host.as_deref().unwrap_or(""),
         config.port.unwrap_or(0),
         config.username.as_deref().unwrap_or(""),
+        cloud_auth.aws_profile.as_deref().unwrap_or(""),
         cloud_auth.aws_region.as_deref().unwrap_or(""),
+        cloud_auth.aws_role_arn.as_deref().unwrap_or(""),
+        cloud_auth.gcp_project_id.as_deref().unwrap_or(""),
+        cloud_auth.azure_tenant_id.as_deref().unwrap_or(""),
+        cloud_auth.azure_client_id.as_deref().unwrap_or(""),
         cloud_auth.azure_scope.as_deref().unwrap_or(""),
     )
+}
+
+/// Resolve ordered Azure CLI executable candidates for the target OS.
+///
+/// On Windows, Azure CLI is distributed as `az.cmd` (a batch shim), so `Command::new("az")`
+/// fails with `NotFound` under `CreateProcess` unless `az.cmd` is tried first.
+pub fn azure_cli_candidates_for_os(explicit_bin: Option<&str>, is_windows: bool) -> Vec<String> {
+    if let Some(bin) = explicit_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_windows && bin.eq_ignore_ascii_case("az") {
+            return vec!["az.cmd".to_string(), "az".to_string()];
+        }
+        return vec![bin.to_string()];
+    }
+    if is_windows {
+        vec!["az.cmd".to_string(), "az".to_string()]
+    } else {
+        vec!["az".to_string()]
+    }
 }
 
 fn secret_kind_for_engine(engine: EngineId) -> ResolvedCloudSecretKind {
@@ -353,53 +376,74 @@ async fn acquire_azure_cli_token(
         ));
     }
 
-    let bin = runtime
-        .azure_cli_bin
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("az");
+    let candidates = azure_cli_candidates_for_os(runtime.azure_cli_bin.as_deref(), cfg!(windows));
+    let mut used_bin = candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "az".to_string());
+    let mut output_opt = None;
 
-    let mut cmd = Command::new(bin);
-    cmd.args([
-        "account",
-        "get-access-token",
-        "--resource",
-        resource,
-        "--output",
-        "json",
-    ])
-    .kill_on_drop(true);
+    for (idx, bin) in candidates.iter().enumerate() {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "account",
+            "get-access-token",
+            "--resource",
+            resource,
+            "--output",
+            "json",
+        ])
+        .kill_on_drop(true);
 
-    let output = tokio::select! {
-        () = cancel.cancelled() => return Err(CairnError::Cancelled),
-        res = tokio::time::timeout(AZURE_CLI_TIMEOUT, cmd.output()) => {
-            match res {
-                Ok(Ok(out)) => out,
-                Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(CairnError::auth_failed(format!(
-                        "Azure CLI (`{bin}`) was not found on PATH; install Azure CLI and run `az login`, or use Entra Client Secret / Device Code authentication"
-                    )));
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let attempt = tokio::select! {
+            () = cancel.cancelled() => return Err(CairnError::Cancelled),
+            res = tokio::time::timeout(AZURE_CLI_TIMEOUT, cmd.output()) => res,
+        };
+
+        match attempt {
+            Ok(Ok(out)) => {
+                used_bin = bin.clone();
+                output_opt = Some(out);
+                break;
+            }
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                if idx + 1 < candidates.len() {
+                    continue;
                 }
-                Ok(Err(err)) => {
-                    return Err(CairnError::auth_failed(format!(
-                        "failed to invoke Azure CLI (`{bin}`): {err}"
-                    )));
-                }
-                Err(_) => {
-                    return Err(CairnError::timeout(format!(
-                        "Azure CLI token request timed out after {}s",
-                        AZURE_CLI_TIMEOUT.as_secs()
-                    )));
-                }
+                return Err(CairnError::auth_failed(format!(
+                    "Azure CLI (`{bin}`) was not found on PATH; install Azure CLI and run `az login`, or use Entra Client Secret / Device Code authentication"
+                )));
+            }
+            Ok(Err(err)) => {
+                return Err(CairnError::auth_failed(format!(
+                    "failed to invoke Azure CLI (`{bin}`): {err}"
+                )));
+            }
+            Err(_) => {
+                return Err(CairnError::timeout(format!(
+                    "Azure CLI token request timed out after {}s",
+                    AZURE_CLI_TIMEOUT.as_secs()
+                )));
             }
         }
-    };
+    }
+
+    let output = output_opt.ok_or_else(|| {
+        CairnError::auth_failed(
+            "Azure CLI (`az`) was not found on PATH; install Azure CLI and run `az login`",
+        )
+    })?;
 
     if !output.status.success() {
         let stderr = Redactor::redact(&String::from_utf8_lossy(&output.stderr));
         return Err(CairnError::auth_failed(format!(
-            "Azure CLI (`{bin} account get-access-token`) failed: {}",
+            "Azure CLI (`{used_bin} account get-access-token`) failed: {}",
             stderr.trim()
         )));
     }
@@ -663,6 +707,19 @@ pub async fn resolve_sql_cloud_iam_secret(
                 cancel,
             )
             .await?;
+            // Persist Entra ID rolling/rotated refresh token so subsequent refreshes succeed.
+            if let Some(rotated_refresh) = resp
+                .refresh_token
+                .filter(|rt| !rt.expose().trim().is_empty())
+            {
+                let _ = creds
+                    .store_secret(
+                        config.profile_id,
+                        CredentialKind::AzureRefreshToken,
+                        rotated_refresh,
+                    )
+                    .await;
+            }
             let exp = now_epoch_secs().saturating_add(resp.expires_in);
             (resp.access_token, exp)
         }

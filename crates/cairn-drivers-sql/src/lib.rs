@@ -37,8 +37,9 @@ pub use bigquery::{BigQueryConnectOptions, BigQueryDriver};
 pub use cassandra::{is_cql_read_only_safe, CassandraConnectOptions, CassandraDriver};
 pub use clickhouse::{ClickHouseConnectOptions, ClickHouseDriver};
 pub use cloud_iam::{
-    infer_aws_region_from_rds_host, resolve_aws_credentials, resolve_sql_cloud_iam_secret,
-    CloudIamRuntimeOptions, ResolvedCloudIamSecret, ResolvedCloudSecretKind,
+    azure_cli_candidates_for_os, cache_key_for_config, infer_aws_region_from_rds_host,
+    resolve_aws_credentials, resolve_sql_cloud_iam_secret, CloudIamRuntimeOptions,
+    ResolvedCloudIamSecret, ResolvedCloudSecretKind,
 };
 pub use duckdb::{
     build_duckdb_cli_args, duckdb_json_rows_to_arrow, is_duckdb_memory_target,
@@ -47,9 +48,9 @@ pub use duckdb::{
 pub use libsql::{LibsqlConnectOptions, LibsqlDriver};
 pub use mssql::{is_tsql_read_only_safe, MssqlConnectOptions, MssqlDriver};
 pub use mysql::{
-    build_mysql_ssl_opts, classify_mysql_engine_from_version, extract_mysql_use_database,
-    is_mysql_conn_broken, MysqlConnectOptions, MysqlDriver, TidbCapabilities, MYSQL_READ_ONLY_SQL,
-    MYSQL_READ_WRITE_SQL,
+    build_mysql_ssl_opts, classify_mysql_engine_from_version, detect_mysql_tx_transition,
+    extract_mysql_use_database, is_mysql_conn_broken, MysqlConnectOptions, MysqlDriver,
+    TidbCapabilities, MYSQL_READ_ONLY_SQL, MYSQL_READ_WRITE_SQL,
 };
 pub use oracle::{OracleAuth, OracleConnectOptions, OracleDriver};
 pub use postgres::{

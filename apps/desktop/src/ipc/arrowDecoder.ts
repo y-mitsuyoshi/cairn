@@ -2,6 +2,11 @@ import { tableFromIPC } from "apache-arrow";
 
 import type { DecodedArrowColumn, DecodedArrowPage } from "./tauriClient";
 
+/** Maximum raw bytes retained per binary BLOB cell for Full-Hex inspection (prevents OOM on large BLOBs). */
+export const MAX_RAW_BINARY_CELL_BYTES = 64 * 1024;
+/** Maximum total raw binary bytes retained across all cells in a single decoded Arrow page. */
+export const MAX_RAW_BINARY_PAGE_BYTES = 4 * 1024 * 1024;
+
 function formatBinaryHex(bytes: Uint8Array): string {
   const previewLen = Math.min(bytes.length, 32);
   let hex = "0x";
@@ -66,6 +71,7 @@ export function decodeArrowIpcBytes(bytes: ArrayBuffer | Uint8Array): DecodedArr
   const rows: (string | null)[][] = new Array(rowCount);
   const rawBinaryCells: Record<string, Uint8Array> = {};
   let hasBinary = false;
+  let remainingBinaryBudget = MAX_RAW_BINARY_PAGE_BYTES;
 
   for (let r = 0; r < rowCount; r += 1) {
     const rowValues: (string | null)[] = new Array(columns.length);
@@ -73,13 +79,23 @@ export function decodeArrowIpcBytes(bytes: ArrayBuffer | Uint8Array): DecodedArr
       const vec = colVectors[c];
       const raw = vec ? vec.get(r) : null;
       if (raw instanceof Uint8Array) {
-        hasBinary = true;
-        rawBinaryCells[`${r}:${c}`] = new Uint8Array(raw);
+        if (remainingBinaryBudget > 0) {
+          const cap = Math.min(raw.byteLength, MAX_RAW_BINARY_CELL_BYTES, remainingBinaryBudget);
+          rawBinaryCells[`${r}:${c}`] = new Uint8Array(
+            raw.buffer.slice(raw.byteOffset, raw.byteOffset + cap),
+          );
+          remainingBinaryBudget -= cap;
+          hasBinary = true;
+        }
       } else if (ArrayBuffer.isView(raw)) {
-        hasBinary = true;
-        rawBinaryCells[`${r}:${c}`] = new Uint8Array(
-          raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
-        );
+        if (remainingBinaryBudget > 0) {
+          const cap = Math.min(raw.byteLength, MAX_RAW_BINARY_CELL_BYTES, remainingBinaryBudget);
+          rawBinaryCells[`${r}:${c}`] = new Uint8Array(
+            raw.buffer.slice(raw.byteOffset, raw.byteOffset + cap),
+          );
+          remainingBinaryBudget -= cap;
+          hasBinary = true;
+        }
       }
       rowValues[c] = formatArrowCell(raw);
     }

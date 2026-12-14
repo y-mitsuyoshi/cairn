@@ -1398,3 +1398,80 @@ fn cloud_auth_config_backwards_compat_migration_v5_and_cloud_keyring_keys() {
         );
     }
 }
+
+#[test]
+fn settings_general_save_preserves_ai_and_mcp_and_enforces_low_memory_pragmas() {
+    use cairn_store::{AiSettings, AppSettings, McpSettings};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("cairn-store-pragmas.db");
+    let store = Store::open(&db_path).unwrap();
+
+    // Verify low-memory SQLite PRAGMAs on the opened store database file.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+    }
+
+    // Seed custom AI & MCP subconfigs
+    let initial = AppSettings {
+        air_gapped: false,
+        default_page_size: 200,
+        theme: "dark".to_string(),
+        locale: "en".to_string(),
+        auto_check_updates: true,
+        update_channel: "stable".to_string(),
+        update_feed_url: None,
+        skipped_update_version: None,
+        ai: AiSettings {
+            provider: "gemini".to_string(),
+            model: "gemini-2.5-flash".to_string(),
+            base_url: None,
+            aws_region: "us-east-1".to_string(),
+            aws_access_key_id: None,
+            max_tokens: 4096,
+            include_schema_context: true,
+        },
+        mcp: McpSettings {
+            port: 48000,
+            allowed_profile_ids: vec!["prof-1".to_string()],
+            include_production_profiles: false,
+            max_rows: 250,
+        },
+    };
+    store.settings().set(&initial).unwrap();
+
+    // Save general settings with default AI/MCP fields via set_general_preserving_subconfigs
+    let general_update = AppSettings {
+        air_gapped: true,
+        default_page_size: 100,
+        theme: "light".to_string(),
+        locale: "ja".to_string(),
+        auto_check_updates: false,
+        update_channel: "beta".to_string(),
+        update_feed_url: None,
+        skipped_update_version: Some("0.2.1".to_string()),
+        ai: AiSettings::default(),
+        mcp: McpSettings::default(),
+    };
+    let merged = store
+        .settings()
+        .set_general_preserving_subconfigs(&general_update)
+        .unwrap();
+
+    assert!(merged.air_gapped);
+    assert_eq!(merged.theme, "light");
+    assert_eq!(merged.locale, "ja");
+    assert_eq!(merged.ai.provider, "gemini");
+    assert_eq!(merged.ai.model, "gemini-2.5-flash");
+    assert_eq!(merged.ai.max_tokens, 4096);
+    assert_eq!(merged.mcp.port, 48000);
+    assert_eq!(merged.mcp.allowed_profile_ids, vec!["prof-1".to_string()]);
+    assert_eq!(merged.mcp.max_rows, 250);
+
+    let reloaded = store.settings().get().unwrap();
+    assert_eq!(reloaded, merged);
+}

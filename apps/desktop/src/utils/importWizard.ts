@@ -1,6 +1,5 @@
 import {
   escapeSqlStringLiteral,
-  isBacktickDialect,
   isBracketDialect,
   isOracleDialect,
   quoteDialectIdentifier,
@@ -42,16 +41,23 @@ const STRICT_NUMBER_RE = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 const ISO_TIMESTAMP_RE =
   /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 
+interface DelimitedCell {
+  value: string;
+  quoted: boolean;
+}
+
 /**
  * RFC 4180 compliant delimited text parser (CSV / TSV).
- * Properly handles quoted delimiters, escaped double quotes (`""`), and CRLF / LF / CR newlines.
+ * Properly handles quoted delimiters, escaped double quotes (`""`), CRLF / LF / CR newlines,
+ * and distinguishes quoted empty strings (`""`) from unquoted empty fields (`null`).
  */
-function parseDelimitedText(raw: string, delimiter: "," | "\t"): string[][] {
+function parseDelimitedText(raw: string, delimiter: "," | "\t"): DelimitedCell[][] {
   const input = raw.replace(/^\uFEFF/, "");
-  const records: string[][] = [];
-  let row: string[] = [];
+  const records: DelimitedCell[][] = [];
+  let row: DelimitedCell[] = [];
   let field = "";
   let inQuotes = false;
+  let fieldQuoted = false;
   let i = 0;
   const len = input.length;
 
@@ -73,20 +79,23 @@ function parseDelimitedText(raw: string, delimiter: "," | "\t"): string[][] {
       continue;
     }
 
-    if (ch === '"' && field.length === 0) {
+    if (ch === '"' && field.length === 0 && !fieldQuoted) {
       inQuotes = true;
+      fieldQuoted = true;
       i += 1;
       continue;
     }
     if (ch === delimiter) {
-      row.push(field);
+      row.push({ value: field, quoted: fieldQuoted });
       field = "";
+      fieldQuoted = false;
       i += 1;
       continue;
     }
     if (ch === "\r" || ch === "\n") {
-      row.push(field);
+      row.push({ value: field, quoted: fieldQuoted });
       field = "";
+      fieldQuoted = false;
       records.push(row);
       row = [];
       if (ch === "\r" && input[i + 1] === "\n") {
@@ -100,16 +109,17 @@ function parseDelimitedText(raw: string, delimiter: "," | "\t"): string[][] {
     i += 1;
   }
 
-  if (field.length > 0 || row.length > 0) {
-    row.push(field);
+  if (field.length > 0 || fieldQuoted || row.length > 0) {
+    row.push({ value: field, quoted: fieldQuoted });
     records.push(row);
   }
 
-  // Drop trailing completely empty line
+  // Drop trailing completely empty unquoted line
   while (
     records.length > 0 &&
     records[records.length - 1]!.length === 1 &&
-    records[records.length - 1]![0] === ""
+    !records[records.length - 1]![0]!.quoted &&
+    records[records.length - 1]![0]!.value === ""
   ) {
     records.pop();
   }
@@ -210,7 +220,7 @@ export function parseImportPayload(rawText: string, format: ImportFormat): Parse
     }
     const rawHeaders = records[0] ?? [];
     const headers = rawHeaders.map((h, i) => {
-      const clean = h.trim();
+      const clean = h.value.trim();
       return clean || `column_${i + 1}`;
     });
 
@@ -223,9 +233,11 @@ export function parseImportPayload(rawText: string, format: ImportFormat): Parse
         );
       }
       const normalized: ImportCellValue[] = headers.map((_h, cIdx) => {
-        const val = rec[cIdx];
-        if (val === undefined || val === "") return null;
-        return val;
+        const cell = rec[cIdx];
+        if (cell === undefined) return null;
+        // Preserve quoted empty string `""` as `""`; unquoted empty field becomes SQL NULL.
+        if (!cell.quoted && cell.value === "") return null;
+        return cell.value;
       });
       rows.push(normalized);
     }
@@ -371,6 +383,80 @@ function isMysqlFamilyDialect(dialect?: string): boolean {
   return d === "mysql" || d === "maria_db" || d === "mariadb" || d === "ti_db" || d === "tidb";
 }
 
+function isPostgresOnConflictDialect(dialect?: string): boolean {
+  const d = (dialect ?? "").trim().toLowerCase();
+  return (
+    d === "" ||
+    d === "postgres" ||
+    d === "postgresql" ||
+    d === "cockroach_db" ||
+    d === "cockroachdb" ||
+    d === "redshift" ||
+    d === "duck_db" ||
+    d === "duckdb" ||
+    d === "spanner_postgres" ||
+    d === "ansi"
+  );
+}
+
+function isAnsiMergeDialect(dialect?: string): boolean {
+  const d = (dialect ?? "").trim().toLowerCase();
+  return d === "big_query" || d === "bigquery" || d === "snowflake";
+}
+
+function buildMergeStatement(
+  dialect: string,
+  tableIdent: string,
+  targetCols: readonly string[],
+  effectiveConflictCols: readonly string[],
+  updateCols: readonly string[],
+  valueRows: readonly (readonly string[])[],
+  mode: "upsert" | "ignore",
+): string {
+  const quotedColNames = targetCols.map((c) => quoteDialectIdentifier(c, dialect));
+  const quotedCols = quotedColNames.join(", ");
+  const onClause = effectiveConflictCols
+    .map((c) => {
+      const q = quoteDialectIdentifier(c, dialect);
+      return `target.${q} = source.${q}`;
+    })
+    .join(" AND ");
+  const updateClause =
+    mode === "upsert" && updateCols.length > 0
+      ? `\nWHEN MATCHED THEN UPDATE SET ${updateCols
+          .map((c) => {
+            const q = quoteDialectIdentifier(c, dialect);
+            return `${q} = source.${q}`;
+          })
+          .join(", ")}`
+      : "";
+  const insertVals = quotedColNames.map((q) => `source.${q}`).join(", ");
+
+  if (isBracketDialect(dialect)) {
+    const tuples = valueRows.map((vals) => `(${vals.join(", ")})`).join(",\n  ");
+    return `MERGE INTO ${tableIdent} AS target\nUSING (VALUES\n  ${tuples}\n) AS source (${quotedCols})\nON ${onClause}${updateClause}\nWHEN NOT MATCHED THEN INSERT (${quotedCols}) VALUES (${insertVals});`;
+  }
+
+  if (isOracleDialect(dialect)) {
+    const selects = valueRows
+      .map(
+        (vals) =>
+          `SELECT ${vals.map((v, idx) => `${v} AS ${quotedColNames[idx]}`).join(", ")} FROM DUAL`,
+      )
+      .join("\n  UNION ALL\n  ");
+    return `MERGE INTO ${tableIdent} target\nUSING (\n  ${selects}\n) source\nON (${onClause})${updateClause}\nWHEN NOT MATCHED THEN INSERT (${quotedCols}) VALUES (${insertVals});`;
+  }
+
+  // BigQuery / Snowflake standard MERGE using SELECT ... UNION ALL
+  const selects = valueRows
+    .map(
+      (vals) =>
+        `SELECT ${vals.map((v, idx) => `${v} AS ${quotedColNames[idx]}`).join(", ")}`,
+    )
+    .join("\n  UNION ALL\n  ");
+  return `MERGE INTO ${tableIdent} AS target\nUSING (\n  ${selects}\n) AS source\nON ${onClause}${updateClause}\nWHEN NOT MATCHED THEN INSERT (${quotedCols}) VALUES (${insertVals});`;
+}
+
 /**
  * Build safe, dialect-quoted batched INSERT / UPSERT / IGNORE SQL from mapped import rows.
  */
@@ -403,8 +489,12 @@ export function buildImportSql(options: BuildImportSqlOptions): string {
   const quotedCols = targetCols.map((c) => quoteDialectIdentifier(c, dialect)).join(", ");
   const safeBatch = Math.max(1, Math.min(Math.floor(options.batchSize ?? 100) || 100, 1000));
 
-  const mysqlFamily = isMysqlFamilyDialect(dialect) || isBacktickDialect(dialect);
+  // Strictly match MySQL-family dialects only (never BigQuery, ClickHouse, Spanner GoogleSQL, or Athena).
+  const mysqlFamily = isMysqlFamilyDialect(dialect);
   const sqliteFamily = isSqliteDialect(dialect);
+  const pgConflictFamily = isPostgresOnConflictDialect(dialect);
+  const mergeFamily =
+    isBracketDialect(dialect) || isOracleDialect(dialect) || isAnsiMergeDialect(dialect);
 
   const conflictCols = (options.conflictColumns ?? [])
     .map((c) => c.trim())
@@ -418,12 +508,12 @@ export function buildImportSql(options: BuildImportSqlOptions): string {
 
   for (let start = 0; start < options.rows.length; start += safeBatch) {
     const chunk = options.rows.slice(start, start + safeBatch);
-    const tuples = chunk.map((row) => {
-      const values = activeMappings.map((m) =>
+    const valueRows = chunk.map((row) =>
+      activeMappings.map((m) =>
         formatImportCellLiteral(row[m.sourceIdx] ?? null, m.inferredType, dialect),
-      );
-      return `(${values.join(", ")})`;
-    });
+      ),
+    );
+    const tuples = valueRows.map((values) => `(${values.join(", ")})`);
 
     if (options.mode === "ignore") {
       if (mysqlFamily) {
@@ -434,9 +524,25 @@ export function buildImportSql(options: BuildImportSqlOptions): string {
         statements.push(
           `INSERT OR IGNORE INTO ${tableIdent} (${quotedCols})\nVALUES\n  ${tuples.join(",\n  ")};`,
         );
-      } else {
+      } else if (pgConflictFamily) {
         statements.push(
           `INSERT INTO ${tableIdent} (${quotedCols})\nVALUES\n  ${tuples.join(",\n  ")}\nON CONFLICT DO NOTHING;`,
+        );
+      } else if (mergeFamily) {
+        statements.push(
+          buildMergeStatement(
+            dialect,
+            tableIdent,
+            targetCols,
+            effectiveConflictCols,
+            updateCols,
+            valueRows,
+            "ignore",
+          ),
+        );
+      } else {
+        statements.push(
+          `-- Dialect "${dialect}" does not support duplicate-ignore inserts; emitted standard INSERT\nINSERT INTO ${tableIdent} (${quotedCols})\nVALUES\n  ${tuples.join(",\n  ")};`,
         );
       }
       continue;
@@ -454,7 +560,7 @@ export function buildImportSql(options: BuildImportSqlOptions): string {
         statements.push(
           `INSERT INTO ${tableIdent} (${quotedCols})\nVALUES\n  ${tuples.join(",\n  ")}\nON DUPLICATE KEY UPDATE ${assignments};`,
         );
-      } else {
+      } else if (pgConflictFamily || sqliteFamily) {
         const conflictList = effectiveConflictCols
           .map((c) => quoteDialectIdentifier(c, dialect))
           .join(", ");
@@ -473,6 +579,22 @@ export function buildImportSql(options: BuildImportSqlOptions): string {
             `INSERT INTO ${tableIdent} (${quotedCols})\nVALUES\n  ${tuples.join(",\n  ")}\nON CONFLICT (${conflictList}) DO UPDATE SET ${assignments};`,
           );
         }
+      } else if (mergeFamily) {
+        statements.push(
+          buildMergeStatement(
+            dialect,
+            tableIdent,
+            targetCols,
+            effectiveConflictCols,
+            updateCols,
+            valueRows,
+            "upsert",
+          ),
+        );
+      } else {
+        statements.push(
+          `-- Dialect "${dialect}" does not support SQL UPSERT; emitted standard INSERT\nINSERT INTO ${tableIdent} (${quotedCols})\nVALUES\n  ${tuples.join(",\n  ")};`,
+        );
       }
       continue;
     }

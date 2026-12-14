@@ -87,6 +87,18 @@ impl Store {
             .map_err(map_store_err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(map_store_err)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(map_store_err)?;
+        // Low-memory desktop SQLite caps: 8 MiB page cache cap, in-memory temp store,
+        // zero mmap virtual bloat, and bounded 4 MiB WAL size.
+        conn.pragma_update(None, "cache_size", -8_000_i64)
+            .map_err(map_store_err)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")
+            .map_err(map_store_err)?;
+        conn.pragma_update(None, "mmap_size", 0_i64)
+            .map_err(map_store_err)?;
+        conn.pragma_update(None, "journal_size_limit", 4_194_304_i64)
+            .map_err(map_store_err)?;
         conn.pragma_update(None, "foreign_keys", true)
             .map_err(map_store_err)?;
         migrations::run_migrations(&conn)?;

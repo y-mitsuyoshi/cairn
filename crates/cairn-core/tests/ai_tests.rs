@@ -1061,4 +1061,279 @@ mod wire_tests {
         assert_eq!(err.code(), "PROTOCOL");
         assert!(err.to_string().contains("exceeds safety limit"), "{err}");
     }
+
+    #[test]
+    fn openai_reasoning_models_emit_max_completion_tokens() {
+        use cairn_core::is_openai_reasoning_model;
+
+        for reasoning in [
+            "o1",
+            "o1-mini",
+            "o3",
+            "o3-mini",
+            "o4",
+            "o4-mini",
+            "O4-MINI",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5.1",
+            "openai/o4-mini",
+        ] {
+            assert!(
+                is_openai_reasoning_model(reasoning),
+                "expected reasoning model: {reasoning}"
+            );
+        }
+        for standard in ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "llama3.2", "o2-custom"] {
+            assert!(
+                !is_openai_reasoning_model(standard),
+                "did not expect reasoning model: {standard}"
+            );
+        }
+
+        let creds = AiCredentials {
+            api_key: Some(SecretString::new("sk-openai-reasoning-test")),
+            ..AiCredentials::default()
+        };
+        let reasoning_cfg = AiRequestConfig {
+            provider: AiProviderId::OpenAi,
+            model: "o4-mini".to_string(),
+            base_url: None,
+            aws_region: "us-east-1".to_string(),
+            max_tokens: 256,
+            timeout_ms: 30_000,
+        };
+        let call = build_ai_http_call(&reasoning_cfg, &creds, &sample_chat_request()).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&call.request.body).unwrap();
+        assert_eq!(body["max_completion_tokens"], 256);
+        assert!(body.get("max_tokens").is_none());
+
+        let std_cfg = AiRequestConfig {
+            model: "gpt-4.1-mini".to_string(),
+            ..reasoning_cfg
+        };
+        let std_call = build_ai_http_call(&std_cfg, &creds, &sample_chat_request()).unwrap();
+        let std_body: serde_json::Value = serde_json::from_slice(&std_call.request.body).unwrap();
+        assert_eq!(std_body["max_tokens"], 256);
+        assert!(std_body.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn gemini_model_id_strips_leading_models_prefix_before_encoding() {
+        use cairn_core::normalize_gemini_model_id;
+
+        assert_eq!(
+            normalize_gemini_model_id("models/gemini-2.5-flash"),
+            "gemini-2.5-flash"
+        );
+        assert_eq!(
+            normalize_gemini_model_id("  /MODELS/gemini-2.5-pro "),
+            "gemini-2.5-pro"
+        );
+        assert_eq!(
+            normalize_gemini_model_id("gemini-2.5-flash"),
+            "gemini-2.5-flash"
+        );
+
+        let cfg = AiRequestConfig {
+            provider: AiProviderId::Gemini,
+            model: "models/gemini-2.5-flash".to_string(),
+            base_url: None,
+            aws_region: "us-east-1".to_string(),
+            max_tokens: 1024,
+            timeout_ms: 30_000,
+        };
+        let creds = AiCredentials {
+            api_key: Some(SecretString::new("AIzaSyGeminiPrefixTest")),
+            ..AiCredentials::default()
+        };
+        let call = build_ai_http_call(&cfg, &creds, &sample_chat_request()).unwrap();
+        assert_eq!(call.effective_model, "gemini-2.5-flash");
+        assert_eq!(
+            call.request.path_and_query,
+            "/v1beta/models/gemini-2.5-flash:generateContent"
+        );
+    }
+
+    #[test]
+    fn anthropic_bedrock_and_gemini_normalize_consecutive_same_role_messages() {
+        use cairn_core::normalize_alternating_messages;
+
+        let messy = AiChatRequest {
+            system_prompt: "You are a DB assistant.".to_string(),
+            messages: vec![
+                AiChatMessage::assistant("Orphan leading assistant"),
+                AiChatMessage::user("First failed turn"),
+                AiChatMessage::user("First failed turn"), // exact duplicate retry
+                AiChatMessage::user("Second user prompt"),
+                AiChatMessage::assistant("Answer part 1"),
+                AiChatMessage::assistant("Answer part 2"),
+                AiChatMessage::user("Follow-up"),
+            ],
+        };
+
+        let norm = normalize_alternating_messages(&messy.messages);
+        assert_eq!(norm.len(), 3);
+        assert_eq!(norm[0].role, "user");
+        assert_eq!(norm[0].content, "First failed turn\n\nSecond user prompt");
+        assert_eq!(norm[1].role, "assistant");
+        assert_eq!(norm[1].content, "Answer part 1\n\nAnswer part 2");
+        assert_eq!(norm[2].role, "user");
+        assert_eq!(norm[2].content, "Follow-up");
+
+        // Anthropic request body has strictly alternating user/assistant starting with user
+        let anth_cfg = AiRequestConfig {
+            provider: AiProviderId::Anthropic,
+            model: "claude-sonnet-4-20250514".to_string(),
+            base_url: None,
+            aws_region: "us-east-1".to_string(),
+            max_tokens: 512,
+            timeout_ms: 30_000,
+        };
+        let anth_creds = AiCredentials {
+            api_key: Some(SecretString::new("sk-ant-test-key")),
+            ..AiCredentials::default()
+        };
+        let anth_call = build_ai_http_call(&anth_cfg, &anth_creds, &messy).unwrap();
+        let anth_body: serde_json::Value = serde_json::from_slice(&anth_call.request.body).unwrap();
+        let anth_msgs = anth_body["messages"].as_array().unwrap();
+        assert_eq!(anth_msgs.len(), 3);
+        assert_eq!(anth_msgs[0]["role"], "user");
+        assert_eq!(anth_msgs[1]["role"], "assistant");
+        assert_eq!(anth_msgs[2]["role"], "user");
+
+        // Bedrock Converse request body also alternates strictly
+        let bedrock_cfg = AiRequestConfig {
+            provider: AiProviderId::Bedrock,
+            model: "us.anthropic.claude-sonnet-4-20250514-v1:0".to_string(),
+            base_url: None,
+            aws_region: "us-east-1".to_string(),
+            max_tokens: 512,
+            timeout_ms: 30_000,
+        };
+        let bedrock_creds = AiCredentials {
+            aws_access_key_id: Some("AKIAIOSFODNN7EXAMPLE".to_string()),
+            aws_secret_access_key: Some(SecretString::new(
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            )),
+            ..AiCredentials::default()
+        };
+        let bedrock_call = build_ai_http_call_with_amz_date(
+            &bedrock_cfg,
+            &bedrock_creds,
+            &messy,
+            "20261214T120000Z",
+        )
+        .unwrap();
+        let bedrock_body: serde_json::Value =
+            serde_json::from_slice(&bedrock_call.request.body).unwrap();
+        let bedrock_msgs = bedrock_body["messages"].as_array().unwrap();
+        assert_eq!(bedrock_msgs.len(), 3);
+        assert_eq!(bedrock_msgs[0]["role"], "user");
+        assert_eq!(bedrock_msgs[1]["role"], "assistant");
+        assert_eq!(bedrock_msgs[2]["role"], "user");
+    }
+
+    #[test]
+    fn gemini_2_5_thinking_token_resilience_for_requests_and_responses() {
+        let creds = AiCredentials {
+            api_key: Some(SecretString::new("AIzaSyGeminiThinkingTest")),
+            ..AiCredentials::default()
+        };
+
+        // 1. Short probe on gemini-2.5-flash disables thinkingBudget
+        let flash_probe = AiRequestConfig {
+            provider: AiProviderId::Gemini,
+            model: "gemini-2.5-flash".to_string(),
+            base_url: None,
+            aws_region: "us-east-1".to_string(),
+            max_tokens: 32,
+            timeout_ms: 30_000,
+        };
+        let flash_call = build_ai_http_call(&flash_probe, &creds, &sample_chat_request()).unwrap();
+        let flash_body: serde_json::Value =
+            serde_json::from_slice(&flash_call.request.body).unwrap();
+        assert_eq!(
+            flash_body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
+        );
+
+        // 2. Short probe on gemini-2.5-pro raises maxOutputTokens >= 512 (never sets thinkingBudget: 0)
+        let pro_probe = AiRequestConfig {
+            model: "gemini-2.5-pro".to_string(),
+            max_tokens: 16,
+            ..flash_probe.clone()
+        };
+        let pro_call = build_ai_http_call(&pro_probe, &creds, &sample_chat_request()).unwrap();
+        let pro_body: serde_json::Value = serde_json::from_slice(&pro_call.request.body).unwrap();
+        assert_eq!(pro_body["generationConfig"]["maxOutputTokens"], 512);
+        assert!(pro_body["generationConfig"].get("thinkingConfig").is_none());
+
+        // 3. Response containing thought: true part + visible text filters out internal thought
+        let thought_resp = HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "text": "Internal chain of thought...", "thought": true },
+                            { "text": "OK" }
+                        ]
+                    }
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 12,
+                    "candidatesTokenCount": 2,
+                    "thoughtsTokenCount": 40
+                }
+            })
+            .to_string()
+            .into_bytes(),
+        };
+        let parsed = parse_ai_http_response(
+            AiProviderId::Gemini,
+            "gemini-2.5-flash",
+            &thought_resp,
+            &creds,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(parsed.reply, "OK");
+
+        // 4. Response hitting MAX_TOKENS with missing parts returns actionable error
+        let exhausted_resp = HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "candidates": [{
+                    "finishReason": "MAX_TOKENS",
+                    "content": { "role": "model" }
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 12,
+                    "thoughtsTokenCount": 16
+                }
+            })
+            .to_string()
+            .into_bytes(),
+        };
+        let err = parse_ai_http_response(
+            AiProviderId::Gemini,
+            "gemini-2.5-pro",
+            &exhausted_resp,
+            &creds,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "PROTOCOL");
+        assert!(
+            err.to_string().contains("thinking tokens"),
+            "expected actionable thinking-token error, got: {err}"
+        );
+    }
 }

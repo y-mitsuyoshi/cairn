@@ -13,7 +13,7 @@
       -IdentityName "12345YourName.cairn" `
       -Publisher "CN=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX" `
       -PublisherDisplayName "Your Name" `
-      -Version "0.2.0"
+      -Version "0.2.2.0"
 #>
 [CmdletBinding()]
 param(
@@ -30,7 +30,7 @@ param(
     [string]$DisplayName = "cairn",
 
     [Parameter(Mandatory = $false)]
-    [string]$Version = "",
+    [string]$Version = "0.2.2.0",
 
     [Parameter(Mandatory = $false)]
     [string]$DesktopExe = "",
@@ -42,7 +42,10 @@ param(
     [string]$OutFile = "",
 
     [Parameter(Mandatory = $false)]
-    [string]$SignCertThumbprint = ""
+    [string]$SignCertThumbprint = "",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$AllowUnpinnedSidecar
 )
 
 Set-StrictMode -Version Latest
@@ -74,7 +77,7 @@ $BuildPart = if ($VersionMatch.Groups[4].Success -and $VersionMatch.Groups[4].Va
 }
 $Version4Part = "{0}.{1}.{2}.{3}" -f $VersionMatch.Groups[1].Value, $VersionMatch.Groups[2].Value, $VersionMatch.Groups[3].Value, $BuildPart
 if ($BuildPart -ne "0") {
-    throw "Microsoft Store rejects MSIX versions with a non-zero revision (got '$Version4Part'). Bump MAJOR.MINOR.PATCH instead (e.g. 0.2.1.0)."
+    throw "Microsoft Store rejects MSIX versions with a non-zero revision (got '$Version4Part'). Bump MAJOR.MINOR.PATCH instead (e.g. 0.2.2.0)."
 }
 
 $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
@@ -92,6 +95,24 @@ if (-not (Test-Path $DesktopExe)) {
 }
 if (-not (Test-Path $SpannerExe)) {
     throw "Spanner sidecar executable not found: $SpannerExe"
+}
+
+# Verify the bundled cairn-plugin-spanner.exe SHA-256 matches the build-time digest pinned
+# inside cairn-desktop.exe (CAIRN_BUNDLED_SPANNER_SHA256) so Store/local MSIX builds never
+# ship a mismatched or unpinned sidecar that fails closed at runtime.
+$SpannerHash = (Get-FileHash -Algorithm SHA256 -Path $SpannerExe).Hash.ToLowerInvariant()
+$DesktopBytes = [System.IO.File]::ReadAllBytes($DesktopExe)
+$DesktopAscii = [System.Text.Encoding]::ASCII.GetString($DesktopBytes)
+$HasPinnedSpannerHash = $DesktopAscii.IndexOf($SpannerHash, [System.StringComparison]::Ordinal) -ge 0
+if (-not $HasPinnedSpannerHash) {
+    $PinMsg = "Bundled cairn-plugin-spanner.exe ($SpannerExe, SHA-256: $SpannerHash) does NOT match any build-pinned CAIRN_BUNDLED_SPANNER_SHA256 embedded in $DesktopExe. Stage cairn-plugin-spanner-x86_64-pc-windows-msvc.exe into apps\desktop\src-tauri\binaries\ BEFORE compiling cairn-desktop.exe so build.rs pins the matching digest."
+    if ($AllowUnpinnedSidecar) {
+        Write-Warning "$PinMsg (continuing due to -AllowUnpinnedSidecar)"
+    } else {
+        throw "$PinMsg Pass -AllowUnpinnedSidecar only for local non-Store debugging."
+    }
+} else {
+    Write-Host "Verified Spanner sidecar SHA-256 ($SpannerHash) is pinned in $DesktopExe"
 }
 
 if ([string]::IsNullOrWhiteSpace($OutFile)) {

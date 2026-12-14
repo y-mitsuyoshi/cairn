@@ -44,6 +44,8 @@ export interface EngineMeta {
   paradigm: ParadigmKind;
   defaultPort: number | null;
   transactionalSql: boolean;
+  /** Engine-specific statement to begin a SQL transaction (`BEGIN;`, `BEGIN TRANSACTION;`, or `null` when unsupported). */
+  txBeginSql?: string | null;
   supportsTls: boolean;
   supportsSsh: boolean;
   description: string;
@@ -131,6 +133,7 @@ export const ENGINE_CATALOG: readonly EngineMeta[] = [
     paradigm: "relational",
     defaultPort: 1433,
     transactionalSql: true,
+    txBeginSql: "BEGIN TRANSACTION;",
     supportsTls: true,
     supportsSsh: true,
     description: "Microsoft SQL Server / Azure SQL",
@@ -142,7 +145,7 @@ export const ENGINE_CATALOG: readonly EngineMeta[] = [
     group: "relational",
     paradigm: "relational",
     defaultPort: 443,
-    transactionalSql: true,
+    transactionalSql: false,
     supportsTls: true,
     supportsSsh: false,
     description: "Oracle Database via ORDS / Autonomous SQL",
@@ -156,7 +159,7 @@ export const ENGINE_CATALOG: readonly EngineMeta[] = [
     group: "analytical",
     paradigm: "relational",
     defaultPort: null,
-    transactionalSql: true,
+    transactionalSql: false,
     supportsTls: true,
     supportsSsh: false,
     description: "In-process columnar analytics (.duckdb / HTTP)",
@@ -168,7 +171,7 @@ export const ENGINE_CATALOG: readonly EngineMeta[] = [
     group: "analytical",
     paradigm: "relational",
     defaultPort: 443,
-    transactionalSql: true,
+    transactionalSql: false,
     supportsTls: true,
     supportsSsh: false,
     description: "Cloud SQL data warehouse (REST / Key-Pair)",
@@ -396,6 +399,20 @@ export function engineToParadigm(engine: EngineId | string): ParadigmKind {
 
 export function isTransactionalSqlEngine(engine: EngineId | string): boolean {
   return getEngineMeta(engine).transactionalSql;
+}
+
+/**
+ * Return the dialect-correct transaction begin statement (`BEGIN;`, `BEGIN TRANSACTION;`),
+ * or `null` for non-transactional / per-call CLI / stateless HTTP SQL engines (DuckDB,
+ * Oracle ORDS, Snowflake REST, ClickHouse, BigQuery, Cloud Spanner, Athena, LibSQL,
+ * Cassandra, NoSQL/KV).
+ */
+export function getBeginTransactionSql(engine: EngineId | string): string | null {
+  const meta = getEngineMeta(engine);
+  if (!meta.transactionalSql) {
+    return null;
+  }
+  return meta.txBeginSql ?? "BEGIN;";
 }
 
 const CLOUD_IAM_SUPPORTED_ENGINES: ReadonlySet<EngineId> = new Set<EngineId>([

@@ -1547,3 +1547,168 @@ async fn firestore_external_host_blocked_in_air_gap_and_plaintext_non_loopback_b
         .unwrap();
     assert!(matches!(tls_err, CairnError::Tls(_)));
 }
+
+#[tokio::test]
+async fn cosmosdb_rotates_rolling_refresh_token_and_retries_once_on_401() {
+    let dir = tempdir().unwrap();
+    let seen_refresh_tokens = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_rt_srv = Arc::clone(&seen_refresh_tokens);
+    let token_issue_count = Arc::new(AtomicUsize::new(0));
+    let token_issue_srv = Arc::clone(&token_issue_count);
+
+    let entra_handler: MockHttpHandler = Arc::new(move |req: RecordedHttpRequest| {
+        let seen = Arc::clone(&seen_rt_srv);
+        let counter = Arc::clone(&token_issue_srv);
+        Box::pin(async move {
+            let body = String::from_utf8_lossy(&req.body).into_owned();
+            seen.lock().unwrap().push(body);
+            let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "access_token": format!("cosmos-entra-token-{n}"),
+                    "refresh_token": format!("cosmos-rt-v{}", n + 1),
+                    "expires_in": 3600,
+                    "token_type": "Bearer"
+                }),
+            )
+        })
+    });
+    let (entra_port, _) = spawn_mock_http_server(entra_handler).await;
+
+    let cosmos_calls = Arc::new(AtomicUsize::new(0));
+    let cosmos_calls_srv = Arc::clone(&cosmos_calls);
+    let cosmos_handler: MockHttpHandler = Arc::new(move |req: RecordedHttpRequest| {
+        let calls = Arc::clone(&cosmos_calls_srv);
+        Box::pin(async move {
+            let call_num = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let auth = req
+                .headers
+                .get("authorization")
+                .cloned()
+                .unwrap_or_default();
+            if call_num == 1 {
+                // Connect probe succeeds with token-1
+                assert!(auth.contains("cosmos-entra-token-1"), "got {auth}");
+                return MockHttpResponse::json(200, json!({ "Databases": [{ "id": "appdb" }] }));
+            }
+            if call_num == 2 {
+                // Simulate revoked token-1 -> 401 triggers cache invalidation & single retry
+                assert!(auth.contains("cosmos-entra-token-1"), "got {auth}");
+                return MockHttpResponse::json(401, json!({ "message": "token revoked" }));
+            }
+            // Retry must present freshly refreshed token-2 (acquired using rotated refresh_token v2!)
+            assert!(auth.contains("cosmos-entra-token-2"), "got {auth}");
+            MockHttpResponse::json(200, json!({ "Databases": [{ "id": "appdb" }] }))
+        })
+    });
+    let (cosmos_port, _) = spawn_mock_http_server(cosmos_handler).await;
+
+    let driver = CosmosDbDriver::connect(CosmosDbConnectOptions {
+        endpoint_url: format!("http://127.0.0.1:{cosmos_port}"),
+        default_database: Some("appdb".to_string()),
+        auth: CosmosDbAuth::EntraRefreshToken {
+            tenant_id: "tenant-1".to_string(),
+            client_id: "client-1".to_string(),
+            refresh_token: SecretString::new("cosmos-rt-v1"),
+            scope: None,
+            authority_url_override: Some(format!("http://127.0.0.1:{entra_port}")),
+        },
+        tunnel_local_addr: None,
+        tls: TlsConfig::default(),
+        read_only: false,
+        air_gapped: false,
+        connect_timeout_ms: Some(5_000),
+        io_timeout_ms: Some(5_000),
+        spill_dir: Some(dir.path().to_path_buf()),
+    })
+    .await
+    .unwrap();
+
+    let ctx = make_ctx(false, EnvironmentTag::Development);
+    let dbs = driver.list_databases(&ctx).await.unwrap();
+    assert_eq!(dbs, vec!["appdb".to_string()]);
+    assert_eq!(token_issue_count.load(Ordering::SeqCst), 2);
+    let rt_bodies = seen_refresh_tokens.lock().unwrap();
+    assert!(rt_bodies[0].contains("refresh_token=cosmos-rt-v1"));
+    assert!(rt_bodies[1].contains("refresh_token=cosmos-rt-v2"));
+}
+
+#[tokio::test]
+async fn firestore_invalidates_token_cache_and_retries_once_on_401() {
+    let dir = tempdir().unwrap();
+    let oauth_hits = Arc::new(AtomicUsize::new(0));
+    let oauth_hits_srv = Arc::clone(&oauth_hits);
+
+    let oauth_handler: MockHttpHandler = Arc::new(move |_req: RecordedHttpRequest| {
+        let hits = Arc::clone(&oauth_hits_srv);
+        Box::pin(async move {
+            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "access_token": format!("ya29.fs-token-{n}"),
+                    "expires_in": 3600,
+                    "token_type": "Bearer"
+                }),
+            )
+        })
+    });
+    let (oauth_port, _) = spawn_mock_http_server(oauth_handler).await;
+
+    let fs_calls = Arc::new(AtomicUsize::new(0));
+    let fs_calls_srv = Arc::clone(&fs_calls);
+    let fs_handler: MockHttpHandler = Arc::new(move |req: RecordedHttpRequest| {
+        let calls = Arc::clone(&fs_calls_srv);
+        Box::pin(async move {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let auth = req
+                .headers
+                .get("authorization")
+                .cloned()
+                .unwrap_or_default();
+            if n == 1 {
+                assert_eq!(auth, "Bearer ya29.fs-token-1");
+                return MockHttpResponse::json(200, json!({ "collectionIds": ["users"] }));
+            }
+            if n == 2 {
+                assert_eq!(auth, "Bearer ya29.fs-token-1");
+                return MockHttpResponse::json(401, json!({ "error": { "message": "expired" } }));
+            }
+            assert_eq!(auth, "Bearer ya29.fs-token-2");
+            MockHttpResponse::json(200, json!({ "collectionIds": ["users", "orders"] }))
+        })
+    });
+    let (fs_port, _) = spawn_mock_http_server(fs_handler).await;
+
+    let driver = FirestoreDriver::connect(FirestoreConnectOptions {
+        project_id: "retry-proj".to_string(),
+        database_id: "(default)".to_string(),
+        endpoint_url: Some(format!("http://127.0.0.1:{fs_port}")),
+        auth: FirestoreAuth::GcpAdc {
+            credentials: GcpAdcCredentials::AuthorizedUser {
+                client_id: "cid".to_string(),
+                client_secret: SecretString::new("csec"),
+                refresh_token: SecretString::new("rt"),
+                quota_project_id: None,
+                token_uri: format!("http://127.0.0.1:{oauth_port}/token"),
+            },
+            token_uri_override: None,
+            scopes: vec![GCP_DATASTORE_SCOPE.to_string()],
+        },
+        tunnel_local_addr: None,
+        tls: TlsConfig::default(),
+        read_only: false,
+        air_gapped: false,
+        connect_timeout_ms: Some(5_000),
+        io_timeout_ms: Some(5_000),
+        spill_dir: Some(dir.path().to_path_buf()),
+    })
+    .await
+    .unwrap();
+
+    let ctx = make_ctx(false, EnvironmentTag::Development);
+    let colls = driver.list_collections(&ctx).await.unwrap();
+    assert_eq!(colls.len(), 2);
+    assert_eq!(oauth_hits.load(Ordering::SeqCst), 2);
+}

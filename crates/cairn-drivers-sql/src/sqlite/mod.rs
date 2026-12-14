@@ -80,6 +80,9 @@ impl SqliteDriver {
         spill_dir: Option<PathBuf>,
     ) -> CairnResult<Self> {
         let _ = conn.busy_timeout(Duration::from_millis(5_000));
+        // Low-memory desktop SQLite caps (4 MiB page cache, zero mmap virtual bloat).
+        let _ = conn.pragma_update(None, "cache_size", -4_096_i64);
+        let _ = conn.pragma_update(None, "mmap_size", 0_i64);
         // Block `ATTACH DATABASE` at the SQLite C engine level to protect Cairn's internal store (L1).
         let _ = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
         if read_only {

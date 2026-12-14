@@ -750,3 +750,117 @@ fn round5_streaming_json_preserves_column_order_tsql_bools_and_ndjson_cached_rea
     assert!(!dp.exists());
     assert!(!ip.exists());
 }
+
+#[test]
+fn pager_evict_cache_reparse_helper_cloud_token_cache_and_core_serde_shapes() {
+    use cairn_core::cloud_auth::MAX_CACHED_CLOUD_TOKENS;
+    use cairn_core::{
+        diff_table_schemas, is_symlink_or_reparse_point, CloudTokenCache, ColumnMeta, SecretString,
+        TableInfoSummary, TableMeta,
+    };
+
+    let dir = tempdir().unwrap();
+
+    // 1. Regular file & directory are NOT flagged by is_symlink_or_reparse_point
+    let regular_file = dir.path().join("regular.txt");
+    std::fs::write(&regular_file, b"ok").unwrap();
+    let file_meta = std::fs::symlink_metadata(&regular_file).unwrap();
+    let dir_meta = std::fs::symlink_metadata(dir.path()).unwrap();
+    assert!(!is_symlink_or_reparse_point(&file_meta));
+    assert!(!is_symlink_or_reparse_point(&dir_meta));
+
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&regular_file, &link).unwrap();
+        let link_meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(is_symlink_or_reparse_point(&link_meta));
+    }
+
+    // 2. ArrowPageHandle::evict_cache and NdjsonPageHandle::evict_cache reopen transparently
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let mut writer = ArrowPageWriter::create(dir.path(), Arc::clone(&schema)).unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![10, 20, 30]))],
+    )
+    .unwrap();
+    writer.write_batch(&batch).unwrap();
+    let handle = writer.finish().unwrap();
+    let slice1 = handle.read_slice_ipc(0, 2).unwrap();
+    handle.evict_cache();
+    let slice2 = handle.read_slice_ipc(1, 2).unwrap();
+    assert!(!slice1.is_empty());
+    assert!(!slice2.is_empty());
+
+    let mut nw = NdjsonPageWriter::create(dir.path()).unwrap();
+    nw.push_json_line(r#"{"k":1}"#).unwrap();
+    nw.push_json_line(r#"{"k":2}"#).unwrap();
+    let nh = nw.finish().unwrap();
+    assert_eq!(nh.read_slice(0, 1).unwrap(), vec![r#"{"k":1}"#]);
+    nh.evict_cache();
+    assert_eq!(nh.read_slice(1, 1).unwrap(), vec![r#"{"k":2}"#]);
+
+    // 3. CloudTokenCache prunes expired entries and enforces MAX_CACHED_CLOUD_TOKENS cap
+    let cache = CloudTokenCache::with_refresh_margin_secs(60);
+    cache.insert_at("expired-1", SecretString::new("tok-old"), 1050, 1000);
+    assert!(cache.get_valid_at("expired-1", 1000).is_none());
+    cache.insert_at("fresh-1", SecretString::new("tok-new"), 5000, 1000);
+    assert_eq!(cache.len(), 1);
+    for i in 0..(MAX_CACHED_CLOUD_TOKENS + 20) {
+        cache.insert_at(
+            format!("k-{i}"),
+            SecretString::new(format!("secret-{i}")),
+            5000 + i as u64,
+            1000,
+        );
+    }
+    assert!(cache.len() <= MAX_CACHED_CLOUD_TOKENS);
+
+    // 4. TableInfoSummary and SchemaDiffResult exact camelCase serde JSON contracts
+    let info = TableInfoSummary {
+        table_name: "users".to_string(),
+        namespace: Some("public".to_string()),
+        table_type: "table".to_string(),
+        exact_row_count: Some(42),
+        data_size_bytes: Some(8192),
+        index_size_bytes: Some(4096),
+        total_size_bytes: Some(12288),
+        engine_name: Some("InnoDB".to_string()),
+        collation: Some("utf8mb4_0900_ai_ci".to_string()),
+        comment: None,
+        parent_table: None,
+        ddl: Some("CREATE TABLE users (id INT);".to_string()),
+    };
+    let info_json = serde_json::to_value(&info).unwrap();
+    assert_eq!(info_json["tableName"], "users");
+    assert_eq!(info_json["tableType"], "table");
+    assert_eq!(info_json["exactRowCount"], 42);
+    assert_eq!(info_json["engineName"], "InnoDB");
+    assert!(info_json.get("rowCount").is_none());
+
+    let t1 = TableMeta {
+        name: "users".to_string(),
+        kind: "table".to_string(),
+        columns: vec![ColumnMeta {
+            name: "id".to_string(),
+            data_type: "BIGINT".to_string(),
+            nullable: false,
+            is_primary_key: true,
+            default_expr: None,
+        }],
+        indexes: vec![],
+        foreign_keys: vec![],
+        parent_table: None,
+    };
+    let diff = diff_table_schemas(&t1, &t1, SqlDialect::Postgres).unwrap();
+    let diff_json = serde_json::to_value(&diff).unwrap();
+    assert_eq!(diff_json["sourceTable"], "users");
+    assert_eq!(diff_json["targetTable"], "users");
+    assert_eq!(diff_json["isIdentical"], true);
+    assert!(diff_json["migrationSql"].is_string());
+    assert!(diff_json["columnDiffs"].is_array());
+    assert!(diff_json["indexDiffs"].is_array());
+    assert!(diff_json["foreignKeyDiffs"].is_array());
+    assert!(diff_json["warnings"].is_array());
+}

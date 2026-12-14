@@ -38,7 +38,9 @@ use cairn_core::{
 use futures_util::TryStreamExt;
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::Queryable;
-use mysql_async::{ClientIdentity, Conn, OptsBuilder, Pool, Row, SslOpts, Value};
+use mysql_async::{
+    ClientIdentity, Conn, OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, SslOpts, Value,
+};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -257,6 +259,54 @@ pub fn extract_mysql_use_database(sql: &str) -> Option<String> {
     }
 }
 
+/// Classify how a SQL batch changes MySQL/MariaDB/TiDB explicit transaction state.
+///
+/// Returns:
+/// - `Some(true)` if the batch ends with an open explicit transaction (`BEGIN`, `START TRANSACTION`),
+/// - `Some(false)` if the batch ends by closing a transaction (`COMMIT`, `ROLLBACK` excluding
+///   `ROLLBACK TO [SAVEPOINT]`, or DDL which causes an implicit commit in MySQL),
+/// - `None` if the batch does not alter explicit transaction boundaries.
+pub fn detect_mysql_tx_transition(sql: &str) -> Option<bool> {
+    let stmts = split_statements(sql, SqlDialect::Mysql);
+    let mut state: Option<bool> = None;
+    for stmt in &stmts {
+        let Some(kw) = stmt.first_keyword.as_deref() else {
+            continue;
+        };
+        let upper = kw.to_ascii_uppercase();
+        if upper == "BEGIN" {
+            state = Some(true);
+        } else if upper == "START" {
+            let is_start_tx = stmt.raw_slice.split_whitespace().skip(1).any(|tok| {
+                tok.trim_end_matches(';')
+                    .eq_ignore_ascii_case("TRANSACTION")
+            });
+            if is_start_tx {
+                state = Some(true);
+            }
+        } else if upper == "COMMIT" {
+            state = Some(false);
+        } else if upper == "ROLLBACK" {
+            let is_savepoint_rollback = stmt
+                .raw_slice
+                .split_whitespace()
+                .skip(1)
+                .any(|tok| tok.eq_ignore_ascii_case("TO"));
+            if !is_savepoint_rollback {
+                state = Some(false);
+            }
+        } else if matches!(
+            upper.as_str(),
+            "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "LOCK"
+        ) && state == Some(true)
+        {
+            // MySQL DDL triggers an implicit commit.
+            state = Some(false);
+        }
+    }
+    state
+}
+
 fn ensure_mysql_read_only_safe(sql: &str) -> CairnResult<()> {
     let stmts = split_statements(sql, SqlDialect::Mysql);
     if stmts.iter().any(|s| s.kind != StatementKind::Read) {
@@ -320,6 +370,7 @@ pub struct MysqlDriver {
     engine: EngineId,
     pool: Pool,
     session_conn: AsyncMutex<Option<Conn>>,
+    in_transaction: AtomicBool,
     active_database: RwLock<Option<String>>,
     active_conn_ids: Arc<Mutex<HashMap<Uuid, u64>>>,
     tunnel: AsyncMutex<Option<SshTunnelHandle>>,
@@ -364,6 +415,16 @@ impl MysqlDriver {
             builder = builder.ssl_opts(ssl);
         }
 
+        // Desktop-appropriate pool cap: 0 idle min, 4 max control/introspection connections,
+        // and 60s idle eviction (prevents default 10-min/100-max socket & TLS memory bloat).
+        let mut pool_opts = PoolOpts::default()
+            .with_inactive_connection_ttl(Duration::from_secs(60))
+            .with_ttl_check_interval(Duration::from_secs(30));
+        if let Some(constraints) = PoolConstraints::new(0, 4) {
+            pool_opts = pool_opts.with_constraints(constraints);
+        }
+        builder = builder.pool_opts(pool_opts);
+
         let pool = Pool::new(builder);
         let mut conn = tokio::time::timeout(connect_timeout, pool.get_conn())
             .await
@@ -394,6 +455,7 @@ impl MysqlDriver {
             engine: detected_engine,
             pool,
             session_conn: AsyncMutex::new(Some(conn)),
+            in_transaction: AtomicBool::new(false),
             active_database: RwLock::new(opts.database.filter(|d| !d.trim().is_empty())),
             active_conn_ids: Arc::new(Mutex::new(HashMap::new())),
             tunnel: AsyncMutex::new(tunnel),
@@ -420,6 +482,10 @@ impl MysqlDriver {
         self.read_only.load(Ordering::SeqCst)
     }
 
+    pub fn is_in_transaction(&self) -> bool {
+        self.in_transaction.load(Ordering::SeqCst)
+    }
+
     pub fn active_database(&self) -> Option<String> {
         self.active_database
             .read()
@@ -441,11 +507,20 @@ impl MysqlDriver {
         &self,
         slot: &'a mut Option<Conn>,
     ) -> CairnResult<&'a mut Conn> {
+        let mut conn_lost = slot.is_none();
         if let Some(conn) = slot.as_mut() {
             if conn.ping().await.is_err() {
-                // Idle timeout or broken pipe on pinned session conn -> discard and reconnect once.
+                // Idle timeout or broken pipe on pinned session conn -> discard.
                 *slot = None;
+                conn_lost = true;
             }
+        }
+        if conn_lost && self.in_transaction.swap(false, Ordering::SeqCst) {
+            // NEVER silently reconnect mid-transaction: server rolled back the previous
+            // transaction and a fresh autocommit connection would silently commit writes.
+            return Err(CairnError::network(
+                "MySQL connection was lost during an active transaction; uncommitted changes were rolled back by the server. Start a new transaction with `BEGIN` before retrying.",
+            ));
         }
         if slot.is_none() {
             let mut conn = self.pool.get_conn().await.map_err(map_mysql_error)?;
@@ -995,6 +1070,7 @@ impl DataSourceDriver for MysqlDriver {
             let mut session = self.session_conn.lock().await;
             drop(session.take());
         }
+        self.in_transaction.store(false, Ordering::SeqCst);
         let _ = self.pool.clone().disconnect().await;
         let mut tunnel_guard = self.tunnel.lock().await;
         if let Some(tunnel) = tunnel_guard.take() {
@@ -1428,9 +1504,14 @@ impl RelationalDriver for MysqlDriver {
         }
 
         if drop_session_conn || matches!(exec_res, Err(CairnError::Cancelled)) {
-            // Discard potentially desynchronized or broken wire connection; next call acquires a fresh one.
+            // Discard potentially desynchronized or broken wire connection.
+            // If `in_transaction` is true, leave it armed so the next query reports
+            // transaction loss clearly instead of silently reconnecting into autocommit mode.
             let _ = conn_slot.take();
         } else if exec_res.is_ok() {
+            if let Some(new_tx_state) = detect_mysql_tx_transition(sql) {
+                self.in_transaction.store(new_tx_state, Ordering::SeqCst);
+            }
             if let Some(new_db) = extract_mysql_use_database(sql) {
                 self.set_active_database(Some(new_db));
             }

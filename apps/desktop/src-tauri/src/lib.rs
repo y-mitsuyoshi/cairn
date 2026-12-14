@@ -25,6 +25,28 @@ use crate::updater::{
     EffectiveSecurityPolicy,
 };
 
+/// Compute a desktop-appropriate Tokio worker thread count (`2..=4`) so high-core hosts
+/// (16–32+ logical CPUs) do not reserve 128–256 MiB of idle 8 MiB worker stacks.
+pub fn desktop_tokio_worker_threads(available: usize) -> usize {
+    available.clamp(2, 4)
+}
+
+fn build_low_memory_tokio_runtime(
+    worker_threads: usize,
+    max_blocking_threads: usize,
+) -> std::io::Result<tokio::runtime::Runtime> {
+    // Keep 8 MiB worker thread stacks (matching macOS/Linux main stacks) so large async command
+    // futures never hit Windows STATUS_STACK_OVERFLOW (0xc00000fd) inside Store MSIX builds,
+    // while bounding thread counts and idle keep-alive to keep resident & virtual memory lean.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(worker_threads.max(1))
+        .max_blocking_threads(max_blocking_threads.max(1))
+        .thread_keep_alive(Duration::from_secs(15))
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+}
+
 /// Build and run the Tauri v2 desktop application.
 ///
 /// Security & Startup invariants:
@@ -38,12 +60,10 @@ use crate::updater::{
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     ensure_rustls_crypto_provider();
 
-    // Give Tokio worker threads an 8 MiB stack (matching macOS/Linux main stacks) so large
-    // async command futures never hit Windows STATUS_STACK_OVERFLOW (0xc00000fd).
-    let tokio_rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_stack_size(8 * 1024 * 1024)
-        .build()?;
+    let available_cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(2);
+    let tokio_rt = build_low_memory_tokio_runtime(desktop_tokio_worker_threads(available_cpus), 8)?;
     tauri::async_runtime::set(tokio_rt.handle().clone());
 
     let base_spill_dir = default_spill_dir();
@@ -256,11 +276,23 @@ pub fn run_mcp_stdio() -> Result<(), Box<dyn std::error::Error>> {
         process_spill_dir,
     ));
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_stack_size(8 * 1024 * 1024)
-        .build()?;
+    let rt = build_low_memory_tokio_runtime(2, 8)?;
     let cancel = CancellationToken::new();
     rt.block_on(run_stdio_server(server, cancel))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::desktop_tokio_worker_threads;
+
+    #[test]
+    fn desktop_tokio_worker_threads_bounds_low_and_high_core_hosts() {
+        assert_eq!(desktop_tokio_worker_threads(1), 2);
+        assert_eq!(desktop_tokio_worker_threads(2), 2);
+        assert_eq!(desktop_tokio_worker_threads(3), 3);
+        assert_eq!(desktop_tokio_worker_threads(4), 4);
+        assert_eq!(desktop_tokio_worker_threads(16), 4);
+        assert_eq!(desktop_tokio_worker_threads(32), 4);
+    }
 }

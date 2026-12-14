@@ -16,6 +16,7 @@ use std::time::Duration;
 use cairn_core::{CairnError, CairnResult, SecretString};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -28,6 +29,9 @@ pub const DEFAULT_MCP_HTTP_PORT: u16 = 47321;
 
 /// Maximum request body size accepted by `POST /mcp` (`1 MiB`).
 pub const MAX_MCP_HTTP_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum concurrent TCP connections / SSE streams accepted by the loopback MCP HTTP server.
+pub const MAX_MCP_HTTP_CONCURRENT_CONNECTIONS: usize = 64;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -139,6 +143,7 @@ pub async fn start_http_server(
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let sessions: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
+    let conn_semaphore = Arc::new(Semaphore::new(MAX_MCP_HTTP_CONCURRENT_CONNECTIONS));
     let bearer_token = config.bearer_token;
 
     let join_handle = tokio::spawn(async move {
@@ -148,7 +153,24 @@ pub async fn start_http_server(
                 res = listener.accept() => res,
             };
 
-            let Ok((stream, _peer)) = accept_res else {
+            let Ok((mut stream, _peer)) = accept_res else {
+                continue;
+            };
+
+            let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                let mut drain = [0u8; 512];
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(25), stream.read(&mut drain)).await;
+                let _ = write_json_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    None,
+                    None,
+                    "{\"error\":\"MCP HTTP server concurrent connection limit reached\"}",
+                )
+                .await;
+                let _ = stream.shutdown().await;
                 continue;
             };
 
@@ -158,6 +180,7 @@ pub async fn start_http_server(
             let conn_cancel = task_cancel.clone();
 
             tokio::spawn(async move {
+                let _permit = permit;
                 let _ =
                     handle_connection(stream, conn_server, conn_token, conn_sessions, conn_cancel)
                         .await;

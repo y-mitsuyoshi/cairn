@@ -659,6 +659,10 @@ impl FirestoreDriver {
         }
     }
 
+    fn uses_cached_gcp_token(&self) -> bool {
+        matches!(self.opts.auth, FirestoreAuth::GcpAdc { .. })
+    }
+
     async fn send_firestore_request(
         &self,
         method: &str,
@@ -674,30 +678,49 @@ impl FirestoreDriver {
         }
         enforce_air_gap_policy(self.opts.air_gapped, &self.effective_endpoint_url)?;
 
-        let auth_header = self.resolve_authorization_header(cancel).await?;
         let path = if self.base_path.is_empty() {
             relative_path_and_query.to_string()
         } else {
             format!("{}{}", self.base_path, relative_path_and_query)
         };
 
-        let mut req = HttpRequest::new(method, path).header("Accept", "application/json");
-        if let Some(auth) = auth_header {
-            req = req.header("Authorization", auth);
-        }
-        if !body.is_empty() || matches!(method, "POST" | "PATCH" | "PUT") {
-            req = req.header("Content-Type", "application/json");
-        }
-        req = req.body(body);
+        let can_retry_auth = self.uses_cached_gcp_token();
+        let mut body_opt = Some(body);
+        for attempt in 0..2 {
+            let auth_header = self.resolve_authorization_header(cancel).await?;
+            let mut req =
+                HttpRequest::new(method, path.clone()).header("Accept", "application/json");
+            if let Some(auth) = auth_header {
+                req = req.header("Authorization", auth);
+            }
+            let req_body = if attempt == 0 && can_retry_auth {
+                body_opt.clone().unwrap_or_default()
+            } else {
+                body_opt.take().unwrap_or_default()
+            };
+            if !req_body.is_empty() || matches!(method, "POST" | "PATCH" | "PUT") {
+                req = req.header("Content-Type", "application/json");
+            }
+            req = req.body(req_body);
 
-        let resp = self.client.send(&req, cancel).await?;
-        if !resp.is_success() {
-            return Err(map_firestore_http_error(
-                resp.status,
-                &resp.body_string_lossy(),
-            ));
+            let resp = self.client.send(&req, cancel).await?;
+            if resp.status == 401 && attempt == 0 && can_retry_auth {
+                // Evict stale/revoked cached GCP OAuth token and retry once with a fresh exchange.
+                self.token_cache.invalidate(GCP_TOKEN_CACHE_KEY);
+                continue;
+            }
+            if !resp.is_success() {
+                return Err(map_firestore_http_error(
+                    resp.status,
+                    &resp.body_string_lossy(),
+                ));
+            }
+            return Ok(resp);
         }
-        Ok(resp)
+
+        Err(CairnError::auth_failed(
+            "Firestore authentication failed after refreshing token",
+        ))
     }
 
     async fn list_collection_ids_for_db(

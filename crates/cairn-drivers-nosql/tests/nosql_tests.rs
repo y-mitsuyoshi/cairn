@@ -954,3 +954,44 @@ async fn round5_redis_sentinel_tls_mode_redacted_serialize_and_disconnect() {
         Err(CairnError::Network(_))
     ));
 }
+
+#[tokio::test]
+async fn mongo_client_options_apply_desktop_pool_caps_and_preserve_uri_overrides() {
+    let default_opts = build_mongo_client_options(&MongoConnectOptions {
+        connection_uri: "mongodb://127.0.0.1:27017/app".to_string(),
+        default_database: "app".to_string(),
+        read_only: false,
+        prefer_secondary_read: false,
+        tls_enabled: false,
+        default_max_time_ms: None,
+        connect_timeout_ms: Some(3_000),
+        spill_dir: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(default_opts.max_pool_size, Some(4));
+    assert_eq!(default_opts.min_pool_size, Some(0));
+    assert_eq!(
+        default_opts.max_idle_time,
+        Some(std::time::Duration::from_secs(60))
+    );
+
+    let custom_opts = build_mongo_client_options(&MongoConnectOptions {
+        connection_uri: "mongodb://127.0.0.1:27017/app?maxPoolSize=8&maxIdleTimeMS=15000"
+            .to_string(),
+        default_database: "app".to_string(),
+        read_only: false,
+        prefer_secondary_read: false,
+        tls_enabled: false,
+        default_max_time_ms: None,
+        connect_timeout_ms: Some(3_000),
+        spill_dir: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(custom_opts.max_pool_size, Some(8));
+    assert_eq!(
+        custom_opts.max_idle_time,
+        Some(std::time::Duration::from_millis(15_000))
+    );
+}

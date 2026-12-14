@@ -1004,6 +1004,20 @@ export function AiAssistantDrawer({
                       {msg.content}
                     </div>
 
+                    {msg.role === "user" && msg.failed ? (
+                      <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-[var(--env-prod)]/25 pt-1.5 text-[10px] text-[var(--env-prod)]">
+                        <span className="truncate">{msg.errorText || "Request failed"}</span>
+                        <button
+                          type="button"
+                          disabled={aiLoading || blockedByAirGap}
+                          onClick={() => void handleSend(msg.content, msg.taskKind)}
+                          className="shrink-0 rounded border border-[var(--env-prod)]/40 bg-[var(--bg-surface)] px-2 py-0.5 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    ) : null}
+
                     {msg.suggestedQueries && msg.suggestedQueries.length > 0 ? (
                       <div className="mt-2.5 space-y-2">
                         {msg.suggestedQueries.map((sq, idx) => {

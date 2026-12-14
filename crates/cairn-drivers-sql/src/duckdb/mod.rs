@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,14 +24,15 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use cairn_core::{
-    default_spill_dir, enforce_air_gap_policy, explain_sql_template, parse_duckdb_explain_json,
-    parse_text_explain_plan, split_statements, ArrowPageWriter, CairnError, CairnResult,
-    ColumnMeta, ColumnSummary, DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult,
-    HealthStatus, HttpClient, HttpClientConfig, HttpRequest, HttpScheme, Paradigm, Redactor,
-    RelationalDriver, RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, SecretString,
-    SqlDialect, StatementKind, TableMeta, DEFAULT_HTTP_IO_TIMEOUT,
+    default_spill_dir, enforce_air_gap_policy, ensure_spill_dir, explain_sql_template,
+    parse_duckdb_explain_json, parse_text_explain_plan, pid_spill_dir, split_statements,
+    ArrowPageWriter, CairnError, CairnResult, ColumnMeta, ColumnSummary, DataSourceDriver,
+    EngineId, ExecutionContext, ExplainPlanResult, HealthStatus, HttpClient, HttpClientConfig,
+    HttpRequest, HttpScheme, Paradigm, Redactor, RelationalDriver, RelationalExecutionOutcome,
+    RelationalSchema, SchemaNamespace, SecretString, SqlDialect, StatementKind, TableMeta,
+    DEFAULT_HTTP_IO_TIMEOUT,
 };
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -114,16 +115,11 @@ pub fn is_duckdb_memory_target(target: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case(":memory:")
 }
 
-/// Build safe, shell-free CLI arguments for invoking `duckdb`.
-///
-/// - Rejects NUL bytes in `db_target` or `sql`, and rejects `db_target` starting with `'-'` to
-///   prevent CLI option injection.
-/// - Passes `-readonly` for file-backed databases whenever `read_only == true`.
-/// - Uses `-json` output and `-c <sql>` as discrete argv elements.
-pub fn build_duckdb_cli_args(
+fn build_duckdb_cli_args_with_format(
     db_target: &str,
     read_only: bool,
     sql: &str,
+    format_flag: &str,
 ) -> CairnResult<Vec<String>> {
     let target = db_target.trim();
     let effective_target = if target.is_empty() {
@@ -151,11 +147,25 @@ pub fn build_duckdb_cli_args(
     if read_only && !is_duckdb_memory_target(effective_target) {
         args.push("-readonly".to_string());
     }
-    args.push("-json".to_string());
+    args.push(format_flag.to_string());
     args.push(effective_target.to_string());
     args.push("-c".to_string());
     args.push(sql.to_string());
     Ok(args)
+}
+
+/// Build safe, shell-free CLI arguments for invoking `duckdb`.
+///
+/// - Rejects NUL bytes in `db_target` or `sql`, and rejects `db_target` starting with `'-'` to
+///   prevent CLI option injection.
+/// - Passes `-readonly` for file-backed databases whenever `read_only == true`.
+/// - Uses `-json` output and `-c <sql>` as discrete argv elements.
+pub fn build_duckdb_cli_args(
+    db_target: &str,
+    read_only: bool,
+    sql: &str,
+) -> CairnResult<Vec<String>> {
+    build_duckdb_cli_args_with_format(db_target, read_only, sql, "-json")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,8 +220,9 @@ impl DuckArrowKind {
     }
 }
 
-/// Parse DuckDB JSON output (JSON array of objects, `{"data":[...]}`, `{"rows":[...]}`, or
-/// NDJSON lines of objects) into a vector of JSON row maps.
+/// Parse DuckDB JSON output (single JSON array, concatenated multi-line JSON arrays from
+/// multi-statement scripts like `BEGIN; ...; SELECT ...; COMMIT;`, `{"data":[...]}`,
+/// `{"rows":[...]}`, or NDJSON lines of objects) into a vector of JSON row maps.
 pub fn parse_duckdb_json_rows(
     raw: &str,
 ) -> CairnResult<Vec<serde_json::Map<String, serde_json::Value>>> {
@@ -220,22 +231,31 @@ pub fn parse_duckdb_json_rows(
         return Ok(Vec::new());
     }
 
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        return extract_rows_from_json_value(val);
+    let mut saw_array = false;
+    let mut last_non_empty_array_rows: Option<Vec<serde_json::Map<String, serde_json::Value>>> =
+        None;
+    let mut collected_rows: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
+
+    for value_res in serde_json::Deserializer::from_str(trimmed).into_iter::<serde_json::Value>() {
+        let val = value_res
+            .map_err(|e| CairnError::protocol(format!("invalid DuckDB JSON output: {e}")))?;
+        let is_array = matches!(val, serde_json::Value::Array(_));
+        let extracted = extract_rows_from_json_value(val)?;
+        if is_array {
+            saw_array = true;
+            if !extracted.is_empty() {
+                last_non_empty_array_rows = Some(extracted);
+            }
+        } else {
+            collected_rows.extend(extracted);
+        }
     }
 
-    // Fallback: NDJSON lines of objects (or multiple JSON arrays concatenated by DuckDB CLI).
-    let mut rows = Vec::new();
-    for line in trimmed.lines() {
-        let l = line.trim();
-        if l.is_empty() {
-            continue;
-        }
-        let val: serde_json::Value = serde_json::from_str(l)
-            .map_err(|e| CairnError::protocol(format!("invalid DuckDB JSON output: {e}")))?;
-        rows.extend(extract_rows_from_json_value(val)?);
+    if saw_array {
+        Ok(last_non_empty_array_rows.unwrap_or_default())
+    } else {
+        Ok(collected_rows)
     }
-    Ok(rows)
 }
 
 fn extract_rows_from_json_value(
@@ -273,11 +293,16 @@ fn extract_rows_from_json_value(
     }
 }
 
-/// Convert parsed DuckDB JSON row objects into an Arrow `RecordBatch`, preserving `Int64`,
-/// `Float64`, `Boolean`, and `Utf8` column types.
-pub fn duckdb_json_rows_to_arrow(
+type DuckArrowLayout = (
+    Arc<Schema>,
+    Vec<ColumnSummary>,
+    Vec<String>,
+    Vec<DuckArrowKind>,
+);
+
+fn infer_duckdb_arrow_layout(
     rows: &[serde_json::Map<String, serde_json::Value>],
-) -> CairnResult<(Arc<Schema>, Vec<ColumnSummary>, RecordBatch)> {
+) -> DuckArrowLayout {
     let mut col_names: Vec<String> = Vec::new();
     let mut col_kinds: HashMap<String, DuckArrowKind> = HashMap::new();
 
@@ -309,6 +334,15 @@ pub fn duckdb_json_rows_to_arrow(
     }
 
     let schema = Arc::new(Schema::new(fields));
+    (schema, summaries, col_names, ordered_kinds)
+}
+
+fn build_duckdb_batch_for_layout(
+    schema: &Arc<Schema>,
+    col_names: &[String],
+    ordered_kinds: &[DuckArrowKind],
+    rows: &[serde_json::Map<String, serde_json::Value>],
+) -> CairnResult<RecordBatch> {
     let n = rows.len();
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(col_names.len());
 
@@ -388,7 +422,16 @@ pub fn duckdb_json_rows_to_arrow(
         arrays.push(array);
     }
 
-    let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
+    Ok(RecordBatch::try_new(Arc::clone(schema), arrays)?)
+}
+
+/// Convert parsed DuckDB JSON row objects into an Arrow `RecordBatch`, preserving `Int64`,
+/// `Float64`, `Boolean`, and `Utf8` column types.
+pub fn duckdb_json_rows_to_arrow(
+    rows: &[serde_json::Map<String, serde_json::Value>],
+) -> CairnResult<(Arc<Schema>, Vec<ColumnSummary>, RecordBatch)> {
+    let (schema, summaries, col_names, ordered_kinds) = infer_duckdb_arrow_layout(rows);
+    let batch = build_duckdb_batch_for_layout(&schema, &col_names, &ordered_kinds, rows)?;
     Ok((schema, summaries, batch))
 }
 
@@ -422,6 +465,8 @@ enum DuckDbBackend {
     LocalCli {
         cli_path: String,
         db_target: String,
+        display_target: String,
+        ephemeral_db_path: Option<PathBuf>,
         io_timeout: Duration,
     },
     HttpEndpoint {
@@ -430,6 +475,13 @@ enum DuckDbBackend {
         endpoint_url: String,
         auth_token: Option<SecretString>,
     },
+}
+
+fn cleanup_ephemeral_duckdb_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push(".wal");
+    let _ = std::fs::remove_file(PathBuf::from(wal));
 }
 
 /// Pure-Rust DuckDB driver supporting local `duckdb` CLI and HTTP/HTTPS endpoints.
@@ -455,6 +507,8 @@ impl DuckDbDriver {
             .as_deref()
             .map(str::trim)
             .filter(|s| is_http_endpoint(s));
+
+        let spill_dir = opts.spill_dir.unwrap_or_else(default_spill_dir);
 
         let backend = if let Some(endpoint) = explicit_endpoint.or(file_as_endpoint) {
             enforce_air_gap_policy(opts.air_gapped, endpoint)?;
@@ -491,7 +545,7 @@ impl DuckDbDriver {
                 auth_token: opts.auth_token,
             }
         } else {
-            let db_target = opts
+            let requested_target = opts
                 .file_path
                 .as_deref()
                 .map(str::trim)
@@ -499,7 +553,28 @@ impl DuckDbDriver {
                 .unwrap_or(":memory:")
                 .to_string();
             // Validate target up front.
-            let _ = build_duckdb_cli_args(&db_target, opts.read_only, "SELECT 1")?;
+            let _ = build_duckdb_cli_args(&requested_target, opts.read_only, "SELECT 1")?;
+
+            // For read-write `:memory:` sessions, back the session with a private per-PID
+            // ephemeral `.duckdb` file (deleted on disconnect/Drop) so tables and data
+            // created in one query persist across subsequent queries in the same session.
+            let (db_target, display_target, ephemeral_db_path) =
+                if is_duckdb_memory_target(&requested_target) && !opts.read_only {
+                    ensure_spill_dir(&spill_dir)?;
+                    let pid_dir = pid_spill_dir(&spill_dir);
+                    if pid_dir != spill_dir {
+                        ensure_spill_dir(&pid_dir)?;
+                    }
+                    let eph = pid_dir.join(format!("cairn-duckdb-{}.duckdb", Uuid::new_v4()));
+                    (
+                        eph.to_string_lossy().into_owned(),
+                        ":memory: (session-scoped)".to_string(),
+                        Some(eph),
+                    )
+                } else {
+                    (requested_target.clone(), requested_target, None)
+                };
+
             let cli_path = opts
                 .cli_path
                 .as_deref()
@@ -514,13 +589,15 @@ impl DuckDbDriver {
             DuckDbBackend::LocalCli {
                 cli_path,
                 db_target,
+                display_target,
+                ephemeral_db_path,
                 io_timeout,
             }
         };
 
         let driver = Self {
             backend,
-            spill_dir: opts.spill_dir.unwrap_or_else(default_spill_dir),
+            spill_dir,
             read_only: Arc::new(AtomicBool::new(opts.read_only)),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -569,15 +646,30 @@ impl DuckDbDriver {
             DuckDbBackend::LocalCli {
                 cli_path,
                 db_target,
+                ephemeral_db_path,
                 io_timeout,
+                ..
             } => {
-                let args = build_duckdb_cli_args(db_target, enforce_ro, sql)?;
+                // Before the first write creates an ephemeral session file, run read-only
+                // probes against `:memory:` so `-readonly` does not fail on a nonexistent file.
+                let effective_target =
+                    if enforce_ro && ephemeral_db_path.as_ref().is_some_and(|p| !p.exists()) {
+                        ":memory:"
+                    } else {
+                        db_target.as_str()
+                    };
+                let args = build_duckdb_cli_args(effective_target, enforce_ro, sql)?;
                 let mut cmd = Command::new(cli_path);
                 cmd.args(&args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
+                #[cfg(windows)]
+                {
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
 
                 let mut child = cmd.spawn().map_err(|err| {
                     if err.kind() == std::io::ErrorKind::NotFound {
@@ -702,6 +794,202 @@ impl DuckDbDriver {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn run_local_cli_streaming_to_arrow(
+        &self,
+        cli_path: &str,
+        db_target: &str,
+        ephemeral_db_path: Option<&Path>,
+        io_timeout: Duration,
+        sql: &str,
+        enforce_ro: bool,
+        is_read: bool,
+        started: Instant,
+        cancel: &CancellationToken,
+    ) -> CairnResult<RelationalExecutionOutcome> {
+        let effective_target = if enforce_ro && ephemeral_db_path.is_some_and(|p| !p.exists()) {
+            ":memory:"
+        } else {
+            db_target
+        };
+        let args =
+            build_duckdb_cli_args_with_format(effective_target, enforce_ro, sql, "-jsonlines")?;
+        let mut cmd = Command::new(cli_path);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                CairnError::unsupported(format!(
+                    "DuckDB CLI (`{cli_path}`) was not found on PATH. Install DuckDB CLI (https://duckdb.org/docs/installation/) or connect via a DuckDB HTTP endpoint URL (`http://` or `https://`)."
+                ))
+            } else {
+                CairnError::io(err)
+            }
+        })?;
+
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| CairnError::internal("DuckDB CLI stdout pipe unavailable"))?;
+        let mut stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| CairnError::internal("DuckDB CLI stderr pipe unavailable"))?;
+
+        let spill_dir = self.spill_dir.clone();
+        let stream_fut = async {
+            let mut lines = BufReader::with_capacity(32 * 1024, stdout_pipe).lines();
+            let err_task = async {
+                let mut err_buf = Vec::new();
+                let mut limited = (&mut stderr_pipe).take(256 * 1024);
+                let _ = limited.read_to_end(&mut err_buf).await;
+                err_buf
+            };
+
+            let read_stream = async {
+                let mut chunk: Vec<serde_json::Map<String, serde_json::Value>> =
+                    Vec::with_capacity(STREAM_BATCH_ROWS.min(256));
+                let mut writer: Option<ArrowPageWriter> = None;
+                let mut layout: Option<DuckArrowLayout> = None;
+                let mut total_rows_seen: u64 = 0;
+
+                while let Some(line) = lines.next_line().await.map_err(CairnError::io)? {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+                        CairnError::protocol(format!("invalid DuckDB JSONL output: {e}"))
+                    })?;
+                    let row_maps = extract_rows_from_json_value(val)?;
+                    for row in row_maps {
+                        total_rows_seen = total_rows_seen.saturating_add(1);
+                        chunk.push(row);
+                        if chunk.len() >= STREAM_BATCH_ROWS {
+                            let (schema, _, col_names, ordered_kinds) = match layout.as_ref() {
+                                Some(l) => l,
+                                None => {
+                                    let inferred = infer_duckdb_arrow_layout(&chunk);
+                                    writer = Some(ArrowPageWriter::create(
+                                        &spill_dir,
+                                        Arc::clone(&inferred.0),
+                                    )?);
+                                    layout = Some(inferred);
+                                    layout.as_ref().ok_or_else(|| {
+                                        CairnError::internal("duckdb layout uninitialized")
+                                    })?
+                                }
+                            };
+                            let batch = build_duckdb_batch_for_layout(
+                                schema,
+                                col_names,
+                                ordered_kinds,
+                                &chunk,
+                            )?;
+                            if let Some(w) = writer.as_mut() {
+                                w.write_batch(&batch)?;
+                            }
+                            chunk.clear();
+                        }
+                    }
+                }
+
+                Ok::<_, CairnError>((chunk, writer, layout, total_rows_seen))
+            };
+
+            let (stream_res, stderr_bytes) = tokio::join!(read_stream, err_task);
+            let status = child.wait().await.map_err(CairnError::io)?;
+            if !status.success() {
+                let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+                return Err(map_duckdb_error(&stderr_text, None));
+            }
+            stream_res
+        };
+
+        let (chunk, mut writer, mut layout, total_rows_seen) = tokio::select! {
+            () = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(CairnError::Cancelled);
+            }
+            res = tokio::time::timeout(io_timeout, stream_fut) => match res {
+                Ok(inner) => inner?,
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(CairnError::timeout(format!(
+                        "DuckDB CLI query timed out after {}s",
+                        io_timeout.as_secs()
+                    )));
+                }
+            }
+        };
+
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if total_rows_seen == 0 && !is_read {
+            return Ok(RelationalExecutionOutcome::Affected {
+                rows_affected: 0,
+                elapsed_ms,
+            });
+        }
+        if !is_read && total_rows_seen == 1 && writer.is_none() && chunk.len() == 1 {
+            if let Some(count_val) = chunk[0]
+                .get("Count")
+                .or_else(|| chunk[0].get("count"))
+                .and_then(serde_json::Value::as_u64)
+            {
+                if chunk[0].len() == 1 {
+                    return Ok(RelationalExecutionOutcome::Affected {
+                        rows_affected: count_val,
+                        elapsed_ms,
+                    });
+                }
+            }
+        }
+
+        if !chunk.is_empty() {
+            if layout.is_none() {
+                let inferred = infer_duckdb_arrow_layout(&chunk);
+                writer = Some(ArrowPageWriter::create(
+                    &self.spill_dir,
+                    Arc::clone(&inferred.0),
+                )?);
+                layout = Some(inferred);
+            }
+            if let (Some((schema, _, col_names, ordered_kinds)), Some(w)) =
+                (layout.as_ref(), writer.as_mut())
+            {
+                let batch =
+                    build_duckdb_batch_for_layout(schema, col_names, ordered_kinds, &chunk)?;
+                w.write_batch(&batch)?;
+            }
+        }
+
+        let (columns, handle) = match (layout, writer) {
+            (Some((_, cols, _, _)), Some(w)) => (cols, w.finish()?),
+            _ => {
+                let empty_schema = Arc::new(Schema::empty());
+                let w = ArrowPageWriter::create(&self.spill_dir, empty_schema)?;
+                (Vec::new(), w.finish()?)
+            }
+        };
+
+        Ok(RelationalExecutionOutcome::ResultSet {
+            handle,
+            columns,
+            elapsed_ms,
+        })
+    }
+
     async fn query_rows(
         &self,
         sql: &str,
@@ -752,7 +1040,9 @@ impl DataSourceDriver for DuckDbDriver {
             .and_then(|r| Self::json_row_str(r, &["version", "VERSION"]))
             .unwrap_or_else(|| "unknown".to_string());
         let mode_label = match &self.backend {
-            DuckDbBackend::LocalCli { db_target, .. } => format!("local CLI ({db_target})"),
+            DuckDbBackend::LocalCli { display_target, .. } => {
+                format!("local CLI ({display_target})")
+            }
             DuckDbBackend::HttpEndpoint { endpoint_url, .. } => {
                 format!("HTTP ({endpoint_url})")
             }
@@ -778,11 +1068,30 @@ impl DataSourceDriver for DuckDbDriver {
         for tok in cancels {
             tok.cancel();
         }
+        if let DuckDbBackend::LocalCli {
+            ephemeral_db_path: Some(path),
+            ..
+        } = &self.backend
+        {
+            cleanup_ephemeral_duckdb_files(path);
+        }
         Ok(())
     }
 
     fn relational(&self) -> Option<&dyn RelationalDriver> {
         Some(self)
+    }
+}
+
+impl Drop for DuckDbDriver {
+    fn drop(&mut self) {
+        if let DuckDbBackend::LocalCli {
+            ephemeral_db_path: Some(path),
+            ..
+        } = &self.backend
+        {
+            cleanup_ephemeral_duckdb_files(path);
+        }
     }
 }
 
@@ -955,6 +1264,41 @@ impl RelationalDriver for DuckDbDriver {
         }
 
         let started = Instant::now();
+        let stmts = split_statements(sql, SqlDialect::DuckDb);
+        let is_read = stmts.is_empty() || stmts.iter().all(|s| s.kind == StatementKind::Read);
+
+        // Stream single-statement local CLI queries via `-jsonlines` in O(1 batch) memory;
+        // multi-statement / transactional scripts (`BEGIN; ...; COMMIT;`) run atomically in
+        // a single `-json` CLI invocation so per-statement result arrays remain cleanly separated.
+        if stmts.len() <= 1 {
+            if let DuckDbBackend::LocalCli {
+                cli_path,
+                db_target,
+                ephemeral_db_path,
+                io_timeout,
+                ..
+            } = &self.backend
+            {
+                let res = self
+                    .run_local_cli_streaming_to_arrow(
+                        cli_path,
+                        db_target,
+                        ephemeral_db_path.as_deref(),
+                        *io_timeout,
+                        sql,
+                        effective_ro,
+                        is_read,
+                        started,
+                        &req_cancel,
+                    )
+                    .await;
+                if let Ok(mut guard) = self.active_cancels.lock() {
+                    guard.remove(&ctx.request_id);
+                }
+                return res;
+            }
+        }
+
         let raw_result = self.run_sql_raw(sql, effective_ro, &req_cancel).await;
 
         if let Ok(mut guard) = self.active_cancels.lock() {
@@ -963,9 +1307,6 @@ impl RelationalDriver for DuckDbDriver {
 
         let raw = raw_result?;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        let stmts = split_statements(sql, SqlDialect::DuckDb);
-        let is_read = stmts.is_empty() || stmts.iter().all(|s| s.kind == StatementKind::Read);
 
         let rows = parse_duckdb_json_rows(&raw)?;
         if rows.is_empty() && !is_read {

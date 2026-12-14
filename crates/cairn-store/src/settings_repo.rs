@@ -655,12 +655,7 @@ impl SettingsRepo {
         Self { conn }
     }
 
-    pub fn get(&self) -> CairnResult<AppSettings> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| CairnError::storage("store lock poisoned"))?;
-
+    fn get_locked(guard: &Connection) -> CairnResult<AppSettings> {
         let raw: Option<String> = guard
             .query_row(
                 "SELECT value FROM app_settings WHERE key = ?1",
@@ -708,7 +703,7 @@ impl SettingsRepo {
         Ok(settings)
     }
 
-    pub fn set(&self, settings: &AppSettings) -> CairnResult<()> {
+    fn normalize_for_save(settings: &AppSettings) -> CairnResult<AppSettings> {
         let normalized_locale = normalize_locale(&settings.locale)?;
         let normalized_channel = normalize_update_channel(&settings.update_channel)?;
         let normalized_feed_url = match settings
@@ -726,18 +721,17 @@ impl SettingsRepo {
         let normalized_mcp = validate_and_normalize_mcp_settings(&settings.mcp)?;
 
         let mut normalized = settings.clone();
-        normalized.locale = normalized_locale.clone();
+        normalized.locale = normalized_locale;
         normalized.update_channel = normalized_channel;
         normalized.update_feed_url = normalized_feed_url;
         normalized.skipped_update_version = normalized_skipped;
         normalized.ai = normalized_ai;
         normalized.mcp = normalized_mcp;
+        Ok(normalized)
+    }
 
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| CairnError::storage("store lock poisoned"))?;
-        let json = serde_json::to_string(&normalized)?;
+    fn write_locked(guard: &Connection, normalized: &AppSettings) -> CairnResult<()> {
+        let json = serde_json::to_string(normalized)?;
         guard
             .execute(
                 "INSERT INTO app_settings(key, value) VALUES (?1, ?2)
@@ -749,9 +743,46 @@ impl SettingsRepo {
             .execute(
                 "INSERT INTO app_settings(key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![LOCALE_KEY, normalized_locale],
+                params![LOCALE_KEY, normalized.locale],
             )
             .map_err(map_store_err)?;
         Ok(())
+    }
+
+    pub fn get(&self) -> CairnResult<AppSettings> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| CairnError::storage("store lock poisoned"))?;
+        Self::get_locked(&guard)
+    }
+
+    pub fn set(&self, settings: &AppSettings) -> CairnResult<()> {
+        let normalized = Self::normalize_for_save(settings)?;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| CairnError::storage("store lock poisoned"))?;
+        Self::write_locked(&guard, &normalized)
+    }
+
+    /// Atomically update general application settings (theme, locale, air-gapped, updater,
+    /// page size) while preserving existing persisted `ai` and `mcp` sub-configurations so
+    /// saving general preferences never clobbers BYOK AI or MCP server settings.
+    pub fn set_general_preserving_subconfigs(
+        &self,
+        general: &AppSettings,
+    ) -> CairnResult<AppSettings> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| CairnError::storage("store lock poisoned"))?;
+        let existing = Self::get_locked(&guard)?;
+        let mut merged = general.clone();
+        merged.ai = existing.ai;
+        merged.mcp = existing.mcp;
+        let normalized = Self::normalize_for_save(&merged)?;
+        Self::write_locked(&guard, &normalized)?;
+        Ok(normalized)
     }
 }

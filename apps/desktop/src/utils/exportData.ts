@@ -81,19 +81,91 @@ export function quoteQualifiedTableName(
   return parts.map((seg) => quoteSqlIdentifier(seg, engine, spannerDialect)).join(".");
 }
 
+function unwrapTypeModifiers(raw: string): string {
+  let s = raw.trim();
+  // Unwrap ClickHouse Nullable(...) / LowCardinality(...) wrappers iteratively
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const match = /^(?:nullable|lowcardinality)\s*\((.*)\)$/i.exec(s);
+    if (match?.[1]) {
+      s = match[1].trim();
+      changed = true;
+    }
+  }
+  return s;
+}
+
+const NUMERIC_SQL_TYPE_RE =
+  /^(?:unsigned\s+)?(?:(?:tiny|small|medium|big)?int(?:eger)?\d*|u?int\d*|float\d*|double(?:\s+precision)?|real|decimal\d*|bigdecimal|numeric|bignumeric|number|smallmoney|money|(?:small|big)?serial)(?:\s*\([^)]*\))?(?:\s+unsigned)?$/i;
+
+const BOOLEAN_SQL_TYPE_RE = /^(?:bool(?:ean)?|bit(?:\s*\(\s*1\s*\))?)$/i;
+
+const SAFE_SQL_NUMERIC_LITERAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+
+const STRICTLY_TYPED_SQL_ENGINES: ReadonlySet<EngineId> = new Set<EngineId>([
+  "cloud_spanner",
+  "big_query",
+  "click_house",
+  "cassandra",
+  "duck_db",
+  "snowflake",
+  "athena",
+  "oracle",
+  "sql_server",
+]);
+
+/** Returns true if a SQL or Arrow data type name represents a numeric column. */
+export function isNumericSqlType(dataType?: string | null): boolean {
+  if (!dataType) return false;
+  return NUMERIC_SQL_TYPE_RE.test(unwrapTypeModifiers(dataType));
+}
+
+/** Returns true if a SQL or Arrow data type name represents a boolean column. */
+export function isBooleanSqlType(dataType?: string | null): boolean {
+  if (!dataType) return false;
+  return BOOLEAN_SQL_TYPE_RE.test(unwrapTypeModifiers(dataType));
+}
+
+/** Returns true for SQL engines that reject string-quoted literals for numeric/boolean columns. */
+export function isStrictlyTypedSqlEngine(engine?: EngineId): boolean {
+  return engine ? STRICTLY_TYPED_SQL_ENGINES.has(engine) : false;
+}
+
 /**
- * Escape a cell value as a safe SQL literal (or `NULL`).
- * Strips NUL bytes and escapes backslashes for MySQL/MariaDB/TiDB/ClickHouse/BigQuery/Spanner GoogleSQL.
+ * Format a cell value as a safe SQL literal (or `NULL`).
+ * - When `dataType` indicates a numeric or boolean column and `value` is a safe literal
+ *   of that type, emits an unquoted numeric or boolean literal so strongly typed engines
+ *   (Cloud Spanner, BigQuery, ClickHouse, Snowflake, etc.) accept DML without type errors.
+ * - Preserves lossless precision for >15-digit integers without JS Number conversion.
+ * - Falls back to safely escaped single-quoted string literals (stripping NUL bytes and
+ *   escaping backslashes on MySQL/MariaDB/TiDB/ClickHouse/BigQuery/Spanner GoogleSQL).
  */
 export function formatSqlLiteral(
   value: string | null,
   engine?: EngineId,
   spannerDialect?: SpannerDialectKind,
+  dataType?: string | null,
 ): string {
   if (value === null) {
     return "NULL";
   }
-  let safe = value.replace(/\0/g, "");
+  const clean = value.replace(/\0/g, "");
+  if (dataType) {
+    const trimmed = clean.trim();
+    if (isBooleanSqlType(dataType)) {
+      const lower = trimmed.toLowerCase();
+      if (lower === "true" || lower === "1") {
+        return engine === "sql_server" ? "1" : "TRUE";
+      }
+      if (lower === "false" || lower === "0") {
+        return engine === "sql_server" ? "0" : "FALSE";
+      }
+    } else if (isNumericSqlType(dataType) && SAFE_SQL_NUMERIC_LITERAL_RE.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  let safe = clean;
   if (usesBackslashEscapes(engine, spannerDialect)) {
     safe = safe.replace(/\\/g, "\\\\");
   }
@@ -140,6 +212,8 @@ export function exportArrowPage(
     engine?: EngineId;
     spannerDialect?: SpannerDialectKind;
     csvFormulaGuard?: boolean;
+    /** Emit unquoted numeric/boolean literals based on Arrow column types (auto-enabled for strictly typed engines). */
+    typedLiterals?: boolean;
   },
 ): string {
   const cols = page.columns.map((c) => c.name);
@@ -187,6 +261,10 @@ export function exportArrowPage(
 
   const engine = options?.engine ?? "sqlite";
   const spannerDialect = options?.spannerDialect;
+  const useTypedLiterals =
+    options?.typedLiterals !== undefined
+      ? options.typedLiterals
+      : isStrictlyTypedSqlEngine(engine);
   const tableIdent = quoteQualifiedTableName(
     options?.tableName ?? "exported_table",
     engine,
@@ -196,7 +274,14 @@ export function exportArrowPage(
   return page.rows
     .map((row) => {
       const vals = cols
-        .map((_, idx) => formatSqlLiteral(row[idx] ?? null, engine, spannerDialect))
+        .map((_, idx) =>
+          formatSqlLiteral(
+            row[idx] ?? null,
+            engine,
+            spannerDialect,
+            useTypedLiterals ? page.columns[idx]?.typeLabel : undefined,
+          ),
+        )
         .join(", ");
       return `INSERT INTO ${tableIdent} (${colIdents}) VALUES (${vals});`;
     })

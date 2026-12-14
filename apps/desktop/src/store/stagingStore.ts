@@ -1,13 +1,20 @@
 import { create } from "zustand";
 
-import type { EngineId } from "../ipc/tauriClient";
-import { isTransactionalSqlEngine } from "../utils/engineCatalog";
+import type { DecodedArrowColumn, EngineId, RelationalSchema } from "../ipc/tauriClient";
+import { getBeginTransactionSql } from "../utils/engineCatalog";
 import {
   formatSqlLiteral,
   quoteQualifiedTableName,
   quoteSqlIdentifier,
 } from "../utils/exportData";
-import type { SpannerDialectKind } from "../utils/sqlUtils";
+import { type SpannerDialectKind, findTableMeta } from "../utils/sqlUtils";
+
+export interface StagedTransactionSqlOptions {
+  /** When true, tab is already inside an active manual transaction — NEVER emit nested BEGIN/COMMIT. */
+  inManualTx?: boolean | undefined;
+  /** Optional column-name -> SQL/Arrow data type map for type-aware numeric/boolean literal formatting. */
+  columnTypes?: Readonly<Record<string, string>> | undefined;
+}
 
 export interface StagedCellUpdate {
   rowKey: string;
@@ -60,9 +67,58 @@ export interface StagingState {
   toggleRowDelete(del: StagedRowDelete): void;
   clearAll(): void;
   pendingCount(): number;
-  buildTransactionSql(engine: EngineId, spannerDialect?: SpannerDialectKind): string;
+  buildTransactionSql(
+    engine: EngineId,
+    spannerDialect?: SpannerDialectKind,
+    options?: StagedTransactionSqlOptions,
+  ): string;
   exportSnapshot(): StagingSnapshot;
   loadSnapshot(snapshot: StagingSnapshot): void;
+}
+
+/**
+ * Build a column-name -> SQL/Arrow data type map from schema metadata and current Arrow columns
+ * so staged DML formats numeric and boolean literals with type awareness.
+ */
+export function resolveTableColumnTypes(
+  tableName: string,
+  schema?: RelationalSchema | null,
+  pageColumns?: readonly DecodedArrowColumn[] | null,
+): Record<string, string> {
+  const map: Record<string, string> = {};
+  if (pageColumns) {
+    for (const col of pageColumns) {
+      if (col.name && col.typeLabel) {
+        map[col.name.toLowerCase()] = col.typeLabel;
+      }
+    }
+  }
+  const found = findTableMeta(schema ?? null, tableName);
+  if (found) {
+    for (const col of found.table.columns) {
+      if (col.name && col.data_type) {
+        map[col.name.toLowerCase()] = col.data_type;
+      }
+    }
+  }
+  return map;
+}
+
+function lookupColumnType(
+  columnTypes: Readonly<Record<string, string>> | undefined,
+  column: string,
+): string | undefined {
+  if (!columnTypes) return undefined;
+  const direct = columnTypes[column];
+  if (direct !== undefined) return direct;
+  const lower = column.toLowerCase();
+  if (columnTypes[lower] !== undefined) return columnTypes[lower];
+  for (const [key, val] of Object.entries(columnTypes)) {
+    if (key.toLowerCase() === lower) {
+      return val;
+    }
+  }
+  return undefined;
 }
 
 function formatWherePredicate(
@@ -71,6 +127,7 @@ function formatWherePredicate(
   pkValues: Record<string, string | null> | undefined,
   engine: EngineId,
   spannerDialect?: SpannerDialectKind,
+  columnTypes?: Readonly<Record<string, string>>,
 ): string {
   const entries = pkValues ? Object.entries(pkValues) : [];
   if (entries.length > 0) {
@@ -80,12 +137,22 @@ function formatWherePredicate(
         if (val === null) {
           return `${colIdent} IS NULL`;
         }
-        return `${colIdent} = ${formatSqlLiteral(val, engine, spannerDialect)}`;
+        return `${colIdent} = ${formatSqlLiteral(
+          val,
+          engine,
+          spannerDialect,
+          lookupColumnType(columnTypes, col),
+        )}`;
       })
       .join(" AND ");
   }
   const pkIdent = quoteSqlIdentifier(pkColumn, engine, spannerDialect);
-  return `${pkIdent} = ${formatSqlLiteral(pkValue, engine, spannerDialect)}`;
+  return `${pkIdent} = ${formatSqlLiteral(
+    pkValue,
+    engine,
+    spannerDialect,
+    lookupColumnType(columnTypes, pkColumn),
+  )}`;
 }
 
 /** Pure SQL Diff transaction generator for staged edits, inserts, and deletes. */
@@ -96,14 +163,17 @@ export function generateStagedTransactionSql(
   inserts: StagedRowInsert[],
   deletes: StagedRowDelete[],
   spannerDialect?: SpannerDialectKind,
+  options?: StagedTransactionSqlOptions,
 ): string {
   if (updates.length === 0 && inserts.length === 0 && deletes.length === 0) {
     return "";
   }
 
   const tableIdent = quoteQualifiedTableName(tableName, engine, spannerDialect);
-  const wrapTx = isTransactionalSqlEngine(engine);
-  const stmts: string[] = wrapTx ? ["BEGIN;"] : [];
+  const beginSql = options?.inManualTx ? null : getBeginTransactionSql(engine);
+  const wrapTx = beginSql !== null;
+  const columnTypes = options?.columnTypes;
+  const stmts: string[] = beginSql ? [beginSql] : [];
 
   // Group cell updates by rowKey so each modified row produces one atomic UPDATE statement.
   const byRow = new Map<string, StagedCellUpdate[]>();
@@ -125,7 +195,12 @@ export function generateStagedTransactionSql(
     const assignments = rowEdits
       .map(
         (e) =>
-          `${quoteSqlIdentifier(e.column, engine, spannerDialect)} = ${formatSqlLiteral(e.nextValue, engine, spannerDialect)}`,
+          `${quoteSqlIdentifier(e.column, engine, spannerDialect)} = ${formatSqlLiteral(
+            e.nextValue,
+            engine,
+            spannerDialect,
+            lookupColumnType(columnTypes, e.column),
+          )}`,
       )
       .join(", ");
     const whereClause = formatWherePredicate(
@@ -134,6 +209,7 @@ export function generateStagedTransactionSql(
       first.pkValues,
       engine,
       spannerDialect,
+      columnTypes,
     );
     stmts.push(`UPDATE ${tableIdent} SET ${assignments} WHERE ${whereClause};`);
   }
@@ -145,7 +221,9 @@ export function generateStagedTransactionSql(
     }
     const cols = entries.map(([k]) => quoteSqlIdentifier(k, engine, spannerDialect)).join(", ");
     const vals = entries
-      .map(([, v]) => formatSqlLiteral(v, engine, spannerDialect))
+      .map(([k, v]) =>
+        formatSqlLiteral(v, engine, spannerDialect, lookupColumnType(columnTypes, k)),
+      )
       .join(", ");
     stmts.push(`INSERT INTO ${tableIdent} (${cols}) VALUES (${vals});`);
   }
@@ -157,6 +235,7 @@ export function generateStagedTransactionSql(
       del.pkValues,
       engine,
       spannerDialect,
+      columnTypes,
     );
     stmts.push(`DELETE FROM ${tableIdent} WHERE ${whereClause};`);
   }
@@ -293,7 +372,7 @@ export function createStagingStore() {
       return Object.keys(updates).length + inserts.length + Object.keys(deletes).length;
     },
 
-    buildTransactionSql(engine, spannerDialect) {
+    buildTransactionSql(engine, spannerDialect, options) {
       const { tableName, updates, inserts, deletes } = get();
       return generateStagedTransactionSql(
         tableName,
@@ -302,6 +381,7 @@ export function createStagingStore() {
         inserts,
         Object.values(deletes),
         spannerDialect,
+        options,
       );
     },
 

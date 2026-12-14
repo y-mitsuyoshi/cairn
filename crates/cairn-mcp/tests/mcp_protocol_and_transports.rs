@@ -841,3 +841,131 @@ async fn stdio_newline_delimited_jsonrpc_framing() {
     assert_eq!(r3["id"], 3);
     assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 7);
 }
+
+#[tokio::test]
+async fn store_driver_resolver_enforces_air_gap_and_parses_tls_extra_options() {
+    use cairn_core::CairnError;
+    use cairn_mcp::{
+        build_profile_tls_config, profile_tls_strict_tds8, McpDriverResolver, StoreDriverResolver,
+    };
+    use cairn_store::AppSettings;
+
+    let dir = tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let settings = AppSettings {
+        air_gapped: true,
+        ..AppSettings::default()
+    };
+    store.settings().set(&settings).unwrap();
+
+    let resolver = StoreDriverResolver::new(
+        Arc::new(MemoryCredentialProvider::new()),
+        dir.path().join("spill"),
+    )
+    .with_store(store);
+
+    // DuckDB external HTTP profile MUST be blocked when store air_gapped == true
+    let duckdb_profile = ConnectionConfig {
+        profile_id: Uuid::new_v4(),
+        name: "External DuckDB".to_string(),
+        engine: EngineId::DuckDb,
+        environment: EnvironmentTag::Development,
+        read_only: true,
+        host: Some("https://duckdb.example.com/sql".to_string()),
+        port: None,
+        database: None,
+        username: None,
+        file_path: None,
+        tls_enabled: true,
+        ssh_enabled: false,
+        extra_options_json: None,
+        cloud_auth: None,
+    };
+    let err = resolver
+        .open_read_only(&duckdb_profile)
+        .await
+        .err()
+        .expect("air-gapped mode must block external DuckDB HTTP endpoint");
+    assert!(matches!(err, CairnError::PolicyDenied(_)), "got: {err}");
+
+    // TLS extra options (custom CA PEM + tls_strict_tds8) are preserved cleanly
+    let tls_profile = ConnectionConfig {
+        profile_id: Uuid::new_v4(),
+        name: "MSSQL Strict".to_string(),
+        engine: EngineId::SqlServer,
+        environment: EnvironmentTag::Development,
+        read_only: true,
+        host: Some("sql.internal".to_string()),
+        port: Some(1433),
+        database: Some("app".to_string()),
+        username: Some("reader".to_string()),
+        file_path: None,
+        tls_enabled: true,
+        ssh_enabled: false,
+        extra_options_json: Some(
+            serde_json::json!({
+                "caCertPem": "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----",
+                "tlsStrictTds8": true
+            })
+            .to_string(),
+        ),
+        cloud_auth: None,
+    };
+    let tls_cfg = build_profile_tls_config(&tls_profile);
+    assert!(tls_cfg.enabled);
+    assert!(tls_cfg
+        .ca_cert_pem
+        .as_deref()
+        .unwrap()
+        .contains("BEGIN CERTIFICATE"));
+    assert!(profile_tls_strict_tds8(&tls_profile));
+}
+
+#[tokio::test]
+async fn streamable_http_enforces_concurrent_connection_cap() {
+    use cairn_mcp::MAX_MCP_HTTP_CONCURRENT_CONNECTIONS;
+
+    let dir = tempdir().unwrap();
+    let store = Store::open_in_memory().unwrap();
+    let server = Arc::new(McpServer::new(
+        store,
+        Arc::new(MemoryCredentialProvider::new()),
+        Arc::new(DefaultSafetyPolicy::new()),
+        McpAccessConfig::default(),
+        dir.path().join("spill"),
+    ));
+    let token = generate_bearer_token().unwrap();
+    let token_slot = Arc::new(std::sync::RwLock::new(Some(token)));
+    let handle = start_http_server(
+        server,
+        McpHttpServerConfig {
+            port: 0,
+            bearer_token: token_slot,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Hold MAX_MCP_HTTP_CONCURRENT_CONNECTIONS idle TCP sockets open (not sending headers yet)
+    let mut held_sockets = Vec::with_capacity(MAX_MCP_HTTP_CONCURRENT_CONNECTIONS);
+    for _ in 0..MAX_MCP_HTTP_CONCURRENT_CONNECTIONS {
+        let s = TcpStream::connect(handle.bound_addr).await.unwrap();
+        held_sockets.push(s);
+    }
+    // Give the accept loop a moment to acquire all permits
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // One additional connection must receive 503 Service Unavailable immediately
+    let (status, _head, body) = send_raw_http(
+        handle.bound_addr,
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .await;
+    assert_eq!(
+        status, 503,
+        "expected 503 when semaphore saturated, body={body}"
+    );
+
+    drop(held_sockets);
+    handle.shutdown().await;
+}

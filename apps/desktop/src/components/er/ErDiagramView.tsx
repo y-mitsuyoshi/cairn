@@ -351,6 +351,9 @@ export function ErDiagramView({
         ctx.drawImage(img, 0, 0, width, height);
         canvas.toBlob((pngBlob) => {
           URL.revokeObjectURL(url);
+          // Release up to 8192x8192 RGBA GPU/backing-store memory immediately after encoding
+          canvas.width = 0;
+          canvas.height = 0;
           if (!pngBlob) return;
           const pngUrl = URL.createObjectURL(pngBlob);
           const anchor = document.createElement("a");

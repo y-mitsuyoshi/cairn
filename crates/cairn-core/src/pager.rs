@@ -41,7 +41,8 @@ use crate::lexer::{format_sql_literal, quote_sql_identifier};
 const WRITE_BUF_CAPACITY: usize = 64 * 1024;
 const JS_MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
 const PID_DIR_PREFIX: &str = "pid-";
-const MAX_CACHED_BATCHES: usize = 2;
+const MAX_CACHED_BATCHES: usize = 1;
+const MAX_CACHED_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 /// Output format for full-dataset streaming export from Arrow IPC / NDJSON spill files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,19 +123,23 @@ pub fn pid_spill_dir(base_dir: &Path) -> PathBuf {
     }
 }
 
-/// Check whether `meta` (obtained via `fs::symlink_metadata`) represents a symlink or, on
-/// Windows, an NTFS reparse point / directory junction (`FILE_ATTRIBUTE_REPARSE_POINT = 0x0400`).
+/// Check whether `meta` (obtained via `fs::symlink_metadata`) represents a symbolic link or,
+/// on Windows, a directory junction / name-surrogate reparse point.
+///
+/// Uses Rust's safe `std::fs::FileType` classification rather than raw `FILE_ATTRIBUTE_REPARSE_POINT`
+/// (`0x0400`) so benign Windows reparse points — MSIX WOF / `AppExecLink`, CompactOS `System32`
+/// binaries, and OneDrive Files On-Demand cloud placeholders — are NOT falsely rejected while
+/// symbolic links (`IO_REPARSE_TAG_SYMLINK`) and NTFS directory junctions (`IO_REPARSE_TAG_MOUNT_POINT`)
+/// remain strictly blocked.
 pub fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    let ft = meta.file_type();
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        ft.is_symlink() || (!ft.is_file() && !ft.is_dir())
     }
     #[cfg(not(windows))]
     {
-        meta.file_type().is_symlink()
+        ft.is_symlink()
     }
 }
 
@@ -281,9 +286,9 @@ fn apply_windows_owner_only_dir_acl(dir: &Path) -> CairnResult<()> {
     }
 
     let meta = fs::symlink_metadata(dir)?;
-    if is_symlink_or_reparse_point(&meta) {
+    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
         return Err(CairnError::storage(format!(
-            "refusing to apply ACL to symlink/reparse directory `{}`",
+            "refusing to apply ACL to symlink/junction or non-directory `{}`",
             dir.display()
         )));
     }
@@ -514,7 +519,7 @@ fn is_process_alive(pid: u32) -> bool {
 fn is_spill_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| matches!(ext, "arrow" | "ndjson" | "idx"))
+        .is_some_and(|ext| matches!(ext, "arrow" | "ndjson" | "idx" | "duckdb" | "wal"))
 }
 
 fn should_delete_by_age(meta: &fs::Metadata, now: SystemTime, max_age: Duration) -> bool {
@@ -726,11 +731,23 @@ impl ArrowPageHandle {
         Ok(FileReader::try_new(file, Some(vec![column_index]))?)
     }
 
+    /// Release cached Arrow `RecordBatch` buffers and close the cached file handle so
+    /// inactive tabs consume minimal RAM and zero open OS file descriptors. Subsequent
+    /// `read_slice_ipc` calls transparently reopen the spill file on demand.
+    pub fn evict_cache(&self) {
+        if let Ok(mut guard) = self.reader_state.lock() {
+            guard.lru_batches.clear();
+            guard.lru_batches.shrink_to_fit();
+            let _ = guard.reader.take();
+        }
+    }
+
     /// Extract `[offset .. offset + limit)` rows and serialize ONLY that viewport slice
     /// as an Arrow IPC Stream byte buffer for Tauri Binary IPC transfer.
     ///
-    /// Uses `O(log B)` `partition_point` lookup over prefix-sum batch offsets and a 2-batch
-    /// LRU cache so consecutive virtual scroll slices within a 4,096-row batch serve from RAM.
+    /// Uses `O(log B)` `partition_point` lookup over prefix-sum batch offsets and a byte-capped
+    /// LRU cache (`MAX_CACHED_BATCHES`, `MAX_CACHED_BATCH_BYTES`) so consecutive virtual scroll
+    /// slices serve quickly without retaining oversized wide-column batches in RAM.
     pub fn read_slice_ipc(&self, offset: u64, limit: usize) -> CairnResult<Vec<u8>> {
         let mut out_bytes = Vec::new();
         let mut stream_writer = StreamWriter::try_new(&mut out_bytes, &self.schema)?;
@@ -783,8 +800,25 @@ impl ArrowPageHandle {
                     .next()
                     .transpose()?
                     .ok_or_else(|| CairnError::internal("unexpected end of arrow IPC file"))?;
-                state.lru_batches.insert(0, (batch_idx, decoded.clone()));
-                state.lru_batches.truncate(MAX_CACHED_BATCHES);
+                let batch_mem = decoded.get_array_memory_size();
+                if batch_mem <= MAX_CACHED_BATCH_BYTES {
+                    state.lru_batches.insert(0, (batch_idx, decoded.clone()));
+                    state.lru_batches.truncate(MAX_CACHED_BATCHES);
+                    while state.lru_batches.len() > 1 {
+                        let total_mem: usize = state
+                            .lru_batches
+                            .iter()
+                            .map(|(_, b)| b.get_array_memory_size())
+                            .sum();
+                        if total_mem <= MAX_CACHED_BATCH_BYTES {
+                            break;
+                        }
+                        state.lru_batches.pop();
+                    }
+                } else {
+                    // Wide batch exceeds per-handle cache budget: drop promptly after slicing.
+                    state.lru_batches.clear();
+                }
                 decoded
             };
 
@@ -1185,6 +1219,14 @@ impl NdjsonPageHandle {
         })
     }
 
+    /// Close cached file handles and release read buffers for idle handles; subsequent
+    /// slice reads reopen the `.ndjson` and `.idx` files transparently.
+    pub fn evict_cache(&self) {
+        if let Ok(mut guard) = self.readers.lock() {
+            let _ = guard.take();
+        }
+    }
+
     /// Read `[offset .. offset + limit)` lines directly into a single UTF-8 NDJSON byte buffer
     /// without intermediate `Vec<String>` allocations.
     pub fn read_slice_bytes(&self, offset: u64, limit: usize) -> CairnResult<Vec<u8>> {
@@ -1193,7 +1235,7 @@ impl NdjsonPageHandle {
         }
 
         self.with_seeked_reader(offset, |reader| {
-            let mut out = Vec::with_capacity(limit.min(1024) * 128);
+            let mut out = Vec::with_capacity(limit.min(256) * 128);
             for _ in 0..limit {
                 let n = reader.read_until(b'\n', &mut out)?;
                 if n == 0 {

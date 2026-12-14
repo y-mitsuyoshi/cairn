@@ -419,4 +419,35 @@ describe("Cloudflare Worker release download & auto-updater feed", () => {
     );
     expect(postResp.status).toBe(405);
   });
+
+  it("never serves stable GitHub or bundled metadata/binaries when ?channel=beta has no R2 beta artifact", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(SAMPLE_DOWNLOADS_JSON, { status: 200 }));
+    const env: CairnWorkerEnv = {
+      ASSETS: createMockAssets({
+        "/downloads.json": { body: SAMPLE_DOWNLOADS_JSON, contentType: "application/json" },
+      }),
+      GITHUB_REPO: "y-mitsuyoshi/cairn",
+      RELEASES_BUCKET: createMockR2({
+        "latest/downloads.json": SAMPLE_DOWNLOADS_JSON,
+        "latest/cairn-windows-x64-setup.exe": new Uint8Array([1, 2, 3]),
+      }),
+    };
+
+    const metaResp = await worker.fetch!(
+      new Request("https://cairn.example.com/api/downloads.json?channel=beta"),
+      env,
+      createMockCtx(),
+    );
+    expect(metaResp.status).toBe(404);
+
+    const binResp = await worker.fetch!(
+      new Request("https://cairn.example.com/download/cairn-windows-x64-setup.exe?channel=beta"),
+      env,
+      createMockCtx(),
+    );
+    expect(binResp.status).toBe(404);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });

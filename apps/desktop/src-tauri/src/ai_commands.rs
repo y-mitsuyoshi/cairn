@@ -52,7 +52,10 @@ pub const MAX_AI_EXPLAIN_SUMMARY_BYTES: usize = 16 * 1024;
 /// Hard cap on serialized schema-only metadata injected into the AI system prompt (24 KiB).
 pub const MAX_AI_SCHEMA_CONTEXT_BYTES: usize = 24 * 1024;
 
-const AI_TEST_CONNECTION_MAX_TOKENS: u32 = 16;
+/// Output token budget for connection probe requests.
+/// Must be large enough for thinking/reasoning models (e.g. Gemini 2.5 Flash/Pro, OpenAI o4-mini)
+/// whose internal thinking tokens count toward `maxOutputTokens` / `max_completion_tokens`.
+pub const AI_TEST_CONNECTION_MAX_TOKENS: u32 = 256;
 const AI_TEST_CONNECTION_TIMEOUT_MS: u64 = 15_000;
 const AI_KV_SCAN_SAMPLE_COUNT: u32 = 50;
 const AI_KV_MAX_PREFIX_GROUPS: usize = 40;
@@ -1120,7 +1123,7 @@ fn validate_bounded_optional<'a>(
 
 fn sanitize_chat_history(history: &[AiChatMessage]) -> CairnResult<Vec<AiChatMessage>> {
     let start = history.len().saturating_sub(MAX_AI_HISTORY_TURNS);
-    let mut sanitized = Vec::with_capacity(history.len().saturating_sub(start));
+    let mut sanitized: Vec<AiChatMessage> = Vec::with_capacity(history.len().saturating_sub(start));
     for msg in &history[start..] {
         let role = msg.role.trim().to_ascii_lowercase();
         if role != "user" && role != "assistant" {
@@ -1138,10 +1141,45 @@ fn sanitize_chat_history(history: &[AiChatMessage]) -> CairnResult<Vec<AiChatMes
                 "AI chat history message exceeds maximum allowed size of {MAX_AI_HISTORY_MESSAGE_BYTES} bytes"
             )));
         }
+        // Providers such as Anthropic and Bedrock require conversation history to start with
+        // a `user` turn and strictly alternate `user` / `assistant`.
+        if sanitized.is_empty() && role != "user" {
+            continue;
+        }
+        if let Some(prev) = sanitized.last_mut() {
+            if prev.role == role {
+                if role == "user" {
+                    // Replace an earlier unanswered (failed) `user` turn with the latest `user` turn
+                    // so retry after an error never sends consecutive `user` roles (HTTP 400).
+                    prev.content = content.to_string();
+                } else {
+                    // Keep consecutive `assistant` content bounded and valid within the cap.
+                    if prev
+                        .content
+                        .len()
+                        .saturating_add(2)
+                        .saturating_add(content.len())
+                        <= MAX_AI_HISTORY_MESSAGE_BYTES
+                    {
+                        prev.content.push_str("\n\n");
+                        prev.content.push_str(content);
+                    } else {
+                        prev.content = content.to_string();
+                    }
+                }
+                continue;
+            }
+        }
         sanitized.push(AiChatMessage {
             role,
             content: content.to_string(),
         });
+    }
+    // `ai_assist_impl` always appends the new `user` prompt right after sanitized history.
+    // Drop any trailing unanswered `user` turn left over from a prior failed request so the
+    // final payload strictly alternates `user -> assistant -> ... -> user`.
+    while sanitized.last().is_some_and(|m| m.role == "user") {
+        sanitized.pop();
     }
     Ok(sanitized)
 }
@@ -1425,4 +1463,44 @@ pub async fn ai_assist(
     request: AiAssistRequest,
 ) -> Result<AiAssistResponse, IpcError> {
     ai_assist_impl(&state, request).await.map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_connection_token_budget_accommodates_reasoning_models() {
+        const { assert!(AI_TEST_CONNECTION_MAX_TOKENS >= 256) };
+    }
+
+    #[test]
+    fn sanitize_chat_history_drops_trailing_and_consecutive_unanswered_user_turns() {
+        let history = vec![
+            AiChatMessage::assistant("orphaned leading assistant"),
+            AiChatMessage::user("failed first attempt"),
+            AiChatMessage::user("successful question"),
+            AiChatMessage::assistant("helpful answer"),
+            AiChatMessage::user("unanswered failed follow-up"),
+        ];
+        let sanitized = sanitize_chat_history(&history).expect("valid history");
+        assert_eq!(sanitized.len(), 2);
+        assert_eq!(sanitized[0].role, "user");
+        assert_eq!(sanitized[0].content, "successful question");
+        assert_eq!(sanitized[1].role, "assistant");
+        assert_eq!(sanitized[1].content, "helpful answer");
+    }
+
+    #[test]
+    fn sanitize_chat_history_merges_consecutive_assistant_turns() {
+        let history = vec![
+            AiChatMessage::user("q1"),
+            AiChatMessage::assistant("part 1"),
+            AiChatMessage::assistant("part 2"),
+        ];
+        let sanitized = sanitize_chat_history(&history).expect("valid history");
+        assert_eq!(sanitized.len(), 2);
+        assert_eq!(sanitized[1].role, "assistant");
+        assert_eq!(sanitized[1].content, "part 1\n\npart 2");
+    }
 }

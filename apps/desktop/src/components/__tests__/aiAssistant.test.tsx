@@ -566,7 +566,9 @@ describe("Round-6 BYOK AI Assistant UI & Store", () => {
     });
 
     // Now test aiAutoRunReadOnly: enable it and send a single READ generate_query -> MUST auto-run
-    store.getState().setAiAutoRunReadOnly(true);
+    act(() => {
+      store.getState().setAiAutoRunReadOnly(true);
+    });
     nextResponse = {
       reply: "Top 10 recent orders:",
       suggestedQueries: [
@@ -675,9 +677,12 @@ describe("Round-6 BYOK AI Assistant UI & Store", () => {
     ) as HTMLButtonElement | undefined;
     expect(sendBtn?.disabled).toBe(true);
 
-    const res = await store.getState().sendAiAssist({
-      taskKind: "chat",
-      prompt: "Hello",
+    let res: AiAssistResponse | null = null;
+    await act(async () => {
+      res = await store.getState().sendAiAssist({
+        taskKind: "chat",
+        prompt: "Hello",
+      });
     });
     expect(res).toBeNull();
     expect(aiAssistSpy).not.toHaveBeenCalled();

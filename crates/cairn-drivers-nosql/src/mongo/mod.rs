@@ -38,7 +38,7 @@ use crate::ensure_rustls_ring_provider;
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Document];
 const KILL_OP_MAX_RETRIES: usize = 5;
 const KILL_OP_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-const COUNT_CONCURRENCY: usize = 8;
+const COUNT_CONCURRENCY: usize = 4;
 const INSERT_BATCH_CHUNK_SIZE: usize = 1_000;
 
 /// Default `maxTimeMS` applied when caller omits an explicit timeout.
@@ -106,6 +106,16 @@ pub async fn build_mongo_client_options(opts: &MongoConnectOptions) -> CairnResu
     }
     if client_opts.server_selection_timeout.is_none() || opts.connect_timeout_ms.is_some() {
         client_opts.server_selection_timeout = Some(connect_timeout);
+    }
+    // Desktop-appropriate pool caps: prevent default 10-100 connections/node & unbounded idle sockets.
+    if client_opts.max_pool_size.is_none() {
+        client_opts.max_pool_size = Some(4);
+    }
+    if client_opts.min_pool_size.is_none() {
+        client_opts.min_pool_size = Some(0);
+    }
+    if client_opts.max_idle_time.is_none() {
+        client_opts.max_idle_time = Some(Duration::from_secs(60));
     }
 
     if opts.tls_enabled && !matches!(client_opts.tls, Some(Tls::Enabled(_))) {

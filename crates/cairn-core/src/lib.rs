@@ -41,6 +41,7 @@ pub use ai::{
 };
 pub use ai::{
     build_ai_system_prompt, extract_and_classify_queries, is_loopback_ai_endpoint,
+    is_openai_reasoning_model, normalize_alternating_messages, normalize_gemini_model_id,
     redact_ai_error_text, AiChatMessage, AiChatRequest, AiChatResponse, AiCredentials,
     AiProviderId, AiQuerySafety, AiRequestConfig, AiSuggestedQuery, AiTaskKind, AiUsage,
     ANTHROPIC_API_VERSION, DEFAULT_AI_MAX_TOKENS, DEFAULT_AI_TIMEOUT_MS, MAX_AI_REQUEST_MAX_TOKENS,

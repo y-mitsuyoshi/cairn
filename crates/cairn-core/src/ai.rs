@@ -11,6 +11,7 @@
 //! safety classifier, error redactor, and Air-Gap loopback guard are always compiled.
 //! Async HTTP/TLS wire execution is gated behind `#[cfg(feature = "http-tls")]`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
@@ -1228,6 +1229,83 @@ fn classify_memcached_block(query: &str) -> (AiQuerySafety, bool) {
     (overall, can_auto_run)
 }
 
+/// Returns `true` when an OpenAI model uses the newer/reasoning Chat Completions schema
+/// requiring `"max_completion_tokens"` instead of `"max_tokens"` (case-insensitive; supports
+/// optional provider prefix like `"openai/o4-mini"`).
+pub fn is_openai_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    bare == "o1"
+        || bare.starts_with("o1-")
+        || bare == "o3"
+        || bare.starts_with("o3-")
+        || bare == "o4"
+        || bare.starts_with("o4-")
+        || bare == "gpt-5"
+        || bare.starts_with("gpt-5-")
+        || bare.starts_with("gpt-5.")
+}
+
+/// Normalize a user-supplied Gemini model identifier by stripping any leading `/` or
+/// `"models/"` resource prefix (case-insensitive), e.g. `"models/gemini-2.5-flash"` ->
+/// `"gemini-2.5-flash"`, preventing `/v1beta/models/models/...` 404 errors.
+pub fn normalize_gemini_model_id(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some(stripped) = s.strip_prefix('/') {
+        s = stripped;
+    }
+    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("models/") {
+        s = &s[7..];
+    }
+    s.trim().to_string()
+}
+
+/// Normalize conversation history for providers enforcing strict alternating `user`/`assistant`
+/// turns (Anthropic Messages, Amazon Bedrock Converse, Google Gemini):
+/// - Trims role names and skips empty messages.
+/// - Drops leading `"assistant"` turns so the conversation always begins with `"user"`.
+/// - Coalesces consecutive same-role messages cleanly (deduplicating identical retries and
+///   joining distinct consecutive messages with `"\n\n"`).
+pub fn normalize_alternating_messages(messages: &[AiChatMessage]) -> Vec<AiChatMessage> {
+    let mut normalized: Vec<AiChatMessage> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let role = msg.role.trim();
+        let trimmed_content = msg.content.trim();
+        if trimmed_content.is_empty() || (role != "user" && role != "assistant") {
+            continue;
+        }
+        if normalized.is_empty() && role == "assistant" {
+            continue;
+        }
+        if let Some(last) = normalized.last_mut() {
+            if last.role == role {
+                if last.content.trim() != trimmed_content {
+                    last.content.push_str("\n\n");
+                    last.content.push_str(&msg.content);
+                }
+                continue;
+            }
+        }
+        normalized.push(AiChatMessage {
+            role: role.to_string(),
+            content: msg.content.clone(),
+        });
+    }
+    normalized
+}
+
+#[cfg(feature = "http-tls")]
+fn is_gemini_2_5_flash_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("gemini-2.5-flash")
+}
+
+#[cfg(feature = "http-tls")]
+fn is_gemini_2_5_pro_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("gemini-2.5-pro")
+}
+
 /// Scrub any literal credentials present in `credentials` and run `Redactor::redact` so
 /// upstream provider error messages can NEVER leak API keys or AWS secrets.
 pub fn redact_ai_error_text(raw: &str, credentials: &AiCredentials) -> String {
@@ -1290,7 +1368,12 @@ pub fn build_ai_http_call_with_amz_date(
     amz_date: &str,
 ) -> CairnResult<PreparedAiHttpCall> {
     validate_ai_chat_request(request)?;
-    let effective_model = validate_effective_model(config.effective_model())?;
+    let raw_model: Cow<'_, str> = if config.provider == AiProviderId::Gemini {
+        Cow::Owned(normalize_gemini_model_id(config.effective_model()))
+    } else {
+        Cow::Borrowed(config.effective_model())
+    };
+    let effective_model = validate_effective_model(&raw_model)?;
     let max_tokens = config.effective_max_tokens();
     let timeout = config.effective_timeout();
 
@@ -1598,12 +1681,17 @@ fn build_anthropic_request(
         format!("{base_path}/v1/messages")
     };
 
-    let messages: Vec<serde_json::Value> = request
-        .messages
+    let normalized_messages = normalize_alternating_messages(&request.messages);
+    if normalized_messages.is_empty() {
+        return Err(CairnError::invalid_input(
+            "AI chat request must contain at least one user message",
+        ));
+    }
+    let messages: Vec<serde_json::Value> = normalized_messages
         .iter()
         .map(|m| {
             serde_json::json!({
-                "role": m.role.trim(),
+                "role": m.role,
                 "content": m.content,
             })
         })
@@ -1670,11 +1758,16 @@ fn build_openai_request(
         }));
     }
 
-    let body = serde_json::to_string(&serde_json::json!({
-        "model": model,
-        "max_tokens": max_tokens,
-        "messages": messages,
-    }))?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("model".to_string(), serde_json::json!(model));
+    let token_field = if is_openai_reasoning_model(model) {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    payload.insert(token_field.to_string(), serde_json::json!(max_tokens));
+    payload.insert("messages".to_string(), serde_json::Value::Array(messages));
+    let body = serde_json::to_string(&serde_json::Value::Object(payload))?;
 
     let mut req = HttpRequest::post(path)
         .header("Accept", "application/json")
@@ -1694,18 +1787,24 @@ fn build_gemini_request(
     request: &AiChatRequest,
 ) -> CairnResult<HttpRequest> {
     let api_key = require_api_key(AiProviderId::Gemini, credentials)?;
-    let encoded_model = percent_encode_path_segment(model);
+    let clean_model = normalize_gemini_model_id(model);
+    let encoded_model = percent_encode_path_segment(&clean_model);
     let path = if base_path.ends_with("/v1beta") {
         format!("{base_path}/models/{encoded_model}:generateContent")
     } else {
         format!("{base_path}/v1beta/models/{encoded_model}:generateContent")
     };
 
-    let contents: Vec<serde_json::Value> = request
-        .messages
+    let normalized_messages = normalize_alternating_messages(&request.messages);
+    if normalized_messages.is_empty() {
+        return Err(CairnError::invalid_input(
+            "AI chat request must contain at least one user message",
+        ));
+    }
+    let contents: Vec<serde_json::Value> = normalized_messages
         .iter()
         .map(|m| {
-            let gemini_role = if m.role.trim() == "assistant" {
+            let gemini_role = if m.role == "assistant" {
                 "model"
             } else {
                 "user"
@@ -1727,11 +1826,29 @@ fn build_gemini_request(
         );
     }
     payload.insert("contents".to_string(), serde_json::Value::Array(contents));
+
+    let mut generation_config = serde_json::Map::new();
+    if is_gemini_2_5_flash_model(&clean_model) && max_tokens <= 256 {
+        generation_config.insert("maxOutputTokens".to_string(), serde_json::json!(max_tokens));
+        // Disable hidden thinking budget for tiny connection-probe/ping calls on Gemini 2.5 Flash
+        // so thinking tokens cannot exhaust the output budget before emitting visible text.
+        generation_config.insert(
+            "thinkingConfig".to_string(),
+            serde_json::json!({ "thinkingBudget": 0 }),
+        );
+    } else if is_gemini_2_5_pro_model(&clean_model) && max_tokens < 512 {
+        // Gemini 2.5 Pro requires thinking to remain enabled; ensure enough output tokens for
+        // short connection-probe/ping requests so thinking tokens do not starve the visible reply.
+        generation_config.insert(
+            "maxOutputTokens".to_string(),
+            serde_json::json!(max_tokens.max(512)),
+        );
+    } else {
+        generation_config.insert("maxOutputTokens".to_string(), serde_json::json!(max_tokens));
+    }
     payload.insert(
         "generationConfig".to_string(),
-        serde_json::json!({
-            "maxOutputTokens": max_tokens,
-        }),
+        serde_json::Value::Object(generation_config),
     );
 
     let body = serde_json::to_string(&serde_json::Value::Object(payload))?;
@@ -1781,12 +1898,17 @@ fn build_bedrock_request(
     let sigv4_double_encoded_model = encoded_model.replace('%', "%25");
     let sigv4_path = format!("{base_path}/model/{sigv4_double_encoded_model}/converse");
 
-    let messages: Vec<serde_json::Value> = request
-        .messages
+    let normalized_messages = normalize_alternating_messages(&request.messages);
+    if normalized_messages.is_empty() {
+        return Err(CairnError::invalid_input(
+            "AI chat request must contain at least one user message",
+        ));
+    }
+    let messages: Vec<serde_json::Value> = normalized_messages
         .iter()
         .map(|m| {
             serde_json::json!({
-                "role": m.role.trim(),
+                "role": m.role,
                 "content": [{ "text": m.content }],
             })
         })
@@ -1915,37 +2037,82 @@ fn parse_openai_json(json: &serde_json::Value) -> CairnResult<(String, Option<Ai
 
 #[cfg(feature = "http-tls")]
 fn parse_gemini_json(json: &serde_json::Value) -> CairnResult<(String, Option<AiUsage>)> {
-    let parts = json
+    let first_candidate = json
         .get("candidates")
         .and_then(serde_json::Value::as_array)
         .and_then(|arr| arr.first())
-        .and_then(|cand| cand.get("content"))
-        .and_then(|c| c.get("parts"))
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            CairnError::protocol("Gemini response missing `candidates[0].content.parts`")
-        })?;
+        .ok_or_else(|| CairnError::protocol("Gemini response missing `candidates[0]`"))?;
 
-    let texts: Vec<&str> = parts
-        .iter()
-        .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
-        .collect();
-    if texts.is_empty() {
+    let finish_reason = first_candidate
+        .get("finishReason")
+        .and_then(serde_json::Value::as_str);
+
+    let parts = first_candidate
+        .get("content")
+        .and_then(|c| c.get("parts"))
+        .and_then(serde_json::Value::as_array);
+
+    let mut visible_texts: Vec<&str> = Vec::new();
+    let mut thought_texts: Vec<&str> = Vec::new();
+    if let Some(parts) = parts {
+        for part in parts {
+            if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
+                if text.is_empty() {
+                    continue;
+                }
+                let is_thought = part
+                    .get("thought")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if is_thought {
+                    thought_texts.push(text);
+                } else {
+                    visible_texts.push(text);
+                }
+            }
+        }
+    }
+
+    let reply = if !visible_texts.is_empty() {
+        visible_texts.join("\n")
+    } else if finish_reason == Some("MAX_TOKENS") {
+        return Err(CairnError::protocol(
+            "Gemini response reached maxOutputTokens before emitting visible text (thinking tokens exhausted the budget); increase max_tokens",
+        ));
+    } else if !thought_texts.is_empty() {
+        thought_texts.join("\n")
+    } else if let Some(reason) = finish_reason {
+        return Err(CairnError::protocol(format!(
+            "Gemini response contained no text parts (finishReason: {reason})"
+        )));
+    } else if parts.is_none() {
+        return Err(CairnError::protocol(
+            "Gemini response missing `candidates[0].content.parts`",
+        ));
+    } else {
         return Err(CairnError::protocol(
             "Gemini response contained no text parts",
         ));
-    }
+    };
 
-    let usage = json.get("usageMetadata").map(|u| AiUsage {
-        input_tokens: u
+    let usage = json.get("usageMetadata").map(|u| {
+        let prompt_tokens = u
             .get("promptTokenCount")
-            .and_then(serde_json::Value::as_u64),
-        output_tokens: u
+            .and_then(serde_json::Value::as_u64);
+        let output_tokens = u
             .get("candidatesTokenCount")
-            .and_then(serde_json::Value::as_u64),
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                u.get("thoughtsTokenCount")
+                    .and_then(serde_json::Value::as_u64)
+            });
+        AiUsage {
+            input_tokens: prompt_tokens,
+            output_tokens,
+        }
     });
 
-    Ok((texts.join("\n"), usage))
+    Ok((reply, usage))
 }
 
 #[cfg(feature = "http-tls")]

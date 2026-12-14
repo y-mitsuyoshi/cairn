@@ -8,14 +8,6 @@ use cairn_core::{CairnError, CairnResult, EngineId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[cfg_attr(not(windows), allow(dead_code))]
-const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn is_windows_reparse_point(file_attributes: u32) -> bool {
-    (file_attributes & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
-}
-
 fn verify_regular_non_symlink_file(path: &Path, label: &str) -> CairnResult<()> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
@@ -25,22 +17,11 @@ fn verify_regular_non_symlink_file(path: &Path, label: &str) -> CairnResult<()> 
         }
     })?;
 
-    if meta.file_type().is_symlink() {
+    if cairn_core::is_symlink_or_reparse_point(&meta) {
         return Err(CairnError::policy_denied(format!(
-            "{label} `{}` must not be a symbolic link",
+            "{label} `{}` must not be a symbolic link or directory junction",
             path.display()
         )));
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if is_windows_reparse_point(meta.file_attributes()) {
-            return Err(CairnError::policy_denied(format!(
-                "{label} `{}` must not be a Windows reparse point or junction",
-                path.display()
-            )));
-        }
     }
 
     if !meta.file_type().is_file() {
@@ -122,7 +103,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn verify_manifest_accepts_regular_file_and_rejects_directory_and_reparse_flag() {
+    fn verify_manifest_accepts_regular_file_and_rejects_directory() {
         let dir = tempdir().unwrap();
         let file_path = dir.path().join("plugin.bin");
         let mut f = File::create(&file_path).unwrap();
@@ -150,13 +131,6 @@ mod tests {
             verify_plugin_manifest(&dir_manifest, false),
             Err(CairnError::NotFound(_))
         ));
-
-        // Windows reparse point bit check
-        assert!(is_windows_reparse_point(
-            WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT
-        ));
-        assert!(is_windows_reparse_point(0x0410));
-        assert!(!is_windows_reparse_point(0x0020));
     }
 
     #[cfg(unix)]

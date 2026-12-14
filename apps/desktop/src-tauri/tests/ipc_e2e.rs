@@ -615,6 +615,7 @@ async fn tauri_ipc_spanner_sidecar_resolution_and_connect() {
         Some(false),
         Some(false),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1071,6 +1072,7 @@ async fn tauri_ipc_format_explain_ddl_ping_ro_toggle_export_history_and_known_ho
         "SELECT * FROM accounts WHERE id = 1".to_string(),
         Some(false),
         Some(false),
+        None,
         None,
     )
     .await
@@ -1818,6 +1820,7 @@ async fn tauri_ipc_clear_secrets_disk_export_and_explain_guards() {
         Some(false),
         Some(false),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1829,6 +1832,7 @@ async fn tauri_ipc_clear_secrets_disk_export_and_explain_guards() {
         "SELECT * FROM ledger".to_string(),
         Some(true),
         Some(false),
+        None,
         None,
     )
     .await
@@ -3559,6 +3563,159 @@ async fn tauri_ipc_ai_assist_sends_schema_only_zero_rows_and_classifies_queries(
         .unwrap_err(),
         CairnError::InvalidInput(_)
     ));
+
+    disconnect_source_impl(&state, conn.connection_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn tauri_ipc_update_app_settings_preserves_ai_and_mcp_config() {
+    let dir = tempdir().unwrap();
+    let state = AppState::in_memory_for_test(dir.path().join("spill")).unwrap();
+
+    // Persist custom BYOK AI and MCP settings first.
+    let mut seeded = get_app_settings_impl(&state).unwrap();
+    seeded.ai = cairn_store::AiSettings {
+        provider: "gemini".to_string(),
+        model: "gemini-2.5-flash".to_string(),
+        base_url: None,
+        aws_region: "ap-northeast-1".to_string(),
+        aws_access_key_id: None,
+        max_tokens: 4096,
+        include_schema_context: false,
+    };
+    seeded.mcp = cairn_store::McpSettings {
+        port: 48123,
+        allowed_profile_ids: vec![uuid::Uuid::new_v4().to_string()],
+        include_production_profiles: true,
+        max_rows: 250,
+    };
+    state.store.settings().set(&seeded).unwrap();
+
+    // Simulate general Settings UI payload omitting `ai` and `mcp` entirely while toggling
+    // theme, locale, Air-Gapped mode, and updater preferences.
+    let ui_payload: cairn_desktop_lib::commands::UpdateAppSettingsPayload = serde_json::from_str(
+        r#"{
+            "air_gapped": true,
+            "default_page_size": 500,
+            "theme": "light",
+            "locale": "ja",
+            "auto_check_updates": false,
+            "update_channel": "beta",
+            "update_feed_url": null,
+            "skipped_update_version": "0.2.1"
+        }"#,
+    )
+    .unwrap();
+    cairn_desktop_lib::commands::update_app_settings_payload_impl(&state, ui_payload).unwrap();
+
+    let after_ui = get_app_settings_impl(&state).unwrap();
+    assert!(after_ui.air_gapped);
+    assert_eq!(after_ui.default_page_size, 500);
+    assert_eq!(after_ui.theme, "light");
+    assert_eq!(after_ui.locale, "ja");
+    assert!(!after_ui.auto_check_updates);
+    assert_eq!(after_ui.update_channel, "beta");
+    assert_eq!(after_ui.update_feed_url, None);
+    assert_eq!(after_ui.skipped_update_version.as_deref(), Some("0.2.1"));
+    assert_eq!(after_ui.ai, seeded.ai, "BYOK AI settings must NOT be wiped");
+    assert_eq!(after_ui.mcp, seeded.mcp, "MCP settings must NOT be wiped");
+
+    // Also verify `update_app_settings_impl` with `..AppSettings::default()` preserves AI & MCP.
+    update_app_settings_impl(
+        &state,
+        AppSettings {
+            air_gapped: false,
+            theme: "dark".to_string(),
+            ..AppSettings::default()
+        },
+    )
+    .unwrap();
+    let after_impl = get_app_settings_impl(&state).unwrap();
+    assert!(!after_impl.air_gapped);
+    assert_eq!(after_impl.theme, "dark");
+    assert_eq!(after_impl.ai, seeded.ai);
+    assert_eq!(after_impl.mcp, seeded.mcp);
+}
+
+#[tokio::test]
+async fn tauri_ipc_explain_sql_forwards_params_and_multistmt_tx_rolls_back_on_error() {
+    let dir = tempdir().unwrap();
+    let state = AppState::in_memory_for_test(dir.path().join("spill")).unwrap();
+
+    let conn = connect_sqlite_impl(
+        &state,
+        ConnectSqliteRequest {
+            file_path: Some(":memory:".to_string()),
+            profile_id: None,
+            environment: Some(EnvironmentTag::Development),
+            read_only: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+
+    execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "CREATE TABLE orders (id INTEGER PRIMARY KEY, note TEXT NOT NULL); INSERT INTO orders VALUES (1, 'seed');".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1. Verify `explain_sql_impl` binds `params` cleanly without failing on `:id` placeholder.
+    let mut params = std::collections::HashMap::new();
+    params.insert("id".to_string(), ParamBindValue::Int(1));
+    let explained = explain_sql_impl(
+        &state,
+        conn.connection_id,
+        "SELECT id, note FROM orders WHERE id = :id".to_string(),
+        Some(false),
+        Some(false),
+        None,
+        Some(params),
+    )
+    .await
+    .unwrap();
+    assert!(explained.result.is_result_set);
+    assert!(explained.result.total_rows >= 1);
+
+    // 2. Multi-statement script inside `BEGIN; ...; <failing stmt>; COMMIT;` must automatically
+    //    issue `ROLLBACK` so the connection is NOT left stuck inside an open/aborted transaction.
+    let failed = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "BEGIN; INSERT INTO orders VALUES (2, 'should_rollback'); INSERT INTO missing_table VALUES (3); COMMIT;".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await;
+    assert!(failed.is_err());
+
+    // Subsequent transaction MUST succeed cleanly (no "cannot start a transaction within a transaction")
+    // and row 2 MUST have been rolled back!
+    let recovery = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "BEGIN; INSERT INTO orders VALUES (3, 'after_recovery'); COMMIT; SELECT id FROM orders ORDER BY id;".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovery.result.total_rows, 2);
 
     disconnect_source_impl(&state, conn.connection_id)
         .await

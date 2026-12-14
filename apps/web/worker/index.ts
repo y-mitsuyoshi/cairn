@@ -316,6 +316,11 @@ async function loadMetadataText(
     return null;
   }
 
+  // Never silently fall back to stable GitHub / bundled metadata when ?channel=beta is requested
+  if (channel === "beta") {
+    return null;
+  }
+
   try {
     const ghText = await fetchGithubMetadataText(env, filename);
     if (ghText !== null) {
@@ -529,6 +534,11 @@ async function handleDownload(
         headers,
       });
     }
+  }
+
+  // Never serve stable GitHub Releases binaries when ?channel=beta has no R2 beta artifact
+  if (channel === "beta") {
+    return jsonResponse({ error: "Beta release asset not found" }, 404);
   }
 
   // 2. Fallback: stream directly from GitHub Releases (zero buffering in Worker memory).

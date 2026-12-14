@@ -55,7 +55,7 @@ import {
   type WorkspaceMode,
   useSessionStore,
 } from "./store/sessionStore";
-import { useStagingStore } from "./store/stagingStore";
+import { resolveTableColumnTypes, useStagingStore } from "./store/stagingStore";
 import { useToastStore } from "./store/toastStore";
 import {
   type ConnectionColorTag,
@@ -3014,14 +3014,23 @@ export function App({ store = useSessionStore }: AppProps) {
   );
 
   const handleDirectCommitStaging = useCallback(() => {
-    const txSql = useStagingStore.getState().buildTransactionSql(activeEngine, spannerDialect);
+    const stagingState = useStagingStore.getState();
+    const columnTypes = resolveTableColumnTypes(
+      stagingState.tableName,
+      schema,
+      pageData?.columns,
+    );
+    const txSql = stagingState.buildTransactionSql(activeEngine, spannerDialect, {
+      inManualTx: inManualTx || txMode === "manual",
+      columnTypes,
+    });
     if (!txSql) return;
     void executeSqlText(txSql, { fromStaging: true }).then((res) => {
       if (res.ok) {
         useStagingStore.getState().clearAll();
       }
     });
-  }, [activeEngine, executeSqlText, spannerDialect]);
+  }, [activeEngine, executeSqlText, inManualTx, pageData?.columns, schema, spannerDialect, txMode]);
 
   const handleCreateTableDdl = useCallback(
     async (
@@ -4135,6 +4144,8 @@ export function App({ store = useSessionStore }: AppProps) {
             engine={activeEngine}
             spannerDialect={spannerDialect}
             schema={schema}
+            pageColumns={pageData?.columns}
+            inManualTx={inManualTx || txMode === "manual"}
             readOnly={effectiveRo}
             onClose={() => setDiffOpen(false)}
             onCommitSql={(txSql) => executeSqlText(txSql, { fromStaging: true })}

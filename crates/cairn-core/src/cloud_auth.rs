@@ -45,6 +45,9 @@ use crate::http_client::{
 /// Default refresh margin before token expiry (60 seconds).
 pub const DEFAULT_TOKEN_REFRESH_MARGIN_SECS: u64 = 60;
 
+/// Hard upper bound on entries retained in a single `CloudTokenCache` instance.
+pub const MAX_CACHED_CLOUD_TOKENS: usize = 256;
+
 /// Default AWS RDS IAM authentication token TTL per official AWS spec (15 minutes).
 pub const AWS_RDS_IAM_TOKEN_EXPIRES_SECS: u64 = 900;
 
@@ -318,10 +321,36 @@ impl CloudTokenCache {
     }
 
     /// Insert or replace a cached token with an explicit UTC epoch expiration timestamp (seconds).
+    ///
+    /// Automatically prunes expired entries (zeroizing dropped `SecretString`s) and enforces
+    /// `MAX_CACHED_CLOUD_TOKENS` by evicting the earliest-expiring entry when full.
     pub fn insert(&self, key: impl Into<String>, token: SecretString, expires_at_epoch_secs: u64) {
+        self.insert_at(key, token, expires_at_epoch_secs, now_epoch_secs());
+    }
+
+    /// Deterministic clock variant of `insert` for unit tests.
+    pub fn insert_at(
+        &self,
+        key: impl Into<String>,
+        token: SecretString,
+        expires_at_epoch_secs: u64,
+        now_secs: u64,
+    ) {
         if let Ok(mut guard) = self.entries.write() {
+            let key_str = key.into();
+            let cutoff = now_secs.saturating_add(self.refresh_margin_secs);
+            guard.retain(|_, v| v.expires_at_epoch_secs > cutoff);
+            if !guard.contains_key(&key_str) && guard.len() >= MAX_CACHED_CLOUD_TOKENS {
+                if let Some(evict_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at_epoch_secs)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&evict_key);
+                }
+            }
             guard.insert(
-                key.into(),
+                key_str,
                 CachedCloudToken {
                     token,
                     expires_at_epoch_secs,

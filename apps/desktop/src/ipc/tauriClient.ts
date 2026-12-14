@@ -680,17 +680,14 @@ export interface RelationalSchema {
 }
 
 export interface TableInfoSummary {
-  namespace?: string | null;
   tableName: string;
-  tableType?: string | null;
-  engineName?: string | null;
-  engine?: string | null;
+  namespace?: string | null;
+  tableType?: string;
   exactRowCount?: number | null;
-  rowCount?: number | null;
-  rowCountIsEstimate?: boolean;
   dataSizeBytes?: number | null;
   indexSizeBytes?: number | null;
   totalSizeBytes?: number | null;
+  engineName?: string | null;
   collation?: string | null;
   comment?: string | null;
   parentTable?: string | null;
@@ -715,12 +712,44 @@ export interface DiffTableSchemasRequest {
   dialect?: string;
 }
 
+export interface ColumnDiffItem {
+  columnName: string;
+  change: SchemaDiffChangeKind;
+  sourceType?: string | null;
+  targetType?: string | null;
+  sourceNullable?: boolean | null;
+  targetNullable?: boolean | null;
+  sourceDefault?: string | null;
+  targetDefault?: string | null;
+  sourcePrimaryKey?: boolean | null;
+  targetPrimaryKey?: boolean | null;
+}
+
+export interface IndexDiffItem {
+  indexName: string;
+  change: SchemaDiffChangeKind;
+  sourceColumns: string[];
+  targetColumns: string[];
+  sourceUnique?: boolean | null;
+  targetUnique?: boolean | null;
+}
+
+export interface ForeignKeyDiffItem {
+  constraintName: string;
+  change: SchemaDiffChangeKind;
+  sourceSummary?: string | null;
+  targetSummary?: string | null;
+}
+
 export interface DiffTableSchemasResponse {
   sourceTable: string;
   targetTable: string;
   dialect: string;
   isIdentical: boolean;
-  migrationSql: string | string[];
+  columnDiffs?: ColumnDiffItem[];
+  indexDiffs?: IndexDiffItem[];
+  foreignKeyDiffs?: ForeignKeyDiffItem[];
+  migrationSql: string;
   warnings?: string[];
 }
 
@@ -1535,6 +1564,9 @@ export interface AiChatEntry {
   model?: string | undefined;
   usage?: AiUsage | null | undefined;
   contextSummary?: AiContextSummary | null | undefined;
+  /** Marks a user turn whose AI request failed so it stays visible for retry but is excluded from provider history. */
+  failed?: boolean | undefined;
+  errorText?: string | undefined;
   timestampMs: number;
 }
 
@@ -2250,6 +2282,7 @@ export const tauriIpcClient: CairnIpcClient = {
         ? { confirmedDangerous: req.confirmedDangerous }
         : {}),
       ...(req.requestId !== undefined ? { requestId: req.requestId } : {}),
+      ...(req.params !== undefined ? { params: req.params } : {}),
     });
   },
   explainSqlStructured(req) {

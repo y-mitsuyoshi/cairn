@@ -1728,3 +1728,169 @@ async fn cloud_iam_gcp_cloud_sql_and_azure_entra_inject_tokens_for_pg_bq_and_mss
 
     server.abort();
 }
+
+#[tokio::test]
+async fn cloud_iam_windows_az_cmd_cache_key_completeness_and_entra_rolling_refresh() {
+    use cairn_core::{CloudAuthConfig, CloudAuthMode, CredentialKind, CredentialProvider};
+    use cairn_drivers_sql::{
+        azure_cli_candidates_for_os, cache_key_for_config, resolve_sql_cloud_iam_secret,
+    };
+
+    // 1. Windows resolves `az.cmd` before `az`; non-Windows uses `az`; explicit custom path preserved
+    assert_eq!(
+        azure_cli_candidates_for_os(None, true),
+        vec!["az.cmd".to_string(), "az".to_string()]
+    );
+    assert_eq!(
+        azure_cli_candidates_for_os(Some("az"), true),
+        vec!["az.cmd".to_string(), "az".to_string()]
+    );
+    assert_eq!(
+        azure_cli_candidates_for_os(Some(r"C:\Azure\az.cmd"), true),
+        vec![r"C:\Azure\az.cmd".to_string()]
+    );
+    assert_eq!(
+        azure_cli_candidates_for_os(None, false),
+        vec!["az".to_string()]
+    );
+
+    // 2. cache_key_for_config differentiates role/profile/tenant/client/project identity
+    let pid = Uuid::new_v4();
+    let base_cfg = ConnectionConfig {
+        profile_id: pid,
+        name: "iam-test".to_string(),
+        engine: EngineId::Postgres,
+        environment: EnvironmentTag::Development,
+        read_only: false,
+        host: Some("db.example.com".to_string()),
+        port: Some(5432),
+        database: Some("app".to_string()),
+        username: Some("iam_user".to_string()),
+        file_path: None,
+        tls_enabled: true,
+        ssh_enabled: false,
+        extra_options_json: None,
+        cloud_auth: None,
+    };
+    let auth_a = CloudAuthConfig {
+        auth_mode: CloudAuthMode::AwsRdsIam,
+        aws_profile: Some("dev".to_string()),
+        aws_role_arn: Some("arn:aws:iam::111111111111:role/RoleA".to_string()),
+        azure_tenant_id: Some("tenant-a".to_string()),
+        azure_client_id: Some("client-a".to_string()),
+        gcp_project_id: Some("proj-a".to_string()),
+        ..CloudAuthConfig::default()
+    };
+    let mut auth_b = auth_a.clone();
+    auth_b.aws_role_arn = Some("arn:aws:iam::111111111111:role/RoleB".to_string());
+    assert_ne!(
+        cache_key_for_config(&base_cfg, &auth_a),
+        cache_key_for_config(&base_cfg, &auth_b)
+    );
+    let mut auth_c = auth_a.clone();
+    auth_c.azure_tenant_id = Some("tenant-b".to_string());
+    assert_ne!(
+        cache_key_for_config(&base_cfg, &auth_a),
+        cache_key_for_config(&base_cfg, &auth_c)
+    );
+    let mut auth_d = auth_a.clone();
+    auth_d.gcp_project_id = Some("proj-b".to_string());
+    assert_ne!(
+        cache_key_for_config(&base_cfg, &auth_a),
+        cache_key_for_config(&base_cfg, &auth_d)
+    );
+
+    // 3. Entra ID rolling refresh_token is persisted back to CredentialProvider
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let _ = read_mock_http_request(&mut sock).await;
+            let resp = serde_json::json!({
+                "access_token": "eyJ.fresh-access-1",
+                "refresh_token": "rt-rotated-v2",
+                "expires_in": 3600,
+                "token_type": "Bearer"
+            })
+            .to_string();
+            write_http_response(&mut sock, 200, "application/json", &resp).await;
+        }
+    });
+
+    let creds = MemoryCredentialProvider::new();
+    creds
+        .store_secret(
+            pid,
+            CredentialKind::AzureRefreshToken,
+            SecretString::new("rt-initial-v1"),
+        )
+        .await
+        .unwrap();
+
+    let mut cfg = base_cfg.clone();
+    cfg.cloud_auth = Some(CloudAuthConfig {
+        auth_mode: CloudAuthMode::AzureEntraDeviceCode,
+        azure_tenant_id: Some("tenant-roll".to_string()),
+        azure_client_id: Some("client-roll".to_string()),
+        ..CloudAuthConfig::default()
+    });
+    let runtime = CloudIamRuntimeOptions {
+        azure_authority_url: Some(format!("http://{addr}")),
+        ..CloudIamRuntimeOptions::default()
+    };
+    let cancel = CancellationToken::new();
+    let resolved = resolve_sql_cloud_iam_secret(&cfg, &creds, &runtime, &cancel)
+        .await
+        .unwrap()
+        .expect("resolved entra token");
+    assert_eq!(resolved.secret.expose(), "eyJ.fresh-access-1");
+
+    let stored_rt = creds
+        .resolve_secret(pid, CredentialKind::AzureRefreshToken)
+        .await
+        .unwrap()
+        .expect("rotated refresh token persisted");
+    assert_eq!(stored_rt.expose(), "rt-rotated-v2");
+
+    server.abort();
+}
+
+#[test]
+fn duckdb_multi_statement_json_and_mysql_tx_transitions() {
+    use cairn_drivers_sql::detect_mysql_tx_transition;
+
+    // DuckDB multi-statement script emitting multiple multi-line JSON arrays returns final non-empty set
+    let multi_stmt_output = r#"[{"Count": 1}]
+[
+  {"id": 10, "name": "alpha"},
+  {"id": 20, "name": "beta"}
+]"#;
+    let rows = parse_duckdb_json_rows(multi_stmt_output).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], 10);
+    assert_eq!(rows[1]["name"], "beta");
+
+    // MySQL transaction state transitions
+    assert_eq!(detect_mysql_tx_transition("BEGIN;"), Some(true));
+    assert_eq!(detect_mysql_tx_transition("START TRANSACTION;"), Some(true));
+    assert_eq!(detect_mysql_tx_transition("START REPLICA;"), None);
+    assert_eq!(detect_mysql_tx_transition("SELECT 1;"), None);
+    assert_eq!(
+        detect_mysql_tx_transition("ROLLBACK TO SAVEPOINT sp1;"),
+        None
+    );
+    assert_eq!(detect_mysql_tx_transition("COMMIT;"), Some(false));
+    assert_eq!(detect_mysql_tx_transition("ROLLBACK;"), Some(false));
+    assert_eq!(
+        detect_mysql_tx_transition("BEGIN; INSERT INTO t VALUES (1); COMMIT;"),
+        Some(false)
+    );
+    assert_eq!(
+        detect_mysql_tx_transition("BEGIN; INSERT INTO t VALUES (1);"),
+        Some(true)
+    );
+    assert_eq!(
+        detect_mysql_tx_transition("BEGIN; CREATE TABLE t (id INT);"),
+        Some(false)
+    );
+}

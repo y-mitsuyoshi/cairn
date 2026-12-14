@@ -90,7 +90,7 @@ export function TableInfoView({
             {t("table.infoTitle")} — <span className="font-mono">{table.name}</span>
           </h2>
           <p className="text-[11px] text-[var(--text-muted)]">
-            {namespace ?? "default"} · {tableInfo?.engineName ?? tableInfo?.engine ?? table.kind}
+            {namespace ?? "default"} · {tableInfo?.engineName ?? table.kind}
             {tableInfo?.collation ? ` · ${tableInfo.collation}` : ""}
           </p>
         </div>
@@ -123,9 +123,9 @@ export function TableInfoView({
           <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-[var(--text-primary)]">
             {(() => {
               if (loading) return "…";
-              const count = tableInfo?.exactRowCount ?? tableInfo?.rowCount;
+              const count = tableInfo?.exactRowCount;
               if (count === null || count === undefined) return "—";
-              return `${tableInfo?.rowCountIsEstimate ? "~" : ""}${count.toLocaleString()}`;
+              return count.toLocaleString();
             })()}
           </div>
         </div>

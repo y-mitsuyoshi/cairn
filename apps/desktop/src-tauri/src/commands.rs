@@ -46,8 +46,9 @@ use cairn_drivers_sql::{
 };
 use cairn_plugin_host::{PluginManifest, SidecarDriver};
 use cairn_store::{
-    normalize_update_channel, AppSettings, HistoryEntry, HostKeyCheckResult, ImportProfilesResult,
-    KnownHostEntry, SavedQuery, Store, DEFAULT_SCHEMA_CACHE_TTL_SECS, MAX_HISTORY_ENTRIES,
+    normalize_update_channel, AiSettings, AppSettings, HistoryEntry, HostKeyCheckResult,
+    ImportProfilesResult, KnownHostEntry, McpSettings, SavedQuery, Store,
+    DEFAULT_SCHEMA_CACHE_TTL_SECS, MAX_HISTORY_ENTRIES,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State, Url};
@@ -7266,11 +7267,74 @@ pub async fn delete_profile_impl(state: &AppState, profile_id: Uuid) -> CairnRes
     .await
 }
 
+fn deserialize_explicit_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
+}
+
+/// IPC payload for `update_app_settings` that preserves persisted `ai` and `mcp` sections
+/// (and any other omitted optional fields) when the general Settings UI saves theme, locale,
+/// Air-Gapped mode, or updater preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UpdateAppSettingsPayload {
+    pub air_gapped: bool,
+    pub default_page_size: u32,
+    pub theme: String,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub auto_check_updates: Option<bool>,
+    #[serde(default)]
+    pub update_channel: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_explicit_option")]
+    pub update_feed_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_explicit_option")]
+    pub skipped_update_version: Option<Option<String>>,
+    #[serde(default)]
+    pub ai: Option<AiSettings>,
+    #[serde(default)]
+    pub mcp: Option<McpSettings>,
+}
+
 pub fn get_app_settings_impl(state: &AppState) -> CairnResult<AppSettings> {
     state.store.settings().get()
 }
 
-pub fn update_app_settings_impl(state: &AppState, settings: AppSettings) -> CairnResult<()> {
+pub fn update_app_settings_payload_impl(
+    state: &AppState,
+    payload: UpdateAppSettingsPayload,
+) -> CairnResult<()> {
+    let existing = state.store.settings().get()?;
+    let merged = AppSettings {
+        air_gapped: payload.air_gapped,
+        default_page_size: payload.default_page_size,
+        theme: payload.theme,
+        locale: payload.locale.unwrap_or(existing.locale),
+        auto_check_updates: payload
+            .auto_check_updates
+            .unwrap_or(existing.auto_check_updates),
+        update_channel: payload.update_channel.unwrap_or(existing.update_channel),
+        update_feed_url: payload.update_feed_url.unwrap_or(existing.update_feed_url),
+        skipped_update_version: payload
+            .skipped_update_version
+            .unwrap_or(existing.skipped_update_version),
+        ai: payload.ai.unwrap_or(existing.ai),
+        mcp: payload.mcp.unwrap_or(existing.mcp),
+    };
+    state.store.settings().set(&merged)
+}
+
+pub fn update_app_settings_impl(state: &AppState, mut settings: AppSettings) -> CairnResult<()> {
+    let existing = state.store.settings().get()?;
+    if settings.ai == AiSettings::default() {
+        settings.ai = existing.ai;
+    }
+    if settings.mcp == McpSettings::default() {
+        settings.mcp = existing.mcp;
+    }
     state.store.settings().set(&settings)
 }
 
@@ -7890,6 +7954,127 @@ pub async fn explain_sql_structured_impl(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExplicitTxCommands {
+    pub begin: &'static str,
+    pub commit: &'static str,
+    pub rollback: &'static str,
+}
+
+/// Engine-appropriate explicit transaction wrapper commands for bulk imports and multi-statement
+/// rollback recovery.
+///
+/// Returns `None` for stateless HTTP/CLI drivers (`DuckDb`, `Snowflake`, `Athena`, `BigQuery`,
+/// `ClickHouse`, `CloudSpanner`, `Cassandra`, `Libsql`), `Oracle` (which does not accept bare
+/// `BEGIN;`), and non-relational engines.
+pub fn explicit_tx_commands_for_engine(engine: EngineId) -> Option<ExplicitTxCommands> {
+    match engine {
+        EngineId::SqlServer => Some(ExplicitTxCommands {
+            begin: "BEGIN TRANSACTION;",
+            commit: "COMMIT TRANSACTION;",
+            rollback: "ROLLBACK TRANSACTION;",
+        }),
+        EngineId::Postgres
+        | EngineId::CockroachDb
+        | EngineId::Redshift
+        | EngineId::Mysql
+        | EngineId::MariaDb
+        | EngineId::TiDb
+        | EngineId::Sqlite => Some(ExplicitTxCommands {
+            begin: "BEGIN",
+            commit: "COMMIT",
+            rollback: "ROLLBACK",
+        }),
+        EngineId::CloudSpanner
+        | EngineId::ClickHouse
+        | EngineId::BigQuery
+        | EngineId::Cassandra
+        | EngineId::Libsql
+        | EngineId::DuckDb
+        | EngineId::Snowflake
+        | EngineId::Athena
+        | EngineId::Oracle
+        | EngineId::MongoDb
+        | EngineId::Elasticsearch
+        | EngineId::DynamoDb
+        | EngineId::CouchDb
+        | EngineId::CosmosDb
+        | EngineId::Firestore
+        | EngineId::Redis
+        | EngineId::Valkey
+        | EngineId::Memcached => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxControlKind {
+    Begin,
+    End,
+}
+
+/// Classify whether a single SQL statement begins or terminates an explicit session transaction.
+///
+/// Savepoint partial rollbacks (`ROLLBACK [WORK|TRANSACTION] TO [SAVEPOINT] ...`), Oracle PL/SQL
+/// blocks (`BEGIN ... END;`), CQL batches, and `BEGIN ATOMIC` compound statements return `None`.
+pub fn classify_tx_control_statement(sql: &str, dialect: SqlDialect) -> Option<TxControlKind> {
+    let tokens: Vec<SqlToken> = lex_sql(sql, dialect)
+        .into_iter()
+        .filter(|tok| {
+            !matches!(
+                tok.kind,
+                SqlTokenKind::Whitespace
+                    | SqlTokenKind::LineComment
+                    | SqlTokenKind::BlockComment
+                    | SqlTokenKind::Semicolon
+            )
+        })
+        .take(3)
+        .collect();
+    if tokens.first().is_none_or(|t| t.kind != SqlTokenKind::Word) {
+        return None;
+    }
+    let word_at = |idx: usize| -> Option<String> {
+        tokens
+            .get(idx)
+            .filter(|t| t.kind == SqlTokenKind::Word)
+            .and_then(|t| sql.get(t.start..t.end))
+            .map(|slice| slice.to_ascii_uppercase())
+    };
+    let first = word_at(0)?;
+    let second = word_at(1);
+    let third = word_at(2);
+
+    match first.as_str() {
+        "BEGIN" => {
+            if matches!(dialect, SqlDialect::Oracle | SqlDialect::Cql)
+                || second.as_deref() == Some("ATOMIC")
+            {
+                None
+            } else {
+                Some(TxControlKind::Begin)
+            }
+        }
+        "START" if second.as_deref() == Some("TRANSACTION") => Some(TxControlKind::Begin),
+        "COMMIT" => Some(TxControlKind::End),
+        "END" if matches!(dialect, SqlDialect::Postgres | SqlDialect::Sqlite) => {
+            Some(TxControlKind::End)
+        }
+        "ABORT" if dialect == SqlDialect::Postgres => Some(TxControlKind::End),
+        "ROLLBACK" => {
+            if second.as_deref() == Some("TO")
+                || (matches!(second.as_deref(), Some("TRANSACTION") | Some("WORK"))
+                    && third.as_deref() == Some("TO"))
+            {
+                None
+            } else {
+                Some(TxControlKind::End)
+            }
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn explain_sql_impl(
     state: &AppState,
     connection_id: Uuid,
@@ -7897,6 +8082,7 @@ pub async fn explain_sql_impl(
     analyze: Option<bool>,
     confirmed_dangerous: Option<bool>,
     request_id: Option<Uuid>,
+    params: Option<HashMap<String, ParamBindValue>>,
 ) -> CairnResult<ExecuteSqlResponse> {
     let (driver, profile_id, environment, conn_read_only) =
         lookup_connection(state, connection_id).await?;
@@ -7940,7 +8126,7 @@ pub async fn explain_sql_impl(
             Some(use_analyze),
             confirmed_dangerous,
             Some(req_id),
-            None,
+            params,
         )
         .await?;
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -8096,7 +8282,7 @@ pub async fn explain_sql_impl(
             sql: explain_sql,
             confirmed_dangerous,
             request_id,
-            params: None,
+            params,
         },
     )
     .await
@@ -8160,10 +8346,19 @@ pub async fn execute_sql_impl(
     let mut created_session_ids: Vec<Uuid> = Vec::new();
     let mut stmt_results: Vec<StatementResultMeta> = Vec::with_capacity(statements.len());
     let mut last_meta: Option<QueryResultMeta> = None;
+    let explicit_tx_cmds = explicit_tx_commands_for_engine(engine);
+    let mut script_opened_tx = false;
 
     let exec_result: CairnResult<(QueryResultMeta, Vec<StatementResultMeta>)> = async {
         for (statement_index, stmt) in statements.iter().enumerate() {
             let outcome = rel.execute_query(&ctx, &stmt.raw_slice).await?;
+            if statements.len() > 1 && explicit_tx_cmds.is_some() {
+                match classify_tx_control_statement(&stmt.raw_slice, dialect) {
+                    Some(TxControlKind::Begin) => script_opened_tx = true,
+                    Some(TxControlKind::End) => script_opened_tx = false,
+                    None => {}
+                }
+            }
             let sql_preview = build_sql_preview(&stmt.raw_slice);
 
             match outcome {
@@ -8261,6 +8456,16 @@ pub async fn execute_sql_impl(
             })
         }
         Err(err) => {
+            // If this multi-statement script opened an explicit transaction block and failed
+            // before committing/rolling back, issue ROLLBACK so the connection (especially
+            // PostgreSQL `25P02 current transaction is aborted`) is cleanly recovered.
+            if script_opened_tx {
+                if let Some(tx_cmds) = explicit_tx_cmds {
+                    let rollback_ctx = ExecutionContext::new(profile_id, environment, read_only)
+                        .with_confirmed_dangerous(true);
+                    let _ = rel.execute_query(&rollback_ctx, tx_cmds.rollback).await;
+                }
+            }
             // Roll back any spill files created by earlier statements in the failed/cancelled script.
             for sid in created_session_ids {
                 state.remove_arrow_session(sid).await;
@@ -8293,13 +8498,10 @@ pub async fn compute_column_stats_impl(
     column_index: usize,
     top_k: Option<usize>,
 ) -> CairnResult<ColumnStats> {
-    let handle = {
-        let sessions = state.result_sessions.read().await;
-        sessions
-            .get(&result_id)
-            .cloned()
-            .ok_or_else(|| CairnError::not_found("result session not found"))?
-    };
+    let handle = state
+        .get_arrow_session(result_id)
+        .await
+        .ok_or_else(|| CairnError::not_found("result session not found"))?;
 
     let k = top_k.unwrap_or(10).clamp(1, 100);
     let cancel = CancellationToken::new();
@@ -8316,13 +8518,10 @@ pub async fn fetch_arrow_page_impl(
     limit: usize,
 ) -> CairnResult<Vec<u8>> {
     let clamped_limit = limit.min(MAX_PAGE_LIMIT);
-    let handle = {
-        let sessions = state.result_sessions.read().await;
-        sessions
-            .get(&session_id)
-            .cloned()
-            .ok_or_else(|| CairnError::not_found("result session not found"))?
-    };
+    let handle = state
+        .get_arrow_session(session_id)
+        .await
+        .ok_or_else(|| CairnError::not_found("result session not found"))?;
 
     let bytes = tokio::task::spawn_blocking(move || handle.read_slice_ipc(offset, clamped_limit))
         .await
@@ -8427,13 +8626,10 @@ pub async fn export_result_to_path_impl(
     request_id: Option<Uuid>,
 ) -> CairnResult<ExportToFileResponse> {
     let safe_name = sanitize_export_filename(&file_name)?;
-    let handle = {
-        let sessions = state.result_sessions.read().await;
-        sessions
-            .get(&result_id)
-            .cloned()
-            .ok_or_else(|| CairnError::not_found("result session not found"))?
-    };
+    let handle = state
+        .get_arrow_session(result_id)
+        .await
+        .ok_or_else(|| CairnError::not_found("result session not found"))?;
 
     let (owner_conn, profile_id, env, ro, engine) =
         resolve_session_audit_meta(state, result_id).await;
@@ -8862,13 +9058,10 @@ pub async fn export_result_session_impl(
     dialect: Option<String>,
     csv_formula_guard: Option<bool>,
 ) -> CairnResult<ExportSessionResponse> {
-    let handle = {
-        let sessions = state.result_sessions.read().await;
-        sessions
-            .get(&result_id)
-            .cloned()
-            .ok_or_else(|| CairnError::not_found("result session not found"))?
-    };
+    let handle = state
+        .get_arrow_session(result_id)
+        .await
+        .ok_or_else(|| CairnError::not_found("result session not found"))?;
 
     let (_owner_conn, profile_id, env, ro, engine) =
         resolve_session_audit_meta(state, result_id).await;
@@ -8943,13 +9136,10 @@ pub async fn export_ndjson_to_path_impl(
     request_id: Option<Uuid>,
 ) -> CairnResult<ExportToFileResponse> {
     let safe_name = sanitize_export_filename(&file_name)?;
-    let handle = {
-        let sessions = state.ndjson_sessions.read().await;
-        sessions
-            .get(&result_id)
-            .cloned()
-            .ok_or_else(|| CairnError::not_found("document result session not found"))?
-    };
+    let handle = state
+        .get_ndjson_session(result_id)
+        .await
+        .ok_or_else(|| CairnError::not_found("document result session not found"))?;
 
     let (owner_conn, profile_id, env, ro, engine) =
         resolve_session_audit_meta(state, result_id).await;
@@ -9056,13 +9246,10 @@ pub async fn export_ndjson_session_impl(
     dialect: Option<String>,
     csv_formula_guard: Option<bool>,
 ) -> CairnResult<ExportSessionResponse> {
-    let handle = {
-        let sessions = state.ndjson_sessions.read().await;
-        sessions
-            .get(&result_id)
-            .cloned()
-            .ok_or_else(|| CairnError::not_found("document result session not found"))?
-    };
+    let handle = state
+        .get_ndjson_session(result_id)
+        .await
+        .ok_or_else(|| CairnError::not_found("document result session not found"))?;
 
     let (_owner_conn, profile_id, env, ro, engine) =
         resolve_session_audit_meta(state, result_id).await;
@@ -9406,17 +9593,7 @@ pub async fn import_data_to_table_impl(
     let effective_batch_size = batch_size
         .unwrap_or(DEFAULT_IMPORT_BATCH_SIZE)
         .clamp(1, MAX_SQL_IMPORT_BATCH_SIZE);
-    let use_explicit_tx = !matches!(
-        engine,
-        EngineId::CloudSpanner
-            | EngineId::ClickHouse
-            | EngineId::BigQuery
-            | EngineId::Cassandra
-            | EngineId::Libsql
-            | EngineId::Snowflake
-            | EngineId::Athena
-            | EngineId::Oracle
-    );
+    let tx_cmds = explicit_tx_commands_for_engine(engine);
 
     state
         .register_cancel(req_id, connection_id, cancel_token)
@@ -9427,8 +9604,8 @@ pub async fn import_data_to_table_impl(
     let mut batches_executed: u64 = 0;
 
     let import_res: CairnResult<()> = async {
-        if use_explicit_tx {
-            rel.execute_query(&ctx, "BEGIN").await?;
+        if let Some(tx) = tx_cmds {
+            rel.execute_query(&ctx, tx.begin).await?;
             tx_started = true;
         }
         for chunk in batch.rows.chunks(effective_batch_size) {
@@ -9457,8 +9634,8 @@ pub async fn import_data_to_table_impl(
             rows_imported = rows_imported.saturating_add(chunk.len() as u64);
             batches_executed = batches_executed.saturating_add(1);
         }
-        if use_explicit_tx {
-            rel.execute_query(&ctx, "COMMIT").await?;
+        if let Some(tx) = tx_cmds {
+            rel.execute_query(&ctx, tx.commit).await?;
             tx_started = false;
         }
         Ok(())
@@ -9466,9 +9643,11 @@ pub async fn import_data_to_table_impl(
     .await;
 
     if import_res.is_err() && tx_started {
-        let rollback_ctx = ExecutionContext::new(profile_id, environment, read_only)
-            .with_confirmed_dangerous(true);
-        let _ = rel.execute_query(&rollback_ctx, "ROLLBACK").await;
+        if let Some(tx) = tx_cmds {
+            let rollback_ctx = ExecutionContext::new(profile_id, environment, read_only)
+                .with_confirmed_dangerous(true);
+            let _ = rel.execute_query(&rollback_ctx, tx.rollback).await;
+        }
     }
 
     state.remove_cancel(req_id).await;
@@ -11174,13 +11353,10 @@ pub async fn fetch_ndjson_page_impl(
     limit: usize,
 ) -> CairnResult<Vec<u8>> {
     let clamped_limit = limit.min(MAX_PAGE_LIMIT);
-    let handle = {
-        let sessions = state.ndjson_sessions.read().await;
-        sessions
-            .get(&session_id)
-            .cloned()
-            .ok_or_else(|| CairnError::not_found("document result session not found"))?
-    };
+    let handle = state
+        .get_ndjson_session(session_id)
+        .await
+        .ok_or_else(|| CairnError::not_found("document result session not found"))?;
     let bytes = tokio::task::spawn_blocking(move || handle.read_slice_bytes(offset, clamped_limit))
         .await
         .map_err(|e| CairnError::internal(format!("ndjson slice task failed: {e}")))??;
@@ -13445,10 +13621,27 @@ pub async fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings,
 #[tauri::command]
 pub async fn update_app_settings(
     state: State<'_, AppState>,
-    settings: AppSettings,
+    settings: UpdateAppSettingsPayload,
 ) -> Result<(), IpcError> {
     run_store_blocking(state.store.clone(), move |store| {
-        store.settings().set(&settings)
+        let existing = store.settings().get()?;
+        let merged = AppSettings {
+            air_gapped: settings.air_gapped,
+            default_page_size: settings.default_page_size,
+            theme: settings.theme,
+            locale: settings.locale.unwrap_or(existing.locale),
+            auto_check_updates: settings
+                .auto_check_updates
+                .unwrap_or(existing.auto_check_updates),
+            update_channel: settings.update_channel.unwrap_or(existing.update_channel),
+            update_feed_url: settings.update_feed_url.unwrap_or(existing.update_feed_url),
+            skipped_update_version: settings
+                .skipped_update_version
+                .unwrap_or(existing.skipped_update_version),
+            ai: settings.ai.unwrap_or(existing.ai),
+            mcp: settings.mcp.unwrap_or(existing.mcp),
+        };
+        store.settings().set(&merged)
     })
     .await
     .map_err(Into::into)
@@ -13857,6 +14050,7 @@ pub fn extract_sql_params(sql: String, dialect: Option<String>) -> Vec<QueryPara
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn explain_sql(
     state: State<'_, AppState>,
     connection_id: Uuid,
@@ -13864,6 +14058,7 @@ pub async fn explain_sql(
     analyze: Option<bool>,
     confirmed_dangerous: Option<bool>,
     request_id: Option<Uuid>,
+    params: Option<HashMap<String, ParamBindValue>>,
 ) -> Result<ExecuteSqlResponse, IpcError> {
     explain_sql_impl(
         &state,
@@ -13872,6 +14067,7 @@ pub async fn explain_sql(
         analyze,
         confirmed_dangerous,
         request_id,
+        params,
     )
     .await
     .map_err(Into::into)
@@ -14725,4 +14921,105 @@ pub async fn test_connection(
     req: TestConnectionRequest,
 ) -> Result<TestConnectionResponse, IpcError> {
     test_connection_impl(&state, req).await.map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_tx_commands_match_engine_dialects_safely() {
+        let mssql = explicit_tx_commands_for_engine(EngineId::SqlServer)
+            .expect("SQL Server uses explicit T-SQL transaction commands");
+        assert_eq!(mssql.begin, "BEGIN TRANSACTION;");
+        assert_eq!(mssql.commit, "COMMIT TRANSACTION;");
+        assert_eq!(mssql.rollback, "ROLLBACK TRANSACTION;");
+
+        for engine in [
+            EngineId::Postgres,
+            EngineId::CockroachDb,
+            EngineId::Redshift,
+            EngineId::Mysql,
+            EngineId::MariaDb,
+            EngineId::TiDb,
+            EngineId::Sqlite,
+        ] {
+            let cmds = explicit_tx_commands_for_engine(engine).expect("transactional engine");
+            assert_eq!(cmds.begin, "BEGIN");
+            assert_eq!(cmds.commit, "COMMIT");
+            assert_eq!(cmds.rollback, "ROLLBACK");
+        }
+
+        for engine in [
+            EngineId::Oracle,
+            EngineId::Snowflake,
+            EngineId::DuckDb,
+            EngineId::Athena,
+            EngineId::BigQuery,
+            EngineId::ClickHouse,
+            EngineId::CloudSpanner,
+            EngineId::Cassandra,
+            EngineId::Libsql,
+        ] {
+            assert!(
+                explicit_tx_commands_for_engine(engine).is_none(),
+                "{engine:?} must not wrap multi-call import in bare BEGIN/COMMIT"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_tx_control_handles_comments_savepoints_and_dialects() {
+        assert_eq!(
+            classify_tx_control_statement("/* tx */ BEGIN;", SqlDialect::Postgres),
+            Some(TxControlKind::Begin)
+        );
+        assert_eq!(
+            classify_tx_control_statement(
+                "-- start\nSTART TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                SqlDialect::Postgres
+            ),
+            Some(TxControlKind::Begin)
+        );
+        assert_eq!(
+            classify_tx_control_statement("BEGIN TRANSACTION;", SqlDialect::TSql),
+            Some(TxControlKind::Begin)
+        );
+        assert_eq!(
+            classify_tx_control_statement("COMMIT;", SqlDialect::Postgres),
+            Some(TxControlKind::End)
+        );
+        assert_eq!(
+            classify_tx_control_statement("ROLLBACK;", SqlDialect::Postgres),
+            Some(TxControlKind::End)
+        );
+        assert_eq!(
+            classify_tx_control_statement("ABORT;", SqlDialect::Postgres),
+            Some(TxControlKind::End)
+        );
+        assert_eq!(
+            classify_tx_control_statement("END WORK;", SqlDialect::Postgres),
+            Some(TxControlKind::End)
+        );
+        assert_eq!(
+            classify_tx_control_statement("ROLLBACK TO SAVEPOINT sp1;", SqlDialect::Postgres),
+            None
+        );
+        assert_eq!(
+            classify_tx_control_statement("ROLLBACK WORK TO SAVEPOINT sp1;", SqlDialect::Postgres),
+            None
+        );
+        assert_eq!(
+            classify_tx_control_statement("BEGIN NULL; END;", SqlDialect::Oracle),
+            None
+        );
+        assert_eq!(
+            classify_tx_control_statement("BEGIN ATOMIC SELECT 1; END", SqlDialect::Postgres),
+            None
+        );
+        assert_eq!(
+            classify_tx_control_statement("SELECT 1", SqlDialect::Postgres),
+            None
+        );
+    }
 }

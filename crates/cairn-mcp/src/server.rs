@@ -116,7 +116,8 @@ impl McpServer {
         config: McpAccessConfig,
         spill_dir: PathBuf,
     ) -> Self {
-        let resolver = Arc::new(StoreDriverResolver::new(credentials, spill_dir));
+        let resolver =
+            Arc::new(StoreDriverResolver::new(credentials, spill_dir).with_store(store.clone()));
         Self::with_shared(
             store,
             resolver,

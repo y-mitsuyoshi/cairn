@@ -1031,23 +1031,23 @@ impl RedisDriver {
         ctx: &ExecutionContext,
         db_index: u8,
     ) -> CairnResult<()> {
-        if ctx.cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
-        }
-        match self.handle()? {
-            RedisConnHandle::Cluster(_) => Err(CairnError::unsupported(
-                "Redis/Valkey Cluster only supports logical database 0; SELECT is unsupported",
-            )),
-            RedisConnHandle::Standalone(mut conn) => {
-                let _ = redis::cmd("SELECT")
-                    .arg(db_index)
-                    .query_async::<Value>(&mut conn)
-                    .await
-                    .map_err(map_redis_error)?;
-                self.selected_db.store(db_index, Ordering::SeqCst);
-                Ok(())
+        self.guarded(ctx, async {
+            match self.handle()? {
+                RedisConnHandle::Cluster(_) => Err(CairnError::unsupported(
+                    "Redis/Valkey Cluster only supports logical database 0; SELECT is unsupported",
+                )),
+                RedisConnHandle::Standalone(mut conn) => {
+                    let _ = redis::cmd("SELECT")
+                        .arg(db_index)
+                        .query_async::<Value>(&mut conn)
+                        .await
+                        .map_err(map_redis_error)?;
+                    self.selected_db.store(db_index, Ordering::SeqCst);
+                    Ok(())
+                }
             }
-        }
+        })
+        .await
     }
 
     pub fn selected_db(&self) -> u8 {
@@ -1081,11 +1081,11 @@ impl RedisDriver {
 
     /// Fetch parsed `INFO` diagnostics snapshot from Redis / Valkey.
     pub async fn fetch_parsed_info(&self, ctx: &ExecutionContext) -> CairnResult<ParsedRedisInfo> {
-        if ctx.cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
-        }
-        let val = self.query_server_node(redis::cmd("INFO")).await?;
-        Ok(parse_redis_info(&value_to_string(&val)))
+        self.guarded(ctx, async {
+            let val = self.query_server_node(redis::cmd("INFO")).await?;
+            Ok(parse_redis_info(&value_to_string(&val)))
+        })
+        .await
     }
 
     /// Fetch parsed `CLIENT LIST` entries from Redis / Valkey.
@@ -1093,13 +1093,13 @@ impl RedisDriver {
         &self,
         ctx: &ExecutionContext,
     ) -> CairnResult<Vec<ParsedRedisClient>> {
-        if ctx.cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
-        }
-        let mut cmd = redis::cmd("CLIENT");
-        cmd.arg("LIST");
-        let val = self.query_server_node(cmd).await?;
-        Ok(parse_redis_client_list(&value_to_string(&val)))
+        self.guarded(ctx, async {
+            let mut cmd = redis::cmd("CLIENT");
+            cmd.arg("LIST");
+            let val = self.query_server_node(cmd).await?;
+            Ok(parse_redis_client_list(&value_to_string(&val)))
+        })
+        .await
     }
 
     /// Build a structured `ServerMetricsSnapshot` from Redis / Valkey `INFO`.

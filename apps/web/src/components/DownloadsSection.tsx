@@ -117,7 +117,9 @@ export function DownloadsSection({
       filename,
       sizeText: entry ? formatBytes(entry.sizeBytes) : null,
       sha256: entry?.sha256 ?? "",
-      isRecommended: !microsoftStoreUrl && primary.filename === filename,
+      isRecommended:
+        !(detectedOs === "windows" && microsoftStoreUrl !== null) &&
+        primary.filename === filename,
     });
   }
 
