@@ -8,6 +8,7 @@
   "repository": "y-mitsuyoshi/cairn",
   "releaseNotesUrl": "https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.2.0",
   "checksumsUrl": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/SHA256SUMS.txt",
+  "microsoftStoreUrl": "https://apps.microsoft.com/detail/9NBF1X9TBDKD",
   "signed": {
     "windowsAuthenticode": false,
     "macosNotarized": false,
