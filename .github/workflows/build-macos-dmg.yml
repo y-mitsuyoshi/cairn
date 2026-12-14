@@ -68,15 +68,15 @@ jobs:
           chmod +x "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}"
           ls -lh "apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}"
 
-      - name: Build Tauri v2 macOS .app and .dmg
+      - name: Build Tauri v2 macOS .app bundle
         shell: bash
         env:
           CI: "true"
         run: |
           set -euo pipefail
-          pnpm --filter @cairn/desktop exec tauri build --bundles "app,dmg" --config '{"build":{"beforeBuildCommand":""}}'
+          pnpm --filter @cairn/desktop exec tauri build --bundles "app" --config '{"build":{"beforeBuildCommand":""}}'
 
-      - name: Verify sidecar, 0-OpenSSL Mach-O links & normalize DMG
+      - name: Verify sidecar, 0-OpenSSL Mach-O links, deep ad-hoc codesign & package DMG
         shell: bash
         run: |
           set -euo pipefail
@@ -112,14 +112,18 @@ jobs:
           done
           echo "OK: 0 libssl/libcrypto/openssl links verified on main binary (${MAIN_EXEC_NAME}) and cairn-plugin-spanner"
 
+          echo "=== Deep ad-hoc signing cairn.app (Apple Silicon arm64 requirement) ==="
+          codesign --force --deep --sign - "${APP_DIR}"
+          codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+
+          echo "=== Packaging clean UDZO DMG with /Applications symlink ==="
           mkdir -p macos-out
-          shopt -s nullglob
-          DMG_FILES=(target/release/bundle/dmg/*.dmg)
-          if [ "${#DMG_FILES[@]}" -eq 0 ] || [ ! -s "${DMG_FILES[0]}" ]; then
-            echo "FAIL: no non-empty DMG found in target/release/bundle/dmg/" >&2
-            exit 1
-          fi
-          cp "${DMG_FILES[0]}" macos-out/cairn-macos-arm64.dmg
+          DMG_STAGE=$(mktemp -d)
+          trap 'rm -rf "${DMG_STAGE}"' EXIT
+          cp -R "${APP_DIR}" "${DMG_STAGE}/cairn.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create -volname "cairn" -srcfolder "${DMG_STAGE}" -ov -format UDZO macos-out/cairn-macos-arm64.dmg
+          test -s macos-out/cairn-macos-arm64.dmg
           ls -lh macos-out/cairn-macos-arm64.dmg
           stat -f "sizeBytes=%z" macos-out/cairn-macos-arm64.dmg
           shasum -a 256 macos-out/cairn-macos-arm64.dmg

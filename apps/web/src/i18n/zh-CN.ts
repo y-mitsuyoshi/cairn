@@ -29,7 +29,7 @@ export const zhCN: Messages = {
   "hero.homebrew.copy": "复制",
   "hero.homebrew.copied": "已复制",
   "hero.homebrew.macUnsignedTip":
-    "未签名开源构建：通过 Homebrew 安装可直接启动，无需 Gatekeeper 提示；使用 .dmg 首次打开后可在「系统设置 → 仍要打开」中放行。",
+    "通过 Homebrew 安装会自动清除隔离属性，安装后即可直接启动；若直接下载 .dmg，将 cairn.app 拖入应用程序后执行一次 xattr -cr /Applications/cairn.app。",
   "hero.recommended": "推荐版本",
   "hero.versionLabel": "版本 {version}",
   "hero.sizePending": "发布后提供安装包",
@@ -85,13 +85,13 @@ export const zhCN: Messages = {
   "features.cloudIam.badge": "Cloud IAM 与云端浏览器",
   "features.gridInsights.title": "数据网格与即时分析",
   "features.gridInsights.body":
-    "支持外键一键跳转、行列转置（Transpose）、列固定以及选区实时 Sum/Avg/Min/Max 聚合；可随时生成柱状、折线或饼图，并使用带容差的结果集对比（Result Set Diff）核对输出。",
+    "支持外键一键跳转、行列转置（Transpose）、单条记录检查器、实时 Sum/Avg/Min/Max 聚合与结果集对比（Result Set Diff）；内置 Visual Query Builder、导入向导与模拟数据生成器、即时图表以及 .xlsx / Markdown 导出。",
   "features.schemaSql.title": "结构对比与 SQL 智能诊断",
   "features.schemaSql.body":
-    "跨环境对比 Schema 并生成迁移 DDL；内置实时 SQL 诊断（Expand *、未知列提示、Ctrl+Click 跳转定义、:param 参数绑定）、全库搜索，以及原生 .xlsx / Markdown / CSV / JSON / SQL 导出。",
+    "跨环境对比 Schema 生成迁移 DDL，并直接检视视图、存储过程与触发器。提供实时 SQL 诊断（Expand *、:param 绑定、Ctrl+Click）、Live Templates 模板、全库搜索及原生 .xlsx / Markdown / CSV / SQL 导出。",
   "features.multiTab.title": "控制台工作流、Notebook 与本地历史",
   "features.multiTab.body":
-    "支持按语句作用域执行的 Smart Run、自动/手动事务切换、Jupyter 风格 Notebook 模式与 Local History 本地历史回溯；配合多连接颜色标签、内置 SSH 隧道与 Cmd/Ctrl+K 高效切换。",
+    "支持 Smart Run 智能作用域执行、自动/手动事务切换、Notebook 模式与 Local History 历史回溯，并可通过会话活动监视器查看实时查询，搭配多连接颜色标签、内置 SSH 隧道与 Cmd/Ctrl+K 高效切换。",
   "features.nosql.title": "贴合 NoSQL 的原生交互",
   "features.nosql.body":
     "MongoDB 支持 JSON 树与展平表格切换，Redis / Valkey 强制安全游标 SCAN 浏览，并支持 DynamoDB、Elasticsearch 与 CouchDB。",
@@ -100,7 +100,7 @@ export const zhCN: Messages = {
     "新版本发布时在应用内轻提示并支持 Ed25519 签名验证，也可一键切换至零外联的 Air-Gapped 模式。",
   "features.aiByok.title": "带权限护栏的可选 BYOK AI 助手",
   "features.aiByok.body":
-    "接入自己的 Bedrock、Claude、OpenAI、Gemini 或本地模型密钥，在明确的 AI 权限护栏下生成查询与修复报错。仅发送表结构元数据，密钥仅保存在系统钥匙串。",
+    "使用自己的 Bedrock、Claude、OpenAI、Gemini 或本地模型密钥，在明确权限护栏下进行编辑器内联差异改写（Cmd/Ctrl+I）、Index Advisor 与 Migration Review。仅发送表结构元数据（0 行数据外发），密钥仅存于系统钥匙串。",
 
   "databases.title": "主流 SQL 与 NoSQL，原生 Rust 驱动。",
   "databases.subtitle": "无需安装 Java 运行时或手动寻找 JDBC 驱动；Cloud Spanner 通过隔离 Sidecar 运行。",

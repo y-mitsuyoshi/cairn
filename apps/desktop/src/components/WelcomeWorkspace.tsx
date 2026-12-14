@@ -121,6 +121,9 @@ export function WelcomeWorkspace({
             {onOpenCloudExplorer && (
               <button
                 type="button"
+                data-testid="welcome-cloud-btn"
+                title={t("cloud.explorerTitle")}
+                aria-label={t("cloud.explorerTitle")}
                 onClick={onOpenCloudExplorer}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               >

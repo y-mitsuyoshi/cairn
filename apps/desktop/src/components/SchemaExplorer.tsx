@@ -1,7 +1,13 @@
 import { memo, useMemo, useState } from "react";
 
 import { useI18n } from "../i18n";
-import type { EngineId, RelationalSchema, TableMeta } from "../ipc/tauriClient";
+import type {
+  DbObjectSummary,
+  DbObjectsResponse,
+  EngineId,
+  RelationalSchema,
+  TableMeta,
+} from "../ipc/tauriClient";
 import { useToastStore } from "../store/toastStore";
 import { buildSelectLimitSql, type SpannerDialectKind } from "../utils/sqlUtils";
 import {
@@ -39,6 +45,10 @@ export interface SchemaExplorerProps {
   onCreateTable?: (() => void) | undefined;
   onOpenImport?: ((namespace: string, table: string) => void) | undefined;
   onLaunchDemo?: (() => void) | undefined;
+  dbObjects?: DbObjectsResponse | null | undefined;
+  isLoadingDbObjects?: boolean | undefined;
+  onLoadDbObjects?: (() => void) | undefined;
+  onOpenObjectDdl?: ((obj: DbObjectSummary) => void) | undefined;
 }
 
 export const SchemaExplorer = memo(function SchemaExplorer({
@@ -60,11 +70,16 @@ export const SchemaExplorer = memo(function SchemaExplorer({
   onCreateTable,
   onOpenImport,
   onLaunchDemo,
+  dbObjects,
+  isLoadingDbObjects = false,
+  onLoadDbObjects,
+  onOpenObjectDdl,
 }: SchemaExplorerProps) {
   const { t } = useI18n();
   const [search, setSearch] = useState("");
   const [collapsedNs, setCollapsedNs] = useState<Record<string, boolean>>({});
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
+  const [expandedObjectGroups, setExpandedObjectGroups] = useState<Record<string, boolean>>({});
 
   const filteredNamespaces = useMemo(() => {
     if (!schema) return [];
@@ -82,6 +97,27 @@ export const SchemaExplorer = memo(function SchemaExplorer({
       }))
       .filter((ns) => ns.tables.length > 0);
   }, [schema, search]);
+
+  const objectGroups = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const filterList = (items: ReadonlyArray<DbObjectSummary> | undefined): DbObjectSummary[] => {
+      if (!items) return [];
+      if (!q) return [...items];
+      return items.filter(
+        (item) =>
+          item.name.toLowerCase().includes(q) ||
+          item.schema.toLowerCase().includes(q) ||
+          (item.tableName ?? "").toLowerCase().includes(q) ||
+          (item.language ?? "").toLowerCase().includes(q),
+      );
+    };
+    return [
+      { key: "views", label: t("schema.views"), items: filterList(dbObjects?.views) },
+      { key: "routines", label: t("schema.routines"), items: filterList(dbObjects?.routines) },
+      { key: "triggers", label: t("schema.triggers"), items: filterList(dbObjects?.triggers) },
+      { key: "sequences", label: t("schema.sequences"), items: filterList(dbObjects?.sequences) },
+    ] as const;
+  }, [dbObjects, search, t]);
 
   if (collapsed) {
     return (
@@ -104,6 +140,35 @@ export const SchemaExplorer = memo(function SchemaExplorer({
       void navigator.clipboard.writeText(name).catch(() => undefined);
     }
     useToastStore.getState().pushToast(`Copied "${name}"`, "info", 2000);
+  };
+
+  const formatObjectDdl = (obj: DbObjectSummary): string => {
+    if (obj.definition?.trim()) {
+      return obj.definition.trim();
+    }
+    const qual =
+      obj.schema && obj.schema !== "main" && obj.schema !== "public"
+        ? `${obj.schema}.${obj.name}`
+        : obj.name;
+    return `-- ${obj.kind.toUpperCase()} ${qual}\n-- Definition not returned by server metadata.`;
+  };
+
+  const copyObjectDdl = (obj: DbObjectSummary) => {
+    const ddl = formatObjectDdl(obj);
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(ddl).catch(() => undefined);
+    }
+    useToastStore.getState().pushToast(`Copied DDL for "${obj.name}"`, "info", 2000);
+  };
+
+  const toggleObjectGroup = (groupKey: string) => {
+    setExpandedObjectGroups((prev) => {
+      const nextOpen = !prev[groupKey];
+      if (nextOpen && !dbObjects && !isLoadingDbObjects) {
+        onLoadDbObjects?.();
+      }
+      return { ...prev, [groupKey]: nextOpen };
+    });
   };
 
   const buildQualified = (nsName: string, tableName: string): string => {
@@ -327,7 +392,12 @@ export const SchemaExplorer = memo(function SchemaExplorer({
             aria-label="Refresh schema"
             title={t("schema.refresh")}
             disabled={!connected || isRefreshing}
-            onClick={() => onRefresh(true)}
+            onClick={() => {
+              onRefresh(true);
+              if (dbObjects) {
+                onLoadDbObjects?.();
+              }
+            }}
             className="flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
           >
             <IconRefresh size={11} className={isRefreshing ? "animate-spin" : ""} />
@@ -411,6 +481,101 @@ export const SchemaExplorer = memo(function SchemaExplorer({
             );
           })
         )}
+
+        {connected ? (
+          <div
+            data-testid="schema-db-objects"
+            className="mt-2 space-y-1 border-t border-[var(--border-subtle)] pt-2"
+          >
+            {objectGroups.map((group) => {
+              const isOpen =
+                Boolean(expandedObjectGroups[group.key]) ||
+                (Boolean(search.trim()) && group.items.length > 0);
+              return (
+                <div key={group.key} data-testid={`schema-objects-${group.key}`}>
+                  <button
+                    type="button"
+                    data-testid={`schema-objects-toggle-${group.key}`}
+                    onClick={() => toggleObjectGroup(group.key)}
+                    className="flex w-full items-center justify-between rounded-md px-1 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <span className="flex min-w-0 items-center gap-1 truncate">
+                      {isOpen ? <IconChevronDown size={11} /> : <IconChevronRight size={11} />}
+                      <span className="truncate">{group.label}</span>
+                    </span>
+                    <span className="tabular-nums rounded-full bg-[var(--bg-elevated)] px-1.5 py-0.2 text-[10px] text-[var(--text-muted)]">
+                      {dbObjects ? group.items.length : "—"}
+                    </span>
+                  </button>
+
+                  {isOpen ? (
+                    <div className="mt-0.5 pl-3">
+                      {isLoadingDbObjects && !dbObjects ? (
+                        <div className="px-1.5 py-1 text-[10px] text-[var(--text-muted)]">
+                          {t("common.loading")}
+                        </div>
+                      ) : group.items.length === 0 ? (
+                        <div className="px-1.5 py-1 text-[10px] text-[var(--text-muted)]">
+                          {t("schema.noObjects")}
+                        </div>
+                      ) : (
+                        <ul className="space-y-0.5">
+                          {group.items.map((obj) => {
+                            const objKey = `${obj.kind}:${obj.schema}:${obj.name}`;
+                            const qualified =
+                              obj.schema && obj.schema !== "main" && obj.schema !== "public"
+                                ? `${obj.schema}.${obj.name}`
+                                : obj.name;
+                            return (
+                              <li
+                                key={objKey}
+                                className="group flex items-center justify-between gap-1 rounded-md px-1.5 py-1 hover:bg-[var(--bg-hover)]/60"
+                              >
+                                <button
+                                  type="button"
+                                  data-testid={`schema-object-item-${group.key}-${obj.name}`}
+                                  onClick={() => {
+                                    if (onOpenObjectDdl) {
+                                      onOpenObjectDdl(obj);
+                                    } else {
+                                      copyObjectDdl(obj);
+                                    }
+                                  }}
+                                  title={`${qualified}${obj.tableName ? ` on ${obj.tableName}` : ""} — ${t("schema.openDdlInTab")}`}
+                                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-mono text-[11px] text-[var(--text-primary)] hover:text-[var(--accent)]"
+                                >
+                                  <span className="truncate">{obj.name}</span>
+                                  {obj.tableName ? (
+                                    <span className="shrink-0 truncate text-[9px] text-[var(--text-muted)]">
+                                      ({obj.tableName})
+                                    </span>
+                                  ) : obj.language ? (
+                                    <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1 text-[9px] uppercase text-[var(--text-muted)]">
+                                      {obj.language}
+                                    </span>
+                                  ) : null}
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Copy DDL for ${obj.name}`}
+                                  title={t("schema.copyDdl")}
+                                  onClick={() => copyObjectDdl(obj)}
+                                  className="shrink-0 rounded p-1 text-[var(--text-muted)] opacity-75 transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] group-hover:opacity-100"
+                                >
+                                  <IconCopy size={10} />
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
       </div>
     </aside>
   );

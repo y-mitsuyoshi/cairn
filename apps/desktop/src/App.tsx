@@ -2,7 +2,12 @@ import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState
 
 import { ConnectionBar } from "./components/ConnectionBar";
 import { SchemaExplorer } from "./components/SchemaExplorer";
-import type { SqlEditorHandle, SqlGoToDefinitionTarget } from "./components/SqlEditor";
+import type {
+  SqlEditorHandle,
+  SqlGoToDefinitionTarget,
+  SqlInlineAiSelection,
+} from "./components/SqlEditor";
+import type { AiAdvisorMode } from "./components/ai/AiAdvisorPanel";
 import type {
   GridFkJumpPayload,
   GridForeignKeyRef,
@@ -26,6 +31,7 @@ import {
   IconPlay,
   IconPlus,
   IconSearch,
+  IconSparkles,
 } from "./components/ui/Icons";
 import { Kbd } from "./components/ui/Kbd";
 import { PopoverMenu } from "./components/ui/PopoverMenu";
@@ -34,6 +40,7 @@ import { ToastContainer } from "./components/ui/ToastContainer";
 import { SUPPORTED_LOCALES, useI18n } from "./i18n";
 import {
   type CloudDiscoveredResource,
+  type DbObjectSummary,
   type EngineId,
   type EnvironmentTag,
   type ParamBindValue,
@@ -187,6 +194,30 @@ const LazyAiAssistantDrawer = lazy(() =>
 const LazyCloudExplorerModal = lazy(() =>
   import("./components/cloud/CloudExplorerModal").then((m) => ({
     default: m.CloudExplorerModal,
+  })),
+);
+const LazyInlineAiBar = lazy(() =>
+  import("./components/editor/InlineAiBar").then((m) => ({ default: m.InlineAiBar })),
+);
+const LazyAiAdvisorPanel = lazy(() =>
+  import("./components/ai/AiAdvisorPanel").then((m) => ({ default: m.AiAdvisorPanel })),
+);
+const LazyVisualQueryBuilderModal = lazy(() =>
+  import("./components/modals/VisualQueryBuilderModal").then((m) => ({
+    default: m.VisualQueryBuilderModal,
+  })),
+);
+const LazyMockDataModal = lazy(() =>
+  import("./components/modals/MockDataModal").then((m) => ({ default: m.MockDataModal })),
+);
+const LazyImportWizardModal = lazy(() =>
+  import("./components/modals/ImportWizardModal").then((m) => ({
+    default: m.ImportWizardModal,
+  })),
+);
+const LazyActivityMonitorModal = lazy(() =>
+  import("./components/modals/ActivityMonitorModal").then((m) => ({
+    default: m.ActivityMonitorModal,
   })),
 );
 
@@ -426,6 +457,10 @@ const SqlEditorSection = memo(function SqlEditorSection({
   onPromptNamedParams,
   onGoToDefinition,
   onCursorOffsetChange,
+  inlineAiOpen,
+  inlineAiSelection,
+  onOpenInlineAi,
+  onCloseInlineAi,
 }: {
   store: typeof useSessionStore;
   heightPx: number;
@@ -443,6 +478,10 @@ const SqlEditorSection = memo(function SqlEditorSection({
   ) => void;
   onGoToDefinition: (target: SqlGoToDefinitionTarget) => void;
   onCursorOffsetChange: (byteOffset: number) => void;
+  inlineAiOpen: boolean;
+  inlineAiSelection: SqlInlineAiSelection | null;
+  onOpenInlineAi: (selection?: SqlInlineAiSelection | null) => void;
+  onCloseInlineAi: () => void;
 }) {
   const { t } = useI18n();
   const editorRef = useRef<SqlEditorHandle | null>(null);
@@ -467,6 +506,12 @@ const SqlEditorSection = memo(function SqlEditorSection({
   const txMode = store((s) => s.txMode);
   const inManualTx = store((s) => s.inManualTx);
   const theme = store((s) => s.appSettings.theme);
+  const airGappedSetting = store((s) => s.appSettings.air_gapped);
+  const policyAirGapped = store((s) => Boolean(s.securityPolicy?.airGapped));
+  const aiConfig = store((s) => s.aiConfig);
+  const aiRequireSchemaApproval = store((s) => s.aiRequireSchemaApproval);
+  const aiSchemaApprovedForSession = store((s) => s.aiSchemaApprovedForSession);
+  const liveTemplates = store((s) => s.liveTemplates);
   const environment = store((s) => s.environment);
   const isExecuting = store((s) => s.isExecuting);
 
@@ -485,8 +530,19 @@ const SqlEditorSection = memo(function SqlEditorSection({
   const cancelActiveQuery = store((s) => s.cancelActiveQuery);
   const openAiDrawer = store((s) => s.openAiDrawer);
   const sendAiAssist = store((s) => s.sendAiAssist);
+  const setAiRequireSchemaApproval = store((s) => s.setAiRequireSchemaApproval);
+  const approveAiSchemaForSession = store((s) => s.approveAiSchemaForSession);
+  const runInlineAiEdit = store((s) => s.runInlineAiEdit);
 
   const isProd = (connection?.environment ?? environment) === "production";
+  const effectiveAirGapped = Boolean(
+    policyAirGapped || airGappedSetting || aiConfig?.blockedByAirGap,
+  );
+  const aiConfigured = isAiProviderConfigured(aiConfig);
+  const schemaTableCount = useMemo(
+    () => schema?.namespaces.reduce((acc, ns) => acc + ns.tables.length, 0) ?? 0,
+    [schema],
+  );
 
   // Automatically capture significant edits in Local History (debounced, deduplicated, redacted)
   useEffect(() => {
@@ -719,6 +775,39 @@ const SqlEditorSection = memo(function SqlEditorSection({
         >
           {t("ai.explainAction")}
         </button>
+        {sqlViewMode === "editor" ? (
+          <button
+            type="button"
+            data-testid="editor-inline-ai-btn"
+            onClick={() => {
+              const offsets = editorRef.current?.getSelectionOffsets() ?? {
+                cursor: 0,
+                start: 0,
+                end: 0,
+              };
+              const selectedText = editorRef.current?.getSelectedSql() ?? "";
+              onOpenInlineAi(
+                selectedText.length > 0 && offsets.end > offsets.start
+                  ? {
+                      sql,
+                      selectedText,
+                      from: offsets.start,
+                      to: offsets.end,
+                    }
+                  : null,
+              );
+            }}
+            title={`${t("tools.inlineAi")} (Cmd/Ctrl+I)`}
+            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs transition ${
+              inlineAiOpen
+                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <IconSparkles size={11} />
+            <span>{t("tools.inlineAi")}</span>
+          </button>
+        ) : null}
 
         {/* Compact Transaction Control (Auto / Manual + progressive Commit/Rollback) */}
         <div className="inline-flex items-center gap-1">
@@ -863,36 +952,75 @@ const SqlEditorSection = memo(function SqlEditorSection({
           />
         </Suspense>
       ) : (
-        <Suspense
-          fallback={
-            <div
-              style={{ height: `${heightPx}px` }}
-              className="flex shrink-0 items-center justify-center border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--text-muted)]"
-            >
-              {t("common.loading")}
-            </div>
-          }
-        >
-          <LazySqlEditor
-            editorRef={editorRef}
-            tabId={activeTabId}
-            activeTabIds={activeTabIds}
-            value={sql}
-            engine={connection?.engine ?? engine}
-            spannerDialect={spannerDialect}
-            schema={schema}
-            theme={theme}
-            isProduction={isProd}
-            heightPx={heightPx}
-            onChange={setSql}
-            onExecute={handleRun}
-            onRunCurrent={handleRunCurrent}
-            onCursorOffsetChange={onCursorOffsetChange}
-            onSaveSnippet={onOpenSavedQueries}
-            onGoToDefinition={onGoToDefinition}
-            onDiagnosticsChange={setSchemaDiagnostics}
-          />
-        </Suspense>
+        <>
+          {inlineAiOpen ? (
+            <Suspense fallback={null}>
+              <LazyInlineAiBar
+                open={inlineAiOpen}
+                currentSql={sql}
+                selection={inlineAiSelection}
+                aiConfigured={aiConfigured}
+                airGapped={effectiveAirGapped}
+                requireSchemaApproval={aiRequireSchemaApproval}
+                schemaApproved={aiSchemaApprovedForSession}
+                tableCount={schemaTableCount}
+                onApproveSchema={(rememberAlways) => {
+                  if (rememberAlways) {
+                    setAiRequireSchemaApproval(false);
+                  } else {
+                    approveAiSchemaForSession();
+                  }
+                }}
+                onOpenAiSettings={() => {
+                  onCloseInlineAi();
+                  openAiDrawer("settings");
+                }}
+                onGenerate={(req) => runInlineAiEdit(req)}
+                onAccept={(proposedSql, range) => {
+                  if (range.isSelection && range.to > range.from) {
+                    const next = `${sql.slice(0, range.from)}${proposedSql}${sql.slice(range.to)}`;
+                    setSql(next);
+                  } else {
+                    setSql(proposedSql);
+                  }
+                }}
+                onClose={onCloseInlineAi}
+              />
+            </Suspense>
+          ) : null}
+          <Suspense
+            fallback={
+              <div
+                style={{ height: `${heightPx}px` }}
+                className="flex shrink-0 items-center justify-center border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--text-muted)]"
+              >
+                {t("common.loading")}
+              </div>
+            }
+          >
+            <LazySqlEditor
+              editorRef={editorRef}
+              tabId={activeTabId}
+              activeTabIds={activeTabIds}
+              value={sql}
+              engine={connection?.engine ?? engine}
+              spannerDialect={spannerDialect}
+              schema={schema}
+              theme={theme}
+              isProduction={isProd}
+              heightPx={heightPx}
+              liveTemplates={liveTemplates}
+              onChange={setSql}
+              onExecute={handleRun}
+              onRunCurrent={handleRunCurrent}
+              onCursorOffsetChange={onCursorOffsetChange}
+              onSaveSnippet={onOpenSavedQueries}
+              onGoToDefinition={onGoToDefinition}
+              onDiagnosticsChange={setSchemaDiagnostics}
+              onOpenInlineAi={onOpenInlineAi}
+            />
+          </Suspense>
+        </>
       )}
     </>
   );
@@ -912,6 +1040,10 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   onCursorOffsetChange,
   onLaunchDemo,
   onErrorRecoveryAction,
+  inlineAiOpen,
+  inlineAiSelection,
+  onOpenInlineAi,
+  onCloseInlineAi,
 }: {
   store: typeof useSessionStore;
   onInspectDdl: (namespace: string, table: string) => void;
@@ -934,6 +1066,10 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   onCursorOffsetChange: (byteOffset: number) => void;
   onLaunchDemo: () => void;
   onErrorRecoveryAction: (action: ErrorRecoveryAction) => void;
+  inlineAiOpen: boolean;
+  inlineAiSelection: SqlInlineAiSelection | null;
+  onOpenInlineAi: (selection?: SqlInlineAiSelection | null) => void;
+  onCloseInlineAi: () => void;
 }) {
   const { t } = useI18n();
   const connection = store((s) => s.connection);
@@ -962,8 +1098,15 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   const fkNavHistory = store((s) => s.fkNavHistory);
   const pinnedResults = store((s) => s.pinnedResults);
   const resultSnapshots = store((s) => s.resultSnapshots);
+  const activeSchema = store((s) => s.activeSchema);
+  const dbObjectsByConnection = store((s) => s.dbObjectsByConnection);
+  const dbObjectsLoadingByConnection = store((s) => s.dbObjectsLoadingByConnection);
+  const aiConfig = store((s) => s.aiConfig);
+  const airGappedSetting = store((s) => s.appSettings.air_gapped);
+  const policyAirGapped = store((s) => Boolean(s.securityPolicy?.airGapped));
 
   const refreshSchema = store((s) => s.refreshSchema);
+  const refreshDbObjects = store((s) => s.refreshDbObjects);
   const setSql = store((s) => s.setSql);
   const setWorkspaceMode = store((s) => s.setWorkspaceMode);
   const setActiveTable = store((s) => s.setActiveTable);
@@ -1023,6 +1166,14 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
 
   const activeEngine = connection?.engine ?? engine;
   const effectiveRo = connection?.readOnly ?? readOnly;
+  const effectiveAirGapped = Boolean(
+    policyAirGapped || airGappedSetting || aiConfig?.blockedByAirGap,
+  );
+  const aiConfigured = isAiProviderConfigured(aiConfig);
+  const activeDbObjects = connection ? (dbObjectsByConnection[connection.connectionId] ?? null) : null;
+  const isLoadingDbObjects = connection
+    ? Boolean(dbObjectsLoadingByConnection[connection.connectionId])
+    : false;
   const stagingTableName = useStagingStore((s) => s.tableName);
 
   // Resolve active TableMeta from schema for Structure / Relations / Table Info modes
@@ -1200,6 +1351,67 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
     [refreshSchema],
   );
 
+  const handleLoadDbObjects = useCallback(() => {
+    const connId = store.getState().connection?.connectionId;
+    if (!connId) return;
+    void refreshDbObjects(connId, activeSchema);
+  }, [activeSchema, refreshDbObjects, store]);
+
+  const handleOpenObjectDdl = useCallback(
+    (obj: DbObjectSummary) => {
+      const qual =
+        obj.schema && obj.schema !== "main" && obj.schema !== "public"
+          ? `${obj.schema}.${obj.name}`
+          : obj.name;
+      const ddl =
+        obj.definition?.trim() ||
+        `-- ${obj.kind.toUpperCase()} ${qual}\n-- Definition not returned by server metadata.`;
+      addTab("relational", obj.name);
+      setWorkspaceMode("query");
+      setSql(ddl);
+    },
+    [addTab, setSql, setWorkspaceMode],
+  );
+
+  const handleGridAiFilterPrompt = useCallback(
+    (filterPrompt: string) => {
+      const trimmed = filterPrompt.trim();
+      if (!trimmed) return;
+      const tableRef = activeTableLabel || useStagingStore.getState().tableName || "";
+      const curSql = store.getState().sql;
+      const fullPrompt = tableRef
+        ? `Draft a safe read-only SELECT query on ${tableRef} with this filter: ${trimmed}`
+        : `Draft a safe read-only SELECT query applying this filter: ${trimmed}`;
+      void sendAiAssist({
+        taskKind: "generate_query",
+        prompt: fullPrompt,
+        currentSql: curSql,
+        noAutoRun: true,
+      }).then((resp) => {
+        if (!resp) return;
+        let draftedSql = resp.suggestedQueries[0]?.query?.trim() ?? "";
+        if (!draftedSql && resp.reply) {
+          const fence = /```(?:sql|postgresql|postgres|mysql|sqlite)?\s*\n([\s\S]*?)```/i.exec(
+            resp.reply,
+          );
+          if (fence?.[1]?.trim()) {
+            draftedSql = fence[1].trim();
+          }
+        }
+        if (draftedSql) {
+          setWorkspaceMode("query");
+          setSql(draftedSql);
+          useToastStore
+            .getState()
+            .pushToast(t("ai.filterDraftedNotice"), "info", 3000);
+        } else {
+          openAiDrawer("assistant");
+        }
+      });
+    },
+    [activeTableLabel, openAiDrawer, sendAiAssist, setSql, setWorkspaceMode, store, t],
+  );
+
   const handleRunVisualSql = useCallback(
     (visualSql: string) => {
       setActivePinId(null);
@@ -1363,6 +1575,10 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
         onCreateTable={onOpenCreateTable}
         onOpenImport={onImportTable}
         onLaunchDemo={onLaunchDemo}
+        dbObjects={activeDbObjects}
+        isLoadingDbObjects={isLoadingDbObjects}
+        onLoadDbObjects={handleLoadDbObjects}
+        onOpenObjectDdl={handleOpenObjectDdl}
       />
 
       {!sidebarCollapsed ? (
@@ -1571,6 +1787,10 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                   onPromptNamedParams={onPromptNamedParams}
                   onGoToDefinition={handleGoToDefinition}
                   onCursorOffsetChange={onCursorOffsetChange}
+                  inlineAiOpen={inlineAiOpen}
+                  inlineAiSelection={inlineAiSelection}
+                  onOpenInlineAi={onOpenInlineAi}
+                  onCloseInlineAi={onCloseInlineAi}
                 />
 
                 {!isNotebookActive ? (
@@ -1871,6 +2091,10 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                           void exportCurrentResultToFile(fmt, fileName, { csvFormulaGuard: guard })
                   }
                   onExportSqlDump={viewingSnapshot ? undefined : handleExportActiveSqlDump}
+                  aiEnabled={aiConfigured && !effectiveAirGapped}
+                  onAiFilterPrompt={
+                    viewingSnapshot ? undefined : handleGridAiFilterPrompt
+                  }
                 />
               </Suspense>
             ) : null}
@@ -2146,12 +2370,23 @@ export function App({ store = useSessionStore }: AppProps) {
   const knownHostsError = store((s) => s.knownHostsError);
   const activityConsole = store((s) => s.activityConsole);
   const aiDrawerOpen = store((s) => s.aiDrawerOpen);
+  const aiConfig = store((s) => s.aiConfig);
+  const activeSessions = store((s) => s.activeSessions);
+  const activeSessionsWarnings = store((s) => s.activeSessionsWarnings);
+  const isLoadingActiveSessions = store((s) => s.isLoadingActiveSessions);
+  const activeSessionsError = store((s) => s.activeSessionsError);
+  const savedWorkspaces = store((s) => s.savedWorkspaces);
 
   const loadAppSettings = store((s) => s.loadAppSettings);
   const loadAiConfig = store((s) => s.loadAiConfig);
   const openAiDrawer = store((s) => s.openAiDrawer);
   const closeAiDrawer = store((s) => s.closeAiDrawer);
   const sendAiAssist = store((s) => s.sendAiAssist);
+  const runAiAdvisor = store((s) => s.runAiAdvisor);
+  const refreshActiveSessions = store((s) => s.refreshActiveSessions);
+  const saveCurrentWorkspace = store((s) => s.saveCurrentWorkspace);
+  const restoreSavedWorkspace = store((s) => s.restoreSavedWorkspace);
+  const deleteSavedWorkspace = store((s) => s.deleteSavedWorkspace);
   const { t } = useI18n();
   const loadProfiles = store((s) => s.loadProfiles);
   const loadSqlitePathHints = store((s) => s.loadSqlitePathHints);
@@ -2247,6 +2482,23 @@ export function App({ store = useSessionStore }: AppProps) {
   const [securityModalOpen, setSecurityModalOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [consoleOpen, setConsoleOpen] = useState(false);
+  const [queryBuilderOpen, setQueryBuilderOpen] = useState(false);
+  const [importWizardOpen, setImportWizardOpen] = useState(false);
+  const [mockDataOpen, setMockDataOpen] = useState(false);
+  const [activityMonitorOpen, setActivityMonitorOpen] = useState(false);
+  const [inlineAiOpen, setInlineAiOpen] = useState(false);
+  const [inlineAiSelection, setInlineAiSelection] = useState<SqlInlineAiSelection | null>(null);
+  const [aiAdvisor, setAiAdvisor] = useState<{
+    open: boolean;
+    mode: AiAdvisorMode;
+    initialExplainPlan: string;
+    initialMigrationDdl: string;
+  }>({
+    open: false,
+    mode: "index_advisor",
+    initialExplainPlan: "",
+    initialMigrationDdl: "",
+  });
   const [importModal, setImportModal] = useState<{
     open: boolean;
     mode: "relational" | "document";
@@ -2380,6 +2632,11 @@ export function App({ store = useSessionStore }: AppProps) {
     serverMonitorOpen ||
     securityModalOpen ||
     shortcutsOpen ||
+    queryBuilderOpen ||
+    importWizardOpen ||
+    mockDataOpen ||
+    activityMonitorOpen ||
+    aiAdvisor.open ||
     importModal.open ||
     paramPrompt.open ||
     namedParamPrompt.open ||
@@ -2430,6 +2687,16 @@ export function App({ store = useSessionStore }: AppProps) {
       if (anyModalOpen) {
         return;
       }
+      if (key === "i" && !e.shiftKey) {
+        e.preventDefault();
+        setDismissedWelcome(true);
+        setActiveParadigm("relational");
+        setWorkspaceMode("query");
+        setSqlViewMode("editor");
+        setInlineAiSelection(null);
+        setInlineAiOpen(true);
+        return;
+      }
       if (key === "o" && !e.shiftKey) {
         e.preventDefault();
         setConnectionsOpen(true);
@@ -2462,7 +2729,19 @@ export function App({ store = useSessionStore }: AppProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [addTab, anyModalOpen, closeAiDrawer, closeTab, formatActiveSql, openAiDrawer, store, switchTab]);
+  }, [
+    addTab,
+    anyModalOpen,
+    closeAiDrawer,
+    closeTab,
+    formatActiveSql,
+    openAiDrawer,
+    setActiveParadigm,
+    setSqlViewMode,
+    setWorkspaceMode,
+    store,
+    switchTab,
+  ]);
 
   const handleInspectDdl = useCallback(
     (namespace: string, table: string) => {
@@ -2646,6 +2925,86 @@ export function App({ store = useSessionStore }: AppProps) {
   const effectiveRo = connection?.readOnly ?? readOnly;
   const effectiveEnv = connection?.environment ?? environment;
   const activeEngine = connection?.engine ?? engine;
+  const effectiveAirGapped = Boolean(
+    securityPolicy?.airGapped || appSettings.air_gapped || aiConfig?.blockedByAirGap,
+  );
+  const aiConfigured = isAiProviderConfigured(aiConfig);
+  const activeSqlDialect = useMemo(
+    () => engineToSqlDialect(activeEngine, spannerDialect),
+    [activeEngine, spannerDialect],
+  );
+
+  const handleOpenInlineAi = useCallback(
+    (selection?: SqlInlineAiSelection | null) => {
+      setDismissedWelcome(true);
+      setActiveParadigm("relational");
+      setWorkspaceMode("query");
+      setSqlViewMode("editor");
+      setInlineAiSelection(selection ?? null);
+      setInlineAiOpen(true);
+    },
+    [setActiveParadigm, setSqlViewMode, setWorkspaceMode],
+  );
+
+  const handleCloseInlineAi = useCallback(() => {
+    setInlineAiOpen(false);
+    setInlineAiSelection(null);
+  }, []);
+
+  const handleOpenActivityMonitor = useCallback(() => {
+    setActivityMonitorOpen(true);
+    void refreshActiveSessions();
+  }, [refreshActiveSessions]);
+
+  const handleOpenIndexAdvisor = useCallback((initialPlan = "") => {
+    setAiAdvisor({
+      open: true,
+      mode: "index_advisor",
+      initialExplainPlan: initialPlan,
+      initialMigrationDdl: "",
+    });
+  }, []);
+
+  const handleOpenMigrationReview = useCallback((initialDdl = "") => {
+    setAiAdvisor({
+      open: true,
+      mode: "migration_review",
+      initialExplainPlan: "",
+      initialMigrationDdl: initialDdl,
+    });
+  }, []);
+
+  const handleSaveWorkspace = useCallback(
+    (name: string) => {
+      const saved = saveCurrentWorkspace(name);
+      if (saved) {
+        useToastStore
+          .getState()
+          .pushToast(t("tools.workspaceSavedNotice", { name: saved.name }), "success", 2500);
+      }
+    },
+    [saveCurrentWorkspace, t],
+  );
+
+  const handleRestoreWorkspace = useCallback(
+    (id: string) => {
+      const ok = restoreSavedWorkspace(id);
+      if (ok) {
+        setDismissedWelcome(true);
+        useToastStore
+          .getState()
+          .pushToast(t("tools.workspaceRestoredNotice"), "info", 2500);
+      }
+    },
+    [restoreSavedWorkspace, t],
+  );
+
+  const handleDeleteWorkspace = useCallback(
+    (id: string) => {
+      deleteSavedWorkspace(id);
+    },
+    [deleteSavedWorkspace],
+  );
 
   const handleDirectCommitStaging = useCallback(() => {
     const txSql = useStagingStore.getState().buildTransactionSql(activeEngine, spannerDialect);
@@ -2854,6 +3213,82 @@ export function App({ store = useSessionStore }: AppProps) {
         shortcut: "Mod+Shift+A",
         action: () => openAiDrawer("assistant"),
       },
+      {
+        id: "open-inline-ai",
+        category: "AI",
+        scope: "actions",
+        label: t("tools.inlineAi"),
+        detail: "Inline SQL edit bar with Before/After diff",
+        shortcut: "Mod+I",
+        action: () => handleOpenInlineAi(null),
+      },
+      {
+        id: "open-ai-index-advisor",
+        category: "AI",
+        scope: "actions",
+        label: t("tools.indexAdvisor"),
+        detail: "Analyze SQL & EXPLAIN plan for index recommendations",
+        action: () => handleOpenIndexAdvisor(""),
+      },
+      {
+        id: "open-ai-migration-review",
+        category: "AI",
+        scope: "actions",
+        label: t("ai.migrationReview"),
+        detail: "Review DDL for locking & data-loss hazards",
+        action: () => handleOpenMigrationReview(""),
+      },
+      {
+        id: "open-query-builder",
+        category: "Query",
+        scope: "actions",
+        label: t("tools.queryBuilder"),
+        detail: "Visual SELECT / JOIN / Filter builder",
+        action: () => setQueryBuilderOpen(true),
+      },
+      {
+        id: "open-import-wizard",
+        category: "Import",
+        scope: "actions",
+        label: t("tools.importWizard"),
+        detail: "CSV / TSV / JSON / NDJSON 3-step import wizard",
+        action: () => setImportWizardOpen(true),
+      },
+      {
+        id: "open-mock-data",
+        category: "Data",
+        scope: "actions",
+        label: t("tools.mockData"),
+        detail: "Deterministic synthetic test rows",
+        action: () => setMockDataOpen(true),
+      },
+      {
+        id: "open-activity-monitor",
+        category: "Diagnostics",
+        scope: "actions",
+        label: t("tools.activityMonitor"),
+        detail: "Live database sessions & running queries",
+        action: handleOpenActivityMonitor,
+      },
+      {
+        id: "save-workspace-snapshot",
+        category: "Workspace",
+        scope: "actions",
+        label: t("tools.saveWorkspace"),
+        detail: "Save current tabs & SQL (zero secrets)",
+        action: () => {
+          const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
+          handleSaveWorkspace(`Workspace ${stamp}`);
+        },
+      },
+      ...savedWorkspaces.map((ws) => ({
+        id: `restore-workspace-${ws.id}`,
+        category: "Workspace",
+        scope: "actions" as const,
+        label: `${t("tools.restoreWorkspace")}: ${ws.name}`,
+        detail: `${ws.tabs.length} tab(s)`,
+        action: () => handleRestoreWorkspace(ws.id),
+      })),
       {
         id: "configure-ai-keys",
         category: "AI",
@@ -3370,7 +3805,13 @@ export function App({ store = useSessionStore }: AppProps) {
     handleLaunchDemo,
     handleLoadSnippetText,
     handleOpenActiveImport,
+    handleOpenActivityMonitor,
+    handleOpenIndexAdvisor,
+    handleOpenInlineAi,
+    handleOpenMigrationReview,
     handleOpenSnippetInNewTab,
+    handleRestoreWorkspace,
+    handleSaveWorkspace,
     inManualTx,
     insertIdentifierIntoSql,
     isDocumentConnected,
@@ -3385,6 +3826,7 @@ export function App({ store = useSessionStore }: AppProps) {
     runActiveSqlWithParams,
     runStatementAtCursor,
     savedQueries,
+    savedWorkspaces,
     scanKvKeys,
     schema,
     securityPolicy?.managedByEnterprisePolicy,
@@ -3419,7 +3861,10 @@ export function App({ store = useSessionStore }: AppProps) {
   }, [closeAiDrawer, openAiDrawer, store]);
 
   const openDiffModal = useCallback(() => setDiffOpen(true), []);
-  const openCloudExplorerModal = useCallback(() => setCloudExplorerOpen(true), []);
+  const openCloudExplorerModal = useCallback(() => {
+    setConnectionsOpen(false);
+    setCloudExplorerOpen(true);
+  }, []);
   const handleConnectCloudResource = useCallback(
     (resource: CloudDiscoveredResource) => {
       store.getState().applyCloudPreset(resource.oneClickPreset, resource);
@@ -3448,6 +3893,17 @@ export function App({ store = useSessionStore }: AppProps) {
   const openDataDiffModal = useCallback(() => setDataDiffOpen(true), []);
   const openLocalHistoryModal = useCallback(() => setLocalHistoryOpen(true), []);
   const openCreateTableModal = useCallback(() => setCreateTableOpen(true), []);
+  const openQueryBuilderModal = useCallback(() => setQueryBuilderOpen(true), []);
+  const openImportWizardModal = useCallback(() => setImportWizardOpen(true), []);
+  const openMockDataModal = useCallback(() => setMockDataOpen(true), []);
+  const openIndexAdvisorFromTools = useCallback(
+    () => handleOpenIndexAdvisor(""),
+    [handleOpenIndexAdvisor],
+  );
+  const openInlineAiFromTools = useCallback(
+    () => handleOpenInlineAi(null),
+    [handleOpenInlineAi],
+  );
   const openServerMonitorModal = useCallback(() => setServerMonitorOpen(true), []);
   const toggleConsoleDrawer = useCallback(() => setConsoleOpen((v) => !v), []);
   const openSecurityModal = useCallback(() => setSecurityModalOpen(true), []);
@@ -3465,8 +3921,11 @@ export function App({ store = useSessionStore }: AppProps) {
     !errorMessage &&
     !dismissedWelcome;
 
-  // Proactively warm Relational editor/grid chunks once the user leaves Welcome or connects.
+  // Proactively warm Cloud Explorer on Welcome and Relational editor/grid chunks once the user leaves Welcome or connects.
   useEffect(() => {
+    if (showWelcome) {
+      void import("./components/cloud/CloudExplorerModal");
+    }
     if (paradigm === "relational" && (!showWelcome || Boolean(connection))) {
       void import("./components/SqlEditor");
       void import("./components/VirtualResultGrid");
@@ -3506,6 +3965,15 @@ export function App({ store = useSessionStore }: AppProps) {
         onOpenDatabaseSearch={openDatabaseSearchModal}
         onOpenDataDiff={openDataDiffModal}
         onOpenCreateTable={openCreateTableModal}
+        onOpenQueryBuilder={openQueryBuilderModal}
+        onOpenImportWizard={openImportWizardModal}
+        onOpenMockData={openMockDataModal}
+        onOpenActivityMonitor={handleOpenActivityMonitor}
+        onOpenIndexAdvisor={openIndexAdvisorFromTools}
+        onOpenInlineAi={openInlineAiFromTools}
+        onSaveWorkspace={handleSaveWorkspace}
+        onRestoreWorkspace={handleRestoreWorkspace}
+        onDeleteWorkspace={handleDeleteWorkspace}
         onOpenImport={handleOpenActiveImport}
         onExportSqlDump={handleExportSqlDumpFromTools}
         onExportExcel={handleExportExcelFromTools}
@@ -3557,6 +4025,10 @@ export function App({ store = useSessionStore }: AppProps) {
           onCursorOffsetChange={handleCursorOffsetChange}
           onLaunchDemo={launchDefaultDemo}
           onErrorRecoveryAction={handleErrorRecoveryAction}
+          inlineAiOpen={inlineAiOpen}
+          inlineAiSelection={inlineAiSelection}
+          onOpenInlineAi={handleOpenInlineAi}
+          onCloseInlineAi={handleCloseInlineAi}
         />
       )}
 
@@ -3746,6 +4218,10 @@ export function App({ store = useSessionStore }: AppProps) {
               setWorkspaceMode("query");
               setSql(migrationSql);
             }}
+            onReviewWithAi={(migrationSql) => {
+              setSchemaDiffOpen(false);
+              handleOpenMigrationReview(migrationSql);
+            }}
           />
         </Suspense>
       ) : null}
@@ -3854,6 +4330,10 @@ export function App({ store = useSessionStore }: AppProps) {
                 currentSql: curSql,
                 explainPlanSummary: planSummary,
               });
+            }}
+            onOpenIndexAdvisor={(planSummary) => {
+              clearExplainPlan();
+              handleOpenIndexAdvisor(planSummary);
             }}
           />
         </Suspense>
@@ -4001,6 +4481,244 @@ export function App({ store = useSessionStore }: AppProps) {
             store={store}
             onClose={() => setCloudExplorerOpen(false)}
             onConnectResource={handleConnectCloudResource}
+          />
+        </Suspense>
+      ) : null}
+
+      {queryBuilderOpen ? (
+        <Suspense fallback={null}>
+          <LazyVisualQueryBuilderModal
+            open={queryBuilderOpen}
+            schema={schema}
+            dialect={activeSqlDialect}
+            initialTable={activeTable?.name ?? ""}
+            initialSchema={activeTable?.namespace ?? ""}
+            labels={{
+              title: t("tools.queryBuilder"),
+              subtitle: t("queryBuilder.subtitle"),
+              baseTable: t("queryBuilder.baseTable"),
+              joins: t("queryBuilder.joins"),
+              suggestedFkJoins: t("queryBuilder.suggestedFkJoins"),
+              addJoin: t("queryBuilder.addJoin"),
+              columns: t("queryBuilder.columns"),
+              selectAll: t("queryBuilder.selectAll"),
+              clearAll: t("queryBuilder.clearAll"),
+              filters: t("queryBuilder.filters"),
+              addFilter: t("queryBuilder.addFilter"),
+              groupBy: t("queryBuilder.groupBy"),
+              orderBy: t("queryBuilder.orderBy"),
+              addSort: t("queryBuilder.addSort"),
+              limit: t("queryBuilder.limit"),
+              distinct: t("queryBuilder.distinct"),
+              sqlPreview: t("queryBuilder.sqlPreview"),
+              insertIntoEditor: t("queryBuilder.insertIntoEditor"),
+              runQuery: t("queryBuilder.runQuery"),
+              copySql: t("diff.copyMigration"),
+              copied: t("common.copied"),
+              close: t("common.close"),
+              noSchema: t("queryBuilder.noSchema"),
+            }}
+            onClose={() => setQueryBuilderOpen(false)}
+            onInsertSql={(builtSql) => {
+              setDismissedWelcome(true);
+              setActiveParadigm("relational");
+              setWorkspaceMode("query");
+              setSql(builtSql);
+              setQueryBuilderOpen(false);
+            }}
+            onRunSql={(builtSql) => {
+              setDismissedWelcome(true);
+              setActiveParadigm("relational");
+              setWorkspaceMode("query");
+              setSql(builtSql);
+              setQueryBuilderOpen(false);
+              if (store.getState().connection) {
+                void executeSqlText(builtSql, { updateEditor: true });
+              }
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {importWizardOpen ? (
+        <Suspense fallback={null}>
+          <LazyImportWizardModal
+            open={importWizardOpen}
+            schema={schema}
+            dialect={activeSqlDialect}
+            environment={effectiveEnv}
+            readOnly={effectiveRo}
+            initialTable={activeTable?.name ?? ""}
+            initialSchema={activeTable?.namespace ?? ""}
+            labels={{
+              title: t("tools.importWizard"),
+              subtitle: t("importWizard.subtitle"),
+              stepSource: t("importWizard.stepSource"),
+              stepMapping: t("importWizard.stepMapping"),
+              stepReview: t("importWizard.stepReview"),
+              chooseFile: t("importWizard.chooseFile"),
+              pasteContent: t("importWizard.pasteContent"),
+              format: t("importWizard.format"),
+              targetTable: t("mockData.targetTable"),
+              targetSchema: t("importWizard.targetSchema"),
+              writeMode: t("importWizard.writeMode"),
+              conflictColumns: t("importWizard.conflictColumns"),
+              batchSize: t("mockData.batchSize"),
+              previewRows: t("importWizard.previewRows"),
+              sqlPreview: t("queryBuilder.sqlPreview"),
+              copySql: t("diff.copyMigration"),
+              copied: t("common.copied"),
+              openInEditor: t("diff.openInEditor"),
+              runInTransaction: t("mockData.runInTransaction"),
+              productionGuardTitle: t("importWizard.productionGuardTitle"),
+              productionGuardDetail: t("importWizard.productionGuardDetail"),
+              readOnlyNotice: t("importWizard.readOnlyNotice"),
+              back: t("importWizard.back"),
+              next: t("importWizard.next"),
+              close: t("common.close"),
+            }}
+            onClose={() => setImportWizardOpen(false)}
+            onOpenInEditor={(importSql) => {
+              setDismissedWelcome(true);
+              setActiveParadigm("relational");
+              setWorkspaceMode("query");
+              setSql(importSql);
+              setImportWizardOpen(false);
+            }}
+            onExecuteSql={async (importSql) => {
+              const res = await executeSqlText(importSql, { updateEditor: true });
+              if (res.ok) {
+                setImportWizardOpen(false);
+              }
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {mockDataOpen ? (
+        <Suspense fallback={null}>
+          <LazyMockDataModal
+            open={mockDataOpen}
+            schema={schema}
+            dialect={activeSqlDialect}
+            environment={effectiveEnv}
+            readOnly={effectiveRo}
+            initialTable={activeTable?.name ?? ""}
+            initialSchema={activeTable?.namespace ?? ""}
+            labels={{
+              title: t("tools.mockData"),
+              subtitle: t("mockData.subtitle"),
+              targetTable: t("mockData.targetTable"),
+              rowCount: t("mockData.rowCount"),
+              seed: t("mockData.seed"),
+              batchSize: t("mockData.batchSize"),
+              columnGenerators: t("mockData.columnGenerators"),
+              sqlPreview: t("queryBuilder.sqlPreview"),
+              copySql: t("diff.copyMigration"),
+              copied: t("common.copied"),
+              openInEditor: t("diff.openInEditor"),
+              runInTransaction: t("mockData.runInTransaction"),
+              running: t("editor.running"),
+              productionGuardTitle: t("mockData.productionGuardTitle"),
+              productionGuardDetail: t("mockData.productionGuardDetail"),
+              readOnlyNotice: t("mockData.readOnlyNotice"),
+              noSchema: t("mockData.noSchema"),
+              close: t("common.close"),
+            }}
+            onClose={() => setMockDataOpen(false)}
+            onOpenInEditor={(mockSql) => {
+              setDismissedWelcome(true);
+              setActiveParadigm("relational");
+              setWorkspaceMode("query");
+              setSql(mockSql);
+              setMockDataOpen(false);
+            }}
+            onExecuteSql={async (mockSql) => {
+              const res = await executeSqlText(mockSql, { updateEditor: true });
+              if (res.ok) {
+                setMockDataOpen(false);
+              }
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {activityMonitorOpen ? (
+        <Suspense fallback={null}>
+          <LazyActivityMonitorModal
+            open={activityMonitorOpen}
+            sessions={activeSessions}
+            warnings={activeSessionsWarnings}
+            loading={isLoadingActiveSessions}
+            readOnly={effectiveRo}
+            environment={effectiveEnv}
+            errorMessage={activeSessionsError}
+            labels={{
+              title: t("tools.activityMonitor"),
+              subtitle: t("activityMonitor.subtitle", { count: activeSessions.length }),
+              refresh: t("schema.refresh"),
+              searchPlaceholder: t("activityMonitor.searchPlaceholder"),
+              cairnOnly: t("activityMonitor.cairnOnly"),
+              emptyState: t("activityMonitor.emptyState"),
+              cancel: t("activityMonitor.cancel"),
+              confirmCancel: t("activityMonitor.confirmCancel"),
+              keep: t("activityMonitor.keep"),
+              readOnlyNotice: t("activityMonitor.readOnlyNotice"),
+              close: t("common.close"),
+            }}
+            onClose={() => setActivityMonitorOpen(false)}
+            onRefresh={async () => {
+              await refreshActiveSessions();
+            }}
+            onCancelSession={async (session) => {
+              await killServerProcess(session.pid, false);
+              await refreshActiveSessions();
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {aiAdvisor.open ? (
+        <Suspense fallback={null}>
+          <LazyAiAdvisorPanel
+            open={aiAdvisor.open}
+            mode={aiAdvisor.mode}
+            onModeChange={(nextMode) =>
+              setAiAdvisor((prev) => ({ ...prev, mode: nextMode }))
+            }
+            onClose={() => setAiAdvisor((prev) => ({ ...prev, open: false }))}
+            aiConfigured={aiConfigured}
+            airGapped={effectiveAirGapped}
+            engine={activeEngine}
+            schema={schema}
+            tableName={activeTable?.name}
+            currentSql={store.getState().sql}
+            initialExplainPlan={aiAdvisor.initialExplainPlan}
+            initialMigrationDdl={aiAdvisor.initialMigrationDdl}
+            onOpenAiSettings={() => {
+              setAiAdvisor((prev) => ({ ...prev, open: false }));
+              openAiDrawer("settings");
+            }}
+            onAnalyze={(req) =>
+              runAiAdvisor(req.mode, {
+                prompt: req.prompt,
+                currentSql: req.currentSql,
+                explainPlanSummary: req.explainPlanSummary,
+                migrationDdl: req.migrationDdl,
+                tableName: req.tableName,
+                includeSchemaContext: req.includeSchemaContext,
+              })
+            }
+            onOpenInEditor={(recommendedSql, title) => {
+              setDismissedWelcome(true);
+              setActiveParadigm("relational");
+              if (title) {
+                addTab("relational", title);
+              }
+              setWorkspaceMode("query");
+              setSql(recommendedSql);
+              setAiAdvisor((prev) => ({ ...prev, open: false }));
+            }}
           />
         </Suspense>
       ) : null}

@@ -21,6 +21,7 @@ import {
   IconColumns,
   IconDatabase,
   IconDownload,
+  IconFolder,
   IconGitCompare,
   IconGlobe,
   IconHistory,
@@ -30,8 +31,11 @@ import {
   IconPlus,
   IconSearch,
   IconShield,
+  IconSliders,
+  IconSparkles,
   IconSun,
   IconTerminal,
+  IconTrash,
   IconUnlock,
   IconUpload,
   IconWrench,
@@ -52,6 +56,15 @@ export interface ConnectionBarProps {
   onOpenDatabaseSearch?: (() => void) | undefined;
   onOpenDataDiff?: (() => void) | undefined;
   onOpenCreateTable?: (() => void) | undefined;
+  onOpenQueryBuilder?: (() => void) | undefined;
+  onOpenImportWizard?: (() => void) | undefined;
+  onOpenMockData?: (() => void) | undefined;
+  onOpenActivityMonitor?: (() => void) | undefined;
+  onOpenIndexAdvisor?: (() => void) | undefined;
+  onOpenInlineAi?: (() => void) | undefined;
+  onSaveWorkspace?: ((name: string) => void) | undefined;
+  onRestoreWorkspace?: ((id: string) => void) | undefined;
+  onDeleteWorkspace?: ((id: string) => void) | undefined;
   onOpenImport?: (() => void) | undefined;
   onExportSqlDump?: (() => void) | undefined;
   onExportExcel?: (() => void) | undefined;
@@ -75,6 +88,15 @@ export function ConnectionBar({
   onOpenDatabaseSearch,
   onOpenDataDiff,
   onOpenCreateTable,
+  onOpenQueryBuilder,
+  onOpenImportWizard,
+  onOpenMockData,
+  onOpenActivityMonitor,
+  onOpenIndexAdvisor,
+  onOpenInlineAi,
+  onSaveWorkspace,
+  onRestoreWorkspace,
+  onDeleteWorkspace,
   onOpenImport,
   onExportSqlDump,
   onExportExcel,
@@ -86,6 +108,7 @@ export function ConnectionBar({
 }: ConnectionBarProps) {
   const { locale, t } = useI18n();
   const [internalModalOpen, setInternalModalOpen] = useState(false);
+  const [workspaceNameDraft, setWorkspaceNameDraft] = useState("");
 
   const modalOpen = connectionsOpen ?? internalModalOpen;
   const setModalOpen = (next: boolean) => {
@@ -158,6 +181,7 @@ export function ConnectionBar({
   const toggleAirGapped = store((s) => s.toggleAirGapped);
   const setTheme = store((s) => s.setTheme);
   const setLocale = store((s) => s.setLocale);
+  const savedWorkspaces = store((s) => s.savedWorkspaces);
 
   const isConnected = Boolean(connection);
   const activeEngine = connection?.engine ?? engine;
@@ -507,10 +531,24 @@ export function ConnectionBar({
             )}
           >
             {({ close }) => (
-              <div className="space-y-1 px-1.5 text-xs">
+              <div className="max-h-[75vh] space-y-1 overflow-y-auto px-1.5 text-xs">
                 <div className="px-2 pt-1 text-[10px] font-semibold tracking-wide text-[var(--text-muted)] uppercase">
                   {t("tools.schema")}
                 </div>
+                {onOpenQueryBuilder && (
+                  <button
+                    type="button"
+                    data-testid="tools-query-builder-btn"
+                    onClick={() => {
+                      close();
+                      onOpenQueryBuilder();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-[var(--bg-hover)]"
+                  >
+                    <IconSliders size={13} />
+                    {t("tools.queryBuilder")}
+                  </button>
+                )}
                 {onOpenErDiagram && (
                   <button
                     type="button"
@@ -583,6 +621,34 @@ export function ConnectionBar({
                 <div className="px-2 pt-0.5 text-[10px] font-semibold tracking-wide text-[var(--text-muted)] uppercase">
                   {t("tools.dataTransfer")}
                 </div>
+                {onOpenImportWizard && (
+                  <button
+                    type="button"
+                    data-testid="tools-import-wizard-btn"
+                    onClick={() => {
+                      close();
+                      onOpenImportWizard();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-[var(--bg-hover)]"
+                  >
+                    <IconUpload size={13} />
+                    {t("tools.importWizard")}
+                  </button>
+                )}
+                {onOpenMockData && (
+                  <button
+                    type="button"
+                    data-testid="tools-mock-data-btn"
+                    onClick={() => {
+                      close();
+                      onOpenMockData();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-[var(--bg-hover)]"
+                  >
+                    <IconDatabase size={13} />
+                    {t("tools.mockData")}
+                  </button>
+                )}
                 {onOpenImport && (
                   <button
                     type="button"
@@ -638,10 +704,66 @@ export function ConnectionBar({
                   </button>
                 )}
 
+                {(onOpenInlineAi || onOpenIndexAdvisor) && (
+                  <>
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    <div className="px-2 pt-0.5 text-[10px] font-semibold tracking-wide text-[var(--text-muted)] uppercase">
+                      {t("tools.aiSection")}
+                    </div>
+                    {onOpenInlineAi && (
+                      <button
+                        type="button"
+                        data-testid="tools-inline-ai-btn"
+                        onClick={() => {
+                          close();
+                          onOpenInlineAi();
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-[var(--bg-hover)]"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <IconSparkles size={13} />
+                          {t("tools.inlineAi")}
+                        </span>
+                        <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                          Ctrl+I
+                        </span>
+                      </button>
+                    )}
+                    {onOpenIndexAdvisor && (
+                      <button
+                        type="button"
+                        data-testid="tools-index-advisor-btn"
+                        onClick={() => {
+                          close();
+                          onOpenIndexAdvisor();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-[var(--bg-hover)]"
+                      >
+                        <IconSparkles size={13} />
+                        {t("tools.indexAdvisor")}
+                      </button>
+                    )}
+                  </>
+                )}
+
                 <div className="my-1 border-t border-[var(--border-subtle)]" />
                 <div className="px-2 pt-0.5 text-[10px] font-semibold tracking-wide text-[var(--text-muted)] uppercase">
                   {t("tools.diagnostics")}
                 </div>
+                {onOpenActivityMonitor && (
+                  <button
+                    type="button"
+                    data-testid="tools-activity-monitor-btn"
+                    onClick={() => {
+                      close();
+                      onOpenActivityMonitor();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-[var(--bg-hover)]"
+                  >
+                    <IconActivity size={13} />
+                    {t("tools.activityMonitor")}
+                  </button>
+                )}
                 {onOpenServerMonitor && (
                   <button
                     type="button"
@@ -708,6 +830,79 @@ export function ConnectionBar({
                     onChange={(e) => void toggleAirGapped(e.target.checked)}
                   />
                 </label>
+
+                {onSaveWorkspace && (
+                  <>
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    <div className="px-2 pt-0.5 text-[10px] font-semibold tracking-wide text-[var(--text-muted)] uppercase">
+                      {t("tools.workspaces")}
+                    </div>
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const trimmed = workspaceNameDraft.trim();
+                        if (!trimmed) return;
+                        onSaveWorkspace(trimmed);
+                        setWorkspaceNameDraft("");
+                      }}
+                      className="flex items-center gap-1 px-1.5 py-1"
+                    >
+                      <input
+                        type="text"
+                        data-testid="tools-workspace-name-input"
+                        aria-label={t("tools.saveWorkspace")}
+                        value={workspaceNameDraft}
+                        onChange={(e) => setWorkspaceNameDraft(e.target.value)}
+                        placeholder={t("tools.workspaceNamePlaceholder")}
+                        className="min-w-0 flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        data-testid="tools-save-workspace-btn"
+                        disabled={!workspaceNameDraft.trim()}
+                        className="shrink-0 rounded-md bg-[var(--accent-solid)] px-2 py-1 text-[10px] font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)] disabled:opacity-40"
+                      >
+                        {t("common.save")}
+                      </button>
+                    </form>
+                    {savedWorkspaces.length > 0 ? (
+                      <div className="max-h-28 space-y-0.5 overflow-y-auto px-0.5">
+                        {savedWorkspaces.map((ws) => (
+                          <div
+                            key={ws.id}
+                            className="flex items-center justify-between gap-1 rounded-lg px-1.5 py-1 hover:bg-[var(--bg-hover)]"
+                          >
+                            <button
+                              type="button"
+                              data-testid={`tools-restore-workspace-${ws.id}`}
+                              onClick={() => {
+                                onRestoreWorkspace?.(ws.id);
+                                close();
+                              }}
+                              className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11px] text-[var(--text-primary)]"
+                            >
+                              <IconFolder size={11} className="shrink-0 text-[var(--text-muted)]" />
+                              <span className="truncate">{ws.name}</span>
+                              <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                                ({ws.tabs.length})
+                              </span>
+                            </button>
+                            {onDeleteWorkspace && (
+                              <button
+                                type="button"
+                                aria-label={`Delete workspace ${ws.name}`}
+                                onClick={() => onDeleteWorkspace(ws.id)}
+                                className="shrink-0 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--env-prod)]"
+                              >
+                                <IconTrash size={11} />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </>
+                )}
 
                 {onOpenShortcuts && (
                   <button

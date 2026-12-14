@@ -18,9 +18,9 @@ use std::fmt;
 use std::time::Instant;
 
 use cairn_core::ai::{
-    build_ai_system_prompt, is_loopback_ai_endpoint, redact_ai_error_text, send_ai_chat,
-    AiChatMessage, AiChatRequest, AiCredentials, AiProviderId, AiRequestConfig, AiSuggestedQuery,
-    AiTaskKind, AiUsage, DEFAULT_AI_TIMEOUT_MS,
+    build_ai_system_prompt, enforce_task_query_safety, is_loopback_ai_endpoint,
+    redact_ai_error_text, send_ai_chat, AiChatMessage, AiChatRequest, AiCredentials, AiProviderId,
+    AiRequestConfig, AiSuggestedQuery, AiTaskKind, AiUsage, DEFAULT_AI_TIMEOUT_MS,
 };
 use cairn_core::{
     AuditOutcome, CairnError, CairnResult, CollectionMeta, CredentialKind, EngineId,
@@ -226,7 +226,7 @@ pub struct AiAssistRequest {
     pub prompt: String,
     #[serde(default)]
     pub history: Vec<AiChatMessage>,
-    #[serde(default)]
+    #[serde(default, alias = "selectedSql", alias = "migrationDdl")]
     pub current_sql: Option<String>,
     #[serde(default)]
     pub error_message: Option<String>,
@@ -416,14 +416,7 @@ fn effective_model_for(provider: AiProviderId, configured_model: &str) -> String
 }
 
 fn task_kind_label(task: AiTaskKind) -> &'static str {
-    match task {
-        AiTaskKind::Chat => "chat",
-        AiTaskKind::GenerateQuery => "generate_query",
-        AiTaskKind::FixError => "fix_error",
-        AiTaskKind::ExplainQuery => "explain_query",
-        AiTaskKind::OptimizePlan => "optimize_plan",
-        AiTaskKind::InspectSchema => "inspect_schema",
-    }
+    task.as_str()
 }
 
 /// Format a compact, strictly **schema-only** summary of a `RelationalSchema` capped to `max_bytes`.
@@ -1154,16 +1147,24 @@ fn sanitize_chat_history(history: &[AiChatMessage]) -> CairnResult<Vec<AiChatMes
 }
 
 fn compose_user_prompt(
+    task_kind: AiTaskKind,
     prompt: &str,
     current_sql: Option<&str>,
     error_message: Option<&str>,
     explain_plan_summary: Option<&str>,
 ) -> String {
-    let mut out = String::from(prompt);
+    let mut out = Redactor::redact(prompt);
 
     if let Some(sql) = current_sql {
-        out.push_str("\n\nCurrent query:\n```sql\n");
-        out.push_str(sql);
+        let redacted_sql = Redactor::redact(sql);
+        let heading = match task_kind {
+            AiTaskKind::InlineEdit => "Target SQL / selection to edit",
+            AiTaskKind::IndexAdvisor => "Query / schema DDL to analyze",
+            AiTaskKind::MigrationReview => "Schema Diff migration DDL to review",
+            _ => "Current query",
+        };
+        out.push_str(&format!("\n\n{heading}:\n```sql\n"));
+        out.push_str(&redacted_sql);
         out.push_str("\n```");
     }
     if let Some(err) = error_message {
@@ -1267,6 +1268,7 @@ pub async fn ai_assist_impl(
     );
 
     messages.push(AiChatMessage::user(compose_user_prompt(
+        request.task_kind,
         prompt,
         current_sql,
         error_message,
@@ -1316,7 +1318,8 @@ pub async fn ai_assist_impl(
     )
     .await
     {
-        Ok(resp) => {
+        Ok(mut resp) => {
+            enforce_task_query_safety(request.task_kind, &mut resp.suggested_queries);
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             record_ai_audit(
                 state,

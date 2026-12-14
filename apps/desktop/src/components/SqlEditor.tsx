@@ -1,4 +1,7 @@
 import {
+  type Completion,
+  type CompletionContext,
+  type CompletionResult,
   autocompletion,
   closeBrackets,
   closeBracketsKeymap,
@@ -55,6 +58,83 @@ export interface SqlGoToDefinitionTarget {
   columnName?: string | undefined;
 }
 
+export interface SqlInlineAiSelection {
+  sql: string;
+  selectedText: string;
+  from: number;
+  to: number;
+}
+
+export interface SqlLiveTemplate {
+  trigger: string;
+  label: string;
+  body: string;
+  description?: string | undefined;
+}
+
+/**
+ * Strips `$0` cursor placeholder markers from a live template body and returns the
+ * final text alongside the cursor offset where the first `$0` appeared (or end of text).
+ */
+export function resolveLiveTemplateExpansion(body: string): {
+  text: string;
+  cursorOffset: number;
+} {
+  const firstIdx = body.indexOf("$0");
+  if (firstIdx === -1) {
+    return { text: body, cursorOffset: body.length };
+  }
+  const text = body.replaceAll("$0", "");
+  return { text, cursorOffset: firstIdx };
+}
+
+/**
+ * Builds a CodeMirror 6 completion source for live SQL templates.
+ * Shows each template with the `snippet` type badge and positions the cursor at `$0`.
+ */
+export function createLiveTemplateCompletionSource(
+  getTemplates: () => ReadonlyArray<SqlLiveTemplate> | undefined,
+): (context: CompletionContext) => CompletionResult | null {
+  return (context: CompletionContext): CompletionResult | null => {
+    const templates = getTemplates();
+    if (!templates || templates.length === 0) {
+      return null;
+    }
+    const word = context.matchBefore(/[A-Za-z_][A-Za-z0-9_-]*/);
+    if (!word && !context.explicit) {
+      return null;
+    }
+    if (word && word.from === word.to && !context.explicit) {
+      return null;
+    }
+    const from = word ? word.from : context.pos;
+    const options: Completion[] = templates.map((tpl) => {
+      const completion: Completion = {
+        label: tpl.trigger,
+        detail: tpl.label,
+        type: "snippet",
+        boost: 5,
+        apply(view, _completion, applyFrom, applyTo) {
+          const { text, cursorOffset } = resolveLiveTemplateExpansion(tpl.body);
+          view.dispatch({
+            changes: { from: applyFrom, to: applyTo, insert: text },
+            selection: { anchor: applyFrom + cursorOffset },
+          });
+        },
+      };
+      if (tpl.description) {
+        completion.info = tpl.description;
+      }
+      return completion;
+    });
+    return {
+      from,
+      options,
+      validFor: /^[A-Za-z0-9_-]*$/,
+    };
+  };
+}
+
 export interface SqlEditorHandle {
   getSelectedSql(): string;
   getCursorByteOffset(): number;
@@ -84,6 +164,8 @@ export interface SqlEditorProps {
   onSaveSnippet?: (() => void) | undefined;
   onGoToDefinition?: ((target: SqlGoToDefinitionTarget) => void) | undefined;
   onDiagnosticsChange?: ((diagnostics: SqlDiagnostic[]) => void) | undefined;
+  onOpenInlineAi?: ((selectionInfo: SqlInlineAiSelection) => void) | undefined;
+  liveTemplates?: ReadonlyArray<SqlLiveTemplate> | undefined;
 }
 
 const setDiagnosticsEffect = StateEffect.define<SqlDiagnostic[]>();
@@ -351,6 +433,8 @@ export function SqlEditor({
   onSaveSnippet,
   onGoToDefinition,
   onDiagnosticsChange,
+  onOpenInlineAi,
+  liveTemplates,
 }: SqlEditorProps) {
   const { t } = useI18n();
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -367,6 +451,8 @@ export function SqlEditor({
   const onSaveSnippetRef = useRef(onSaveSnippet);
   const onGoToDefinitionRef = useRef(onGoToDefinition);
   const onDiagnosticsChangeRef = useRef(onDiagnosticsChange);
+  const onOpenInlineAiRef = useRef(onOpenInlineAi);
+  const liveTemplatesRef = useRef(liveTemplates);
   const schemaRef = useRef(schema);
   const sqlDialect = useMemo(
     () => engineToSqlDialect(engine, spannerDialect),
@@ -389,6 +475,8 @@ export function SqlEditor({
   onSaveSnippetRef.current = onSaveSnippet;
   onGoToDefinitionRef.current = onGoToDefinition;
   onDiagnosticsChangeRef.current = onDiagnosticsChange;
+  onOpenInlineAiRef.current = onOpenInlineAi;
+  liveTemplatesRef.current = liveTemplates;
   schemaRef.current = schema;
   sqlDialectRef.current = sqlDialect;
 
@@ -414,6 +502,11 @@ export function SqlEditor({
         bracketMatching(),
         closeBrackets(),
         autocompletion({ activateOnTyping: true, maxRenderedOptions: 30 }),
+        EditorState.languageData.of(() => [
+          {
+            autocomplete: createLiveTemplateCompletionSource(() => liveTemplatesRef.current),
+          },
+        ]),
         diagnosticsListField,
         diagnosticsDecoField,
         diagnosticsHoverTooltip,
@@ -462,6 +555,24 @@ export function SqlEditor({
             run: () => {
               if (onSaveSnippetRef.current) {
                 onSaveSnippetRef.current();
+                return true;
+              }
+              return false;
+            },
+          },
+          {
+            key: "Mod-i",
+            run: (view) => {
+              if (onOpenInlineAiRef.current) {
+                const sel = view.state.selection.main;
+                const sql = view.state.doc.toString();
+                const selectedText = sel.empty ? "" : view.state.sliceDoc(sel.from, sel.to);
+                onOpenInlineAiRef.current({
+                  sql,
+                  selectedText,
+                  from: sel.from,
+                  to: sel.to,
+                });
                 return true;
               }
               return false;

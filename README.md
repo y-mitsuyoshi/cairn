@@ -51,7 +51,7 @@ Cross-platform (Windows / macOS / Linux), high-performance, high-security **Apac
 Stable release installers (with `SHA256SUMS.txt` and Landing Page `downloads.json` metadata) are published for Windows, macOS (Apple Silicon), and Linux via [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
 - **Windows (x64 Installer — Recommended)**: `cairn-windows-x64-setup.exe` (current-user NSIS installer, no UAC prompt) or `cairn-windows-x64.msi`
-- **macOS (Apple Silicon)**: `cairn-macos-arm64.dmg`
+- **macOS (Apple Silicon)**: `brew install --cask y-mitsuyoshi/cairn/cairn` (automatically clears quarantine), or direct `cairn-macos-arm64.dmg` (drag `cairn.app` to Applications and run `xattr -cr /Applications/cairn.app` once)
 - **Linux (x64)**: `cairn-linux-x64.deb` or portable `cairn-linux-x64.AppImage`
 
 See [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md) for checksum verification, SignPath Foundation Windows signing setup, Cloudflare LP/Worker deployment, and local build steps.

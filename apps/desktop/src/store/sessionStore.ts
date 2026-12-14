@@ -2,6 +2,8 @@ import { create } from "zustand";
 
 import { type LocaleId, normalizeLocaleId, useI18nStore } from "../i18n";
 import {
+  type ActiveDbSession,
+  type ActiveSessionsResponse,
   type AiAssistRequest,
   type AiAssistResponse,
   type AiChatEntry,
@@ -47,6 +49,7 @@ import {
   type CredentialKindKey,
   type DatabaseSearchRequest,
   type DatabaseSearchResponse,
+  type DbObjectsResponse,
   type DecodedArrowPage,
   type DiffSchemasIpcRequest,
   type DiscoverCloudResourcesRequest,
@@ -111,6 +114,14 @@ import {
 } from "../utils/engineCatalog";
 import type { BackendExportFormat, ExportFormat } from "../utils/exportData";
 import { quoteSqlIdentifier } from "../utils/exportData";
+import {
+  type LiveTemplate,
+  type SavedWorkspaceSnapshot,
+  deleteSavedWorkspace as deleteSavedWorkspaceStorage,
+  listLiveTemplates,
+  listSavedWorkspaces,
+  saveWorkspaceSnapshot,
+} from "../utils/liveTemplates";
 import { clearLocalHistory, recordLocalHistorySnapshot } from "../utils/localHistory";
 import {
   type SqlExecutionMode,
@@ -166,6 +177,32 @@ export interface SendAiAssistInput {
   errorMessage?: string | null | undefined;
   explainPlanSummary?: string | null | undefined;
   includeSchemaContext?: boolean | undefined;
+  noAutoRun?: boolean | undefined;
+}
+
+export interface RunAiAdvisorContext {
+  prompt: string;
+  currentSql?: string | null | undefined;
+  explainPlanSummary?: string | null | undefined;
+  migrationDdl?: string | null | undefined;
+  tableName?: string | null | undefined;
+  includeSchemaContext?: boolean | undefined;
+}
+
+export interface RunInlineAiEditRequest {
+  prompt: string;
+  currentSql: string;
+  selectedText?: string | undefined;
+  from?: number | undefined;
+  to?: number | undefined;
+  includeSchemaContext?: boolean | undefined;
+}
+
+export interface InlineAiEditResult {
+  proposedSql: string;
+  summary?: string | undefined;
+  model?: string | undefined;
+  rowsSent: number;
 }
 
 export type ActiveParadigm = "relational" | "document" | "key_value";
@@ -689,6 +726,16 @@ export interface SessionState {
   isKvLoading: boolean;
   pendingKvConfirmation: PendingKvConfirmation | null;
 
+  // Pro Workbench state (DB objects, live sessions, live templates, saved workspaces)
+  dbObjectsByConnection: Record<string, DbObjectsResponse>;
+  dbObjectsLoadingByConnection: Record<string, boolean>;
+  activeSessions: ActiveDbSession[];
+  activeSessionsWarnings: string[];
+  isLoadingActiveSessions: boolean;
+  activeSessionsError: string | null;
+  liveTemplates: LiveTemplate[];
+  savedWorkspaces: SavedWorkspaceSnapshot[];
+
   // BYOK AI Assistant state
   aiDrawerOpen: boolean;
   aiDrawerMode: AiDrawerMode;
@@ -939,6 +986,22 @@ export interface SessionState {
   sendAiAssist(req: SendAiAssistInput): Promise<AiAssistResponse | null>;
   clearAiHistory(tabIdOverride?: string): void;
   applyAiQueryToEditor(query: AiSuggestedQuery, autoRun?: boolean): Promise<void>;
+  runAiAdvisor(
+    mode: "index_advisor" | "migration_review",
+    context: RunAiAdvisorContext,
+  ): Promise<AiAssistResponse | null>;
+  runInlineAiEdit(req: RunInlineAiEditRequest): Promise<InlineAiEditResult | null>;
+
+  // Pro Workbench actions
+  refreshDbObjects(
+    connectionId?: string,
+    schema?: string | null,
+  ): Promise<DbObjectsResponse | null>;
+  refreshActiveSessions(connectionId?: string): Promise<ActiveSessionsResponse | null>;
+  refreshLiveTemplates(): void;
+  saveCurrentWorkspace(name: string): SavedWorkspaceSnapshot | null;
+  restoreSavedWorkspace(id: string): boolean;
+  deleteSavedWorkspace(id: string): boolean;
 
   // Cloud IAM & Cloud Explorer actions
   applyCloudPreset(preset: CloudConnectionPreset, discovered?: CloudDiscoveredResource): void;
@@ -2519,6 +2582,15 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
       kvCliOutput: [],
       isKvLoading: false,
       pendingKvConfirmation: null,
+
+      dbObjectsByConnection: {},
+      dbObjectsLoadingByConnection: {},
+      activeSessions: [],
+      activeSessionsWarnings: [],
+      isLoadingActiveSessions: false,
+      activeSessionsError: null,
+      liveTemplates: listLiveTemplates(),
+      savedWorkspaces: listSavedWorkspaces(),
 
       aiDrawerOpen: false,
       aiDrawerMode: "assistant",
@@ -7956,6 +8028,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           // and routed through applyAiQueryToEditor(..., true) so PreExecutionPolicy ALWAYS applies!
           const fresh = get();
           if (
+            !req.noAutoRun &&
             fresh.aiAutoRunReadOnly &&
             req.taskKind === "generate_query" &&
             resp.suggestedQueries.length === 1
@@ -8173,6 +8246,282 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           throw new Error("Cloud Explorer discovery IPC is not available.");
         }
         return ipc.discoverCloudResources(req);
+      },
+
+      async refreshDbObjects(connectionId, schema) {
+        const targetConnId = connectionId ?? get().connection?.connectionId;
+        if (!targetConnId) {
+          return null;
+        }
+        set((prev) => ({
+          dbObjectsLoadingByConnection: {
+            ...prev.dbObjectsLoadingByConnection,
+            [targetConnId]: true,
+          },
+        }));
+        try {
+          const resp =
+            canInvokeNativeIpc() && ipc.listDbObjectsIpc
+              ? await ipc.listDbObjectsIpc({
+                  connectionId: targetConnId,
+                  schema: schema ?? null,
+                })
+              : await tauriIpcClient.listDbObjectsIpc!({
+                  connectionId: targetConnId,
+                  schema: schema ?? null,
+                });
+          set((prev) => ({
+            dbObjectsByConnection: {
+              ...prev.dbObjectsByConnection,
+              [targetConnId]: resp,
+            },
+            dbObjectsLoadingByConnection: {
+              ...prev.dbObjectsLoadingByConnection,
+              [targetConnId]: false,
+            },
+          }));
+          return resp;
+        } catch (err) {
+          set((prev) => ({
+            dbObjectsLoadingByConnection: {
+              ...prev.dbObjectsLoadingByConnection,
+              [targetConnId]: false,
+            },
+          }));
+          useToastStore
+            .getState()
+            .pushToast(`Could not load DB objects: ${formatError(err)}`, "warning");
+          return null;
+        }
+      },
+
+      async refreshActiveSessions(connectionId) {
+        const targetConnId = connectionId ?? get().connection?.connectionId;
+        if (!targetConnId) {
+          set({
+            activeSessions: [],
+            activeSessionsWarnings: [],
+            isLoadingActiveSessions: false,
+            activeSessionsError: null,
+          });
+          return null;
+        }
+        set({ isLoadingActiveSessions: true, activeSessionsError: null });
+        try {
+          const resp =
+            canInvokeNativeIpc() && ipc.listActiveSessionsIpc
+              ? await ipc.listActiveSessionsIpc({ connectionId: targetConnId })
+              : await tauriIpcClient.listActiveSessionsIpc!({ connectionId: targetConnId });
+          set({
+            activeSessions: resp.sessions,
+            activeSessionsWarnings: resp.warnings,
+            isLoadingActiveSessions: false,
+            activeSessionsError: null,
+          });
+          return resp;
+        } catch (err) {
+          set({
+            isLoadingActiveSessions: false,
+            activeSessionsError: formatError(err),
+          });
+          return null;
+        }
+      },
+
+      refreshLiveTemplates() {
+        set({ liveTemplates: listLiveTemplates() });
+      },
+
+      saveCurrentWorkspace(name) {
+        const trimmed = name.trim();
+        if (!trimmed) {
+          return null;
+        }
+        const state = get();
+        const savedCurrent = snapshotActiveTabFromState(state);
+        const syncedTabs = state.tabs.map((t) => (t.id === state.activeTabId ? savedCurrent : t));
+        const activeIdx = Math.max(
+          0,
+          syncedTabs.findIndex((t) => t.id === state.activeTabId),
+        );
+        const snapshot = saveWorkspaceSnapshot({
+          name: trimmed,
+          activeTabIndex: activeIdx,
+          tabs: syncedTabs.map((t) => ({
+            title: t.title,
+            sql: t.sql,
+            viewMode: t.sqlViewMode,
+          })),
+        });
+        set({ savedWorkspaces: listSavedWorkspaces() });
+        return snapshot;
+      },
+
+      restoreSavedWorkspace(id) {
+        const list = listSavedWorkspaces();
+        const snapshot =
+          list.find((w) => w.id === id) ?? get().savedWorkspaces.find((w) => w.id === id);
+        if (!snapshot || snapshot.tabs.length === 0) {
+          return false;
+        }
+        const state = get();
+        const currentActive = snapshotActiveTabFromState(state);
+        const restoredTabs: WorkspaceTab[] = snapshot.tabs.map((savedTab, idx) => {
+          tabCounter += 1;
+          const nextTab = createWorkspaceTab(
+            `tab-${tabCounter}-${Date.now()}-${idx}`,
+            savedTab.title,
+            "relational",
+            savedTab.sql,
+          );
+          nextTab.sqlViewMode = savedTab.viewMode === "notebook" ? "notebook" : "editor";
+          nextTab.workspaceMode = "query";
+          return nextTab;
+        });
+
+        const targetIdx = Math.max(
+          0,
+          Math.min(snapshot.activeTabIndex, restoredTabs.length - 1),
+        );
+        const activeRestored = restoredTabs[targetIdx]!;
+
+        // Keep live connection/schema context on the active restored tab if currently connected
+        if (currentActive.connection) {
+          activeRestored.connection = currentActive.connection;
+          activeRestored.connectedMeta = currentActive.connectedMeta;
+          activeRestored.schema = currentActive.schema;
+          activeRestored.databases = currentActive.databases;
+          activeRestored.activeDatabase = currentActive.activeDatabase;
+          activeRestored.activeSchema = currentActive.activeSchema;
+        }
+
+        useStagingStore.getState().loadSnapshot(activeRestored.staging);
+        set({
+          tabs: restoredTabs,
+          savedWorkspaces: list,
+          ...hydrateStateFromTab(activeRestored),
+        });
+        persistTabsLayoutSafe(restoredTabs, activeRestored.id);
+        return true;
+      },
+
+      deleteSavedWorkspace(id) {
+        const deleted = deleteSavedWorkspaceStorage(id);
+        set({ savedWorkspaces: listSavedWorkspaces() });
+        return deleted;
+      },
+
+      async runAiAdvisor(mode, context) {
+        const trimmedPrompt = context.prompt.trim();
+        if (!trimmedPrompt) {
+          return null;
+        }
+        const state = get();
+        const originTab = getTabById(state.activeTabId);
+        const effectiveAirGapped = Boolean(
+          state.securityPolicy?.airGapped ||
+            state.appSettings.air_gapped ||
+            state.aiConfig?.airGapped,
+        );
+        const blockedByAirGap =
+          effectiveAirGapped && (state.aiConfig ? state.aiConfig.blockedByAirGap : true);
+        if (blockedByAirGap) {
+          set({
+            aiError: "AI requests to external providers are blocked in Air-Gapped offline mode.",
+          });
+          return null;
+        }
+
+        const payload: AiAssistRequest = {
+          sessionId: originTab?.connection?.connectionId ?? null,
+          taskKind: mode,
+          prompt: trimmedPrompt,
+          history: [],
+          currentSql: context.migrationDdl ?? context.currentSql ?? originTab?.sql ?? null,
+          errorMessage: null,
+          explainPlanSummary: context.explainPlanSummary ?? null,
+          locale: useI18nStore.getState().locale,
+          includeSchemaContext: context.includeSchemaContext ?? state.aiIncludeSchema,
+        };
+
+        try {
+          const resp =
+            canInvokeNativeIpc() && ipc.aiAssist
+              ? await ipc.aiAssist(payload)
+              : await tauriIpcClient.aiAssist!(payload);
+          return {
+            ...resp,
+            contextSummary: {
+              tablesIncluded: resp.contextSummary?.tablesIncluded ?? 0,
+              columnsIncluded: resp.contextSummary?.columnsIncluded ?? 0,
+              rowsSent: 0,
+            },
+          };
+        } catch (err) {
+          set({ aiError: formatError(err) });
+          throw err;
+        }
+      },
+
+      async runInlineAiEdit(req) {
+        const trimmedPrompt = req.prompt.trim();
+        if (!trimmedPrompt) {
+          return null;
+        }
+        const state = get();
+        const originTab = getTabById(state.activeTabId);
+        const effectiveAirGapped = Boolean(
+          state.securityPolicy?.airGapped ||
+            state.appSettings.air_gapped ||
+            state.aiConfig?.airGapped,
+        );
+        const blockedByAirGap =
+          effectiveAirGapped && (state.aiConfig ? state.aiConfig.blockedByAirGap : true);
+        if (blockedByAirGap) {
+          set({
+            aiError: "AI requests to external providers are blocked in Air-Gapped offline mode.",
+          });
+          return null;
+        }
+
+        const targetSql = req.selectedText?.trim() ? req.selectedText : req.currentSql;
+        const payload: AiAssistRequest = {
+          sessionId: originTab?.connection?.connectionId ?? null,
+          taskKind: "inline_edit",
+          prompt: trimmedPrompt,
+          history: [],
+          currentSql: targetSql || null,
+          errorMessage: null,
+          explainPlanSummary: null,
+          locale: useI18nStore.getState().locale,
+          includeSchemaContext: req.includeSchemaContext ?? state.aiIncludeSchema,
+        };
+
+        const resp =
+          canInvokeNativeIpc() && ipc.aiAssist
+            ? await ipc.aiAssist(payload)
+            : await tauriIpcClient.aiAssist!(payload);
+
+        let proposedSql = resp.suggestedQueries[0]?.query?.trim() ?? "";
+        if (!proposedSql && resp.reply) {
+          const fenceMatch = /```(?:sql|postgresql|postgres|mysql|sqlite)?\s*\n([\s\S]*?)```/i.exec(
+            resp.reply,
+          );
+          if (fenceMatch?.[1]?.trim()) {
+            proposedSql = fenceMatch[1].trim();
+          } else {
+            proposedSql = resp.reply.trim();
+          }
+        }
+        if (!proposedSql) {
+          return null;
+        }
+        return {
+          proposedSql,
+          summary: resp.suggestedQueries[0]?.summary ?? undefined,
+          model: resp.model,
+          rowsSent: 0,
+        };
       },
     };
   });

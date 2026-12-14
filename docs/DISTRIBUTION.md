@@ -285,14 +285,14 @@ macOS Apple Silicon (`arm64`, macOS 12.0 Monterey+) users can install and upgrad
 
 ### 1. Install, Upgrade & Uninstall (Homebrew Cask)
 
-Until Apple Developer ID signing and notarization secrets are configured, `cairn` ships as an unsigned Apache-2.0 build. Pass `--no-quarantine` so macOS Gatekeeper does not quarantine the locally verified Cask installation:
+Until Apple Developer ID signing and notarization secrets are configured, `cairn` ships as a deep ad-hoc signed unsigned Apache-2.0 build. The Homebrew Cask automatically clears quarantine in its `postflight` hook (`xattr -cr /Applications/cairn.app`, no `sudo`) so `cairn` opens right away on Apple Silicon:
 
 ```bash
 # Install (one-liner — automatically taps y-mitsuyoshi/homebrew-cairn)
-brew install --cask --no-quarantine y-mitsuyoshi/cairn/cairn
+brew install --cask y-mitsuyoshi/cairn/cairn
 
 # Upgrade to a newer release
-brew upgrade --cask --no-quarantine y-mitsuyoshi/cairn/cairn
+brew upgrade --cask y-mitsuyoshi/cairn/cairn
 
 # Uninstall (add --zap to also remove ~/Library/Application Support and Caches)
 brew uninstall --cask cairn
@@ -308,16 +308,17 @@ xattr -cr /Applications/cairn.app
 
 In addition to the 3-OS release pipeline (`.github/workflows/release.yml`), `.github/workflows/build-macos-dmg.yml` provides a standalone `workflow_dispatch` build on `macos-latest` (`arm64`) that:
 1. Builds and stages the bundled Cloud Spanner sidecar (`cairn-plugin-spanner-aarch64-apple-darwin`) before compiling `cairn-desktop` so `build.rs` pins its exact SHA-256.
-2. Packages `cairn.app` and `cairn-macos-arm64.dmg` via Tauri v2 (`--bundles "app,dmg"`).
+2. Packages `cairn.app` via Tauri v2 (`--bundles "app"`).
 3. Verifies `cairn.app/Contents/MacOS/cairn-plugin-spanner` is present and executable, and checks `otool -L` on both the main Mach-O executable and `cairn-plugin-spanner` to guarantee **zero `libssl` / `libcrypto` (OpenSSL)** dynamic links (Pure-Rust `rustls` enforcement).
-4. Publishes the normalized `cairn-macos-arm64-dmg` artifact with size and SHA-256 output.
+4. Deep ad-hoc signs and strictly verifies `cairn.app` (`codesign --force --deep --sign -` & `codesign --verify --deep --strict --verbose=2`), then packages a clean UDZO `.dmg` with an `/Applications` symlink via `hdiutil create`.
+5. Publishes the normalized `cairn-macos-arm64-dmg` artifact with size and SHA-256 output.
 
 ### 3. Updating the Homebrew Tap on New Releases
 
 When publishing a new version tag `vX.Y.Z`:
 1. Ensure `cairn-macos-arm64.dmg`, `downloads.json`, and `SHA256SUMS.txt` are uploaded to GitHub Release `vX.Y.Z`.
 2. In [`y-mitsuyoshi/homebrew-cairn`](https://github.com/y-mitsuyoshi/homebrew-cairn), update `version` and `sha256` in `Casks/cairn.rb` to match `SHA256SUMS.txt` and push to `main`.
-3. Once Apple Developer ID notarization secrets (`APPLE_CERTIFICATE`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`) are configured in the future, remove the unsigned-build `--no-quarantine` caveat from `Casks/cairn.rb`.
+3. Once Apple Developer ID notarization secrets (`APPLE_CERTIFICATE`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`) are configured in the future, remove the unsigned-build `postflight` quarantine-clearing hook and caveat from `Casks/cairn.rb`.
 
 
 

@@ -13,7 +13,7 @@ import {
 import type { WorkspaceTab } from "../../store/sessionStore";
 import { useToastStore } from "../../store/toastStore";
 import { type SpannerDialectKind, engineToSqlDialect } from "../../utils/sqlUtils";
-import { IconAlertTriangle, IconCopy } from "../ui/Icons";
+import { IconAlertTriangle, IconCopy, IconSparkles } from "../ui/Icons";
 import { ModalShell } from "../ui/ModalShell";
 
 export interface SchemaDiffModalProps {
@@ -25,6 +25,7 @@ export interface SchemaDiffModalProps {
   onOpenSqlInEditor: (sql: string) => void;
   onOpenSqlInNewTab?: ((sql: string) => void) | undefined;
   onDiffSchemas?: ((request: DiffSchemasIpcRequest) => Promise<SchemaDiffReport>) | undefined;
+  onReviewWithAi?: ((migrationSql: string) => void) | undefined;
 }
 
 const PASTE_JSON_OPTION = "__paste_json__";
@@ -81,6 +82,7 @@ export function SchemaDiffModal({
   onOpenSqlInEditor,
   onOpenSqlInNewTab,
   onDiffSchemas,
+  onReviewWithAi,
 }: SchemaDiffModalProps) {
   const { t } = useI18n();
 
@@ -522,6 +524,17 @@ export function SchemaDiffModal({
                   {t("diff.migrationPreview")}
                 </span>
                 <div className="flex items-center gap-1.5">
+                  {onReviewWithAi && migrationText.trim().length > 0 ? (
+                    <button
+                      type="button"
+                      data-testid="schema-diff-review-ai-btn"
+                      onClick={() => onReviewWithAi(migrationText)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] hover:opacity-90"
+                    >
+                      <IconSparkles size={11} />
+                      {t("ai.reviewWithAi")}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     data-testid="schema-diff-copy-btn"

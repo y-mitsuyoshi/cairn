@@ -192,6 +192,26 @@ pub enum AiTaskKind {
     ExplainQuery,
     OptimizePlan,
     InspectSchema,
+    InlineEdit,
+    IndexAdvisor,
+    MigrationReview,
+}
+
+impl AiTaskKind {
+    /// Stable snake_case task identifier matching serde and IPC contracts.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::GenerateQuery => "generate_query",
+            Self::FixError => "fix_error",
+            Self::ExplainQuery => "explain_query",
+            Self::OptimizePlan => "optimize_plan",
+            Self::InspectSchema => "inspect_schema",
+            Self::InlineEdit => "inline_edit",
+            Self::IndexAdvisor => "index_advisor",
+            Self::MigrationReview => "migration_review",
+        }
+    }
 }
 
 /// Single conversation turn exchanged with an AI provider.
@@ -231,6 +251,11 @@ pub enum AiQuerySafety {
 }
 
 impl AiQuerySafety {
+    /// Returns `true` strictly for verified read-only queries (`AiQuerySafety::Read`).
+    pub fn is_safe_read(self) -> bool {
+        self == Self::Read
+    }
+
     fn severity_rank(self) -> u8 {
         match self {
             Self::Read => 0,
@@ -400,6 +425,15 @@ pub fn build_ai_system_prompt(
         AiTaskKind::InspectSchema => {
             "Summarize the schema structure, key table relationships, potential indexing or modeling gaps, and helpful read-only diagnostic queries."
         }
+        AiTaskKind::InlineEdit => {
+            "Edit or rewrite the provided SQL query or selected snippet according to the user's natural-language instruction. Return a single clean SQL replacement in the primary fenced code block followed by a brief summary of what changed."
+        }
+        AiTaskKind::IndexAdvisor => {
+            "Analyze the provided schema metadata, SQL query, and optional EXPLAIN plan (schema-only, zero table rows). Recommend targeted, safe CREATE INDEX statements (preferring online/non-blocking syntax where supported by the dialect) and/or read-only query rewrites, noting selectivity and write-overhead trade-offs."
+        }
+        AiTaskKind::MigrationReview => {
+            "Review the provided Schema Diff migration DDL (schema-only, zero table rows) for production safety. Flag table-locking hazards, data-loss or truncation risks, zero-downtime expand-and-contract alternatives, and concrete rollback DDL suggestions."
+        }
     };
 
     let language_instruction = match locale.trim().to_ascii_lowercase().as_str() {
@@ -428,6 +462,24 @@ pub fn build_ai_system_prompt(
     prompt.push_str(
         "- Prefer safe read-only queries unless the user explicitly asks to mutate data or alter schema.\n",
     );
+    match task {
+        AiTaskKind::InlineEdit => {
+            prompt.push_str(
+                "- For inline edits, emit the clean replacement SQL in the first fenced code block and follow it with a brief change summary. Never invent columns or tables absent from the schema.\n",
+            );
+        }
+        AiTaskKind::IndexAdvisor => {
+            prompt.push_str(
+                "- Base index and rewrite recommendations strictly on schema DDL and optional EXPLAIN plans (zero table rows). Emit each recommended CREATE INDEX DDL or query rewrite in its own fenced code block; DDL suggestions are never auto-executed.\n",
+            );
+        }
+        AiTaskKind::MigrationReview => {
+            prompt.push_str(
+                "- Structure your review around: (1) table-locking hazards, (2) data-loss or constraint risks, (3) zero-downtime alternatives, and (4) rollback DDL in fenced code blocks. Migration and rollback DDL are never auto-executed.\n",
+            );
+        }
+        _ => {}
+    }
     if matches!(paradigm, Some(Paradigm::KeyValue)) {
         prompt.push_str(
             "- For Redis/Valkey, NEVER suggest `KEYS *`; always use cursor-based `SCAN`.\n",
@@ -689,6 +741,20 @@ pub fn extract_and_classify_queries(
     }
 
     results
+}
+
+/// Enforce task-level auto-run safety invariants on server-classified query suggestions.
+///
+/// Guarantees:
+/// - Non-read queries (`Write`, `Ddl`, `Destructive`, `Unknown`) can NEVER be auto-run.
+/// - `AiTaskKind::MigrationReview` outputs are ALWAYS non-auto-runnable so migration and
+///   rollback DDL must be explicitly reviewed and executed by the operator.
+pub fn enforce_task_query_safety(task: AiTaskKind, queries: &mut [AiSuggestedQuery]) {
+    for q in queries.iter_mut() {
+        if !q.safety.is_safe_read() || matches!(task, AiTaskKind::MigrationReview) {
+            q.can_auto_run_read_only = false;
+        }
+    }
 }
 
 fn parse_opening_fence(trimmed_start: &str) -> Option<(char, usize, &str)> {

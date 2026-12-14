@@ -55,6 +55,7 @@ import {
   computePinnedColumnOffsets,
   formatAggregateNumber,
 } from "../utils/gridAnalytics";
+import { RecordInspectorDrawer } from "./results/RecordInspectorDrawer";
 import { ResultChartView } from "./results/ResultChartView";
 import {
   IconArrowLeft,
@@ -66,8 +67,10 @@ import {
   IconDownload,
   IconKey,
   IconLink,
+  IconList,
   IconPin,
   IconPlus,
+  IconSparkles,
   IconTable,
   IconView,
 } from "./ui/Icons";
@@ -129,6 +132,10 @@ export interface VirtualResultGridProps {
     | ((format: BackendExportFormat, fileName: string, csvFormulaGuard: boolean) => void)
     | undefined;
   onExportSqlDump?: (() => void) | undefined;
+  /** Optional BYOK AI natural-language filter callback (drafts safe WHERE/ORDER BY SQL). */
+  onAiFilterPrompt?: ((prompt: string) => void) | undefined;
+  /** True only when BYOK AI is configured and not Air-Gapped; hides AI Filter pill when false. */
+  aiEnabled?: boolean | undefined;
 }
 
 const ROW_HEIGHT_PX = 34;
@@ -339,6 +346,7 @@ interface GridRowProps {
     inNewTab: boolean,
   ) => void;
   onToggleDeleteRow: (absRowIndex: number, pageIndex: number, rowInPage: number) => void;
+  onInspectRow: (absRowIndex: number, pageIndex: number, rowInPage: number) => void;
 }
 
 const GridRow = memo(function GridRow({
@@ -372,6 +380,7 @@ const GridRow = memo(function GridRow({
   onJumpFk,
   onJumpReverseFk,
   onToggleDeleteRow,
+  onInspectRow,
 }: GridRowProps) {
   const isOdd = displayRowNum % 2 === 1;
 
@@ -530,6 +539,11 @@ const GridRow = memo(function GridRow({
   return (
     <div
       role="row"
+      onContextMenu={(e) => {
+        if (!rowCells) return;
+        e.preventDefault();
+        onInspectRow(absRowIndex, pageIndex, rowInPage);
+      }}
       style={{
         position: "absolute",
         top: 0,
@@ -548,7 +562,12 @@ const GridRow = memo(function GridRow({
     >
       <div
         style={{ width: `${ROW_NUM_COL_WIDTH}px`, left: 0 }}
-        className="sticky z-10 flex shrink-0 items-center justify-between border-r border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 px-2 py-1 text-right text-[11px] tabular-nums text-[var(--text-muted)]"
+        title="Double-click or right-click to inspect record"
+        onDoubleClick={() => {
+          if (!rowCells) return;
+          onInspectRow(absRowIndex, pageIndex, rowInPage);
+        }}
+        className="sticky z-10 flex shrink-0 cursor-pointer items-center justify-between border-r border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 px-2 py-1 text-right text-[11px] tabular-nums text-[var(--text-muted)]"
       >
         {!readOnly && rowCells ? (
           <button
@@ -612,6 +631,8 @@ export function VirtualResultGrid({
   onExportRequest,
   onExportToFile,
   onExportSqlDump,
+  onAiFilterPrompt,
+  aiEnabled = false,
 }: VirtualResultGridProps) {
   const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -632,6 +653,9 @@ export function VirtualResultGrid({
   const [inspectorMode, setInspectorMode] = useState<"cell" | "row_form">("cell");
   const [inspectorWidthPx, setInspectorWidthPx] = useState(356);
   const [quickLookOpen, setQuickLookOpen] = useState(false);
+  const [recordDrawerOpen, setRecordDrawerOpen] = useState(false);
+  const [aiFilterOpen, setAiFilterOpen] = useState(false);
+  const [aiFilterDraft, setAiFilterDraft] = useState("");
   const [transposed, setTransposed] = useState(false);
   const [viewMode, setViewMode] = useState<"table" | "chart">("table");
 
@@ -780,6 +804,7 @@ export function VirtualResultGrid({
     setSelectionAnchor(null);
     setMultiSelectedCells((prev) => (prev.size > 0 ? new Map() : prev));
     setQuickLookOpen(false);
+    setRecordDrawerOpen(false);
     setStatsState(null);
     requestedPagesRef.current.clear();
     if (scrollRef.current) {
@@ -1408,6 +1433,42 @@ export function VirtualResultGrid({
     [effectiveDialect, coerceFkLiteralValue, onFkJump, onNavigateFk],
   );
 
+  const handleInspectRow = useCallback(
+    (absRowIndex: number, pIdx: number, rowInPage: number) => {
+      handleSelectCell(absRowIndex, pIdx, rowInPage, 0, false);
+      setRecordDrawerOpen(true);
+    },
+    [handleSelectCell],
+  );
+
+  const handleOpenRecordInspectorFromToolbar = useCallback(() => {
+    if (selectedCell) {
+      setRecordDrawerOpen(true);
+      return;
+    }
+    if (continuousMode) {
+      if (totalRows <= 0) return;
+      if (getPageByIndex(0)?.rows[0]) {
+        handleSelectCell(0, 0, 0, 0, false);
+        setRecordDrawerOpen(true);
+      }
+      return;
+    }
+    const firstRowInPage = visibleRowIndices[0];
+    if (firstRowInPage === undefined) return;
+    handleSelectCell(pageOffset + firstRowInPage, currentPageIdx, firstRowInPage, 0, false);
+    setRecordDrawerOpen(true);
+  }, [
+    selectedCell,
+    continuousMode,
+    totalRows,
+    getPageByIndex,
+    handleSelectCell,
+    visibleRowIndices,
+    pageOffset,
+    currentPageIdx,
+  ]);
+
   const handleToggleDeleteRow = useCallback(
     (absRowIndex: number, pIdx: number, rowInPage: number) => {
       const page = getPageByIndex(pIdx);
@@ -1779,7 +1840,7 @@ export function VirtualResultGrid({
   if (!meta) {
     return (
       <div className="flex flex-1 items-center justify-center p-6 text-xs text-[var(--text-muted)]">
-        Run a SQL query to inspect results via Apache Arrow Binary IPC.
+        {t("grid.emptyPrompt")}
       </div>
     );
   }
@@ -2036,6 +2097,24 @@ export function VirtualResultGrid({
             </button>
           ) : null}
 
+          {aiEnabled && onAiFilterPrompt && columns.length > 0 ? (
+            <button
+              type="button"
+              data-testid="grid-ai-filter-toggle"
+              aria-pressed={aiFilterOpen}
+              onClick={() => setAiFilterOpen((prev) => !prev)}
+              title="Draft a safe WHERE / ORDER BY query with BYOK AI (schema only, 0 rows)"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition ${
+                aiFilterOpen
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <IconSparkles size={11} />
+              <span>AI Filter</span>
+            </button>
+          ) : null}
+
           {!readOnly && columns.length > 0 ? (
             <div className="flex items-center gap-1.5 border-l border-[var(--border-subtle)] pl-2">
               <button
@@ -2074,8 +2153,26 @@ export function VirtualResultGrid({
           ) : null}
         </div>
 
-        {/* Right Controls: Table/Chart, Transpose, Copy As ▾, Export ▾, Pagination */}
+        {/* Right Controls: Inspect Row, Table/Chart, Transpose, Copy As ▾, Export ▾, Pagination */}
         <div className="flex flex-wrap items-center gap-1.5">
+          {columns.length > 0 && (continuousMode ? totalRows > 0 : visibleRowIndices.length > 0) ? (
+            <button
+              type="button"
+              data-testid="grid-record-inspector-btn"
+              aria-label="Inspect Row"
+              title="Inspect selected row vertically"
+              onClick={handleOpenRecordInspectorFromToolbar}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] transition ${
+                recordDrawerOpen
+                  ? "border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <IconList size={12} />
+              <span className="hidden lg:inline">Inspect Row</span>
+            </button>
+          ) : null}
+
           {columns.length > 0 ? (
             <button
               type="button"
@@ -2342,6 +2439,56 @@ export function VirtualResultGrid({
         <div className="border-b border-[var(--env-staging)]/35 bg-[var(--env-staging-soft)] px-3 py-1 text-[11px] text-[var(--text-primary)]">
           <span className="font-mono font-semibold">{tableName}</span> — {t("grid.noPkWarning")}
         </div>
+      ) : null}
+
+      {/* Inline BYOK AI Filter Bar (hidden when AI disabled or Air-Gapped) */}
+      {aiEnabled && onAiFilterPrompt && aiFilterOpen ? (
+        <form
+          data-testid="grid-ai-filter-bar"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const clean = aiFilterDraft.trim();
+            if (!clean) return;
+            onAiFilterPrompt(clean);
+          }}
+          className="flex flex-wrap items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs"
+        >
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--accent)]">
+            <IconSparkles size={11} />
+            <span>AI Filter</span>
+          </span>
+          <input
+            type="text"
+            data-testid="grid-ai-filter-input"
+            aria-label="AI filter prompt"
+            value={aiFilterDraft}
+            onChange={(e) => setAiFilterDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setAiFilterOpen(false);
+              }
+            }}
+            placeholder="Describe filter or sort (e.g. orders over 500 sorted newest first)…"
+            className="min-w-[200px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+          />
+          <button
+            type="submit"
+            data-testid="grid-ai-filter-submit"
+            disabled={!aiFilterDraft.trim()}
+            className="rounded-lg bg-[var(--accent-solid)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)] disabled:opacity-45"
+          >
+            Draft Filter SQL
+          </button>
+          <button
+            type="button"
+            aria-label="Close AI filter"
+            onClick={() => setAiFilterOpen(false)}
+            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <IconClose size={12} />
+          </button>
+        </form>
       ) : null}
 
       {/* AND/OR Multi-Condition Visual Filter & Sort Bar */}
@@ -2934,6 +3081,7 @@ export function VirtualResultGrid({
                         onJumpFk={handleJumpFk}
                         onJumpReverseFk={handleJumpReverseFk}
                         onToggleDeleteRow={handleToggleDeleteRow}
+                        onInspectRow={handleInspectRow}
                       />
                     );
                   }
@@ -2981,6 +3129,7 @@ export function VirtualResultGrid({
                       onJumpFk={handleJumpFk}
                       onJumpReverseFk={handleJumpReverseFk}
                       onToggleDeleteRow={handleToggleDeleteRow}
+                      onInspectRow={handleInspectRow}
                     />
                   );
                 })}
@@ -3036,6 +3185,7 @@ export function VirtualResultGrid({
                       onJumpFk={handleJumpFk}
                       onJumpReverseFk={handleJumpReverseFk}
                       onToggleDeleteRow={handleToggleDeleteRow}
+                      onInspectRow={handleInspectRow}
                     />
                   );
                 })}
@@ -3455,6 +3605,57 @@ export function VirtualResultGrid({
             </button>
           </div>
         </div>
+      ) : null}
+
+      {/* Single Record Vertical Inspector Drawer */}
+      {recordDrawerOpen && selectedCell && selectedRowRaw ? (
+        (() => {
+          const effRow = getEffectiveRowCells(selectedRowRaw, selectedCell.absRowIndex);
+          const rawBinaryByCol: Record<number, Uint8Array> = {};
+          if (selectedRowPage?.rawBinaryCells) {
+            for (let cIdx = 0; cIdx < columns.length; cIdx += 1) {
+              const bytes = selectedRowPage.rawBinaryCells[`${selectedCell.rowInPage}:${cIdx}`];
+              if (bytes) {
+                rawBinaryByCol[cIdx] = bytes;
+              }
+            }
+          }
+          const curVisIdx = continuousMode
+            ? selectedCell.absRowIndex
+            : visibleRowIndices.indexOf(selectedCell.rowInPage);
+          const maxVisIdx = continuousMode ? totalRows - 1 : visibleRowIndices.length - 1;
+          return (
+            <RecordInspectorDrawer
+              open={recordDrawerOpen}
+              onClose={() => setRecordDrawerOpen(false)}
+              columns={columns}
+              rowValues={effRow}
+              rawBinaryByCol={rawBinaryByCol}
+              rowIndex={selectedCell.absRowIndex}
+              totalRows={totalRows}
+              tableName={tableName}
+              engine={engine}
+              spannerDialect={spannerDialect}
+              canPrev={curVisIdx > 0}
+              canNext={curVisIdx >= 0 && curVisIdx < maxVisIdx}
+              onPrevRow={() => stepSelectedRow(-1)}
+              onNextRow={() => stepSelectedRow(1)}
+              onCopy={(kind) => {
+                useToastStore
+                  .getState()
+                  .pushToast(
+                    kind === "json"
+                      ? "Copied row as JSON"
+                      : kind === "insert"
+                        ? "Copied row as INSERT SQL"
+                        : "Copied value",
+                    "info",
+                    2000,
+                  );
+              }}
+            />
+          );
+        })()
       ) : null}
 
       {/* Quick Look Modal (Spacebar) */}

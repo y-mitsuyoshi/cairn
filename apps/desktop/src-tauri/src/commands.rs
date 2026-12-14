@@ -5071,6 +5071,14 @@ pub async fn search_database_fulltext_impl(
     state
         .register_cancel(req_id, request.connection_id, cancel.clone())
         .await;
+    state
+        .register_tracked_operation(
+            req_id,
+            request.connection_id,
+            "searching",
+            &format!("SEARCH_DATABASE scope={scope:?}"),
+        )
+        .await;
 
     let search_res: CairnResult<DatabaseSearchResponse> = async {
         if cancel.is_cancelled() {
@@ -5745,6 +5753,1319 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     } else {
         truncated
     }
+}
+
+/// Hard per-object-kind row limit for `list_db_objects_ipc`.
+pub const MAX_DB_OBJECTS_PER_KIND: usize = 200;
+const MAX_DB_OBJECT_SCHEMA_CHARS: usize = 256;
+const MAX_DB_OBJECT_DEFINITION_CHARS: usize = 65_536;
+
+/// Hard live-session row cap for `list_active_sessions_ipc`.
+pub const MAX_ACTIVE_SESSIONS: usize = 200;
+const MAX_SESSION_QUERY_PREVIEW_CHARS: usize = 500;
+
+/// Non-table database object classification for `list_db_objects_ipc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbObjectKind {
+    View,
+    Function,
+    Procedure,
+    Trigger,
+    Sequence,
+}
+
+/// Request payload for `list_db_objects_ipc`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListDbObjectsRequest {
+    pub connection_id: Uuid,
+    #[serde(default)]
+    pub schema: Option<String>,
+}
+
+/// Single non-table database object summary returned by `list_db_objects_ipc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbObjectSummary {
+    pub kind: DbObjectKind,
+    pub schema: String,
+    pub name: String,
+    #[serde(default)]
+    pub definition: Option<String>,
+    #[serde(default)]
+    pub return_type: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub table_name: Option<String>,
+}
+
+/// Categorized non-table database objects returned by `list_db_objects_ipc`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListDbObjectsResponse {
+    pub views: Vec<DbObjectSummary>,
+    pub routines: Vec<DbObjectSummary>,
+    pub triggers: Vec<DbObjectSummary>,
+    pub sequences: Vec<DbObjectSummary>,
+    pub warnings: Vec<String>,
+}
+
+async fn run_internal_readonly_rows(
+    rel: &dyn cairn_core::RelationalDriver,
+    ctx: &ExecutionContext,
+    sql: &str,
+    limit: usize,
+) -> CairnResult<Vec<Vec<Option<String>>>> {
+    match rel.execute_query(ctx, sql).await? {
+        RelationalExecutionOutcome::ResultSet { handle, .. } => {
+            let cancel_bg = ctx.cancel.clone();
+            tokio::task::spawn_blocking(move || handle.read_rows_as_text(limit, &cancel_bg))
+                .await
+                .map_err(|e| CairnError::internal(format!("internal query reader failed: {e}")))?
+        }
+        RelationalExecutionOutcome::Affected { .. } => Ok(Vec::new()),
+    }
+}
+
+fn clean_opt_cell(row: &[Option<String>], idx: usize) -> Option<String> {
+    row.get(idx)
+        .and_then(|v| v.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn clean_definition_cell(row: &[Option<String>], idx: usize) -> Option<String> {
+    let raw = row.get(idx).and_then(|v| v.as_deref())?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let redacted = Redactor::redact(raw);
+    Some(truncate_chars(&redacted, MAX_DB_OBJECT_DEFINITION_CHARS))
+}
+
+fn parse_routine_kind(raw: Option<&str>) -> DbObjectKind {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("procedure" | "p") => DbObjectKind::Procedure,
+        _ => DbObjectKind::Function,
+    }
+}
+
+fn build_schema_predicate(
+    column: &str,
+    schema_filter: Option<&str>,
+    dialect: SqlDialect,
+    system_schemas: &[&str],
+) -> String {
+    if let Some(s) = schema_filter {
+        let lit = format_sql_literal(Some(s), dialect);
+        format!("{column} = {lit}")
+    } else if system_schemas.is_empty() {
+        "1 = 1".to_string()
+    } else {
+        let quoted: Vec<String> = system_schemas
+            .iter()
+            .map(|sys| format_sql_literal(Some(sys), dialect))
+            .collect();
+        format!("{column} NOT IN ({})", quoted.join(", "))
+    }
+}
+
+/// Read-only inspection of non-table database objects (views, routines, triggers, sequences)
+/// strictly bounded to `MAX_DB_OBJECTS_PER_KIND` (200) per category.
+pub async fn list_db_objects_ipc_impl(
+    state: &AppState,
+    request: ListDbObjectsRequest,
+) -> CairnResult<ListDbObjectsResponse> {
+    let schema_filter: Option<String> = match request.schema.as_deref() {
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                return Err(CairnError::invalid_input(
+                    "schema filter must not contain control characters",
+                ));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > MAX_DB_OBJECT_SCHEMA_CHARS {
+                return Err(CairnError::invalid_input(format!(
+                    "schema filter must not exceed {MAX_DB_OBJECT_SCHEMA_CHARS} characters"
+                )));
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+
+    let (driver, profile_id, environment, _conn_read_only) =
+        lookup_connection(state, request.connection_id)
+            .await
+            .map_err(redact_cairn_error)?;
+    let rel = driver.relational().ok_or_else(|| {
+        CairnError::unsupported("database object inspection requires a relational SQL connection")
+    })?;
+    let engine = driver.engine_id();
+    let dialect = rel.dialect();
+    // Always execute strictly in read-only execution context so it works cleanly in Read-Only mode.
+    let ctx = ExecutionContext::new(profile_id, environment, true);
+    let schema_ref = schema_filter.as_deref();
+
+    let mut resp = ListDbObjectsResponse::default();
+    let limit = MAX_DB_OBJECTS_PER_KIND;
+
+    match engine {
+        EngineId::Sqlite | EngineId::Libsql => {
+            let (catalog, schema_name) = match schema_ref {
+                None => ("sqlite_master", "main"),
+                Some(s) if s.eq_ignore_ascii_case("main") => ("sqlite_master", "main"),
+                Some(s) if s.eq_ignore_ascii_case("temp") => ("sqlite_temp_master", "temp"),
+                Some(_) => return Ok(resp),
+            };
+
+            let views_sql = format!(
+                "SELECT name, sql FROM {catalog} \
+                 WHERE type = 'view' AND name NOT LIKE 'sqlite_%' \
+                 ORDER BY name LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &views_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let Some(name) = clean_opt_cell(&row, 0) {
+                            resp.views.push(DbObjectSummary {
+                                kind: DbObjectKind::View,
+                                schema: schema_name.to_string(),
+                                name,
+                                definition: clean_definition_cell(&row, 1),
+                                return_type: None,
+                                language: None,
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Failed to list views: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let triggers_sql = format!(
+                "SELECT name, tbl_name, sql FROM {catalog} \
+                 WHERE type = 'trigger' AND name NOT LIKE 'sqlite_%' \
+                 ORDER BY name LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &triggers_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let Some(name) = clean_opt_cell(&row, 0) {
+                            resp.triggers.push(DbObjectSummary {
+                                kind: DbObjectKind::Trigger,
+                                schema: schema_name.to_string(),
+                                name,
+                                definition: clean_definition_cell(&row, 2),
+                                return_type: None,
+                                language: None,
+                                table_name: clean_opt_cell(&row, 1),
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Failed to list triggers: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+        }
+        EngineId::Postgres | EngineId::CockroachDb | EngineId::Redshift => {
+            let pg_sys = ["pg_catalog", "information_schema", "pg_toast"];
+
+            let view_pred = build_schema_predicate("schemaname", schema_ref, dialect, &pg_sys);
+            let views_sql = format!(
+                "SELECT schemaname, viewname, definition \
+                 FROM pg_views \
+                 WHERE {view_pred} AND schemaname NOT LIKE 'pg_temp_%' \
+                 ORDER BY schemaname, viewname LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &views_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.views.push(DbObjectSummary {
+                                kind: DbObjectKind::View,
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 2),
+                                return_type: None,
+                                language: None,
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Failed to list views: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let proc_pred = build_schema_predicate("n.nspname", schema_ref, dialect, &pg_sys);
+            let pg_proc_sql = format!(
+                "SELECT n.nspname, p.proname, \
+                        CASE WHEN p.prokind = 'p' THEN 'procedure' ELSE 'function' END, \
+                        pg_catalog.pg_get_function_result(p.oid), \
+                        l.lanname, \
+                        pg_catalog.pg_get_functiondef(p.oid) \
+                 FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                 JOIN pg_catalog.pg_language l ON l.oid = p.prolang \
+                 WHERE p.prokind IN ('f', 'p') AND {proc_pred} AND n.nspname NOT LIKE 'pg_temp_%' \
+                 ORDER BY n.nspname, p.proname LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &pg_proc_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.routines.push(DbObjectSummary {
+                                kind: parse_routine_kind(clean_opt_cell(&row, 2).as_deref()),
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 5),
+                                return_type: clean_opt_cell(&row, 3),
+                                language: clean_opt_cell(&row, 4),
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Fallback for PostgreSQL wire-compatible engines without pg_get_functiondef.
+                    let info_pred =
+                        build_schema_predicate("routine_schema", schema_ref, dialect, &pg_sys);
+                    let fallback_sql = format!(
+                        "SELECT routine_schema, routine_name, routine_type, data_type, \
+                                external_language, routine_definition \
+                         FROM information_schema.routines \
+                         WHERE {info_pred} \
+                         ORDER BY routine_schema, routine_name LIMIT {limit}"
+                    );
+                    match run_internal_readonly_rows(rel, &ctx, &fallback_sql, limit).await {
+                        Ok(rows) => {
+                            for row in rows {
+                                if let (Some(schema), Some(name)) =
+                                    (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                                {
+                                    resp.routines.push(DbObjectSummary {
+                                        kind: parse_routine_kind(
+                                            clean_opt_cell(&row, 2).as_deref(),
+                                        ),
+                                        schema,
+                                        name,
+                                        definition: clean_definition_cell(&row, 5),
+                                        return_type: clean_opt_cell(&row, 3),
+                                        language: clean_opt_cell(&row, 4),
+                                        table_name: None,
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            resp.warnings.push(format!(
+                                "Failed to list routines: {}",
+                                Redactor::redact(&err.to_string())
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let trig_pred = build_schema_predicate("trigger_schema", schema_ref, dialect, &pg_sys);
+            let trig_sql = format!(
+                "SELECT trigger_schema, trigger_name, event_object_table, action_statement \
+                 FROM information_schema.triggers \
+                 WHERE {trig_pred} \
+                 ORDER BY trigger_schema, trigger_name LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &trig_sql, limit).await {
+                Ok(rows) => {
+                    let mut seen: HashSet<(String, String, Option<String>)> = HashSet::new();
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            let tbl = clean_opt_cell(&row, 2);
+                            if seen.insert((schema.clone(), name.clone(), tbl.clone())) {
+                                resp.triggers.push(DbObjectSummary {
+                                    kind: DbObjectKind::Trigger,
+                                    schema,
+                                    name,
+                                    definition: clean_definition_cell(&row, 3),
+                                    return_type: None,
+                                    language: None,
+                                    table_name: tbl,
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Failed to list triggers: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let seq_pred = build_schema_predicate("sequence_schema", schema_ref, dialect, &pg_sys);
+            let seq_sql = format!(
+                "SELECT sequence_schema, sequence_name, data_type \
+                 FROM information_schema.sequences \
+                 WHERE {seq_pred} \
+                 ORDER BY sequence_schema, sequence_name LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &seq_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.sequences.push(DbObjectSummary {
+                                kind: DbObjectKind::Sequence,
+                                schema,
+                                name,
+                                definition: None,
+                                return_type: clean_opt_cell(&row, 2),
+                                language: None,
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Failed to list sequences: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+        }
+        EngineId::Mysql | EngineId::MariaDb | EngineId::TiDb => {
+            let mysql_sys = ["information_schema", "mysql", "performance_schema", "sys"];
+
+            let view_pred = build_schema_predicate("table_schema", schema_ref, dialect, &mysql_sys);
+            let views_sql = format!(
+                "SELECT table_schema, table_name, view_definition \
+                 FROM information_schema.views \
+                 WHERE {view_pred} \
+                 ORDER BY table_schema, table_name LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &views_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.views.push(DbObjectSummary {
+                                kind: DbObjectKind::View,
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 2),
+                                return_type: None,
+                                language: None,
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Failed to list views: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let rout_pred =
+                build_schema_predicate("routine_schema", schema_ref, dialect, &mysql_sys);
+            let routines_sql = format!(
+                "SELECT routine_schema, routine_name, routine_type, dtd_identifier, \
+                        routine_body, routine_definition \
+                 FROM information_schema.routines \
+                 WHERE {rout_pred} \
+                 ORDER BY routine_schema, routine_name LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &routines_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.routines.push(DbObjectSummary {
+                                kind: parse_routine_kind(clean_opt_cell(&row, 2).as_deref()),
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 5),
+                                return_type: clean_opt_cell(&row, 3),
+                                language: clean_opt_cell(&row, 4),
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Failed to list routines: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let trig_pred =
+                build_schema_predicate("trigger_schema", schema_ref, dialect, &mysql_sys);
+            let trig_sql = format!(
+                "SELECT trigger_schema, trigger_name, event_object_table, action_statement \
+                 FROM information_schema.triggers \
+                 WHERE {trig_pred} \
+                 ORDER BY trigger_schema, trigger_name LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &trig_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.triggers.push(DbObjectSummary {
+                                kind: DbObjectKind::Trigger,
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 3),
+                                return_type: None,
+                                language: None,
+                                table_name: clean_opt_cell(&row, 2),
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Failed to list triggers: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            if engine == EngineId::MariaDb {
+                let seq_sql = format!(
+                    "SELECT table_schema, table_name \
+                     FROM information_schema.tables \
+                     WHERE table_type = 'SEQUENCE' AND {view_pred} \
+                     ORDER BY table_schema, table_name LIMIT {limit}"
+                );
+                if let Ok(rows) = run_internal_readonly_rows(rel, &ctx, &seq_sql, limit).await {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.sequences.push(DbObjectSummary {
+                                kind: DbObjectKind::Sequence,
+                                schema,
+                                name,
+                                definition: None,
+                                return_type: None,
+                                language: None,
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        EngineId::SqlServer => {
+            let sys = ["INFORMATION_SCHEMA", "sys"];
+            let view_pred = build_schema_predicate("table_schema", schema_ref, dialect, &sys);
+            let views_sql = format!(
+                "SELECT TOP {limit} table_schema, table_name, view_definition \
+                 FROM information_schema.views \
+                 WHERE {view_pred} \
+                 ORDER BY table_schema, table_name"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &views_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.views.push(DbObjectSummary {
+                                kind: DbObjectKind::View,
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 2),
+                                return_type: None,
+                                language: None,
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Failed to list views: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let rout_pred = build_schema_predicate("routine_schema", schema_ref, dialect, &sys);
+            let routines_sql = format!(
+                "SELECT TOP {limit} routine_schema, routine_name, routine_type, data_type, \
+                        routine_body, routine_definition \
+                 FROM information_schema.routines \
+                 WHERE {rout_pred} \
+                 ORDER BY routine_schema, routine_name"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &routines_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.routines.push(DbObjectSummary {
+                                kind: parse_routine_kind(clean_opt_cell(&row, 2).as_deref()),
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 5),
+                                return_type: clean_opt_cell(&row, 3),
+                                language: clean_opt_cell(&row, 4),
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Failed to list routines: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let trig_pred = build_schema_predicate("s.name", schema_ref, dialect, &sys);
+            let trig_sql = format!(
+                "SELECT TOP {limit} s.name, tr.name, t.name, OBJECT_DEFINITION(tr.object_id) \
+                 FROM sys.triggers tr \
+                 JOIN sys.tables t ON tr.parent_id = t.object_id \
+                 JOIN sys.schemas s ON t.schema_id = s.schema_id \
+                 WHERE {trig_pred} \
+                 ORDER BY s.name, tr.name"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &trig_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.triggers.push(DbObjectSummary {
+                                kind: DbObjectKind::Trigger,
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 3),
+                                return_type: None,
+                                language: None,
+                                table_name: clean_opt_cell(&row, 2),
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Triggers unavailable: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let seq_pred = build_schema_predicate("sequence_schema", schema_ref, dialect, &sys);
+            let seq_sql = format!(
+                "SELECT TOP {limit} sequence_schema, sequence_name, data_type \
+                 FROM information_schema.sequences \
+                 WHERE {seq_pred} \
+                 ORDER BY sequence_schema, sequence_name"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &seq_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.sequences.push(DbObjectSummary {
+                                kind: DbObjectKind::Sequence,
+                                schema,
+                                name,
+                                definition: None,
+                                return_type: clean_opt_cell(&row, 2),
+                                language: None,
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Sequences unavailable: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+        }
+        EngineId::Oracle => {
+            let sys = ["SYS", "SYSTEM", "XDB", "MDSYS", "CTXSYS", "ORDSYS"];
+            let owner_pred = build_schema_predicate("owner", schema_ref, dialect, &sys);
+            let views_sql = format!(
+                "SELECT owner, view_name, text FROM all_views \
+                 WHERE {owner_pred} ORDER BY owner, view_name \
+                 FETCH FIRST {limit} ROWS ONLY"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &views_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.views.push(DbObjectSummary {
+                                kind: DbObjectKind::View,
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 2),
+                                return_type: None,
+                                language: None,
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Failed to list Oracle views: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let rout_sql = format!(
+                "SELECT owner, object_name, object_type FROM all_procedures \
+                 WHERE object_type IN ('FUNCTION', 'PROCEDURE') AND {owner_pred} \
+                 ORDER BY owner, object_name FETCH FIRST {limit} ROWS ONLY"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &rout_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.routines.push(DbObjectSummary {
+                                kind: parse_routine_kind(clean_opt_cell(&row, 2).as_deref()),
+                                schema,
+                                name,
+                                definition: None,
+                                return_type: None,
+                                language: Some("PL/SQL".to_string()),
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Oracle routines unavailable: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let trig_sql = format!(
+                "SELECT owner, trigger_name, table_name, trigger_body FROM all_triggers \
+                 WHERE {owner_pred} ORDER BY owner, trigger_name \
+                 FETCH FIRST {limit} ROWS ONLY"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &trig_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.triggers.push(DbObjectSummary {
+                                kind: DbObjectKind::Trigger,
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 3),
+                                return_type: None,
+                                language: Some("PL/SQL".to_string()),
+                                table_name: clean_opt_cell(&row, 2),
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Oracle triggers unavailable: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let seq_pred = build_schema_predicate("sequence_owner", schema_ref, dialect, &sys);
+            let seq_sql = format!(
+                "SELECT sequence_owner, sequence_name FROM all_sequences \
+                 WHERE {seq_pred} ORDER BY sequence_owner, sequence_name \
+                 FETCH FIRST {limit} ROWS ONLY"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &seq_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.sequences.push(DbObjectSummary {
+                                kind: DbObjectKind::Sequence,
+                                schema,
+                                name,
+                                definition: None,
+                                return_type: None,
+                                language: None,
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Oracle sequences unavailable: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+        }
+        EngineId::Snowflake => {
+            let sys = ["INFORMATION_SCHEMA"];
+            let view_pred = build_schema_predicate("table_schema", schema_ref, dialect, &sys);
+            let views_sql = format!(
+                "SELECT table_schema, table_name, view_definition \
+                 FROM information_schema.views \
+                 WHERE {view_pred} ORDER BY table_schema, table_name LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &views_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.views.push(DbObjectSummary {
+                                kind: DbObjectKind::View,
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 2),
+                                return_type: None,
+                                language: None,
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Failed to list Snowflake views: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let fn_pred = build_schema_predicate("function_schema", schema_ref, dialect, &sys);
+            let fn_sql = format!(
+                "SELECT function_schema, function_name, data_type, function_language, \
+                        function_definition \
+                 FROM information_schema.functions \
+                 WHERE {fn_pred} ORDER BY function_schema, function_name LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &fn_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.routines.push(DbObjectSummary {
+                                kind: DbObjectKind::Function,
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 4),
+                                return_type: clean_opt_cell(&row, 2),
+                                language: clean_opt_cell(&row, 3),
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Snowflake functions unavailable: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let seq_pred = build_schema_predicate("sequence_schema", schema_ref, dialect, &sys);
+            let seq_sql = format!(
+                "SELECT sequence_schema, sequence_name, data_type \
+                 FROM information_schema.sequences \
+                 WHERE {seq_pred} ORDER BY sequence_schema, sequence_name LIMIT {limit}"
+            );
+            if let Ok(rows) = run_internal_readonly_rows(rel, &ctx, &seq_sql, limit).await {
+                for row in rows {
+                    if let (Some(schema), Some(name)) =
+                        (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                    {
+                        resp.sequences.push(DbObjectSummary {
+                            kind: DbObjectKind::Sequence,
+                            schema,
+                            name,
+                            definition: None,
+                            return_type: clean_opt_cell(&row, 2),
+                            language: None,
+                            table_name: None,
+                        });
+                    }
+                }
+            }
+
+            resp.warnings
+                .push("Snowflake does not expose SQL triggers.".to_string());
+        }
+        EngineId::DuckDb => {
+            let sys = ["information_schema", "pg_catalog"];
+            let view_pred = build_schema_predicate("table_schema", schema_ref, dialect, &sys);
+            let views_sql = format!(
+                "SELECT table_schema, table_name, view_definition \
+                 FROM information_schema.views \
+                 WHERE {view_pred} ORDER BY table_schema, table_name LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &views_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.views.push(DbObjectSummary {
+                                kind: DbObjectKind::View,
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 2),
+                                return_type: None,
+                                language: None,
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Failed to list DuckDB views: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+
+            let fn_pred = build_schema_predicate("schema_name", schema_ref, dialect, &sys);
+            let fn_sql = format!(
+                "SELECT schema_name, function_name, return_type, macro_definition \
+                 FROM duckdb_functions() \
+                 WHERE NOT internal AND function_type IN ('macro', 'table_macro') AND {fn_pred} \
+                 ORDER BY schema_name, function_name LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &fn_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.routines.push(DbObjectSummary {
+                                kind: DbObjectKind::Function,
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 3),
+                                return_type: clean_opt_cell(&row, 2),
+                                language: Some("SQL".to_string()),
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(_) => {
+                    resp.warnings.push(
+                        "DuckDB macro/function inspection is unavailable on this engine version."
+                            .to_string(),
+                    );
+                }
+            }
+
+            let seq_pred = build_schema_predicate("schema_name", schema_ref, dialect, &sys);
+            let seq_sql = format!(
+                "SELECT schema_name, sequence_name FROM duckdb_sequences() \
+                 WHERE {seq_pred} ORDER BY schema_name, sequence_name LIMIT {limit}"
+            );
+            if let Ok(rows) = run_internal_readonly_rows(rel, &ctx, &seq_sql, limit).await {
+                for row in rows {
+                    if let (Some(schema), Some(name)) =
+                        (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                    {
+                        resp.sequences.push(DbObjectSummary {
+                            kind: DbObjectKind::Sequence,
+                            schema,
+                            name,
+                            definition: None,
+                            return_type: None,
+                            language: None,
+                            table_name: None,
+                        });
+                    }
+                }
+            }
+
+            resp.warnings
+                .push("DuckDB does not support triggers.".to_string());
+        }
+        _ => {
+            let sys = ["information_schema", "system", "pg_catalog"];
+            let view_pred = build_schema_predicate("table_schema", schema_ref, dialect, &sys);
+            let views_sql = format!(
+                "SELECT table_schema, table_name, view_definition \
+                 FROM information_schema.views \
+                 WHERE {view_pred} ORDER BY table_schema, table_name LIMIT {limit}"
+            );
+            match run_internal_readonly_rows(rel, &ctx, &views_sql, limit).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let (Some(schema), Some(name)) =
+                            (clean_opt_cell(&row, 0), clean_opt_cell(&row, 1))
+                        {
+                            resp.views.push(DbObjectSummary {
+                                kind: DbObjectKind::View,
+                                schema,
+                                name,
+                                definition: clean_definition_cell(&row, 2),
+                                return_type: None,
+                                language: None,
+                                table_name: None,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    resp.warnings.push(format!(
+                        "Views unavailable on {:?}: {}",
+                        engine,
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            }
+            resp.warnings.push(format!(
+                "Engine {:?} does not expose full routines/triggers/sequences catalog metadata.",
+                engine
+            ));
+        }
+    }
+
+    Ok(resp)
+}
+
+/// Request payload for `list_active_sessions_ipc`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListActiveSessionsRequest {
+    pub connection_id: Uuid,
+}
+
+/// Active session or running query entry returned by `list_active_sessions_ipc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveDbSession {
+    pub pid: String,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub database: Option<String>,
+    pub state: String,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    pub query_preview: String,
+    pub is_cairn_tracked: bool,
+}
+
+/// Response payload returned by `list_active_sessions_ipc`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListActiveSessionsResponse {
+    pub sessions: Vec<ActiveDbSession>,
+    pub warnings: Vec<String>,
+}
+
+fn redact_session_preview(raw: &str) -> String {
+    let redacted = Redactor::redact(raw);
+    let compact = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&compact, MAX_SESSION_QUERY_PREVIEW_CHARS)
+}
+
+fn server_process_to_active_session(entry: ServerProcessEntry) -> ActiveDbSession {
+    let query_preview = redact_session_preview(
+        entry
+            .info
+            .as_deref()
+            .or(entry.command.as_deref())
+            .unwrap_or(""),
+    );
+    let state = entry
+        .state
+        .or(entry.command)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "active".to_string());
+    ActiveDbSession {
+        pid: entry.id,
+        user: entry.user,
+        database: entry.database,
+        state,
+        duration_ms: entry.duration_ms,
+        query_preview,
+        is_cairn_tracked: false,
+    }
+}
+
+/// Read-only activity monitor combining active `cairn`-tracked operations from `AppState`
+/// with live database session/process inspection (redacted via `Redactor`).
+pub async fn list_active_sessions_ipc_impl(
+    state: &AppState,
+    request: ListActiveSessionsRequest,
+) -> CairnResult<ListActiveSessionsResponse> {
+    let (driver, profile_id, environment, _conn_read_only) =
+        lookup_connection(state, request.connection_id)
+            .await
+            .map_err(redact_cairn_error)?;
+    let engine = driver.engine_id();
+    let ctx = ExecutionContext::new(profile_id, environment, true);
+
+    let mut sessions: Vec<ActiveDbSession> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 1. Always include active cairn-tracked operations from AppState (redacted via Redactor).
+    let tracked = state.list_tracked_operations(request.connection_id).await;
+    for op in tracked {
+        let elapsed_ms = u64::try_from(op.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        sessions.push(ActiveDbSession {
+            pid: format!("cairn:{}", op.request_id),
+            user: Some("cairn".to_string()),
+            database: None,
+            state: op.state,
+            duration_ms: Some(elapsed_ms),
+            query_preview: redact_session_preview(&op.query_preview),
+            is_cairn_tracked: true,
+        });
+    }
+
+    // 2. Query live database sessions (strictly read-only, bounded to MAX_ACTIVE_SESSIONS).
+    let limit = MAX_ACTIVE_SESSIONS;
+    if let Some(rel) = driver.relational() {
+        match engine {
+            EngineId::Sqlite | EngineId::Libsql => {
+                match run_internal_readonly_rows(rel, &ctx, "PRAGMA database_list", limit).await {
+                    Ok(rows) => {
+                        for row in rows {
+                            let seq = clean_opt_cell(&row, 0).unwrap_or_else(|| "0".to_string());
+                            let db_name =
+                                clean_opt_cell(&row, 1).unwrap_or_else(|| "main".to_string());
+                            let file_raw =
+                                clean_opt_cell(&row, 2).unwrap_or_else(|| ":memory:".to_string());
+                            sessions.push(ActiveDbSession {
+                                pid: format!("sqlite-db-{seq}"),
+                                user: Some("local".to_string()),
+                                database: Some(db_name.clone()),
+                                state: "attached".to_string(),
+                                duration_ms: None,
+                                query_preview: redact_session_preview(&format!(
+                                    "PRAGMA database_list ({db_name}: {file_raw})"
+                                )),
+                                is_cairn_tracked: false,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "Failed to inspect SQLite database list: {}",
+                            Redactor::redact(&err.to_string())
+                        ));
+                    }
+                }
+            }
+            EngineId::Postgres | EngineId::CockroachDb | EngineId::Redshift => {
+                let sql = format!(
+                    "SELECT CAST(pid AS TEXT), usename, datname, COALESCE(state, 'unknown'), \
+                            CAST(GREATEST(COALESCE(EXTRACT(EPOCH FROM (clock_timestamp() - query_start)) * 1000, 0), 0) AS BIGINT), \
+                            COALESCE(query, '') \
+                     FROM pg_stat_activity \
+                     WHERE pid <> pg_backend_pid() \
+                     ORDER BY query_start ASC NULLS LAST \
+                     LIMIT {limit}"
+                );
+                match run_internal_readonly_rows(rel, &ctx, &sql, limit).await {
+                    Ok(rows) => {
+                        for row in rows {
+                            if let Some(pid) = clean_opt_cell(&row, 0) {
+                                let duration_ms = clean_opt_cell(&row, 4)
+                                    .and_then(|v| v.parse::<i64>().ok())
+                                    .and_then(|v| u64::try_from(v.max(0)).ok());
+                                let query_raw = clean_opt_cell(&row, 5).unwrap_or_default();
+                                sessions.push(ActiveDbSession {
+                                    pid,
+                                    user: clean_opt_cell(&row, 1),
+                                    database: clean_opt_cell(&row, 2),
+                                    state: clean_opt_cell(&row, 3)
+                                        .unwrap_or_else(|| "unknown".to_string()),
+                                    duration_ms,
+                                    query_preview: redact_session_preview(&query_raw),
+                                    is_cairn_tracked: false,
+                                });
+                            }
+                        }
+                    }
+                    Err(pg_err) => match rel.list_processes(&ctx).await {
+                        Ok(procs) => {
+                            for entry in procs.into_iter().take(limit) {
+                                sessions.push(server_process_to_active_session(entry));
+                            }
+                        }
+                        Err(_) => {
+                            warnings.push(format!(
+                                "Live pg_stat_activity unavailable: {}",
+                                Redactor::redact(&pg_err.to_string())
+                            ));
+                        }
+                    },
+                }
+            }
+            EngineId::Mysql | EngineId::MariaDb | EngineId::TiDb => {
+                let sql = format!(
+                    "SELECT CAST(ID AS CHAR), USER, DB, COALESCE(STATE, COMMAND, 'unknown'), \
+                            TIME * 1000, COALESCE(INFO, COMMAND, '') \
+                     FROM information_schema.processlist \
+                     ORDER BY TIME DESC LIMIT {limit}"
+                );
+                match run_internal_readonly_rows(rel, &ctx, &sql, limit).await {
+                    Ok(rows) => {
+                        for row in rows {
+                            if let Some(pid) = clean_opt_cell(&row, 0) {
+                                let duration_ms = clean_opt_cell(&row, 4)
+                                    .and_then(|v| v.parse::<i64>().ok())
+                                    .and_then(|v| u64::try_from(v.max(0)).ok());
+                                let query_raw = clean_opt_cell(&row, 5).unwrap_or_default();
+                                sessions.push(ActiveDbSession {
+                                    pid,
+                                    user: clean_opt_cell(&row, 1),
+                                    database: clean_opt_cell(&row, 2),
+                                    state: clean_opt_cell(&row, 3)
+                                        .unwrap_or_else(|| "unknown".to_string()),
+                                    duration_ms,
+                                    query_preview: redact_session_preview(&query_raw),
+                                    is_cairn_tracked: false,
+                                });
+                            }
+                        }
+                    }
+                    Err(_) => match rel.list_processes(&ctx).await {
+                        Ok(procs) => {
+                            for entry in procs.into_iter().take(limit) {
+                                sessions.push(server_process_to_active_session(entry));
+                            }
+                        }
+                        Err(err) => {
+                            warnings.push(format!(
+                                "Live processlist unavailable: {}",
+                                Redactor::redact(&err.to_string())
+                            ));
+                        }
+                    },
+                }
+            }
+            _ => match rel.list_processes(&ctx).await {
+                Ok(procs) => {
+                    for entry in procs.into_iter().take(limit) {
+                        sessions.push(server_process_to_active_session(entry));
+                    }
+                }
+                Err(CairnError::Unsupported(_)) => {
+                    warnings.push(format!(
+                        "Live server session listing is not supported on {:?}; showing cairn-tracked operations only.",
+                        engine
+                    ));
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "Live server session listing failed: {}",
+                        Redactor::redact(&err.to_string())
+                    ));
+                }
+            },
+        }
+    } else if let Some(doc) = driver.document() {
+        match doc.list_processes(&ctx).await {
+            Ok(procs) => {
+                for entry in procs.into_iter().take(limit) {
+                    sessions.push(server_process_to_active_session(entry));
+                }
+            }
+            Err(CairnError::Unsupported(_)) => {
+                warnings.push(format!(
+                    "Live server session listing is not supported on {:?}; showing cairn-tracked operations only.",
+                    engine
+                ));
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "Live server session listing failed: {}",
+                    Redactor::redact(&err.to_string())
+                ));
+            }
+        }
+    } else if let Some(kv) = driver.key_value() {
+        match kv.list_clients(&ctx).await {
+            Ok(procs) => {
+                for entry in procs.into_iter().take(limit) {
+                    sessions.push(server_process_to_active_session(entry));
+                }
+            }
+            Err(CairnError::Unsupported(_)) => {
+                warnings.push(format!(
+                    "Live client listing is not supported on {:?}; showing cairn-tracked operations only.",
+                    engine
+                ));
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "Live client listing failed: {}",
+                    Redactor::redact(&err.to_string())
+                ));
+            }
+        }
+    }
+
+    Ok(ListActiveSessionsResponse { sessions, warnings })
 }
 
 /// Export all saved connection profiles as strictly non-secret JSON (never reads OS Keychain).
@@ -6831,6 +8152,9 @@ pub async fn execute_sql_impl(
     state
         .register_cancel(request_id, req.connection_id, cancel_token)
         .await;
+    state
+        .register_tracked_operation(request_id, req.connection_id, "active", &req.sql)
+        .await;
 
     let mut total_elapsed_ms: u64 = 0;
     let mut created_session_ids: Vec<Uuid> = Vec::new();
@@ -7208,7 +8532,7 @@ pub async fn export_result_to_file_impl(
     .await
 }
 
-/// Stream a Sequel Ace-style SQL dump (`CREATE TABLE` DDL + batched `INSERT INTO` rows) for
+/// Stream a portable SQL dump (`CREATE TABLE` DDL + batched `INSERT INTO` rows) for
 /// selected tables or the entire schema directly into a `0600` atomic file in O(1) RAM.
 #[allow(clippy::too_many_arguments)]
 pub async fn export_sql_dump_to_path_impl(
@@ -9420,6 +10744,9 @@ pub async fn execute_document_find_impl(
     state
         .register_cancel(request_id, req.connection_id, cancel_token)
         .await;
+    state
+        .register_tracked_operation(request_id, req.connection_id, "active", &audit_cmd)
+        .await;
     let started = Instant::now();
     let outcome_res = doc_driver
         .execute_find(
@@ -9531,6 +10858,9 @@ pub async fn execute_document_aggregate_impl(
 
     state
         .register_cancel(request_id, req.connection_id, cancel_token)
+        .await;
+    state
+        .register_tracked_operation(request_id, req.connection_id, "active", &audit_cmd)
         .await;
     let started = Instant::now();
     let outcome_res = doc_driver
@@ -13236,6 +14566,28 @@ pub async fn search_database_fulltext(
     request: DatabaseSearchRequest,
 ) -> Result<DatabaseSearchResponse, IpcError> {
     search_database_fulltext_impl(&state, request)
+        .await
+        .map_err(redact_cairn_error)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_db_objects_ipc(
+    state: State<'_, AppState>,
+    request: ListDbObjectsRequest,
+) -> Result<ListDbObjectsResponse, IpcError> {
+    list_db_objects_ipc_impl(&state, request)
+        .await
+        .map_err(redact_cairn_error)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_active_sessions_ipc(
+    state: State<'_, AppState>,
+    request: ListActiveSessionsRequest,
+) -> Result<ListActiveSessionsResponse, IpcError> {
+    list_active_sessions_ipc_impl(&state, request)
         .await
         .map_err(redact_cairn_error)
         .map_err(Into::into)

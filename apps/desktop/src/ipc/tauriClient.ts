@@ -1061,6 +1061,50 @@ export interface ExportToFileResponse {
   bytesWritten: number;
 }
 
+export type DbObjectKind = "view" | "function" | "procedure" | "trigger" | "sequence";
+
+export interface DbObjectSummary {
+  kind: DbObjectKind;
+  schema: string;
+  name: string;
+  definition?: string | null | undefined;
+  returnType?: string | null | undefined;
+  language?: string | null | undefined;
+  tableName?: string | null | undefined;
+}
+
+export interface ListDbObjectsRequest {
+  connectionId: string;
+  schema?: string | null | undefined;
+}
+
+export interface DbObjectsResponse {
+  views: DbObjectSummary[];
+  routines: DbObjectSummary[];
+  triggers: DbObjectSummary[];
+  sequences: DbObjectSummary[];
+  warnings: string[];
+}
+
+export interface ListActiveSessionsRequest {
+  connectionId: string;
+}
+
+export interface ActiveDbSession {
+  pid: string;
+  user?: string | null | undefined;
+  database?: string | null | undefined;
+  state: string;
+  durationMs?: number | null | undefined;
+  queryPreview: string;
+  isCairnTracked: boolean;
+}
+
+export interface ActiveSessionsResponse {
+  sessions: ActiveDbSession[];
+  warnings: string[];
+}
+
 export interface ServerProcessEntry {
   id: string;
   user?: string | null;
@@ -1363,7 +1407,10 @@ export type AiTaskKind =
   | "fix_error"
   | "explain_query"
   | "optimize_plan"
-  | "inspect_schema";
+  | "inspect_schema"
+  | "inline_edit"
+  | "index_advisor"
+  | "migration_review";
 
 export type AiQuerySafety = "read" | "write" | "ddl" | "destructive" | "unknown";
 
@@ -1745,6 +1792,8 @@ export interface CairnIpcClient {
   diffTableSchemas?(req: DiffTableSchemasRequest): Promise<DiffTableSchemasResponse>;
   diffSchemasIpc?(request: DiffSchemasIpcRequest): Promise<SchemaDiffReport>;
   searchDatabaseFulltext?(request: DatabaseSearchRequest): Promise<DatabaseSearchResponse>;
+  listDbObjectsIpc?(request: ListDbObjectsRequest): Promise<DbObjectsResponse>;
+  listActiveSessionsIpc?(request: ListActiveSessionsRequest): Promise<ActiveSessionsResponse>;
   exportSqlDumpToFile?(req: ExportSqlDumpRequest): Promise<ExportSqlDumpResponse>;
   saveProfile?(req: SaveProfileRequest): Promise<void>;
   listProfiles?(): Promise<ConnectionConfig[]>;
@@ -2535,6 +2584,29 @@ export const tauriIpcClient: CairnIpcClient = {
     }
     return invoke<DatabaseSearchResponse>("search_database_fulltext", { request });
   },
+  async listDbObjectsIpc(request) {
+    if (!isTauriRuntime()) {
+      return {
+        views: [],
+        routines: [],
+        triggers: [],
+        sequences: [],
+        warnings: [],
+      };
+    }
+    return invoke<DbObjectsResponse>("list_db_objects_ipc", { request });
+  },
+  async listActiveSessionsIpc(request) {
+    if (!isTauriRuntime()) {
+      return {
+        sessions: [],
+        warnings: [
+          "Browser preview mode — run inside the cairn desktop app to inspect live database sessions.",
+        ],
+      };
+    }
+    return invoke<ActiveSessionsResponse>("list_active_sessions_ipc", { request });
+  },
 };
 
 function quoteDiffIdent(ident: string, dialect: string): string {
@@ -3068,4 +3140,16 @@ export function searchDatabaseFulltext(
   request: DatabaseSearchRequest,
 ): Promise<DatabaseSearchResponse> {
   return tauriIpcClient.searchDatabaseFulltext!(request);
+}
+
+/** Typed wrapper for Rust `list_db_objects_ipc` with clean browser-preview fallback. */
+export function listDbObjectsIpc(request: ListDbObjectsRequest): Promise<DbObjectsResponse> {
+  return tauriIpcClient.listDbObjectsIpc!(request);
+}
+
+/** Typed wrapper for Rust `list_active_sessions_ipc` with clean browser-preview fallback. */
+export function listActiveSessionsIpc(
+  request: ListActiveSessionsRequest,
+): Promise<ActiveSessionsResponse> {
+  return tauriIpcClient.listActiveSessionsIpc!(request);
 }

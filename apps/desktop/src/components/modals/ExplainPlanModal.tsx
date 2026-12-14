@@ -8,6 +8,7 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconInfo,
+  IconSparkles,
 } from "../ui/Icons";
 import { ModalShell } from "../ui/ModalShell";
 
@@ -16,6 +17,7 @@ export interface ExplainPlanModalProps {
   plan: ExplainPlanResult | null;
   onClose: () => void;
   onAnalyzeWithAi?: ((planSummary: string) => void) | undefined;
+  onOpenIndexAdvisor?: ((planSummary: string) => void) | undefined;
 }
 
 function isSeqScanNode(nodeType: string): boolean {
@@ -307,6 +309,7 @@ export function ExplainPlanModal({
   plan,
   onClose,
   onAnalyzeWithAi,
+  onOpenIndexAdvisor,
 }: ExplainPlanModalProps) {
   const { t } = useI18n();
   const [viewMode, setViewMode] = useState<"diagram" | "table" | "raw">("diagram");
@@ -401,6 +404,36 @@ export function ExplainPlanModal({
             <span className="rounded-md bg-[var(--env-dev-soft)] px-2 py-0.5 font-mono text-[10px] font-semibold text-[var(--env-dev)]">
               ANALYZE
             </span>
+          ) : null}
+          {onOpenIndexAdvisor ? (
+            <button
+              type="button"
+              data-testid="explain-index-advisor-btn"
+              onClick={() => {
+                const lines: string[] = [
+                  `Engine: ${engineLabel} (${plan.analyzed ? "EXPLAIN ANALYZE" : "EXPLAIN"})`,
+                ];
+                if (plan.planningTimeMs !== null && plan.planningTimeMs !== undefined) {
+                  lines.push(`Planning Time: ${plan.planningTimeMs.toFixed(2)} ms`);
+                }
+                if (plan.executionTimeMs !== null && plan.executionTimeMs !== undefined) {
+                  lines.push(`Execution Time: ${plan.executionTimeMs.toFixed(2)} ms`);
+                }
+                if (plan.warnings.length > 0) {
+                  lines.push(
+                    `Warnings: ${plan.warnings.map((w) => `[${w.severity}] ${w.message}`).join("; ")}`,
+                  );
+                }
+                if (plan.rawPlan) {
+                  lines.push("", plan.rawPlan.slice(0, 8000));
+                }
+                onOpenIndexAdvisor(lines.join("\n"));
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] hover:opacity-90"
+            >
+              <IconSparkles size={11} />
+              {t("ai.indexAdvisor")}
+            </button>
           ) : null}
           {onAnalyzeWithAi ? (
             <button

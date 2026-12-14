@@ -366,6 +366,171 @@ SET maintenance:mode 1
     assert!(!extracted[11].can_auto_run_read_only);
 }
 
+#[test]
+fn pro_ai_task_kinds_serde_prompts_schema_only_and_safety_classification() {
+    use cairn_core::ai::enforce_task_query_safety;
+
+    // 1. Snake_case serde contract & as_str() for all 3 new modes + backwards compatibility.
+    for (kind, expected) in [
+        (AiTaskKind::InlineEdit, "inline_edit"),
+        (AiTaskKind::IndexAdvisor, "index_advisor"),
+        (AiTaskKind::MigrationReview, "migration_review"),
+        (AiTaskKind::Chat, "chat"),
+        (AiTaskKind::GenerateQuery, "generate_query"),
+    ] {
+        assert_eq!(kind.as_str(), expected);
+        let json = serde_json::to_string(&kind).unwrap();
+        assert_eq!(json, format!("\"{expected}\""));
+        let decoded: AiTaskKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, kind);
+    }
+
+    // 2. Prompt construction enforces schema-only (zero rows) and mode-specific guidance.
+    let schema =
+        "TABLE public.orders (id bigint PK, customer_id bigint NOT NULL, created_at timestamptz)";
+
+    let inline_prompt = build_ai_system_prompt(
+        Some(EngineId::Postgres),
+        None,
+        AiTaskKind::InlineEdit,
+        "en",
+        Some(schema),
+    );
+    assert!(inline_prompt.contains("PostgreSQL"));
+    assert!(inline_prompt.contains("replacement SQL"));
+    assert!(inline_prompt.contains("zero table row values"));
+    assert!(inline_prompt.contains("0 rows sent"));
+    assert!(inline_prompt.contains("TABLE public.orders"));
+
+    let index_prompt = build_ai_system_prompt(
+        Some(EngineId::Postgres),
+        None,
+        AiTaskKind::IndexAdvisor,
+        "ja",
+        Some(schema),
+    );
+    assert!(index_prompt.contains("Japanese"));
+    assert!(index_prompt.contains("CREATE INDEX"));
+    assert!(index_prompt.contains("EXPLAIN"));
+    assert!(index_prompt.contains("zero table rows"));
+    assert!(index_prompt.contains("never auto-executed"));
+
+    let migration_prompt = build_ai_system_prompt(
+        Some(EngineId::Mysql),
+        None,
+        AiTaskKind::MigrationReview,
+        "en",
+        Some(schema),
+    );
+    assert!(migration_prompt.contains("MySQL"));
+    assert!(migration_prompt.contains("table-locking hazards"));
+    assert!(migration_prompt.contains("data-loss"));
+    assert!(migration_prompt.contains("zero-downtime"));
+    assert!(migration_prompt.contains("rollback DDL"));
+    assert!(migration_prompt.contains("zero table rows"));
+
+    // 3. IndexAdvisor safety classification: CREATE INDEX DDL is NEVER auto-runnable,
+    //    while pure SELECT query rewrites remain Read.
+    let index_reply = r#"
+Add a composite covering index without blocking writes:
+```sql
+CREATE INDEX CONCURRENTLY idx_orders_customer_created ON public.orders (customer_id, created_at DESC);
+```
+
+Optional read-only query rewrite:
+```sql
+SELECT id, created_at FROM public.orders WHERE customer_id = 42 ORDER BY created_at DESC LIMIT 20;
+```
+"#;
+    let mut index_queries = extract_and_classify_queries(
+        index_reply,
+        Some(EngineId::Postgres),
+        Some(SqlDialect::Postgres),
+    );
+    enforce_task_query_safety(AiTaskKind::IndexAdvisor, &mut index_queries);
+    assert_eq!(index_queries.len(), 2);
+    assert_eq!(index_queries[0].safety, AiQuerySafety::Ddl);
+    assert!(!index_queries[0].safety.is_safe_read());
+    assert!(!index_queries[0].can_auto_run_read_only);
+    assert_eq!(index_queries[1].safety, AiQuerySafety::Read);
+    assert!(index_queries[1].safety.is_safe_read());
+    assert!(index_queries[1].can_auto_run_read_only);
+
+    // 4. MigrationReview safety classification: ALL DDL/destructive/rollback/diagnostic outputs
+    //    are strictly non-auto-runnable.
+    let migration_reply = r#"
+Safer expand-and-contract DDL:
+```sql
+ALTER TABLE public.orders ADD COLUMN status TEXT DEFAULT 'pending';
+```
+
+Rollback column DDL:
+```sql
+ALTER TABLE public.orders DROP COLUMN status;
+```
+
+Destructive cleanup DDL:
+```sql
+DROP TABLE IF EXISTS public.legacy_orders;
+```
+
+Post-check count query:
+```sql
+SELECT COUNT(*) FROM public.orders WHERE status IS NULL;
+```
+"#;
+    let mut mig_queries = extract_and_classify_queries(
+        migration_reply,
+        Some(EngineId::Postgres),
+        Some(SqlDialect::Postgres),
+    );
+    enforce_task_query_safety(AiTaskKind::MigrationReview, &mut mig_queries);
+    assert_eq!(mig_queries.len(), 4);
+    assert_eq!(mig_queries[0].safety, AiQuerySafety::Ddl);
+    assert!(!mig_queries[0].can_auto_run_read_only);
+    assert_eq!(mig_queries[1].safety, AiQuerySafety::Ddl);
+    assert!(!mig_queries[1].can_auto_run_read_only);
+    assert_eq!(mig_queries[2].safety, AiQuerySafety::Destructive);
+    assert!(!mig_queries[2].can_auto_run_read_only);
+    assert_eq!(mig_queries[3].safety, AiQuerySafety::Read);
+    assert!(
+        !mig_queries[3].can_auto_run_read_only,
+        "MigrationReview blocks must never be auto-runnable"
+    );
+
+    // 5. InlineEdit safety classification: read replacement vs write replacement.
+    let inline_reply = r#"
+Updated query with explicit column projection:
+```sql
+SELECT id, customer_id FROM public.orders WHERE created_at >= CURRENT_DATE LIMIT 50;
+```
+
+Alternative update statement:
+```sql
+UPDATE public.orders SET customer_id = 99 WHERE id = 1;
+```
+"#;
+    let mut inline_queries = extract_and_classify_queries(
+        inline_reply,
+        Some(EngineId::Postgres),
+        Some(SqlDialect::Postgres),
+    );
+    enforce_task_query_safety(AiTaskKind::InlineEdit, &mut inline_queries);
+    assert_eq!(inline_queries.len(), 2);
+    assert_eq!(inline_queries[0].safety, AiQuerySafety::Read);
+    assert!(inline_queries[0].can_auto_run_read_only);
+    assert_eq!(inline_queries[1].safety, AiQuerySafety::Write);
+    assert!(!inline_queries[1].can_auto_run_read_only);
+
+    // 6. Air-Gap loopback policy remains strict regardless of task mode.
+    assert!(!is_loopback_ai_endpoint(AiProviderId::Anthropic, None));
+    assert!(!is_loopback_ai_endpoint(AiProviderId::OpenAi, None));
+    assert!(is_loopback_ai_endpoint(
+        AiProviderId::OpenAiCompatible,
+        Some("http://127.0.0.1:11434/v1")
+    ));
+}
+
 #[cfg(feature = "http-tls")]
 mod wire_tests {
     use super::*;

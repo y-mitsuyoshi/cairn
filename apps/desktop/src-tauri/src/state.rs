@@ -5,12 +5,12 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cairn_core::{
     default_spill_dir, ArrowPageHandle, AuditSink, CairnResult, CloudTokenCache,
     CredentialProvider, DataSourceDriver, DefaultSafetyPolicy, EnvironmentTag,
-    MemoryCredentialProvider, NdjsonPageHandle, PreExecutionPolicy, SecretString,
+    MemoryCredentialProvider, NdjsonPageHandle, PreExecutionPolicy, Redactor, SecretString,
 };
 use cairn_store::{KeyringCredentialProvider, Store, StoreAuditSink};
 use tokio::sync::RwLock;
@@ -69,6 +69,34 @@ fn now_epoch_secs() -> u64 {
         .as_secs()
 }
 
+/// Maximum character length stored for a redacted in-flight operation preview.
+const MAX_TRACKED_OPERATION_PREVIEW_CHARS: usize = 240;
+
+/// Redacted metadata for an in-flight `cairn`-tracked operation on a connection.
+#[derive(Debug, Clone)]
+pub struct TrackedOperation {
+    pub request_id: Uuid,
+    pub connection_id: Uuid,
+    pub started_at: Instant,
+    pub state: String,
+    pub query_preview: String,
+}
+
+fn sanitize_tracked_preview(raw: &str) -> String {
+    let redacted = Redactor::redact(raw);
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > MAX_TRACKED_OPERATION_PREVIEW_CHARS {
+        let mut out: String = collapsed
+            .chars()
+            .take(MAX_TRACKED_OPERATION_PREVIEW_CHARS)
+            .collect();
+        out.push_str("...");
+        out
+    } else {
+        collapsed
+    }
+}
+
 pub struct ActiveConnection {
     pub profile_id: Uuid,
     pub environment: EnvironmentTag,
@@ -84,6 +112,7 @@ pub struct AppState {
     pub session_owners: RwLock<HashMap<Uuid, Uuid>>,
     pub active_cancels: RwLock<HashMap<Uuid, CancellationToken>>,
     pub cancel_owners: RwLock<HashMap<Uuid, Uuid>>,
+    pub tracked_operations: RwLock<HashMap<Uuid, TrackedOperation>>,
     pub cloud_tokens: Arc<CloudTokenCache>,
     pub azure_device_flows: RwLock<HashMap<Uuid, PendingAzureDeviceFlow>>,
     pub credentials: Arc<dyn CredentialProvider>,
@@ -112,6 +141,7 @@ impl AppState {
             session_owners: RwLock::new(HashMap::new()),
             active_cancels: RwLock::new(HashMap::new()),
             cancel_owners: RwLock::new(HashMap::new()),
+            tracked_operations: RwLock::new(HashMap::new()),
             cloud_tokens: Arc::new(CloudTokenCache::new()),
             azure_device_flows: RwLock::new(HashMap::new()),
             credentials,
@@ -304,6 +334,54 @@ impl AppState {
         }
     }
 
+    pub async fn register_tracked_operation(
+        &self,
+        request_id: Uuid,
+        connection_id: Uuid,
+        state: impl Into<String>,
+        query_preview: &str,
+    ) {
+        let op = TrackedOperation {
+            request_id,
+            connection_id,
+            started_at: Instant::now(),
+            state: state.into(),
+            query_preview: sanitize_tracked_preview(query_preview),
+        };
+        let mut ops = self.tracked_operations.write().await;
+        ops.insert(request_id, op);
+    }
+
+    pub async fn list_tracked_operations(&self, connection_id: Uuid) -> Vec<TrackedOperation> {
+        let mut result: Vec<TrackedOperation> = {
+            let ops = self.tracked_operations.read().await;
+            ops.values()
+                .filter(|op| op.connection_id == connection_id)
+                .cloned()
+                .collect()
+        };
+        let cancel_ids: Vec<Uuid> = {
+            let owners = self.cancel_owners.read().await;
+            owners
+                .iter()
+                .filter_map(|(&req_id, &cid)| (cid == connection_id).then_some(req_id))
+                .collect()
+        };
+        for req_id in cancel_ids {
+            if !result.iter().any(|op| op.request_id == req_id) {
+                result.push(TrackedOperation {
+                    request_id: req_id,
+                    connection_id,
+                    started_at: Instant::now(),
+                    state: "running".to_string(),
+                    query_preview: "Active cairn operation".to_string(),
+                });
+            }
+        }
+        result.sort_by_key(|op| op.started_at);
+        result
+    }
+
     pub async fn remove_cancel(&self, request_id: Uuid) {
         {
             let mut cancels = self.active_cancels.write().await;
@@ -312,6 +390,10 @@ impl AppState {
         {
             let mut owners = self.cancel_owners.write().await;
             owners.remove(&request_id);
+        }
+        {
+            let mut ops = self.tracked_operations.write().await;
+            ops.remove(&request_id);
         }
     }
 
@@ -337,6 +419,10 @@ impl AppState {
                     tok.cancel();
                 }
             }
+        }
+        {
+            let mut ops = self.tracked_operations.write().await;
+            ops.retain(|_, op| op.connection_id != connection_id);
         }
 
         let owned_sessions: Vec<Uuid> = {

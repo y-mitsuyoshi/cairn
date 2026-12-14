@@ -29,7 +29,7 @@ export const ja: Messages = {
   "hero.homebrew.copy": "コピー",
   "hero.homebrew.copied": "コピー済み",
   "hero.homebrew.macUnsignedTip":
-    "未署名の OSS ビルドです。Homebrew 経由なら警告なしでそのまま起動できます（.dmg の場合は初回のみ「システム設定 → このまま開く」）。",
+    "Homebrew 経由なら検疫属性を自動解除するためそのまま起動できます。.dmg を直接ダウンロードした場合は Applications へ移動後、初回のみ xattr -cr /Applications/cairn.app を実行してください。",
   "hero.recommended": "お使いのOS向け",
   "hero.versionLabel": "バージョン {version}",
   "hero.sizePending": "リリース時に配信",
@@ -86,13 +86,13 @@ export const ja: Messages = {
   "features.cloudIam.badge": "Cloud IAM & Explorer",
   "features.gridInsights.title": "データグリッドと即席インサイト",
   "features.gridInsights.body":
-    "外部キーのワンクリックジャンプ、縦横転置（Transpose）、列固定、選択範囲の Sum/Avg/Min/Max ライブ集計に対応。棒・折れ線・円グラフの即席描画や、許容誤差付きの結果セット差分比較もグリッド上で完結します。",
+    "外部キーのワンクリックジャンプ、縦横転置（Transpose）、単一レコードインスペクタ、選択範囲の Sum/Avg/Min/Max 集計や結果セット差分比較に対応。Visual Query Builder、インポートウィザード＆テストデータ生成、即席グラフ描画、.xlsx / Markdown 出力も備えます。",
   "features.schemaSql.title": "スキーマ差分と SQL インテリジェンス",
   "features.schemaSql.body":
-    "環境間のスキーマ比較からマイグレーション DDL を生成。Expand *・未定義カラム警告・Ctrl+Click 定義ジャンプ・:param バインドのリアルタイム診断に加え、DB 横断検索やネイティブ .xlsx / Markdown / CSV / JSON / SQL 出力を備えます。",
+    "環境間のスキーマ比較からマイグレーション DDL を生成し、View・Routine・Trigger も一覧確認。Expand * や :param バインドのリアルタイム診断、Live Templates、DB 横断検索、ネイティブ .xlsx / Markdown / CSV / SQL 出力に対応します。",
   "features.multiTab.title": "高機能コンソール・Notebook・ローカル履歴",
   "features.multiTab.body":
-    "実行範囲を賢く選ぶ Smart Run、自動／手動トランザクション切替、Jupyter 風の Notebook モード、編集をさかのぼれる Local History を搭載。色タグ付き複数DBタブ・内蔵 SSH トンネル・Cmd/Ctrl+K と組み合わせて軽快に作業できます。",
+    "実行範囲を賢く選ぶ Smart Run、自動／手動トランザクション、Jupyter 風の Notebook モード、Local History を搭載。セッション稼働モニタ（Session Activity Monitor）で実行中クエリを確認しつつ、色タグ付き複数DBタブ・内蔵 SSH トンネル・Cmd/Ctrl+K で軽快に作業できます。",
   "features.nosql.title": "NoSQL もそのまま扱いやすく",
   "features.nosql.body":
     "MongoDB のツリー／表切り替え、Redis / Valkey の安全な SCAN 階層ブラウザと CLI、DynamoDB・Elasticsearch・CouchDB にも対応。",
@@ -101,7 +101,7 @@ export const ja: Messages = {
     "新バージョンが出るとアプリ内で控えめに通知。通信を一切遮断する Air-Gapped モードにもワンクリックで切り替えられます。",
   "features.aiByok.title": "権限ガード付き BYOK AI アシスタント（任意）",
   "features.aiByok.body":
-    "手持ちの Bedrock・Claude・OpenAI・Gemini やローカル LLM のキーで、明示的な権限ガードのもとクエリ作成やエラー修正を行えます。送信するのはスキーマ構造のみで、キーは OS キーチェーンに保存されます。",
+    "手持ちの Bedrock・Claude・OpenAI・Gemini やローカル LLM のキーで、インライン差分編集（Cmd/Ctrl+I）、Index Advisor、Migration Review を明示的な権限ガードのもと利用可能。送信はスキーマ構造のみ（データ行は 0 件送信）、キーは OS キーチェーンに保存されます。",
 
   "databases.title": "SQL から NoSQL まで、ネイティブ駆動。",
   "databases.subtitle":

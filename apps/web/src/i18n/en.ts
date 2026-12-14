@@ -29,7 +29,7 @@ export const en: Messages = {
   "hero.homebrew.copy": "Copy",
   "hero.homebrew.copied": "Copied",
   "hero.homebrew.macUnsignedTip":
-    "Unsigned OSS build — Homebrew launches directly without Gatekeeper prompts, or use System Settings → Open Anyway after opening the .dmg.",
+    "Homebrew automatically clears quarantine so cairn opens right away. If downloading the .dmg directly, drag cairn.app to Applications and run: xattr -cr /Applications/cairn.app",
   "hero.recommended": "For your OS",
   "hero.versionLabel": "Version {version}",
   "hero.sizePending": "Installer ready at release",
@@ -86,13 +86,13 @@ export const en: Messages = {
   "features.cloudIam.badge": "Cloud IAM & Explorer",
   "features.gridInsights.title": "Data Grid & Insights",
   "features.gridInsights.body":
-    "Jump across foreign keys in one click, transpose wide rows, pin columns, and see live Sum/Avg/Min/Max on any selection. Plot quick Bar, Line, or Pie charts and compare outputs via Result Set Diff with numeric tolerance.",
+    "Jump across foreign keys, transpose wide rows, inspect records in Single-Record Inspector, and view live Sum/Avg/Min/Max or Result Set Diff. Build joins with Visual Query Builder, load or seed tables via Import Wizard & Mock Data Generator, plot charts, and export .xlsx or Markdown.",
   "features.schemaSql.title": "Schema Diff & SQL Intelligence",
   "features.schemaSql.body":
-    "Diff schemas across environments to generate migration DDL, get real-time SQL diagnostics (Expand *, unknown column hints, Ctrl+Click go-to-definition, :param binding), run DB-wide search, and export native .xlsx, Markdown, CSV, JSON, or SQL.",
+    "Compare schemas to generate migration DDL and inspect Views, Routines, and Triggers. Write faster with real-time SQL diagnostics (Expand *, :param binding, Ctrl+Click), Live Templates, DB-wide search, and native .xlsx, Markdown, CSV, or SQL export.",
   "features.multiTab.title": "Console workflow, Notebook & Local History",
   "features.multiTab.body":
-    "Execute precise scopes with Smart Run, switch between Auto and Manual Tx, work in Jupyter-style Notebook mode, and recover edits from Local History across color-tagged multi-DB tabs, built-in SSH tunnels, and Cmd/Ctrl+K.",
+    "Run exact scopes with Smart Run, switch Auto/Manual Tx, mix SQL and notes in Notebook mode, and recover edits from Local History. Track live queries in Session Activity Monitor across color-tagged multi-DB tabs, built-in SSH tunnels, and Cmd/Ctrl+K.",
   "features.nosql.title": "Real NoSQL tooling",
   "features.nosql.body":
     "Toggle MongoDB between JSON Tree and flat table views, browse Redis/Valkey via safe cursor SCAN trees, and query DynamoDB, Elasticsearch, or CouchDB.",
@@ -101,7 +101,7 @@ export const en: Messages = {
     "Get notified right inside the app when a new version ships with Ed25519 signature checks, or cut all external traffic in one click with Air-Gapped mode.",
   "features.aiByok.title": "Optional BYOK AI with permission guardrails",
   "features.aiByok.body":
-    "Bring your own Bedrock, Claude, OpenAI, Gemini, or local LLM key to draft queries and fix errors with explicit AI permission guardrails. Only schema metadata is sent; keys stay in your OS keychain.",
+    "Bring your own Bedrock, Claude, OpenAI, Gemini, or local LLM key for inline diff editing (Cmd/Ctrl+I), Index Advisor, and Migration Review under explicit permission guardrails. Schema-only context (0 rows sent); keys stay in your OS keychain.",
 
   "databases.title": "SQL, NoSQL, and cloud — native Rust drivers.",
   "databases.subtitle":

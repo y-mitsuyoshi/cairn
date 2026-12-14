@@ -559,17 +559,34 @@ jobs:
       - name: Verify Spanner sidecar & normalize macOS installer
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
+          set -euo pipefail
           ARCH=$(uname -m)
           if [ "$ARCH" != "arm64" ]; then
             echo "FAIL: expected Apple Silicon arm64 runner, got $ARCH"
             exit 1
           fi
-          test -x "target/release/bundle/macos/cairn.app/Contents/MacOS/cairn-plugin-spanner"
+          APP_DIR="target/release/bundle/macos/cairn.app"
+          test -x "${APP_DIR}/Contents/MacOS/cairn-plugin-spanner"
           mkdir -p release-assets
-          DMG_FILES=(target/release/bundle/dmg/*.dmg)
-          test -s "${DMG_FILES[0]}"
-          cp "${DMG_FILES[0]}" release-assets/cairn-macos-arm64.dmg
+          if [ -z "${APPLE_CERTIFICATE:-}" ] && [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "Unsigned OSS macOS build: deep ad-hoc signing cairn.app and packaging UDZO DMG"
+            codesign --force --deep --sign - "${APP_DIR}"
+            codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+            DMG_STAGE=$(mktemp -d)
+            trap 'rm -rf "${DMG_STAGE}"' EXIT
+            cp -R "${APP_DIR}" "${DMG_STAGE}/cairn.app"
+            ln -s /Applications "${DMG_STAGE}/Applications"
+            hdiutil create -volname "cairn" -srcfolder "${DMG_STAGE}" -ov -format UDZO release-assets/cairn-macos-arm64.dmg
+          else
+            DMG_FILES=(target/release/bundle/dmg/*.dmg)
+            test -s "${DMG_FILES[0]}"
+            cp "${DMG_FILES[0]}" release-assets/cairn-macos-arm64.dmg
+          fi
+          test -s release-assets/cairn-macos-arm64.dmg
           for sig in target/release/bundle/macos/*.app.tar.gz.sig; do
             if [ -f "$sig" ]; then
               tarball="${sig%.sig}"
