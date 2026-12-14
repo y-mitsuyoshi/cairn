@@ -155,7 +155,7 @@ jobs:
             echo "FAIL: codesign mutated cairn-plugin-spanner SHA-256 (before=${SPANNER_BEFORE_SHA256}, after=${SPANNER_AFTER_SHA256})" >&2
             exit 1
           fi
-          if ! strings "${MAIN_BIN}" | grep -Fq "${SPANNER_AFTER_SHA256}"; then
+          if ! python3 -c 'import pathlib, sys; sys.exit(0 if sys.argv[2].encode() in pathlib.Path(sys.argv[1]).read_bytes() else 1)' "${MAIN_BIN}" "${SPANNER_AFTER_SHA256}"; then
             echo "FAIL: pinned sidecar SHA-256 (${SPANNER_AFTER_SHA256}) not found embedded in ${MAIN_BIN}" >&2
             exit 1
           fi
