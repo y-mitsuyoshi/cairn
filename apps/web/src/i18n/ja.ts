@@ -24,12 +24,36 @@ export const ja: Messages = {
   "hero.downloadFor": "{os} 版をダウンロード (.{format})",
   "hero.getFromMicrosoftStore": "Microsoft Store から入手",
   "hero.directDownloadExe": "直接 .exe を落とす",
+  "hero.directDownloadDmg": ".dmg を直接ダウンロード",
   "hero.viewAllPlatforms": "他のOS・形式を見る",
   "hero.homebrew.label": "Homebrew で入れる",
   "hero.homebrew.copy": "コピー",
   "hero.homebrew.copied": "コピー済み",
   "hero.homebrew.macUnsignedTip":
     "Homebrew 経由なら検疫属性を自動解除するためそのまま起動できます。.dmg を直接ダウンロードした場合は Applications へ移動後、xattr -dr com.apple.quarantine /Applications/cairn.app を 1 回実行するか「システム設定 → プライバシーとセキュリティ → このまま開く」を選んでください。",
+  "hero.macosInstall.tabHomebrew": "Homebrew",
+  "hero.macosInstall.tabCurl": "curl（Homebrew 不要）",
+  "hero.macosInstall.recommendedBadge": "おすすめ",
+  "hero.macosInstall.homebrewNote":
+    "検疫属性を自動解除するため、インストール後そのまま警告なしで起動できます。",
+  "hero.macosInstall.curlNote":
+    "SHA-256 検証・Applications への配置・検疫解除まで 1 コマンドで完了（sudo 不要）。",
+  "hero.macosInstall.inspectScript": "install.sh を確認",
+  "hero.macosInstall.firstLaunchLink": ".dmg 初回起動ガイド",
+  "dmgGuide.title": "macOS での .dmg 初回起動ガイド",
+  "dmgGuide.subtitle":
+    "cairn は無料のオープンソースビルド（Apple 有料公証なし）のため、ブラウザから直接落とした .dmg は初回のみ macOS が起動を保留します。",
+  "dmgGuide.step1Title": "1. cairn.app を Applications へ移動",
+  "dmgGuide.step1Body":
+    "ダウンロードした cairn-macos-arm64.dmg を開き、cairn.app を Applications フォルダへドラッグします。",
+  "dmgGuide.step2Title": "2. 初回のみ起動を許可（どちらか一方）",
+  "dmgGuide.optionGuiLabel": "設定画面から許可（ターミナル不要）",
+  "dmgGuide.optionGuiBody":
+    "cairn を 1 回開こうとしたあと、「システム設定 → プライバシーとセキュリティ」の下部にある「このまま開く」をクリックします。",
+  "dmgGuide.optionCliLabel": "またはターミナルで 1 コマンド",
+  "dmgGuide.footerNote":
+    "この操作は初回のみです。次回からは普通に起動します。この手順を省きたい場合は Homebrew または curl インストーラをご利用ください。",
+  "dmgGuide.close": "閉じる",
   "hero.recommended": "お使いのOS向け",
   "hero.versionLabel": "バージョン {version}",
   "hero.sizePending": "リリース時に配信",

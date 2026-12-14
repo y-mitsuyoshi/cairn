@@ -6,6 +6,8 @@ import { DATABASE_GROUPS, TOTAL_SUPPORTED_DATABASES } from "../data/databases";
 import {
   FALLBACK_MANIFEST,
   HOMEBREW_INSTALL_CMD,
+  MACOS_CURL_INSTALL_CMD,
+  MACOS_XATTR_CMD,
   type DownloadsManifest,
 } from "../lib/downloads";
 
@@ -101,7 +103,8 @@ describe("cairn Landing Page (App.tsx)", () => {
 
     expect(document.documentElement.lang).toBe("ja");
     expect(container.textContent).toContain("SQL も NoSQL も、ひとつの軽快なアプリで。");
-    expect(container.textContent).toContain("macOS 版をダウンロード (.dmg)");
+    expect(container.textContent).toContain("Homebrew で入れる");
+    expect(container.textContent).toContain(".dmg を直接ダウンロード");
   });
 
   it("toggles between light and dark themes and updates html.dark class", () => {
@@ -608,6 +611,87 @@ describe("cairn Landing Page (App.tsx)", () => {
       expect(
         container.querySelector('[data-testid="downloads-homebrew-copy"]')?.textContent,
       ).toContain("コピー済み");
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+
+  it("supports macOS curl 1-liner tab, inspect link, and post-click .dmg First-Launch Guide modal", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    try {
+      act(() => {
+        root.render(
+          <App
+            initialLocale="ja"
+            initialTheme="light"
+            initialOs="macos"
+            initialManifest={FALLBACK_MANIFEST}
+            skipManifestFetch
+          />,
+        );
+      });
+
+      // Switch to curl (No Homebrew) tab in Hero
+      const curlTab = container.querySelector<HTMLButtonElement>('[data-testid="hero-macos-tab-curl"]');
+      expect(curlTab).not.toBeNull();
+      act(() => {
+        curlTab!.click();
+      });
+
+      const heroSection = container.querySelector("#top");
+      expect(heroSection?.textContent).toContain(MACOS_CURL_INSTALL_CMD);
+      const inspectLink = container.querySelector<HTMLAnchorElement>(
+        '[data-testid="hero-inspect-install-script"]',
+      );
+      expect(inspectLink).not.toBeNull();
+      expect(inspectLink?.getAttribute("href")).toBe("/install.sh");
+
+      const copyBtn = container.querySelector<HTMLButtonElement>('[data-testid="hero-homebrew-copy"]');
+      await act(async () => {
+        copyBtn!.click();
+      });
+      expect(writeText).toHaveBeenCalledWith(MACOS_CURL_INSTALL_CMD);
+
+      // Click direct .dmg link -> opens First-Launch Guide modal immediately
+      expect(container.querySelector('[data-testid="mac-dmg-guide-modal"]')).toBeNull();
+      const dmgLink = container.querySelector<HTMLAnchorElement>('[data-testid="primary-download-cta"]');
+      expect(dmgLink).not.toBeNull();
+      act(() => {
+        dmgLink!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      });
+
+      const modal = container.querySelector<HTMLElement>('[data-testid="mac-dmg-guide-modal"]');
+      expect(modal).not.toBeNull();
+      expect(modal?.textContent).toContain("macOS での .dmg 初回起動ガイド");
+      expect(modal?.textContent).toContain("このまま開く");
+      expect(modal?.textContent).toContain(MACOS_XATTR_CMD);
+
+      const xattrCopyBtn = container.querySelector<HTMLButtonElement>(
+        '[data-testid="dmg-guide-copy-xattr"]',
+      );
+      expect(xattrCopyBtn).not.toBeNull();
+      await act(async () => {
+        xattrCopyBtn!.click();
+      });
+      expect(writeText).toHaveBeenCalledWith(MACOS_XATTR_CMD);
+
+      // Close modal cleanly via Done button
+      const closeBtn = container.querySelector<HTMLButtonElement>('[data-testid="dmg-guide-close"]');
+      expect(closeBtn).not.toBeNull();
+      act(() => {
+        closeBtn!.click();
+      });
+      expect(container.querySelector('[data-testid="mac-dmg-guide-modal"]')).toBeNull();
     } finally {
       if (originalClipboard) {
         Object.defineProperty(navigator, "clipboard", originalClipboard);

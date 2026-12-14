@@ -24,12 +24,36 @@ export const en: Messages = {
   "hero.downloadFor": "Download for {os} (.{format})",
   "hero.getFromMicrosoftStore": "Get from Microsoft Store",
   "hero.directDownloadExe": "Direct .exe",
+  "hero.directDownloadDmg": "Download .dmg directly",
   "hero.viewAllPlatforms": "All platforms",
   "hero.homebrew.label": "Install via Homebrew",
   "hero.homebrew.copy": "Copy",
   "hero.homebrew.copied": "Copied",
   "hero.homebrew.macUnsignedTip":
     "Homebrew automatically removes macOS quarantine so cairn opens right away. If downloading the .dmg directly, drag cairn.app to Applications and run: xattr -dr com.apple.quarantine /Applications/cairn.app (or System Settings → Privacy & Security → Open Anyway).",
+  "hero.macosInstall.tabHomebrew": "Homebrew",
+  "hero.macosInstall.tabCurl": "curl (No Homebrew)",
+  "hero.macosInstall.recommendedBadge": "Recommended",
+  "hero.macosInstall.homebrewNote":
+    "Clears macOS quarantine automatically — cairn launches right away with zero warnings.",
+  "hero.macosInstall.curlNote":
+    "Downloads, verifies SHA-256, installs to Applications, and clears quarantine (no sudo).",
+  "hero.macosInstall.inspectScript": "Inspect install.sh",
+  "hero.macosInstall.firstLaunchLink": "DMG first-launch guide",
+  "dmgGuide.title": "Opening cairn from .dmg on macOS",
+  "dmgGuide.subtitle":
+    "Because cairn is a free open-source build without paid Apple notarization, macOS pauses browser-downloaded .dmg apps on first launch only.",
+  "dmgGuide.step1Title": "1. Move cairn.app to Applications",
+  "dmgGuide.step1Body":
+    "Open cairn-macos-arm64.dmg and drag cairn.app into your Applications folder.",
+  "dmgGuide.step2Title": "2. Allow launch once (pick either option)",
+  "dmgGuide.optionGuiLabel": "Without Terminal (System Settings)",
+  "dmgGuide.optionGuiBody":
+    "Try opening cairn once, then open System Settings → Privacy & Security, scroll down, and click Open Anyway.",
+  "dmgGuide.optionCliLabel": "Or via Terminal (1 command)",
+  "dmgGuide.footerNote":
+    "This step is one-time only; cairn opens normally afterward. Want zero prompts? Use Homebrew or the curl installer.",
+  "dmgGuide.close": "Done",
   "hero.recommended": "For your OS",
   "hero.versionLabel": "Version {version}",
   "hero.sizePending": "Installer ready at release",

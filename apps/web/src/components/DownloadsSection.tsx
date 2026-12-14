@@ -1,7 +1,6 @@
 import { useState } from "react";
 import type { MessageKey } from "../i18n";
 import {
-  HOMEBREW_INSTALL_CMD,
   copyToClipboard,
   formatBytes,
   getSafeMicrosoftStoreUrl,
@@ -10,12 +9,14 @@ import {
   type DownloadsManifest,
 } from "../lib/downloads";
 import type { DetectedOs } from "../lib/platform";
-import { IconCheck, IconCopy, IconDownload, IconTerminal } from "./Icons";
+import { IconCheck, IconCopy, IconDownload } from "./Icons";
+import { MacInstallCard } from "./MacInstallCard";
 
 export interface DownloadsSectionProps {
   readonly manifest: DownloadsManifest;
   readonly detectedOs: DetectedOs;
   readonly t: (key: MessageKey) => string;
+  readonly onOpenMacDmgGuide?: (() => void) | undefined;
 }
 
 interface DownloadRowItem {
@@ -31,9 +32,12 @@ interface DownloadRowItem {
   readonly isExternalStore?: boolean | undefined;
 }
 
-const HOMEBREW_COPY_KEY = "macos-homebrew";
-
-export function DownloadsSection({ manifest, detectedOs, t }: DownloadsSectionProps) {
+export function DownloadsSection({
+  manifest,
+  detectedOs,
+  t,
+  onOpenMacDmgGuide,
+}: DownloadsSectionProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const primary = selectPrimaryPlatform(manifest, detectedOs);
   const microsoftStoreUrl = getSafeMicrosoftStoreUrl(manifest);
@@ -161,6 +165,7 @@ export function DownloadsSection({ manifest, detectedOs, t }: DownloadsSectionPr
                   <div className="flex flex-wrap items-center gap-2">
                     <a
                       href={item.href}
+                      onClick={item.key === "macos-arm64-dmg" ? () => onOpenMacDmgGuide?.() : undefined}
                       {...(item.isExternalStore
                         ? { target: "_blank", rel: "noopener noreferrer" }
                         : item.isChecksumFile
@@ -197,6 +202,8 @@ export function DownloadsSection({ manifest, detectedOs, t }: DownloadsSectionPr
 
                   <a
                     href={item.href}
+                    onClick={item.key === "macos-arm64-dmg" ? () => onOpenMacDmgGuide?.() : undefined}
+                    data-testid={item.key === "macos-arm64-dmg" ? "downloads-macos-dmg-btn" : undefined}
                     {...(item.isExternalStore
                       ? { target: "_blank", rel: "noopener noreferrer" }
                       : item.isChecksumFile
@@ -224,41 +231,8 @@ export function DownloadsSection({ manifest, detectedOs, t }: DownloadsSectionPr
           })}
         </div>
 
-        {/* macOS Homebrew 1-click install bar (visible to all visitors) */}
-        <div className="mt-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.5 sm:px-5">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-[var(--text-primary)]">
-                <IconTerminal size={14} className="shrink-0 text-[var(--accent)]" />
-                <span>{t("hero.homebrew.label")}</span>
-                <span className="font-mono text-xs font-normal text-[var(--text-muted)]">
-                  macOS
-                </span>
-              </div>
-              <pre className="m-0 mt-2 overflow-x-auto whitespace-nowrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)]">
-                <code>{HOMEBREW_INSTALL_CMD}</code>
-              </pre>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => void handleCopyValue(HOMEBREW_COPY_KEY, HOMEBREW_INSTALL_CMD)}
-              data-testid="downloads-homebrew-copy"
-              aria-label={`${t("hero.homebrew.copy")} ${HOMEBREW_INSTALL_CMD}`}
-              className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 self-start rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] sm:self-end"
-            >
-              {copiedKey === HOMEBREW_COPY_KEY ? <IconCheck size={12} /> : <IconCopy size={12} />}
-              <span>
-                {copiedKey === HOMEBREW_COPY_KEY
-                  ? t("hero.homebrew.copied")
-                  : t("hero.homebrew.copy")}
-              </span>
-            </button>
-          </div>
-          <p className="mt-2.5 text-xs leading-relaxed text-[var(--text-muted)]">
-            {t("hero.homebrew.macUnsignedTip")}
-          </p>
-        </div>
+        {/* macOS Homebrew / curl 1-click install bar (visible to all visitors) */}
+        <MacInstallCard variant="downloads" t={t} onOpenDmgGuide={onOpenMacDmgGuide} />
       </div>
     </section>
   );

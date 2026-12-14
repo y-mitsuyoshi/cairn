@@ -5,6 +5,7 @@ import { FeaturesSection } from "./components/FeaturesSection";
 import { Footer } from "./components/Footer";
 import { Header } from "./components/Header";
 import { HeroSection } from "./components/HeroSection";
+import { MacDmgGuideModal } from "./components/MacDmgGuideModal";
 import { SecuritySection } from "./components/SecuritySection";
 import {
   applyLocaleToDocument,
@@ -41,6 +42,7 @@ export function App({
   const [manifest, setManifest] = useState<DownloadsManifest>(
     () => initialManifest ?? FALLBACK_MANIFEST,
   );
+  const [macDmgGuideOpen, setMacDmgGuideOpen] = useState(false);
   const detectedOs = useMemo<DetectedOs>(() => initialOs ?? detectUserOs(), [initialOs]);
 
   useEffect(() => {
@@ -107,17 +109,33 @@ export function App({
       />
 
       <main id="main-content">
-        <HeroSection manifest={manifest} detectedOs={detectedOs} t={t} />
+        <HeroSection
+          manifest={manifest}
+          detectedOs={detectedOs}
+          t={t}
+          onOpenMacDmgGuide={() => setMacDmgGuideOpen(true)}
+        />
         <FeaturesSection t={t} />
         <DatabasesSection t={t} />
         <SecuritySection detectedOs={detectedOs} checksumsUrl={checksumsUrl} t={t} />
-        <DownloadsSection manifest={manifest} detectedOs={detectedOs} t={t} />
+        <DownloadsSection
+          manifest={manifest}
+          detectedOs={detectedOs}
+          t={t}
+          onOpenMacDmgGuide={() => setMacDmgGuideOpen(true)}
+        />
       </main>
 
       <Footer
         repoUrl={repoUrl}
         releaseNotesUrl={releaseNotesUrl}
         checksumsUrl={checksumsUrl}
+        t={t}
+      />
+
+      <MacDmgGuideModal
+        open={macDmgGuideOpen}
+        onClose={() => setMacDmgGuideOpen(false)}
         t={t}
       />
     </div>

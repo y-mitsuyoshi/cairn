@@ -3,6 +3,12 @@ import type { DetectedOs } from "./platform";
 export const HOMEBREW_INSTALL_CMD =
   "brew install --cask y-mitsuyoshi/cairn/cairn";
 
+export const MACOS_CURL_INSTALL_CMD =
+  "curl -fsSL https://cairn-web.uma-core-edge.workers.dev/install.sh | sh";
+
+export const MACOS_XATTR_CMD =
+  "xattr -dr com.apple.quarantine /Applications/cairn.app";
+
 export interface PlatformDownload {
   readonly os: DetectedOs;
   readonly arch: string;

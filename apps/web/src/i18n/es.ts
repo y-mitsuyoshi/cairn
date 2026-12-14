@@ -24,12 +24,36 @@ export const es: Messages = {
   "hero.downloadFor": "Descargar para {os} (.{format})",
   "hero.getFromMicrosoftStore": "Obtener en Microsoft Store",
   "hero.directDownloadExe": "Descarga directa .exe",
+  "hero.directDownloadDmg": "Descargar .dmg directamente",
   "hero.viewAllPlatforms": "Todas las plataformas",
   "hero.homebrew.label": "Instalar con Homebrew",
   "hero.homebrew.copy": "Copiar",
   "hero.homebrew.copied": "Copiado",
   "hero.homebrew.macUnsignedTip":
     "Homebrew elimina automáticamente la cuarentena para abrir cairn al instante. Si descargas el .dmg directamente, arrastra cairn.app a Aplicaciones y ejecuta: xattr -dr com.apple.quarantine /Applications/cairn.app (o Ajustes del Sistema → Privacidad y seguridad → Abrir de todos modos).",
+  "hero.macosInstall.tabHomebrew": "Homebrew",
+  "hero.macosInstall.tabCurl": "curl (Sin Homebrew)",
+  "hero.macosInstall.recommendedBadge": "Recomendado",
+  "hero.macosInstall.homebrewNote":
+    "Elimina la cuarentena automáticamente para abrir cairn al instante sin avisos.",
+  "hero.macosInstall.curlNote":
+    "Descarga, verifica SHA-256, instala en Aplicaciones y elimina la cuarentena (sin sudo).",
+  "hero.macosInstall.inspectScript": "Ver install.sh",
+  "hero.macosInstall.firstLaunchLink": "Guía de primer inicio (.dmg)",
+  "dmgGuide.title": "Cómo abrir cairn desde .dmg en macOS",
+  "dmgGuide.subtitle":
+    "Como cairn es una compilación open-source gratuita sin notarización paga de Apple, macOS pausa las apps .dmg descargadas desde el navegador solo la primera vez.",
+  "dmgGuide.step1Title": "1. Mueve cairn.app a Aplicaciones",
+  "dmgGuide.step1Body":
+    "Abre cairn-macos-arm64.dmg y arrastra cairn.app a tu carpeta Aplicaciones.",
+  "dmgGuide.step2Title": "2. Permite el inicio una sola vez (elige una opción)",
+  "dmgGuide.optionGuiLabel": "Sin Terminal (Ajustes del Sistema)",
+  "dmgGuide.optionGuiBody":
+    "Intenta abrir cairn una vez, luego abre Ajustes del Sistema → Privacidad y seguridad, baja y haz clic en Abrir de todos modos.",
+  "dmgGuide.optionCliLabel": "O desde Terminal (1 comando)",
+  "dmgGuide.footerNote":
+    "Este paso es solo una vez; después cairn abrirá normalmente. Para evitarlo, usa Homebrew o el instalador curl.",
+  "dmgGuide.close": "Cerrar",
   "hero.recommended": "Para tu sistema",
   "hero.versionLabel": "Versión {version}",
   "hero.sizePending": "Disponible al publicar",

@@ -1,7 +1,6 @@
 import { useState } from "react";
 import type { MessageKey } from "../i18n";
 import {
-  HOMEBREW_INSTALL_CMD,
   copyToClipboard,
   formatBytes,
   getSafeMicrosoftStoreUrl,
@@ -10,18 +9,19 @@ import {
   type DownloadsManifest,
 } from "../lib/downloads";
 import { osDisplayName, type DetectedOs } from "../lib/platform";
-import { IconCheck, IconCopy, IconDownload, IconTerminal } from "./Icons";
+import { IconCheck, IconCopy, IconDownload } from "./Icons";
+import { MacInstallCard } from "./MacInstallCard";
 import { WorkspacePreview } from "./WorkspacePreview";
 
 export interface HeroSectionProps {
   readonly manifest: DownloadsManifest;
   readonly detectedOs: DetectedOs;
   readonly t: (key: MessageKey, vars?: Readonly<Record<string, string | number>>) => string;
+  readonly onOpenMacDmgGuide?: (() => void) | undefined;
 }
 
-export function HeroSection({ manifest, detectedOs, t }: HeroSectionProps) {
+export function HeroSection({ manifest, detectedOs, t, onOpenMacDmgGuide }: HeroSectionProps) {
   const [copiedPrimary, setCopiedPrimary] = useState(false);
-  const [copiedHomebrew, setCopiedHomebrew] = useState(false);
 
   const primary = selectPrimaryPlatform(manifest, detectedOs);
   const primaryOsName = osDisplayName(primary.os);
@@ -36,14 +36,6 @@ export function HeroSection({ manifest, detectedOs, t }: HeroSectionProps) {
     if (ok) {
       setCopiedPrimary(true);
       window.setTimeout(() => setCopiedPrimary(false), 2000);
-    }
-  }
-
-  async function handleCopyHomebrew() {
-    const ok = await copyToClipboard(HOMEBREW_INSTALL_CMD);
-    if (ok) {
-      setCopiedHomebrew(true);
-      window.setTimeout(() => setCopiedHomebrew(false), 2000);
     }
   }
 
@@ -67,89 +59,83 @@ export function HeroSection({ manifest, detectedOs, t }: HeroSectionProps) {
           {t("hero.subtitle")}
         </p>
 
-        {/* Clean Primary CTA + Quiet Secondary Link */}
-        <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
-          {showStorePrimary ? (
-            <>
-              <a
-                href={microsoftStoreUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                data-testid="primary-store-cta"
-                className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-6 py-3 text-sm font-medium text-[var(--accent-fg)] transition-all hover:bg-[var(--accent-hover)]"
-                style={{ boxShadow: "var(--shadow-cta)" }}
-              >
-                <IconDownload size={16} />
-                <span>{t("hero.getFromMicrosoftStore")}</span>
-              </a>
+        {/* Primary Install Experience: macOS gets Homebrew/curl first + quiet .dmg secondary */}
+        {showMacHomebrew ? (
+          <>
+            <MacInstallCard variant="hero" t={t} onOpenDmgGuide={onOpenMacDmgGuide} />
 
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
               <a
                 href={primary.url}
                 download={primary.filename}
                 data-testid="primary-download-cta"
-                className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3 text-sm font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                onClick={() => onOpenMacDmgGuide?.()}
+                className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-2.5 text-sm font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
               >
                 <IconDownload size={15} />
-                <span>{t("hero.directDownloadExe")}</span>
+                <span>{t("hero.directDownloadDmg")}</span>
               </a>
-            </>
-          ) : (
-            <a
-              href={primary.url}
-              download={primary.filename}
-              data-testid="primary-download-cta"
-              className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-6 py-3 text-sm font-medium text-[var(--accent-fg)] transition-all hover:bg-[var(--accent-hover)]"
-              style={{ boxShadow: "var(--shadow-cta)" }}
-            >
-              <IconDownload size={16} />
-              <span>
-                {t("hero.downloadFor", {
-                  os: primaryOsName,
-                  format: primary.format,
-                })}
-              </span>
-            </a>
-          )}
 
-          <a
-            href="#downloads"
-            className="inline-flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3 text-sm font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
-          >
-            {t("hero.viewAllPlatforms")}
-          </a>
-        </div>
-
-        {/* macOS Homebrew 1-click install pill */}
-        {showMacHomebrew ? (
-          <div className="mx-auto mt-5 max-w-2xl text-left">
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                  <IconTerminal size={13} className="shrink-0 text-[var(--accent)]" />
-                  <span>{t("hero.homebrew.label")}</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyHomebrew()}
-                  data-testid="hero-homebrew-copy"
-                  aria-label={`${t("hero.homebrew.copy")} ${HOMEBREW_INSTALL_CMD}`}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
-                >
-                  {copiedHomebrew ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                  <span>
-                    {copiedHomebrew ? t("hero.homebrew.copied") : t("hero.homebrew.copy")}
-                  </span>
-                </button>
-              </div>
-              <pre className="m-0 mt-2 overflow-x-auto whitespace-nowrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-1.5 font-mono text-xs text-[var(--text-primary)]">
-                <code>{HOMEBREW_INSTALL_CMD}</code>
-              </pre>
+              <a
+                href="#downloads"
+                className="inline-flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-2.5 text-sm font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+              >
+                {t("hero.viewAllPlatforms")}
+              </a>
             </div>
-            <p className="mt-2 text-center text-xs leading-relaxed text-[var(--text-muted)]">
-              {t("hero.homebrew.macUnsignedTip")}
-            </p>
+          </>
+        ) : (
+          <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
+            {showStorePrimary ? (
+              <>
+                <a
+                  href={microsoftStoreUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="primary-store-cta"
+                  className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-6 py-3 text-sm font-medium text-[var(--accent-fg)] transition-all hover:bg-[var(--accent-hover)]"
+                  style={{ boxShadow: "var(--shadow-cta)" }}
+                >
+                  <IconDownload size={16} />
+                  <span>{t("hero.getFromMicrosoftStore")}</span>
+                </a>
+
+                <a
+                  href={primary.url}
+                  download={primary.filename}
+                  data-testid="primary-download-cta"
+                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3 text-sm font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                >
+                  <IconDownload size={15} />
+                  <span>{t("hero.directDownloadExe")}</span>
+                </a>
+              </>
+            ) : (
+              <a
+                href={primary.url}
+                download={primary.filename}
+                data-testid="primary-download-cta"
+                className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-6 py-3 text-sm font-medium text-[var(--accent-fg)] transition-all hover:bg-[var(--accent-hover)]"
+                style={{ boxShadow: "var(--shadow-cta)" }}
+              >
+                <IconDownload size={16} />
+                <span>
+                  {t("hero.downloadFor", {
+                    os: primaryOsName,
+                    format: primary.format,
+                  })}
+                </span>
+              </a>
+            )}
+
+            <a
+              href="#downloads"
+              className="inline-flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3 text-sm font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+            >
+              {t("hero.viewAllPlatforms")}
+            </a>
           </div>
-        ) : null}
+        )}
 
         {/* Minimal 1-line release meta + SHA-256 copy */}
         <div className="mt-5 flex flex-wrap items-center justify-center gap-x-3 gap-y-2 font-mono text-xs tabular-nums text-[var(--text-muted)]">

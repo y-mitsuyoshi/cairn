@@ -824,6 +824,24 @@ async function handleChecksums(request: Request, env: Env, url: URL): Promise<Re
   });
 }
 
+async function handleInstallScript(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return emptyResponse(405, { Allow: "GET, HEAD" });
+  }
+  const assetResponse = await env.ASSETS.fetch(request);
+  if (!assetResponse.ok) {
+    return emptyResponse(404);
+  }
+  const headers = new Headers(assetResponse.headers);
+  headers.set("Content-Type", "text/plain; charset=utf-8");
+  headers.set("Cache-Control", "public, max-age=300, s-maxage=3600");
+  applySecurityHeaders(headers, false);
+  return new Response(request.method === "HEAD" ? null : assetResponse.body, {
+    status: 200,
+    headers,
+  });
+}
+
 async function handleStaticAsset(request: Request, env: Env): Promise<Response> {
   const assetResponse = await env.ASSETS.fetch(request);
   const headers = new Headers(assetResponse.headers);
@@ -866,6 +884,10 @@ export default {
 
       if (rawPath === "/SHA256SUMS.txt") {
         return await handleChecksums(request, env, url);
+      }
+
+      if (rawPath === "/install.sh") {
+        return await handleInstallScript(request, env);
       }
 
       if (rawPath.startsWith("/api/")) {

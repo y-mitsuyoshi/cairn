@@ -388,4 +388,35 @@ describe("Cloudflare Worker release download & auto-updater feed", () => {
     const unsafePayload = (await unsafeResp.json()) as { microsoftStoreUrl?: string };
     expect(unsafePayload.microsoftStoreUrl).toBeUndefined();
   });
+
+  it("serves /install.sh as plain text with security headers and rejects POST", async () => {
+    const env: CairnWorkerEnv = {
+      ASSETS: createMockAssets({
+        "/install.sh": {
+          body: "#!/bin/sh\nset -eu\necho cairn\n",
+          contentType: "application/x-sh",
+        },
+      }),
+      GITHUB_REPO: "y-mitsuyoshi/cairn",
+    };
+
+    const resp = await worker.fetch!(
+      new Request("https://cairn.example.com/install.sh"),
+      env,
+      createMockCtx(),
+    );
+    expect(resp.status).toBe(200);
+    expect(resp.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
+    expect(resp.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(resp.headers.get("X-Frame-Options")).toBe("DENY");
+    expect(resp.headers.get("Strict-Transport-Security")).toContain("max-age=31536000");
+    expect(await resp.text()).toContain("#!/bin/sh");
+
+    const postResp = await worker.fetch!(
+      new Request("https://cairn.example.com/install.sh", { method: "POST" }),
+      env,
+      createMockCtx(),
+    );
+    expect(postResp.status).toBe(405);
+  });
 });

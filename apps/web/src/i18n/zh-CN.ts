@@ -24,12 +24,36 @@ export const zhCN: Messages = {
   "hero.downloadFor": "下载 {os} 版本 (.{format})",
   "hero.getFromMicrosoftStore": "从 Microsoft Store 获取",
   "hero.directDownloadExe": "直接下载 .exe",
+  "hero.directDownloadDmg": "直接下载 .dmg",
   "hero.viewAllPlatforms": "全部平台",
   "hero.homebrew.label": "通过 Homebrew 安装",
   "hero.homebrew.copy": "复制",
   "hero.homebrew.copied": "已复制",
   "hero.homebrew.macUnsignedTip":
     "通过 Homebrew 安装会自动移除隔离属性，安装后即可直接启动；若直接下载 .dmg，将 cairn.app 拖入应用程序后执行一次 xattr -dr com.apple.quarantine /Applications/cairn.app（或在「系统设置 → 隐私与安全性 → 仍要打开」中放行）。",
+  "hero.macosInstall.tabHomebrew": "Homebrew",
+  "hero.macosInstall.tabCurl": "curl（无需 Homebrew）",
+  "hero.macosInstall.recommendedBadge": "推荐",
+  "hero.macosInstall.homebrewNote":
+    "自动移除 macOS 隔离属性，安装后即可直接启动，无拦截提示。",
+  "hero.macosInstall.curlNote":
+    "自动下载、校验 SHA-256、安装到应用程序并移除隔离属性（无需 sudo）。",
+  "hero.macosInstall.inspectScript": "查看 install.sh",
+  "hero.macosInstall.firstLaunchLink": ".dmg 首次启动指南",
+  "dmgGuide.title": "macOS .dmg 首次启动指南",
+  "dmgGuide.subtitle":
+    "由于 cairn 是免费的开源构建（未包含付费 Apple 公证），通过浏览器直接下载的 .dmg 仅在首次启动时会触发 macOS 拦截提示。",
+  "dmgGuide.step1Title": "1. 将 cairn.app 拖入应用程序",
+  "dmgGuide.step1Body":
+    "打开下载的 cairn-macos-arm64.dmg，并将 cairn.app 拖入 Applications（应用程序）文件夹。",
+  "dmgGuide.step2Title": "2. 首次放行（任选一种）",
+  "dmgGuide.optionGuiLabel": "图形界面放行（无需终端）",
+  "dmgGuide.optionGuiBody":
+    "先尝试打开一次 cairn，然后打开「系统设置 → 隐私与安全性」，在底部点击「仍要打开」。",
+  "dmgGuide.optionCliLabel": "或通过终端执行 1 条命令",
+  "dmgGuide.footerNote":
+    "仅需操作一次，之后每次均可正常启动。如需免放行安装，推荐使用 Homebrew 或 curl 一键脚本。",
+  "dmgGuide.close": "完成",
   "hero.recommended": "推荐版本",
   "hero.versionLabel": "版本 {version}",
   "hero.sizePending": "发布后提供安装包",
