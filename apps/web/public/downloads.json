@@ -4,7 +4,7 @@
   "version": "0.2.0",
   "tag": "v0.2.0",
   "channel": "stable",
-  "releaseDate": "2026-12-14T02:13:40Z",
+  "releaseDate": "2026-12-14T03:44:31Z",
   "repository": "y-mitsuyoshi/cairn",
   "releaseNotesUrl": "https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.2.0",
   "checksumsUrl": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/SHA256SUMS.txt",
@@ -23,8 +23,8 @@
       "filename": "cairn-windows-x64-setup.exe",
       "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-windows-x64-setup.exe",
       "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-windows-x64-setup.exe",
-      "sizeBytes": 14138789,
-      "sha256": "12bf7539ee30b3a05ca7020b6839fdd719a2e08804b3edd5a0f6db1d69bdc551",
+      "sizeBytes": 14233359,
+      "sha256": "51268d113508bb55f1773628d9aab38482693f19bb0e80f30fa55b53abef80d9",
       "osRequirement": "Windows 10 / 11 (64-bit)",
       "recommended": true
     },
@@ -37,8 +37,8 @@
       "filename": "cairn-macos-arm64.dmg",
       "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-macos-arm64.dmg",
       "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-macos-arm64.dmg",
-      "sizeBytes": 17486595,
-      "sha256": "d994ad4619f0d112cc0a5ed066851c7909af001e208e87f55dc3cda7ee4bdde9",
+      "sizeBytes": 18398430,
+      "sha256": "0fb70d3df3b86f817e545c39d0cfb2e0823e82f6931c2e21437a721d34ed4f59",
       "osRequirement": "macOS 12.0+ (Apple Silicon)",
       "recommended": true
     },
@@ -51,8 +51,8 @@
       "filename": "cairn-linux-x64.deb",
       "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-linux-x64.deb",
       "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-linux-x64.deb",
-      "sizeBytes": 20328066,
-      "sha256": "ec2bbdd21b90da78905fd7ec6384003aa4a5d6b1a767681b0ebdf25cfe315122",
+      "sizeBytes": 20435406,
+      "sha256": "03eb78e915c80915fd0564a92aeec7ac798da03e35c7e3f75c8a9b9751c06923",
       "osRequirement": "Ubuntu 22.04+ / Debian 12+ (x86_64)",
       "recommended": true
     }
