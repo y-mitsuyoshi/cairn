@@ -2321,20 +2321,26 @@ impl RelationalDriver for PostgresDriver {
                 .active_requests
                 .lock()
                 .map_err(|_| CairnError::internal("active requests mutex poisoned"))?;
-            active.insert(request_id, cancel_token.clone());
+            active.insert(request_id, cancel_token);
         }
 
         let watcher_done = tokio_util::sync::CancellationToken::new();
         let watcher_done_child = watcher_done.clone();
         let cancel_token_ctx = ctx.cancel.clone();
-        let pg_cancel = cancel_token;
+        let active_for_watcher = Arc::clone(&self.active_requests);
         let tls_cancel = self.tls_for_cancel.clone();
         let tls_host = self.tls_hostname.clone();
         let tunnel_addr = self.tunnel_local_addr;
         let watcher = tokio::spawn(async move {
             tokio::select! {
                 () = cancel_token_ctx.cancelled() => {
-                    Self::send_cancel(pg_cancel, tls_cancel, tls_host, tunnel_addr).await;
+                    let tok = active_for_watcher
+                        .lock()
+                        .ok()
+                        .and_then(|mut active| active.remove(&request_id));
+                    if let Some(pg_cancel) = tok {
+                        Self::send_cancel(pg_cancel, tls_cancel, tls_host, tunnel_addr).await;
+                    }
                 }
                 () = watcher_done_child.cancelled() => {}
             }
@@ -2371,8 +2377,24 @@ impl RelationalDriver for PostgresDriver {
 
         watcher_done.cancel();
         let _ = watcher.await;
-        if let Ok(mut active) = self.active_requests.lock() {
-            active.remove(&request_id);
+        let remaining_tok = self
+            .active_requests
+            .lock()
+            .ok()
+            .and_then(|mut active| active.remove(&request_id));
+        if matches!(result, Err(CairnError::Cancelled)) {
+            if let Some(pg_cancel) = remaining_tok {
+                Self::send_cancel(
+                    pg_cancel,
+                    self.tls_for_cancel.clone(),
+                    self.tls_hostname.clone(),
+                    self.tunnel_local_addr,
+                )
+                .await;
+            }
+            // Wait briefly for the backend to finish processing the single cancel request and
+            // return ReadyForQuery so the next statement on this session cannot be hit by a late cancel.
+            let _ = tokio::time::timeout(Duration::from_millis(500), client.simple_query("")).await;
         }
 
         if result.is_ok() {
@@ -2384,11 +2406,11 @@ impl RelationalDriver for PostgresDriver {
 
     async fn cancel_query(&self, request_id: Uuid) -> CairnResult<()> {
         let token = {
-            let active = self
+            let mut active = self
                 .active_requests
                 .lock()
                 .map_err(|_| CairnError::internal("active requests mutex poisoned"))?;
-            active.get(&request_id).cloned()
+            active.remove(&request_id)
         };
         if let Some(tok) = token {
             Self::send_cancel(
