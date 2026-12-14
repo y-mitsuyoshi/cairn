@@ -72,7 +72,8 @@ jobs:
       - name: Verify PE64 16 MiB stack reserve & Windows launch smoke check
         shell: pwsh
         run: |
-          $exe = Join-Path (if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }) "release\cairn-desktop.exe"
+          $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+          $exe = Join-Path $targetDir "release\cairn-desktop.exe"
           if (-not (Test-Path $exe)) { throw "Missing $exe" }
           $bytes = [System.IO.File]::ReadAllBytes($exe)
           $peOff = [System.BitConverter]::ToInt32($bytes, 0x3C)
