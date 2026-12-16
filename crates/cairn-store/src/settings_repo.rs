@@ -48,6 +48,18 @@ pub const MAX_MCP_MAX_ROWS: u32 = 500;
 pub const MAX_MCP_ALLOWED_PROFILES: usize = 256;
 const MAX_MCP_PROFILE_ID_BYTES: usize = 128;
 
+pub const DEFAULT_UI_ZOOM_PERCENT: u16 = 100;
+pub const MIN_UI_ZOOM_PERCENT: u16 = 75;
+pub const MAX_UI_ZOOM_PERCENT: u16 = 175;
+
+pub fn clamp_ui_zoom_percent(raw: u16) -> u16 {
+    raw.clamp(MIN_UI_ZOOM_PERCENT, MAX_UI_ZOOM_PERCENT)
+}
+
+fn default_ui_zoom_percent() -> u16 {
+    DEFAULT_UI_ZOOM_PERCENT
+}
+
 fn default_locale() -> String {
     "en".to_string()
 }
@@ -611,6 +623,9 @@ pub struct AppSettings {
     pub theme: String,
     #[serde(default = "default_locale")]
     pub locale: String,
+    /// Native WebView UI zoom / text scale percentage (`75..=175`, default `100`).
+    #[serde(default = "default_ui_zoom_percent")]
+    pub ui_zoom_percent: u16,
     /// When `true`, `cairn` checks for updates on startup (always suppressed when `air_gapped`
     /// or enterprise `disable_updater` is active).
     #[serde(default = "default_auto_check_updates")]
@@ -636,6 +651,7 @@ impl Default for AppSettings {
             default_page_size: 200,
             theme: "dark".to_string(),
             locale: default_locale(),
+            ui_zoom_percent: default_ui_zoom_percent(),
             auto_check_updates: default_auto_check_updates(),
             update_channel: default_update_channel(),
             update_feed_url: None,
@@ -686,6 +702,7 @@ impl SettingsRepo {
         }
 
         settings.locale = normalize_locale(&settings.locale).unwrap_or_else(|_| default_locale());
+        settings.ui_zoom_percent = clamp_ui_zoom_percent(settings.ui_zoom_percent);
         settings.update_channel = normalize_update_channel(&settings.update_channel)
             .unwrap_or_else(|_| default_update_channel());
         settings.update_feed_url = settings
@@ -722,6 +739,7 @@ impl SettingsRepo {
 
         let mut normalized = settings.clone();
         normalized.locale = normalized_locale;
+        normalized.ui_zoom_percent = clamp_ui_zoom_percent(settings.ui_zoom_percent);
         normalized.update_channel = normalized_channel;
         normalized.update_feed_url = normalized_feed_url;
         normalized.skipped_update_version = normalized_skipped;

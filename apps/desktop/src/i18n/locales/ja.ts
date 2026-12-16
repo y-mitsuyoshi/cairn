@@ -254,6 +254,10 @@ export const ja: Record<TranslationKey, string> = {
   "status.connected": "接続済",
   "status.console": "コンソール",
   "status.shortcuts": "ショートカット",
+  "status.zoomGroup": "文字サイズ拡大・縮小",
+  "status.zoomIn": "文字を拡大 (Ctrl/Cmd + +)",
+  "status.zoomOut": "文字を縮小 (Ctrl/Cmd + -)",
+  "status.zoomReset": "文字サイズを 100% に戻す (Ctrl/Cmd + 0)",
 
   // Command Palette & Shortcuts
   "palette.placeholder": "テーブル・カラム・保存クエリ・接続・コマンドを検索…",

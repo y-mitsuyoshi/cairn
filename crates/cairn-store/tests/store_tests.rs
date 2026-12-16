@@ -1422,6 +1422,7 @@ fn settings_general_save_preserves_ai_and_mcp_and_enforces_low_memory_pragmas() 
         default_page_size: 200,
         theme: "dark".to_string(),
         locale: "en".to_string(),
+        ui_zoom_percent: 100,
         auto_check_updates: true,
         update_channel: "stable".to_string(),
         update_feed_url: None,
@@ -1450,6 +1451,7 @@ fn settings_general_save_preserves_ai_and_mcp_and_enforces_low_memory_pragmas() 
         default_page_size: 100,
         theme: "light".to_string(),
         locale: "ja".to_string(),
+        ui_zoom_percent: 120,
         auto_check_updates: false,
         update_channel: "beta".to_string(),
         update_feed_url: None,
@@ -1465,6 +1467,7 @@ fn settings_general_save_preserves_ai_and_mcp_and_enforces_low_memory_pragmas() 
     assert!(merged.air_gapped);
     assert_eq!(merged.theme, "light");
     assert_eq!(merged.locale, "ja");
+    assert_eq!(merged.ui_zoom_percent, 120);
     assert_eq!(merged.ai.provider, "gemini");
     assert_eq!(merged.ai.model, "gemini-2.5-flash");
     assert_eq!(merged.ai.max_tokens, 4096);
@@ -1474,4 +1477,19 @@ fn settings_general_save_preserves_ai_and_mcp_and_enforces_low_memory_pragmas() 
 
     let reloaded = store.settings().get().unwrap();
     assert_eq!(reloaded, merged);
+
+    // Clamping guard on out-of-range UI zoom values
+    let too_small = AppSettings {
+        ui_zoom_percent: 10,
+        ..AppSettings::default()
+    };
+    store.settings().set(&too_small).unwrap();
+    assert_eq!(store.settings().get().unwrap().ui_zoom_percent, 75);
+
+    let too_large = AppSettings {
+        ui_zoom_percent: 500,
+        ..AppSettings::default()
+    };
+    store.settings().set(&too_large).unwrap();
+    assert_eq!(store.settings().get().unwrap().ui_zoom_percent, 175);
 }

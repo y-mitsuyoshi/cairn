@@ -7286,6 +7286,8 @@ pub struct UpdateAppSettingsPayload {
     #[serde(default)]
     pub locale: Option<String>,
     #[serde(default)]
+    pub ui_zoom_percent: Option<u16>,
+    #[serde(default)]
     pub auto_check_updates: Option<bool>,
     #[serde(default)]
     pub update_channel: Option<String>,
@@ -7313,6 +7315,10 @@ pub fn update_app_settings_payload_impl(
         default_page_size: payload.default_page_size,
         theme: payload.theme,
         locale: payload.locale.unwrap_or(existing.locale),
+        ui_zoom_percent: payload
+            .ui_zoom_percent
+            .map(cairn_store::clamp_ui_zoom_percent)
+            .unwrap_or(existing.ui_zoom_percent),
         auto_check_updates: payload
             .auto_check_updates
             .unwrap_or(existing.auto_check_updates),
@@ -13630,6 +13636,10 @@ pub async fn update_app_settings(
             default_page_size: settings.default_page_size,
             theme: settings.theme,
             locale: settings.locale.unwrap_or(existing.locale),
+            ui_zoom_percent: settings
+                .ui_zoom_percent
+                .map(cairn_store::clamp_ui_zoom_percent)
+                .unwrap_or(existing.ui_zoom_percent),
             auto_check_updates: settings
                 .auto_check_updates
                 .unwrap_or(existing.auto_check_updates),
@@ -13645,6 +13655,18 @@ pub async fn update_app_settings(
     })
     .await
     .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn set_ui_zoom(window: tauri::WebviewWindow, zoom_percent: u16) -> Result<u16, IpcError> {
+    let clamped = cairn_store::clamp_ui_zoom_percent(zoom_percent);
+    let factor = f64::from(clamped) / 100.0;
+    window.set_zoom(factor).map_err(|err| {
+        IpcError::from(CairnError::internal(format!(
+            "failed to apply UI zoom: {err}"
+        )))
+    })?;
+    Ok(clamped)
 }
 
 #[tauri::command]

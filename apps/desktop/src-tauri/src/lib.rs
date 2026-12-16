@@ -120,6 +120,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 state.set_updater_registered(true);
             }
 
+            if settings.ui_zoom_percent != cairn_store::DEFAULT_UI_ZOOM_PERCENT {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.set_zoom(f64::from(settings.ui_zoom_percent) / 100.0);
+                }
+            }
+
             app.manage(state);
             Ok(())
         })
@@ -152,6 +158,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::delete_profile,
             commands::get_app_settings,
             commands::update_app_settings,
+            commands::set_ui_zoom,
             commands::get_effective_security_policy,
             commands::check_for_updates,
             commands::install_available_update,

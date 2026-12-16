@@ -252,6 +252,10 @@ export const en = {
   "status.connected": "Connected",
   "status.console": "Console",
   "status.shortcuts": "Shortcuts",
+  "status.zoomGroup": "Text size zoom",
+  "status.zoomIn": "Zoom In (Ctrl/Cmd + +)",
+  "status.zoomOut": "Zoom Out (Ctrl/Cmd + -)",
+  "status.zoomReset": "Reset Text Size to 100% (Ctrl/Cmd + 0)",
 
   // Command Palette & Shortcuts
   "palette.placeholder": "Search tables, columns, saved queries, connections, commands…",

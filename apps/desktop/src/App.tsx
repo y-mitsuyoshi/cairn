@@ -2442,6 +2442,9 @@ export function App({ store = useSessionStore }: AppProps) {
   const toggleAirGapped = store((s) => s.toggleAirGapped);
   const setTheme = store((s) => s.setTheme);
   const setLocale = store((s) => s.setLocale);
+  const zoomIn = store((s) => s.zoomIn);
+  const zoomOut = store((s) => s.zoomOut);
+  const resetZoom = store((s) => s.resetZoom);
   const checkForUpdates = store((s) => s.checkForUpdates);
   const installAvailableUpdate = store((s) => s.installAvailableUpdate);
   const relaunchApp = store((s) => s.relaunchApp);
@@ -2677,6 +2680,21 @@ export function App({ store = useSessionStore }: AppProps) {
       }
 
       const key = e.key.toLowerCase();
+      if (key === "+" || key === "=" || e.code === "Equal" || e.code === "NumpadAdd") {
+        e.preventDefault();
+        void zoomIn();
+        return;
+      }
+      if (key === "-" || key === "_" || e.code === "Minus" || e.code === "NumpadSubtract") {
+        e.preventDefault();
+        void zoomOut();
+        return;
+      }
+      if (key === "0" || e.code === "Digit0" || e.code === "Numpad0") {
+        e.preventDefault();
+        void resetZoom();
+        return;
+      }
       if (key === "k") {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
@@ -2743,12 +2761,40 @@ export function App({ store = useSessionStore }: AppProps) {
     closeTab,
     formatActiveSql,
     openAiDrawer,
+    resetZoom,
+    zoomIn,
+    zoomOut,
     setActiveParadigm,
     setSqlViewMode,
     setWorkspaceMode,
     store,
     switchTab,
   ]);
+
+  useEffect(() => {
+    let lastWheelZoomAt = 0;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.deltaY === 0) {
+        return;
+      }
+      if (e.target instanceof Element && e.target.closest(".cairn-dot-grid")) {
+        return;
+      }
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastWheelZoomAt < 80) {
+        return;
+      }
+      lastWheelZoomAt = now;
+      if (e.deltaY < 0) {
+        void zoomIn();
+      } else {
+        void zoomOut();
+      }
+    };
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => window.removeEventListener("wheel", onWheel);
+  }, [zoomIn, zoomOut]);
 
   const handleInspectDdl = useCallback(
     (namespace: string, table: string) => {
@@ -3463,6 +3509,30 @@ export function App({ store = useSessionStore }: AppProps) {
           appSettings.theme === "light" ? "Switch to Dark Theme" : "Switch to Light Theme",
         action: () => void setTheme(appSettings.theme === "light" ? "dark" : "light"),
       },
+      {
+        id: "zoom-in",
+        category: "Appearance",
+        scope: "actions",
+        label: `Zoom In (${Math.min(175, (appSettings.ui_zoom_percent ?? 100) + 10)}%)`,
+        shortcut: "Mod++",
+        action: () => void zoomIn(),
+      },
+      {
+        id: "zoom-out",
+        category: "Appearance",
+        scope: "actions",
+        label: `Zoom Out (${Math.max(75, (appSettings.ui_zoom_percent ?? 100) - 10)}%)`,
+        shortcut: "Mod+-",
+        action: () => void zoomOut(),
+      },
+      {
+        id: "zoom-reset",
+        category: "Appearance",
+        scope: "actions",
+        label: "Reset Text Size (100%)",
+        shortcut: "Mod+0",
+        action: () => void resetZoom(),
+      },
       ...SUPPORTED_LOCALES.map((loc) => ({
         id: `set-locale-${loc.id}`,
         category: "Language",
@@ -3865,6 +3935,10 @@ export function App({ store = useSessionStore }: AppProps) {
     setTheme,
     setTxMode,
     setWorkspaceMode,
+    resetZoom,
+    zoomIn,
+    zoomOut,
+    appSettings.ui_zoom_percent,
     spannerDialect,
     sqlViewMode,
     store,
@@ -4109,6 +4183,10 @@ export function App({ store = useSessionStore }: AppProps) {
         onToggleConsole={toggleConsoleDrawer}
         onOpenShortcuts={openShortcutsModal}
         onOpenPalette={openPaletteModal}
+        uiZoomPercent={appSettings.ui_zoom_percent ?? 100}
+        onZoomIn={() => void zoomIn()}
+        onZoomOut={() => void zoomOut()}
+        onResetZoom={() => void resetZoom()}
       />
 
       {/* Non-intrusive Update Banner */}

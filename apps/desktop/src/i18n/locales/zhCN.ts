@@ -254,6 +254,10 @@ export const zhCN: Record<TranslationKey, string> = {
   "status.connected": "已连接",
   "status.console": "控制台",
   "status.shortcuts": "快捷键",
+  "status.zoomGroup": "字体缩放",
+  "status.zoomIn": "放大字体 (Ctrl/Cmd + +)",
+  "status.zoomOut": "缩小字体 (Ctrl/Cmd + -)",
+  "status.zoomReset": "重置字体大小为 100% (Ctrl/Cmd + 0)",
 
   // Command Palette & Shortcuts
   "palette.placeholder": "搜索表、字段、收藏查询、连接或命令…",

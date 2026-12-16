@@ -33,6 +33,10 @@ export interface StatusBarProps {
   onToggleConsole: () => void;
   onOpenShortcuts: () => void;
   onOpenPalette: () => void;
+  uiZoomPercent?: number | undefined;
+  onZoomIn?: (() => void) | undefined;
+  onZoomOut?: (() => void) | undefined;
+  onResetZoom?: (() => void) | undefined;
 }
 
 export function StatusBar({
@@ -58,6 +62,10 @@ export function StatusBar({
   onToggleConsole,
   onOpenShortcuts,
   onOpenPalette,
+  uiZoomPercent = 100,
+  onZoomIn,
+  onZoomOut,
+  onResetZoom,
 }: StatusBarProps) {
   const { t } = useI18n();
   const engineMeta = getEngineMeta(engine);
@@ -175,6 +183,48 @@ export function StatusBar({
             </span>
           )}
         </button>
+
+        {onZoomOut && onZoomIn && onResetZoom && (
+          <div
+            className="inline-flex items-center rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70"
+            role="group"
+            aria-label={t("status.zoomGroup")}
+          >
+            <button
+              type="button"
+              onClick={onZoomOut}
+              disabled={uiZoomPercent <= 75}
+              aria-label={t("status.zoomOut")}
+              title={t("status.zoomOut")}
+              className="px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+            >
+              A−
+            </button>
+            <button
+              type="button"
+              onClick={onResetZoom}
+              aria-label={t("status.zoomReset")}
+              title={t("status.zoomReset")}
+              className={`border-x border-[var(--border-subtle)] px-1.5 py-0.5 font-mono text-[10px] tabular-nums hover:bg-[var(--bg-hover)] ${
+                uiZoomPercent !== 100
+                  ? "font-semibold text-[var(--accent)]"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {uiZoomPercent}%
+            </button>
+            <button
+              type="button"
+              onClick={onZoomIn}
+              disabled={uiZoomPercent >= 175}
+              aria-label={t("status.zoomIn")}
+              title={t("status.zoomIn")}
+              className="px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+            >
+              A+
+            </button>
+          </div>
+        )}
 
         <button
           type="button"

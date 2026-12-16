@@ -41,11 +41,12 @@ pub use profile_repo::{
 pub use saved_queries_repo::{SavedQuery, SavedQueryRepo, MAX_SAVED_QUERY_TEXT_BYTES};
 pub use schema_cache_repo::{SchemaCacheRepo, DEFAULT_SCHEMA_CACHE_TTL_SECS};
 pub use settings_repo::{
-    normalize_ai_aws_region, normalize_ai_provider, normalize_locale, normalize_update_channel,
-    validate_ai_base_url, validate_update_feed_url, AiSettings, AppSettings, McpSettings,
-    SettingsRepo, DEFAULT_AI_AWS_REGION, DEFAULT_AI_MAX_TOKENS, DEFAULT_AI_PROVIDER,
-    DEFAULT_MCP_MAX_ROWS, DEFAULT_MCP_PORT, MAX_AI_MAX_TOKENS, MAX_MCP_ALLOWED_PROFILES,
-    MAX_MCP_MAX_ROWS, MIN_AI_MAX_TOKENS, MIN_MCP_MAX_ROWS, MIN_MCP_PORT, SUPPORTED_AI_PROVIDERS,
+    clamp_ui_zoom_percent, normalize_ai_aws_region, normalize_ai_provider, normalize_locale,
+    normalize_update_channel, validate_ai_base_url, validate_update_feed_url, AiSettings,
+    AppSettings, McpSettings, SettingsRepo, DEFAULT_AI_AWS_REGION, DEFAULT_AI_MAX_TOKENS,
+    DEFAULT_AI_PROVIDER, DEFAULT_MCP_MAX_ROWS, DEFAULT_MCP_PORT, DEFAULT_UI_ZOOM_PERCENT,
+    MAX_AI_MAX_TOKENS, MAX_MCP_ALLOWED_PROFILES, MAX_MCP_MAX_ROWS, MAX_UI_ZOOM_PERCENT,
+    MIN_AI_MAX_TOKENS, MIN_MCP_MAX_ROWS, MIN_MCP_PORT, MIN_UI_ZOOM_PERCENT, SUPPORTED_AI_PROVIDERS,
     SUPPORTED_LOCALES, SUPPORTED_UPDATE_CHANNELS,
 };
 

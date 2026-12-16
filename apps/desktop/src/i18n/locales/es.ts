@@ -254,6 +254,10 @@ export const es: Record<TranslationKey, string> = {
   "status.connected": "Conectado",
   "status.console": "Consola",
   "status.shortcuts": "Atajos",
+  "status.zoomGroup": "Zoom de texto",
+  "status.zoomIn": "Aumentar texto (Ctrl/Cmd + +)",
+  "status.zoomOut": "Reducir texto (Ctrl/Cmd + -)",
+  "status.zoomReset": "Restablecer tamaño al 100% (Ctrl/Cmd + 0)",
 
   // Command Palette & Shortcuts
   "palette.placeholder": "Buscar tablas, columnas, consultas, conexiones, comandos…",

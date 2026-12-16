@@ -848,6 +848,10 @@ export interface SessionState {
   toggleAirGapped(enabled: boolean): Promise<void>;
   setTheme(theme: CairnTheme): Promise<void>;
   setLocale(locale: LocaleId): Promise<void>;
+  setUiZoom(zoomPercent: number): Promise<void>;
+  zoomIn(): Promise<void>;
+  zoomOut(): Promise<void>;
+  resetZoom(): Promise<void>;
   checkForUpdates(options?: { silent?: boolean }): Promise<UpdateCheckStatus | null>;
   installAvailableUpdate(): Promise<boolean>;
   relaunchApp(): Promise<void>;
@@ -1262,6 +1266,35 @@ export function parseRedisUrlDbIndex(url: string): string {
     }
   }
   return "0";
+}
+
+export const UI_ZOOM_DEFAULT = 100;
+export const UI_ZOOM_MIN = 75;
+export const UI_ZOOM_MAX = 175;
+export const UI_ZOOM_STEP = 10;
+
+export function clampUiZoomPercent(raw: number | undefined | null): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return UI_ZOOM_DEFAULT;
+  }
+  return Math.min(UI_ZOOM_MAX, Math.max(UI_ZOOM_MIN, Math.round(raw)));
+}
+
+export function applyUiZoomToDocument(zoomPercent: number, nativeWebviewZoom: boolean): void {
+  if (typeof document === "undefined") {
+    return;
+  }
+  const clamped = clampUiZoomPercent(zoomPercent);
+  const root = document.documentElement;
+  root.dataset.uiZoom = String(clamped);
+  // In native Tauri windows, `set_ui_zoom` scales the WebView natively at the OS engine level
+  // so we keep root font-size untouched to avoid double-scaling or CodeMirror coordinate drift.
+  // In non-Tauri preview/test contexts, apply a clean root percentage fallback.
+  if (nativeWebviewZoom) {
+    root.style.fontSize = "";
+  } else {
+    root.style.fontSize = clamped === UI_ZOOM_DEFAULT ? "" : `${clamped}%`;
+  }
 }
 
 export function applyThemeToDocument(theme: string): void {
@@ -2679,6 +2712,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         air_gapped: false,
         default_page_size: DEFAULT_PAGE_SIZE,
         theme: "dark",
+        ui_zoom_percent: UI_ZOOM_DEFAULT,
         auto_check_updates: true,
         update_channel: "stable",
         update_feed_url: null,
@@ -5826,13 +5860,17 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           const preview = readPreviewSettings();
           const merged: AppSettings = {
             ...current,
+            ui_zoom_percent: UI_ZOOM_DEFAULT,
             auto_check_updates: true,
             update_channel: "stable",
             update_feed_url: null,
             skipped_update_version: null,
             ...preview,
           };
+          const clampedZoom = clampUiZoomPercent(merged.ui_zoom_percent);
+          merged.ui_zoom_percent = clampedZoom;
           applyThemeToDocument(merged.theme);
+          applyUiZoomToDocument(clampedZoom, false);
           const normalizedLocale = normalizeLocaleId(merged.locale);
           if (normalizedLocale) {
             useI18nStore.getState().setLocale(normalizedLocale);
@@ -5850,7 +5888,12 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             ? await ipc.getEffectiveSecurityPolicy()
             : null;
           if (settings) {
+            const clampedZoom = clampUiZoomPercent(settings.ui_zoom_percent);
             applyThemeToDocument(settings.theme);
+            applyUiZoomToDocument(clampedZoom, Boolean(ipc.setUiZoom));
+            if (ipc.setUiZoom) {
+              void ipc.setUiZoom(clampedZoom).catch(() => {});
+            }
             const normalizedLocale = normalizeLocaleId(settings.locale);
             if (normalizedLocale) {
               useI18nStore.getState().setLocale(normalizedLocale);
@@ -5862,6 +5905,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                 update_feed_url: null,
                 skipped_update_version: null,
                 ...settings,
+                ui_zoom_percent: clampedZoom,
               },
               appSettingsLoaded: true,
               pageSize:
@@ -5971,6 +6015,50 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             // Keep UI locale applied even when offline / mock IPC
           }
         }
+      },
+
+      async setUiZoom(zoomPercent) {
+        const clamped = clampUiZoomPercent(zoomPercent);
+        const { appSettings } = get();
+        const nextSettings: AppSettings = {
+          ...appSettings,
+          ui_zoom_percent: clamped,
+        };
+        const nativeMode = canInvokeNativeIpc() && Boolean(ipc.setUiZoom);
+        applyUiZoomToDocument(clamped, nativeMode);
+        set({ appSettings: nextSettings });
+        if (!canInvokeNativeIpc()) {
+          writePreviewSettings(nextSettings);
+          return;
+        }
+        if (ipc.setUiZoom) {
+          try {
+            await ipc.setUiZoom(clamped);
+          } catch {
+            // Fallback gracefully without disrupting the workspace
+          }
+        }
+        if (ipc.updateAppSettings) {
+          try {
+            await ipc.updateAppSettings(nextSettings);
+          } catch {
+            // Keep zoom applied cleanly in current session
+          }
+        }
+      },
+
+      async zoomIn() {
+        const cur = clampUiZoomPercent(get().appSettings.ui_zoom_percent);
+        await get().setUiZoom(cur + UI_ZOOM_STEP);
+      },
+
+      async zoomOut() {
+        const cur = clampUiZoomPercent(get().appSettings.ui_zoom_percent);
+        await get().setUiZoom(cur - UI_ZOOM_STEP);
+      },
+
+      async resetZoom() {
+        await get().setUiZoom(UI_ZOOM_DEFAULT);
       },
 
       async checkForUpdates(options) {

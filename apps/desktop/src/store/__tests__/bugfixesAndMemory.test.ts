@@ -691,4 +691,33 @@ describe("Low-Memory Optimizations (LRU, background eviction, closeTab/disconnec
     await store.getState().loadQueryHistory();
     expect(store.getState().queryHistory).toHaveLength(MAX_QUERY_HISTORY_ENTRIES);
   });
+
+  it("scales UI text zoom safely within 75..175%, calls native setUiZoom, and persists setting", async () => {
+    const setUiZoomSpy = vi.fn(async (pct: number) => pct);
+    const updateAppSettingsSpy = vi.fn(async () => undefined);
+    const ipc = makeBaseIpc({
+      setUiZoom: setUiZoomSpy,
+      updateAppSettings: updateAppSettingsSpy,
+    });
+    const store = createSessionStore(ipc);
+
+    expect(store.getState().appSettings.ui_zoom_percent).toBe(100);
+
+    await store.getState().zoomIn();
+    expect(store.getState().appSettings.ui_zoom_percent).toBe(110);
+    expect(document.documentElement.dataset.uiZoom).toBe("110");
+
+    await store.getState().setUiZoom(500);
+    expect(store.getState().appSettings.ui_zoom_percent).toBe(175);
+
+    await store.getState().setUiZoom(10);
+    expect(store.getState().appSettings.ui_zoom_percent).toBe(75);
+
+    await store.getState().zoomOut();
+    expect(store.getState().appSettings.ui_zoom_percent).toBe(75);
+
+    await store.getState().resetZoom();
+    expect(store.getState().appSettings.ui_zoom_percent).toBe(100);
+    expect(document.documentElement.dataset.uiZoom).toBe("100");
+  });
 });

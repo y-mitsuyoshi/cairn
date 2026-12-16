@@ -615,6 +615,7 @@ export interface AppSettings {
   default_page_size: number;
   theme: string;
   locale?: string;
+  ui_zoom_percent?: number;
   auto_check_updates?: boolean;
   update_channel?: UpdateChannel | string;
   update_feed_url?: string | null;
@@ -2010,6 +2011,7 @@ export interface CairnIpcClient {
   importProfilesJson?(json: string): Promise<ImportProfilesJsonResponse>;
   getAppSettings?(): Promise<AppSettings>;
   updateAppSettings?(settings: AppSettings): Promise<void>;
+  setUiZoom?(zoomPercent: number): Promise<number>;
   getEffectiveSecurityPolicy?(): Promise<EffectiveSecurityPolicy>;
   executeSql(req: ExecuteSqlRequest): Promise<ExecuteSqlResponse>;
   extractSqlParams?(sql: string, dialect?: string): Promise<QueryParamSpec[]>;
@@ -2254,6 +2256,9 @@ export const tauriIpcClient: CairnIpcClient = {
   },
   updateAppSettings(settings) {
     return invoke<void>("update_app_settings", { settings });
+  },
+  setUiZoom(zoomPercent) {
+    return invoke<number>("set_ui_zoom", { zoomPercent });
   },
   getEffectiveSecurityPolicy() {
     return invoke<EffectiveSecurityPolicy>("get_effective_security_policy");
