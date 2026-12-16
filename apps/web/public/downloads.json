@@ -4,7 +4,7 @@
   "version": "0.2.0",
   "tag": "v0.2.0",
   "channel": "stable",
-  "releaseDate": "2026-12-14T11:53:14Z",
+  "releaseDate": "2026-12-16T02:48:03Z",
   "repository": "y-mitsuyoshi/cairn",
   "releaseNotesUrl": "https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.2.0",
   "checksumsUrl": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/SHA256SUMS.txt",
@@ -23,8 +23,8 @@
       "filename": "cairn-windows-x64-setup.exe",
       "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-windows-x64-setup.exe",
       "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-windows-x64-setup.exe",
-      "sizeBytes": 14556655,
-      "sha256": "e6a24a5e61cd025e14fb2ef3c6e3a83eb4e87bb79b79c81456664c83a36bdece",
+      "sizeBytes": 14556225,
+      "sha256": "9347cca2312326a3f5b0946eee8b003cac3c65364d84bfa3bc8bc7d4bfd8c6cb",
       "osRequirement": "Windows 10 / 11 (64-bit)",
       "recommended": true
     },
@@ -37,8 +37,8 @@
       "filename": "cairn-windows-x64.msi",
       "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-windows-x64.msi",
       "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-windows-x64.msi",
-      "sizeBytes": 20766720,
-      "sha256": "a4106379b6f0c0fc5086e14eb57cc92c5b8da594030f5d078d2c419718cedb9a",
+      "sizeBytes": 20770816,
+      "sha256": "e74a65125f55a20281e771a9ff33bfa38c21fcf4b7f987d58618a26e7f879e0c",
       "osRequirement": "Windows 10 / 11 (64-bit)",
       "recommended": false
     },
@@ -51,8 +51,8 @@
       "filename": "cairn-macos-arm64.dmg",
       "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-macos-arm64.dmg",
       "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-macos-arm64.dmg",
-      "sizeBytes": 19048155,
-      "sha256": "6e5ab73c429ddaffba6d418c105e0fa46d44f736f9b18510d11de40be9771bcb",
+      "sizeBytes": 19050228,
+      "sha256": "0ed97721285e4ccc9d4424c5fa0dcec0a8ef17e3134f3d3b035ae7160aa04c7a",
       "osRequirement": "macOS 12.0+ (Apple Silicon)",
       "recommended": true
     },
@@ -65,8 +65,8 @@
       "filename": "cairn-linux-x64.deb",
       "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-linux-x64.deb",
       "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-linux-x64.deb",
-      "sizeBytes": 21229554,
-      "sha256": "ef61dd0775dda855efc1e2d4170565915848512598aa0c9f15d0ef012f81ad65",
+      "sizeBytes": 21230732,
+      "sha256": "d452dccef7fbefc072ba2ec4a9f0f86435c92ef11f91beaea05b745f34853e6f",
       "osRequirement": "Ubuntu 22.04+ / Debian 12+ (x86_64)",
       "recommended": true
     },
@@ -79,8 +79,8 @@
       "filename": "cairn-linux-x64.AppImage",
       "url": "https://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-linux-x64.AppImage",
       "versionedUrl": "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-linux-x64.AppImage",
-      "sizeBytes": 102623736,
-      "sha256": "bdc2628308f98eb8a47482a522a03dea28a8cf94ed87801c76697ba6cd355139",
+      "sizeBytes": 102627832,
+      "sha256": "d4fe1b3d7ed01aaed8d839cd14f269d49e4137cac54b01c948fa4dd1fa05fc5b",
       "osRequirement": "Linux x86_64 (FUSE2)",
       "recommended": false
     }
