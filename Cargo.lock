@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-drivers-nosql"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-drivers-sql"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "cairn-core",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-plugin-host"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-plugin-spanner"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "cairn-core",

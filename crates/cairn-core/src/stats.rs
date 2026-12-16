@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{CairnError, CairnResult};
-use crate::pager::{arrow_cell_to_text, ArrowPageHandle};
+use crate::pager::{arrow_cell_to_text, ArrowPageHandle, ProgressiveArrowHandle};
 
 const MAX_TRACKED_DISTINCT: usize = 100_000;
 const MAX_TOP_K: usize = 100;
@@ -269,243 +269,289 @@ impl ArrowPageHandle {
         top_k: usize,
         cancel: &CancellationToken,
     ) -> CairnResult<ColumnStats> {
-        if cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
+        compute_column_stats_over_handles(
+            &self.schema,
+            std::slice::from_ref(&self),
+            column_index,
+            top_k,
+            cancel,
+        )
+    }
+}
+
+impl ProgressiveArrowHandle {
+    /// Compute comprehensive single-column summary statistics across all finalized segments
+    /// once streaming completes.
+    pub fn compute_column_stats(
+        &self,
+        column_index: usize,
+        top_k: usize,
+        cancel: &CancellationToken,
+    ) -> CairnResult<ColumnStats> {
+        let (schema, segments) = self.snapshot_for_stats()?;
+        let refs: Vec<&ArrowPageHandle> = segments.iter().map(std::sync::Arc::as_ref).collect();
+        compute_column_stats_over_handles(&schema, &refs, column_index, top_k, cancel)
+    }
+}
+
+fn compute_column_stats_over_handles(
+    schema: &arrow_schema::SchemaRef,
+    handles: &[&ArrowPageHandle],
+    column_index: usize,
+    top_k: usize,
+    cancel: &CancellationToken,
+) -> CairnResult<ColumnStats> {
+    if cancel.is_cancelled() {
+        return Err(CairnError::Cancelled);
+    }
+
+    let field = schema.fields().get(column_index).ok_or_else(|| {
+        CairnError::invalid_input(format!(
+            "column index {column_index} out of bounds (schema has {} columns)",
+            schema.fields().len()
+        ))
+    })?;
+
+    let column_name = field.name().clone();
+    let data_type_enum = field.data_type().clone();
+    let data_type = format!("{data_type_enum:?}");
+
+    let mut total_rows: u64 = 0;
+    let mut non_null_count: u64 = 0;
+    let mut null_count: u64 = 0;
+    let mut freq = BoundedFrequencyTracker::new();
+    let mut min_max = MinMaxTracker::for_type(&data_type_enum);
+    let mut welford = WelfordStats::default();
+
+    let is_string_col = matches!(data_type_enum, DataType::Utf8 | DataType::LargeUtf8);
+    let is_bool_col = matches!(data_type_enum, DataType::Boolean);
+    let mut str_min_len: Option<usize> = None;
+    let mut str_max_len: Option<usize> = None;
+    let mut str_total_len: u128 = 0;
+    let mut str_count: u64 = 0;
+    let mut true_count: u64 = 0;
+    let mut false_count: u64 = 0;
+    let mut fmt_scratch = String::with_capacity(32);
+
+    for handle in handles {
+        if !handle.has_batches() {
+            continue;
         }
+        let reader = handle.open_projected_reader(column_index)?;
+        for batch_res in reader {
+            if cancel.is_cancelled() {
+                return Err(CairnError::Cancelled);
+            }
+            let batch = batch_res?;
+            let col = batch.column(0).as_ref();
+            let n = batch.num_rows();
+            total_rows = total_rows.saturating_add(n as u64);
 
-        let field = self.schema.fields().get(column_index).ok_or_else(|| {
-            CairnError::invalid_input(format!(
-                "column index {column_index} out of bounds (schema has {} columns)",
-                self.schema.fields().len()
-            ))
-        })?;
-
-        let column_name = field.name().clone();
-        let data_type_enum = field.data_type().clone();
-        let data_type = format!("{data_type_enum:?}");
-
-        let mut total_rows: u64 = 0;
-        let mut non_null_count: u64 = 0;
-        let mut null_count: u64 = 0;
-        let mut freq = BoundedFrequencyTracker::new();
-        let mut min_max = MinMaxTracker::for_type(&data_type_enum);
-        let mut welford = WelfordStats::default();
-
-        let is_string_col = matches!(data_type_enum, DataType::Utf8 | DataType::LargeUtf8);
-        let is_bool_col = matches!(data_type_enum, DataType::Boolean);
-        let mut str_min_len: Option<usize> = None;
-        let mut str_max_len: Option<usize> = None;
-        let mut str_total_len: u128 = 0;
-        let mut str_count: u64 = 0;
-        let mut true_count: u64 = 0;
-        let mut false_count: u64 = 0;
-        let mut fmt_scratch = String::with_capacity(32);
-
-        if self.has_batches() {
-            let reader = self.open_projected_reader(column_index)?;
-            for batch_res in reader {
-                if cancel.is_cancelled() {
+            for row_idx in 0..n {
+                if row_idx % 1024 == 0 && cancel.is_cancelled() {
                     return Err(CairnError::Cancelled);
                 }
-                let batch = batch_res?;
-                let col = batch.column(0).as_ref();
-                let n = batch.num_rows();
-                total_rows = total_rows.saturating_add(n as u64);
+                if col.is_null(row_idx) {
+                    null_count = null_count.saturating_add(1);
+                    continue;
+                }
+                non_null_count = non_null_count.saturating_add(1);
 
-                for row_idx in 0..n {
-                    if row_idx % 1024 == 0 && cancel.is_cancelled() {
-                        return Err(CairnError::Cancelled);
+                // If the session schema widened this column to Utf8 across dynamic-affinity
+                // segments, treat earlier narrower segments uniformly as text strings.
+                if is_string_col && !matches!(col.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+                {
+                    if let Some(s) = arrow_cell_to_text(col, row_idx) {
+                        let char_len = s.chars().count();
+                        str_min_len = Some(str_min_len.map_or(char_len, |m| m.min(char_len)));
+                        str_max_len = Some(str_max_len.map_or(char_len, |m| m.max(char_len)));
+                        str_total_len += char_len as u128;
+                        str_count += 1;
+                        min_max.push_text(&s);
+                        freq.record(&s);
                     }
-                    if col.is_null(row_idx) {
-                        null_count = null_count.saturating_add(1);
-                        continue;
-                    }
-                    non_null_count = non_null_count.saturating_add(1);
+                    continue;
+                }
 
-                    match col.data_type() {
-                        DataType::Boolean => {
-                            if let Some(a) = col.as_any().downcast_ref::<BooleanArray>() {
-                                let b = a.value(row_idx);
-                                if b {
-                                    true_count = true_count.saturating_add(1);
-                                } else {
-                                    false_count = false_count.saturating_add(1);
-                                }
-                                let s = if b { "true" } else { "false" };
-                                min_max.push_text(s);
-                                freq.record(s);
+                match col.data_type() {
+                    DataType::Boolean => {
+                        if let Some(a) = col.as_any().downcast_ref::<BooleanArray>() {
+                            let b = a.value(row_idx);
+                            if b {
+                                true_count = true_count.saturating_add(1);
+                            } else {
+                                false_count = false_count.saturating_add(1);
                             }
+                            let s = if b { "true" } else { "false" };
+                            min_max.push_text(s);
+                            freq.record(s);
                         }
-                        DataType::Int8 => {
-                            if let Some(a) = col.as_any().downcast_ref::<Int8Array>() {
-                                let v = i64::from(a.value(row_idx));
-                                min_max.push_i64(v);
-                                welford.push(v as f64);
-                                fmt_scratch.clear();
-                                let _ = write!(&mut fmt_scratch, "{v}");
-                                freq.record(&fmt_scratch);
-                            }
+                    }
+                    DataType::Int8 => {
+                        if let Some(a) = col.as_any().downcast_ref::<Int8Array>() {
+                            let v = i64::from(a.value(row_idx));
+                            min_max.push_i64(v);
+                            welford.push(v as f64);
+                            fmt_scratch.clear();
+                            let _ = write!(&mut fmt_scratch, "{v}");
+                            freq.record(&fmt_scratch);
                         }
-                        DataType::Int16 => {
-                            if let Some(a) = col.as_any().downcast_ref::<Int16Array>() {
-                                let v = i64::from(a.value(row_idx));
-                                min_max.push_i64(v);
-                                welford.push(v as f64);
-                                fmt_scratch.clear();
-                                let _ = write!(&mut fmt_scratch, "{v}");
-                                freq.record(&fmt_scratch);
-                            }
+                    }
+                    DataType::Int16 => {
+                        if let Some(a) = col.as_any().downcast_ref::<Int16Array>() {
+                            let v = i64::from(a.value(row_idx));
+                            min_max.push_i64(v);
+                            welford.push(v as f64);
+                            fmt_scratch.clear();
+                            let _ = write!(&mut fmt_scratch, "{v}");
+                            freq.record(&fmt_scratch);
                         }
-                        DataType::Int32 => {
-                            if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
-                                let v = i64::from(a.value(row_idx));
-                                min_max.push_i64(v);
-                                welford.push(v as f64);
-                                fmt_scratch.clear();
-                                let _ = write!(&mut fmt_scratch, "{v}");
-                                freq.record(&fmt_scratch);
-                            }
+                    }
+                    DataType::Int32 => {
+                        if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
+                            let v = i64::from(a.value(row_idx));
+                            min_max.push_i64(v);
+                            welford.push(v as f64);
+                            fmt_scratch.clear();
+                            let _ = write!(&mut fmt_scratch, "{v}");
+                            freq.record(&fmt_scratch);
                         }
-                        DataType::Int64 => {
-                            if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
-                                let v = a.value(row_idx);
-                                min_max.push_i64(v);
-                                welford.push(v as f64);
-                                fmt_scratch.clear();
-                                let _ = write!(&mut fmt_scratch, "{v}");
-                                freq.record(&fmt_scratch);
-                            }
+                    }
+                    DataType::Int64 => {
+                        if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
+                            let v = a.value(row_idx);
+                            min_max.push_i64(v);
+                            welford.push(v as f64);
+                            fmt_scratch.clear();
+                            let _ = write!(&mut fmt_scratch, "{v}");
+                            freq.record(&fmt_scratch);
                         }
-                        DataType::UInt8 => {
-                            if let Some(a) = col.as_any().downcast_ref::<UInt8Array>() {
-                                let v = u64::from(a.value(row_idx));
-                                min_max.push_u64(v);
-                                welford.push(v as f64);
-                                fmt_scratch.clear();
-                                let _ = write!(&mut fmt_scratch, "{v}");
-                                freq.record(&fmt_scratch);
-                            }
+                    }
+                    DataType::UInt8 => {
+                        if let Some(a) = col.as_any().downcast_ref::<UInt8Array>() {
+                            let v = u64::from(a.value(row_idx));
+                            min_max.push_u64(v);
+                            welford.push(v as f64);
+                            fmt_scratch.clear();
+                            let _ = write!(&mut fmt_scratch, "{v}");
+                            freq.record(&fmt_scratch);
                         }
-                        DataType::UInt16 => {
-                            if let Some(a) = col.as_any().downcast_ref::<UInt16Array>() {
-                                let v = u64::from(a.value(row_idx));
-                                min_max.push_u64(v);
-                                welford.push(v as f64);
-                                fmt_scratch.clear();
-                                let _ = write!(&mut fmt_scratch, "{v}");
-                                freq.record(&fmt_scratch);
-                            }
+                    }
+                    DataType::UInt16 => {
+                        if let Some(a) = col.as_any().downcast_ref::<UInt16Array>() {
+                            let v = u64::from(a.value(row_idx));
+                            min_max.push_u64(v);
+                            welford.push(v as f64);
+                            fmt_scratch.clear();
+                            let _ = write!(&mut fmt_scratch, "{v}");
+                            freq.record(&fmt_scratch);
                         }
-                        DataType::UInt32 => {
-                            if let Some(a) = col.as_any().downcast_ref::<UInt32Array>() {
-                                let v = u64::from(a.value(row_idx));
-                                min_max.push_u64(v);
-                                welford.push(v as f64);
-                                fmt_scratch.clear();
-                                let _ = write!(&mut fmt_scratch, "{v}");
-                                freq.record(&fmt_scratch);
-                            }
+                    }
+                    DataType::UInt32 => {
+                        if let Some(a) = col.as_any().downcast_ref::<UInt32Array>() {
+                            let v = u64::from(a.value(row_idx));
+                            min_max.push_u64(v);
+                            welford.push(v as f64);
+                            fmt_scratch.clear();
+                            let _ = write!(&mut fmt_scratch, "{v}");
+                            freq.record(&fmt_scratch);
                         }
-                        DataType::UInt64 => {
-                            if let Some(a) = col.as_any().downcast_ref::<UInt64Array>() {
-                                let v = a.value(row_idx);
-                                min_max.push_u64(v);
-                                welford.push(v as f64);
-                                fmt_scratch.clear();
-                                let _ = write!(&mut fmt_scratch, "{v}");
-                                freq.record(&fmt_scratch);
-                            }
+                    }
+                    DataType::UInt64 => {
+                        if let Some(a) = col.as_any().downcast_ref::<UInt64Array>() {
+                            let v = a.value(row_idx);
+                            min_max.push_u64(v);
+                            welford.push(v as f64);
+                            fmt_scratch.clear();
+                            let _ = write!(&mut fmt_scratch, "{v}");
+                            freq.record(&fmt_scratch);
                         }
-                        DataType::Float32 => {
-                            if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
-                                let raw_f32 = a.value(row_idx);
-                                let v = f64::from(raw_f32);
-                                min_max.push_f64(v);
-                                welford.push(v);
-                                fmt_scratch.clear();
-                                let _ = write!(&mut fmt_scratch, "{raw_f32}");
-                                freq.record(&fmt_scratch);
-                            }
+                    }
+                    DataType::Float32 => {
+                        if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
+                            let raw_f32 = a.value(row_idx);
+                            let v = f64::from(raw_f32);
+                            min_max.push_f64(v);
+                            welford.push(v);
+                            fmt_scratch.clear();
+                            let _ = write!(&mut fmt_scratch, "{raw_f32}");
+                            freq.record(&fmt_scratch);
                         }
-                        DataType::Float64 => {
-                            if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
-                                let v = a.value(row_idx);
-                                min_max.push_f64(v);
-                                welford.push(v);
-                                fmt_scratch.clear();
-                                let _ = write!(&mut fmt_scratch, "{v}");
-                                freq.record(&fmt_scratch);
-                            }
+                    }
+                    DataType::Float64 => {
+                        if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
+                            let v = a.value(row_idx);
+                            min_max.push_f64(v);
+                            welford.push(v);
+                            fmt_scratch.clear();
+                            let _ = write!(&mut fmt_scratch, "{v}");
+                            freq.record(&fmt_scratch);
                         }
-                        DataType::Utf8 => {
-                            if let Some(a) = col.as_any().downcast_ref::<StringArray>() {
-                                let s = a.value(row_idx);
-                                let char_len = s.chars().count();
-                                str_min_len =
-                                    Some(str_min_len.map_or(char_len, |m| m.min(char_len)));
-                                str_max_len =
-                                    Some(str_max_len.map_or(char_len, |m| m.max(char_len)));
-                                str_total_len += char_len as u128;
-                                str_count += 1;
-                                min_max.push_text(s);
-                                freq.record(s);
-                            }
+                    }
+                    DataType::Utf8 => {
+                        if let Some(a) = col.as_any().downcast_ref::<StringArray>() {
+                            let s = a.value(row_idx);
+                            let char_len = s.chars().count();
+                            str_min_len = Some(str_min_len.map_or(char_len, |m| m.min(char_len)));
+                            str_max_len = Some(str_max_len.map_or(char_len, |m| m.max(char_len)));
+                            str_total_len += char_len as u128;
+                            str_count += 1;
+                            min_max.push_text(s);
+                            freq.record(s);
                         }
-                        DataType::LargeUtf8 => {
-                            if let Some(a) = col.as_any().downcast_ref::<LargeStringArray>() {
-                                let s = a.value(row_idx);
-                                let char_len = s.chars().count();
-                                str_min_len =
-                                    Some(str_min_len.map_or(char_len, |m| m.min(char_len)));
-                                str_max_len =
-                                    Some(str_max_len.map_or(char_len, |m| m.max(char_len)));
-                                str_total_len += char_len as u128;
-                                str_count += 1;
-                                min_max.push_text(s);
-                                freq.record(s);
-                            }
+                    }
+                    DataType::LargeUtf8 => {
+                        if let Some(a) = col.as_any().downcast_ref::<LargeStringArray>() {
+                            let s = a.value(row_idx);
+                            let char_len = s.chars().count();
+                            str_min_len = Some(str_min_len.map_or(char_len, |m| m.min(char_len)));
+                            str_max_len = Some(str_max_len.map_or(char_len, |m| m.max(char_len)));
+                            str_total_len += char_len as u128;
+                            str_count += 1;
+                            min_max.push_text(s);
+                            freq.record(s);
                         }
-                        _ => {
-                            if let Some(text) = arrow_cell_to_text(col, row_idx) {
-                                min_max.push_text(&text);
-                                freq.record(&text);
-                            }
+                    }
+                    _ => {
+                        if let Some(text) = arrow_cell_to_text(col, row_idx) {
+                            min_max.push_text(&text);
+                            freq.record(&text);
                         }
                     }
                 }
             }
         }
-
-        let (distinct_count, distinct_is_exact) = freq.distinct_summary(non_null_count);
-        let top_values = freq.top_k(top_k);
-        let (min_value, max_value) = min_max.finish();
-        let (numeric_sum, numeric_mean, numeric_stddev) = welford.finish();
-        let string_avg_len = if is_string_col && str_count > 0 {
-            Some((str_total_len as f64) / (str_count as f64))
-        } else {
-            None
-        };
-
-        Ok(ColumnStats {
-            column_index,
-            column_name,
-            data_type,
-            total_rows,
-            non_null_count,
-            null_count,
-            distinct_count,
-            distinct_is_exact,
-            min_value,
-            max_value,
-            numeric_sum,
-            numeric_mean,
-            numeric_stddev,
-            string_min_len: if is_string_col { str_min_len } else { None },
-            string_max_len: if is_string_col { str_max_len } else { None },
-            string_avg_len,
-            true_count: if is_bool_col { Some(true_count) } else { None },
-            false_count: if is_bool_col { Some(false_count) } else { None },
-            top_values,
-        })
     }
+
+    let (distinct_count, distinct_is_exact) = freq.distinct_summary(non_null_count);
+    let top_values = freq.top_k(top_k);
+    let (min_value, max_value) = min_max.finish();
+    let (numeric_sum, numeric_mean, numeric_stddev) = welford.finish();
+    let string_avg_len = if is_string_col && str_count > 0 {
+        Some((str_total_len as f64) / (str_count as f64))
+    } else {
+        None
+    };
+
+    Ok(ColumnStats {
+        column_index,
+        column_name,
+        data_type,
+        total_rows,
+        non_null_count,
+        null_count,
+        distinct_count,
+        distinct_is_exact,
+        min_value,
+        max_value,
+        numeric_sum,
+        numeric_mean,
+        numeric_stddev,
+        string_min_len: if is_string_col { str_min_len } else { None },
+        string_max_len: if is_string_col { str_max_len } else { None },
+        string_avg_len,
+        true_count: if is_bool_col { Some(true_count) } else { None },
+        false_count: if is_bool_col { Some(false_count) } else { None },
+        top_values,
+    })
 }

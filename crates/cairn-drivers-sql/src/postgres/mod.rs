@@ -29,13 +29,14 @@ use cairn_core::{
     default_spill_dir, now_epoch_ms, parse_postgres_explain_json, split_statements,
     ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnMeta, ColumnSummary,
     ConnectionConfig, CredentialProvider, DataSourceDriver, EngineId, ExecutionContext,
-    ExplainPlanResult, ForeignKeyMeta, HealthStatus, IndexMeta, Paradigm, RelationalDriver,
-    RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, SecretString, ServerMetricItem,
-    ServerMetricsSnapshot, ServerProcessEntry, SqlDialect, StatementKind, TableMeta,
+    ExplainPlanResult, ForeignKeyMeta, HealthStatus, IndexMeta, Paradigm, ProgressiveArrowHandle,
+    ProgressiveExecutionOutcome, RelationalDriver, RelationalExecutionOutcome, RelationalSchema,
+    SchemaNamespace, SecretString, ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry,
+    SqlDialect, StatementKind, TableMeta,
 };
 use futures_util::TryStreamExt;
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
+use tokio::sync::{oneshot, Mutex as AsyncMutex, RwLock as AsyncRwLock};
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{Kind, Type};
 use tokio_postgres::{CancelToken, Client, NoTls, Row};
@@ -50,6 +51,11 @@ use crate::tls::{build_rustls_config, ensure_rustls_ring_provider, TlsConfig};
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
 const STREAM_BATCH_ROWS: usize = 4_096;
 const STREAM_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
+const PROGRESSIVE_SYNC_GRACE_ROWS: usize = 16_384;
+const PROGRESSIVE_SYNC_GRACE_DURATION: Duration = Duration::from_millis(50);
+const PROGRESSIVE_SEGMENT_ROWS: usize = 65_536;
+const PROGRESSIVE_SEGMENT_MAX_BYTES: usize = 32 * 1024 * 1024;
+const PROGRESSIVE_SEGMENT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
 type TableKey = (String, String);
 type FkGroupMap = HashMap<TableKey, BTreeMap<String, (String, Vec<String>, Vec<String>)>>;
@@ -340,6 +346,7 @@ pub struct PostgresDriver {
     tls_hostname: String,
     tunnel_local_addr: Option<SocketAddr>,
     active_requests: Arc<Mutex<HashMap<Uuid, CancelToken>>>,
+    active_stream: Arc<Mutex<Option<Arc<ProgressiveArrowHandle>>>>,
     tunnel: AsyncMutex<Option<SshTunnelHandle>>,
     spill_dir: PathBuf,
     read_only: Arc<AtomicBool>,
@@ -390,6 +397,7 @@ impl PostgresDriver {
             tls_hostname,
             tunnel_local_addr,
             active_requests: Arc::new(Mutex::new(HashMap::new())),
+            active_stream: Arc::new(Mutex::new(None)),
             tunnel: AsyncMutex::new(tunnel),
             spill_dir,
             read_only: Arc::new(AtomicBool::new(initial_ro)),
@@ -417,6 +425,14 @@ impl PostgresDriver {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::SeqCst)
+    }
+
+    async fn stop_active_stream(&self) {
+        let prev = self.active_stream.lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = prev {
+            handle.cancel();
+            let _ = handle.wait_stopped(Duration::from_secs(5)).await;
+        }
     }
 
     /// Obtain a live `Client` and `CancelToken`, transparently reconnecting on the same
@@ -2086,6 +2102,7 @@ impl DataSourceDriver for PostgresDriver {
     }
 
     async fn disconnect(&self) -> CairnResult<()> {
+        self.stop_active_stream().await;
         let pending_tokens: Vec<CancelToken> = self
             .active_requests
             .lock()
@@ -2350,6 +2367,7 @@ impl RelationalDriver for PostgresDriver {
         if self.is_read_only() || ctx.read_only {
             ensure_pg_read_only_safe(sql)?;
         }
+        self.stop_active_stream().await;
 
         let (client, cancel_token) = self.ensure_client().await?;
         let request_id = ctx.request_id;
@@ -2439,6 +2457,480 @@ impl RelationalDriver for PostgresDriver {
         }
 
         result
+    }
+
+    async fn execute_query_progressive(
+        &self,
+        ctx: &ExecutionContext,
+        sql: &str,
+    ) -> CairnResult<ProgressiveExecutionOutcome> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+        if self.is_read_only() || ctx.read_only {
+            ensure_pg_read_only_safe(sql)?;
+        }
+
+        let stmts = split_statements(sql, SqlDialect::Postgres);
+        if stmts.len() != 1 || stmts[0].kind != StatementKind::Read {
+            return Ok(ProgressiveExecutionOutcome::Complete(
+                self.execute_query(ctx, sql).await?,
+            ));
+        }
+
+        self.stop_active_stream().await;
+        let (client, cancel_token) = self.ensure_client().await?;
+        let request_id = ctx.request_id;
+        {
+            let mut active = self
+                .active_requests
+                .lock()
+                .map_err(|_| CairnError::internal("active requests mutex poisoned"))?;
+            active.insert(request_id, cancel_token);
+        }
+
+        let request_cancel = ctx.cancel.child_token();
+        let watcher_done = CancellationToken::new();
+        let watcher_done_child = watcher_done.clone();
+        let cancel_token_ctx = request_cancel.clone();
+        let active_for_watcher = Arc::clone(&self.active_requests);
+        let tls_cancel = self.tls_for_cancel.clone();
+        let tls_host = self.tls_hostname.clone();
+        let tunnel_addr = self.tunnel_local_addr;
+        let watcher = tokio::spawn(async move {
+            tokio::select! {
+                () = cancel_token_ctx.cancelled() => {
+                    let tok = active_for_watcher
+                        .lock()
+                        .ok()
+                        .and_then(|mut active| active.remove(&request_id));
+                    if let Some(pg_cancel) = tok {
+                        Self::send_cancel(pg_cancel, tls_cancel, tls_host, tunnel_addr).await;
+                    }
+                }
+                () = watcher_done_child.cancelled() => {}
+            }
+        });
+
+        let (first_tx, first_rx) = oneshot::channel();
+        let sql_owned = sql.to_string();
+        let spill_dir = self.spill_dir.clone();
+        let active_requests = Arc::clone(&self.active_requests);
+        let active_stream = Arc::clone(&self.active_stream);
+        let tls_cancel_post = self.tls_for_cancel.clone();
+        let tls_host_post = self.tls_hostname.clone();
+        let tunnel_addr_post = self.tunnel_local_addr;
+        let started = Instant::now();
+
+        tokio::spawn(async move {
+            let mut cancelled = false;
+            let mut prog_handle: Option<Arc<ProgressiveArrowHandle>> = None;
+
+            let prep_res: CairnResult<tokio_postgres::Statement> = tokio::select! {
+                () = request_cancel.cancelled() => Err(CairnError::Cancelled),
+                r = client.prepare(&sql_owned) => r.map_err(map_pg_error),
+            };
+
+            match prep_res {
+                Err(e) => {
+                    if matches!(e, CairnError::Cancelled) {
+                        cancelled = true;
+                    }
+                    let _ = first_tx.send(Err(e));
+                }
+                Ok(stmt) if stmt.columns().is_empty() => {
+                    let exec_res = tokio::select! {
+                        () = request_cancel.cancelled() => Err(CairnError::Cancelled),
+                        r = client.execute(&stmt, &[]) => r.map_err(map_pg_error),
+                    };
+                    if matches!(exec_res, Err(CairnError::Cancelled)) {
+                        cancelled = true;
+                    }
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let _ = first_tx.send(exec_res.map(|affected| {
+                        ProgressiveExecutionOutcome::Complete(
+                            RelationalExecutionOutcome::Affected {
+                                rows_affected: affected,
+                                elapsed_ms,
+                            },
+                        )
+                    }));
+                }
+                Ok(stmt) => {
+                    let cols = stmt.columns();
+                    let pg_types: Vec<Type> = cols.iter().map(|c| c.type_().clone()).collect();
+                    let kinds: Vec<PgArrowKind> =
+                        pg_types.iter().map(PgArrowKind::from_pg_type).collect();
+                    let fields: Vec<Field> = cols
+                        .iter()
+                        .zip(kinds.iter())
+                        .map(|(c, k)| Field::new(c.name(), k.arrow_type(), true))
+                        .collect();
+                    let summaries: Vec<ColumnSummary> = cols
+                        .iter()
+                        .map(|c| ColumnSummary {
+                            name: c.name().to_string(),
+                            data_type: c.type_().name().to_string(),
+                            nullable: true,
+                        })
+                        .collect();
+                    let schema = Arc::new(Schema::new(fields));
+                    let var_len_cols: Vec<usize> = kinds
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, kind)| {
+                            matches!(kind, PgArrowKind::Binary | PgArrowKind::Utf8).then_some(idx)
+                        })
+                        .collect();
+
+                    let empty_params: [&(dyn tokio_postgres::types::ToSql + Sync); 0] = [];
+                    let stream_res = tokio::select! {
+                        () = request_cancel.cancelled() => Err(CairnError::Cancelled),
+                        r = client.query_raw(&stmt, empty_params) => r.map_err(map_pg_error),
+                    };
+
+                    match stream_res {
+                        Err(e) => {
+                            if matches!(e, CairnError::Cancelled) {
+                                cancelled = true;
+                            }
+                            let _ = first_tx.send(Err(e));
+                        }
+                        Ok(stream) => {
+                            futures_util::pin_mut!(stream);
+                            let mut chunk: Vec<Row> =
+                                Vec::with_capacity(STREAM_BATCH_ROWS.min(256));
+                            let mut chunk_bytes: usize = 0;
+                            let mut hit_eof = false;
+                            let mut first_err: Option<CairnError> = None;
+
+                            while chunk.len() < STREAM_BATCH_ROWS
+                                && chunk_bytes < STREAM_BATCH_MAX_BYTES
+                            {
+                                let next_row = tokio::select! {
+                                    () = request_cancel.cancelled() => Err(CairnError::Cancelled),
+                                    r = stream.try_next() => r.map_err(map_pg_error),
+                                };
+                                match next_row {
+                                    Ok(Some(row)) => {
+                                        chunk_bytes = chunk_bytes.saturating_add(
+                                            estimate_pg_row_bytes(&row, &var_len_cols),
+                                        );
+                                        chunk.push(row);
+                                    }
+                                    Ok(None) => {
+                                        hit_eof = true;
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        first_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+
+                            let mut peeked_row: Option<Row> = None;
+                            if first_err.is_none() && !hit_eof {
+                                let peek = tokio::select! {
+                                    () = request_cancel.cancelled() => Err(CairnError::Cancelled),
+                                    r = stream.try_next() => r.map_err(map_pg_error),
+                                };
+                                match peek {
+                                    Ok(Some(row)) => peeked_row = Some(row),
+                                    Ok(None) => hit_eof = true,
+                                    Err(e) => first_err = Some(e),
+                                }
+                            }
+
+                            if let Some(e) = first_err {
+                                if matches!(e, CairnError::Cancelled) {
+                                    cancelled = true;
+                                }
+                                let _ = first_tx.send(Err(e));
+                            } else {
+                                let seg0_res: CairnResult<ArrowPageHandle> = async {
+                                    let mut writer =
+                                        ArrowPageWriter::create(&spill_dir, Arc::clone(&schema))?;
+                                    let mut seg0_rows: usize = 0;
+                                    let mut seg0_bytes: usize = 0;
+                                    if !chunk.is_empty() {
+                                        let batch =
+                                            build_pg_batch(&schema, &kinds, &pg_types, &chunk)?;
+                                        writer.write_batch(&batch)?;
+                                        seg0_rows = seg0_rows.saturating_add(batch.num_rows());
+                                        seg0_bytes = seg0_bytes.saturating_add(chunk_bytes);
+                                        chunk.clear();
+                                        chunk_bytes = 0;
+                                    }
+
+                                    while !hit_eof
+                                        && seg0_rows < PROGRESSIVE_SYNC_GRACE_ROWS
+                                        && seg0_bytes < STREAM_BATCH_MAX_BYTES
+                                        && started.elapsed() < PROGRESSIVE_SYNC_GRACE_DURATION
+                                    {
+                                        if let Some(row) = peeked_row.take() {
+                                            chunk_bytes = chunk_bytes.saturating_add(
+                                                estimate_pg_row_bytes(&row, &var_len_cols),
+                                            );
+                                            chunk.push(row);
+                                        }
+                                        while chunk.len() < STREAM_BATCH_ROWS
+                                            && chunk_bytes < STREAM_BATCH_MAX_BYTES
+                                        {
+                                            let next_row = tokio::select! {
+                                                () = request_cancel.cancelled() => Err(CairnError::Cancelled),
+                                                r = stream.try_next() => r.map_err(map_pg_error),
+                                            }?;
+                                            match next_row {
+                                                Some(row) => {
+                                                    chunk_bytes = chunk_bytes.saturating_add(
+                                                        estimate_pg_row_bytes(&row, &var_len_cols),
+                                                    );
+                                                    chunk.push(row);
+                                                }
+                                                None => {
+                                                    hit_eof = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if chunk.is_empty() {
+                                            hit_eof = true;
+                                            break;
+                                        }
+                                        let batch =
+                                            build_pg_batch(&schema, &kinds, &pg_types, &chunk)?;
+                                        writer.write_batch(&batch)?;
+                                        seg0_rows = seg0_rows.saturating_add(batch.num_rows());
+                                        seg0_bytes = seg0_bytes.saturating_add(chunk_bytes);
+                                        chunk.clear();
+                                        chunk_bytes = 0;
+
+                                        if !hit_eof
+                                            && (seg0_rows >= PROGRESSIVE_SYNC_GRACE_ROWS
+                                                || seg0_bytes >= STREAM_BATCH_MAX_BYTES
+                                                || started.elapsed()
+                                                    >= PROGRESSIVE_SYNC_GRACE_DURATION)
+                                        {
+                                            let peek = tokio::select! {
+                                                () = request_cancel.cancelled() => Err(CairnError::Cancelled),
+                                                r = stream.try_next() => r.map_err(map_pg_error),
+                                            }?;
+                                            match peek {
+                                                Some(row) => peeked_row = Some(row),
+                                                None => hit_eof = true,
+                                            }
+                                        }
+                                    }
+
+                                    writer.finish()
+                                }
+                                .await;
+
+                                match seg0_res {
+                                    Err(e) => {
+                                        if matches!(e, CairnError::Cancelled) {
+                                            cancelled = true;
+                                        }
+                                        let _ = first_tx.send(Err(e));
+                                    }
+                                    Ok(seg0) => {
+                                        let first_page_ms =
+                                            u64::try_from(started.elapsed().as_millis())
+                                                .unwrap_or(u64::MAX);
+                                        if hit_eof && peeked_row.is_none() {
+                                            let _ = first_tx.send(Ok(
+                                                ProgressiveExecutionOutcome::Complete(
+                                                    RelationalExecutionOutcome::ResultSet {
+                                                        handle: seg0,
+                                                        columns: summaries,
+                                                        elapsed_ms: first_page_ms,
+                                                    },
+                                                ),
+                                            ));
+                                        } else {
+                                            let prog = ProgressiveArrowHandle::from_first_segment(
+                                                seg0,
+                                                request_cancel.clone(),
+                                                started,
+                                                false,
+                                            );
+                                            if let Ok(mut slot) = active_stream.lock() {
+                                                *slot = Some(Arc::clone(&prog));
+                                            }
+                                            prog_handle = Some(Arc::clone(&prog));
+
+                                            if first_tx
+                                                .send(Ok(ProgressiveExecutionOutcome::Streaming {
+                                                    handle: Arc::clone(&prog),
+                                                    columns: summaries,
+                                                    first_page_ms,
+                                                }))
+                                                .is_err()
+                                            {
+                                                cancelled = true;
+                                                prog.cancel();
+                                            } else {
+                                                let tail_res: CairnResult<()> = async {
+                                                    let mut seg_writer = ArrowPageWriter::create(
+                                                        &spill_dir,
+                                                        Arc::clone(&schema),
+                                                    )?;
+                                                    let mut seg_rows: usize = 0;
+                                                    let mut seg_bytes: usize = 0;
+                                                    let mut seg_started = Instant::now();
+
+                                                    if let Some(row) = peeked_row.take() {
+                                                        chunk_bytes = chunk_bytes.saturating_add(
+                                                            estimate_pg_row_bytes(
+                                                                &row,
+                                                                &var_len_cols,
+                                                            ),
+                                                        );
+                                                        chunk.push(row);
+                                                    }
+
+                                                    let mut stream_eof = false;
+                                                    loop {
+                                                        while chunk.len() < STREAM_BATCH_ROWS
+                                                            && chunk_bytes < STREAM_BATCH_MAX_BYTES
+                                                        {
+                                                            let next_row = tokio::select! {
+                                                                () = request_cancel.cancelled() => Err(CairnError::Cancelled),
+                                                                r = stream.try_next() => r.map_err(map_pg_error),
+                                                            }?;
+                                                            match next_row {
+                                                                Some(row) => {
+                                                                    chunk_bytes = chunk_bytes
+                                                                        .saturating_add(
+                                                                            estimate_pg_row_bytes(
+                                                                                &row,
+                                                                                &var_len_cols,
+                                                                            ),
+                                                                        );
+                                                                    chunk.push(row);
+                                                                }
+                                                                None => {
+                                                                    stream_eof = true;
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+
+                                                        if !chunk.is_empty() {
+                                                            let batch = build_pg_batch(
+                                                                &schema,
+                                                                &kinds,
+                                                                &pg_types,
+                                                                &chunk,
+                                                            )?;
+                                                            let batch_rows = batch.num_rows();
+                                                            seg_writer.write_batch(&batch)?;
+                                                            seg_rows =
+                                                                seg_rows.saturating_add(batch_rows);
+                                                            seg_bytes =
+                                                                seg_bytes.saturating_add(chunk_bytes);
+                                                            chunk.clear();
+                                                            chunk_bytes = 0;
+
+                                                            if !stream_eof
+                                                                && (seg_rows
+                                                                    >= PROGRESSIVE_SEGMENT_ROWS
+                                                                    || seg_bytes
+                                                                        >= PROGRESSIVE_SEGMENT_MAX_BYTES
+                                                                    || seg_started.elapsed()
+                                                                        >= PROGRESSIVE_SEGMENT_FLUSH_INTERVAL)
+                                                            {
+                                                                let finished_seg =
+                                                                    seg_writer.finish()?;
+                                                                prog.push_segment(finished_seg)?;
+                                                                seg_writer =
+                                                                    ArrowPageWriter::create(
+                                                                        &spill_dir,
+                                                                        Arc::clone(&schema),
+                                                                    )?;
+                                                                seg_rows = 0;
+                                                                seg_bytes = 0;
+                                                                seg_started = Instant::now();
+                                                            }
+                                                        }
+
+                                                        if stream_eof {
+                                                            break;
+                                                        }
+                                                    }
+
+                                                    if seg_rows > 0 {
+                                                        let final_seg = seg_writer.finish()?;
+                                                        prog.push_segment(final_seg)?;
+                                                    }
+                                                    Ok(())
+                                                }
+                                                .await;
+
+                                                let total_elapsed =
+                                                    u64::try_from(started.elapsed().as_millis())
+                                                        .unwrap_or(u64::MAX);
+                                                match tail_res {
+                                                    Ok(()) => prog.mark_complete(total_elapsed),
+                                                    Err(CairnError::Cancelled) => {
+                                                        cancelled = true;
+                                                        prog.mark_failed(
+                                                            "Query cancelled".to_string(),
+                                                            total_elapsed,
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        prog.mark_failed(
+                                                            e.to_string(),
+                                                            total_elapsed,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            watcher_done.cancel();
+            let _ = watcher.await;
+            let remaining_tok = active_requests
+                .lock()
+                .ok()
+                .and_then(|mut active| active.remove(&request_id));
+            if cancelled {
+                if let Some(pg_cancel) = remaining_tok {
+                    Self::send_cancel(pg_cancel, tls_cancel_post, tls_host_post, tunnel_addr_post)
+                        .await;
+                }
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(500), client.simple_query("")).await;
+            }
+            if let Some(prog) = prog_handle {
+                if !prog.is_complete() {
+                    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    prog.mark_failed("Query cancelled".to_string(), elapsed);
+                }
+                if let Ok(mut slot) = active_stream.lock() {
+                    if slot
+                        .as_ref()
+                        .is_some_and(|h| h.session_id == prog.session_id)
+                    {
+                        *slot = None;
+                    }
+                }
+            }
+        });
+
+        first_rx.await.map_err(|_| {
+            CairnError::internal("postgres progressive query worker terminated unexpectedly")
+        })?
     }
 
     async fn cancel_query(&self, request_id: Uuid) -> CairnResult<()> {

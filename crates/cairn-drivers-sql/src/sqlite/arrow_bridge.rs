@@ -3,15 +3,20 @@
 
 use std::fs::File;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use arrow_array::builder::{BinaryBuilder, Float64Builder, Int64Builder, StringBuilder};
 use arrow_array::{Array, ArrayRef, BinaryArray, Float64Array, Int64Array, RecordBatch};
 use arrow_ipc::reader::FileReader;
 use arrow_schema::{DataType, Field, Schema};
-use cairn_core::{ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnSummary};
+use cairn_core::{
+    ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnSummary,
+    ProgressiveArrowHandle, ProgressiveExecutionOutcome, RelationalExecutionOutcome,
+};
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::Statement;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 /// Number of rows accumulated per Arrow `RecordBatch` before spilling to disk.
@@ -20,6 +25,25 @@ pub const STREAM_BATCH_ROWS: usize = 4_096;
 /// Approximate payload byte budget per Arrow `RecordBatch` so BLOB/wide-TEXT tables
 /// flush early with bounded memory instead of waiting for `STREAM_BATCH_ROWS`.
 pub const STREAM_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Row cap for synchronous Segment 0 before switching to background progressive streaming.
+/// Queries with `<= 16,384` rows (and `<= 8 MiB`, `< 50 ms`) complete synchronously in one file
+/// with zero streaming UI flicker, while 100k–10M+ row scans return Page 0 in ~10–50 ms.
+pub const PROGRESSIVE_SYNC_GRACE_ROWS: usize = 16_384;
+
+/// Wall-time budget for Segment 0 before handing off to background streaming (once at least
+/// one viewport batch has been buffered).
+pub const PROGRESSIVE_SYNC_GRACE_DURATION: Duration = Duration::from_millis(50);
+
+/// Row cap per finalized background segment during progressive streaming (16 × 4,096 rows).
+pub const PROGRESSIVE_SEGMENT_ROWS: usize = 65_536;
+
+/// Approximate payload byte cap per finalized background segment during progressive streaming.
+pub const PROGRESSIVE_SEGMENT_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum wall time before publishing an accumulated background segment so UI row counts
+/// update smoothly during slow queries or wide rows.
+pub const PROGRESSIVE_SEGMENT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
 fn estimate_sqlite_row_bytes(row: &[Value]) -> usize {
     let mut total = 32usize.saturating_add(row.len().saturating_mul(16));
@@ -515,6 +539,388 @@ pub fn stream_statement_to_arrow_cancellable(
 
     let handle = writer.finish()?;
     Ok((handle, summaries))
+}
+
+/// Stream a prepared SQLite statement progressively:
+/// - Segment 0 (`<= STREAM_BATCH_ROWS` / `<= STREAM_BATCH_MAX_BYTES`) is finalized immediately
+///   and sent over `first_tx` so Page 0 renders in milliseconds even on 10M+ row queries.
+/// - Queries that fit within Segment 0 return `ProgressiveExecutionOutcome::Complete` with zero
+///   background overhead.
+/// - Larger queries return `ProgressiveExecutionOutcome::Streaming` and keep spilling subsequent
+///   `0600` segments inside this blocking task until EOF, cancellation, or error.
+pub fn stream_statement_progressive(
+    stmt: &mut Statement<'_>,
+    spill_dir: &Path,
+    cancel: &CancellationToken,
+    started: Instant,
+    active_stream: &Arc<Mutex<Option<Arc<ProgressiveArrowHandle>>>>,
+    first_tx: oneshot::Sender<CairnResult<ProgressiveExecutionOutcome>>,
+) {
+    if cancel.is_cancelled() {
+        let _ = first_tx.send(Err(CairnError::Cancelled));
+        return;
+    }
+
+    let col_count = stmt.column_count();
+    let col_names: Vec<String> = (0..col_count)
+        .map(|i| {
+            stmt.column_name(i)
+                .map(str::to_string)
+                .unwrap_or_else(|_| format!("col_{i}"))
+        })
+        .collect();
+    let decl_types: Vec<Option<String>> = stmt
+        .columns()
+        .map(|c| c.decl_type().map(str::to_string))
+        .collect();
+
+    let mut rows_cursor = match stmt.query([]).map_err(map_sqlite_error) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = first_tx.send(Err(e));
+            return;
+        }
+    };
+
+    // Buffer Segment 0 up to STREAM_BATCH_ROWS or STREAM_BATCH_MAX_BYTES.
+    let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(STREAM_BATCH_ROWS.min(256));
+    let mut chunk_bytes: usize = 0;
+    let mut hit_eof = false;
+    while chunk.len() < STREAM_BATCH_ROWS && chunk_bytes < STREAM_BATCH_MAX_BYTES {
+        if (chunk.len() & 0xff) == 0 && cancel.is_cancelled() {
+            let _ = first_tx.send(Err(CairnError::Cancelled));
+            return;
+        }
+        match rows_cursor.next().map_err(map_sqlite_error) {
+            Ok(Some(row)) => match read_row_values(row, col_count).map_err(map_sqlite_error) {
+                Ok(vals) => {
+                    chunk_bytes = chunk_bytes.saturating_add(estimate_sqlite_row_bytes(&vals));
+                    chunk.push(vals);
+                }
+                Err(e) => {
+                    let _ = first_tx.send(Err(e));
+                    return;
+                }
+            },
+            Ok(None) => {
+                hit_eof = true;
+                break;
+            }
+            Err(e) => {
+                let _ = first_tx.send(Err(e));
+                return;
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        let _ = first_tx.send(Err(CairnError::Cancelled));
+        return;
+    }
+
+    // Peek one row beyond Segment 0 so queries of <= 4,096 rows avoid spawning progressive mode.
+    let mut peeked_row: Option<Vec<Value>> = None;
+    if !hit_eof {
+        match rows_cursor.next().map_err(map_sqlite_error) {
+            Ok(Some(row)) => match read_row_values(row, col_count).map_err(map_sqlite_error) {
+                Ok(vals) => peeked_row = Some(vals),
+                Err(e) => {
+                    let _ = first_tx.send(Err(e));
+                    return;
+                }
+            },
+            Ok(None) => hit_eof = true,
+            Err(e) => {
+                let _ = first_tx.send(Err(e));
+                return;
+            }
+        }
+    }
+
+    // Write initial batch(es) into Segment 0 up to the sync grace budget (`<= 16,384` rows,
+    // `<= 8 MiB` payload, and `< 50 ms`) so small/medium queries complete synchronously with zero
+    // streaming UI flicker, while large or slow queries return Page 0 immediately.
+    let mut kinds = infer_column_kinds(&decl_types, &chunk);
+    let (mut schema, summaries) = build_schema_and_summaries(&col_names, &kinds);
+    let mut seg0_writer = match ArrowPageWriter::create(spill_dir, Arc::clone(&schema)) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = first_tx.send(Err(e));
+            return;
+        }
+    };
+    let mut seg0_rows: usize = 0;
+    let mut seg0_bytes: usize = 0;
+
+    if !chunk.is_empty() {
+        let batch = match build_record_batch(&schema, &kinds, &chunk) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = first_tx.send(Err(e));
+                return;
+            }
+        };
+        if let Err(e) = seg0_writer.write_batch(&batch) {
+            let _ = first_tx.send(Err(e));
+            return;
+        }
+        seg0_rows = seg0_rows.saturating_add(batch.num_rows());
+        seg0_bytes = seg0_bytes.saturating_add(chunk_bytes);
+        chunk.clear();
+        chunk_bytes = 0;
+    }
+
+    let mut deferred_chunk: Option<Vec<Vec<Value>>> = None;
+    let mut deferred_chunk_bytes: usize = 0;
+    while !hit_eof
+        && seg0_rows < PROGRESSIVE_SYNC_GRACE_ROWS
+        && seg0_bytes < STREAM_BATCH_MAX_BYTES
+        && started.elapsed() < PROGRESSIVE_SYNC_GRACE_DURATION
+    {
+        if cancel.is_cancelled() {
+            let _ = first_tx.send(Err(CairnError::Cancelled));
+            return;
+        }
+        if let Some(vals) = peeked_row.take() {
+            chunk_bytes = chunk_bytes.saturating_add(estimate_sqlite_row_bytes(&vals));
+            chunk.push(vals);
+        }
+        while chunk.len() < STREAM_BATCH_ROWS && chunk_bytes < STREAM_BATCH_MAX_BYTES {
+            if (chunk.len() & 0xff) == 0 && cancel.is_cancelled() {
+                let _ = first_tx.send(Err(CairnError::Cancelled));
+                return;
+            }
+            match rows_cursor.next().map_err(map_sqlite_error) {
+                Ok(Some(row)) => match read_row_values(row, col_count).map_err(map_sqlite_error) {
+                    Ok(vals) => {
+                        chunk_bytes = chunk_bytes.saturating_add(estimate_sqlite_row_bytes(&vals));
+                        chunk.push(vals);
+                    }
+                    Err(e) => {
+                        let _ = first_tx.send(Err(e));
+                        return;
+                    }
+                },
+                Ok(None) => {
+                    hit_eof = true;
+                    break;
+                }
+                Err(e) => {
+                    let _ = first_tx.send(Err(e));
+                    return;
+                }
+            }
+        }
+        if chunk.is_empty() {
+            hit_eof = true;
+            break;
+        }
+        // If this batch requires mixed-affinity widening, finalize Segment 0 as-is and let
+        // progressive mode publish the widened batch as Segment 1 cleanly without rewriting.
+        if !detect_incompatible_columns(&kinds, &chunk).is_empty() {
+            deferred_chunk_bytes = chunk_bytes;
+            deferred_chunk = Some(std::mem::take(&mut chunk));
+            chunk_bytes = 0;
+            hit_eof = false;
+            break;
+        }
+        let batch = match build_record_batch(&schema, &kinds, &chunk) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = first_tx.send(Err(e));
+                return;
+            }
+        };
+        if let Err(e) = seg0_writer.write_batch(&batch) {
+            let _ = first_tx.send(Err(e));
+            return;
+        }
+        seg0_rows = seg0_rows.saturating_add(batch.num_rows());
+        seg0_bytes = seg0_bytes.saturating_add(chunk_bytes);
+        chunk.clear();
+        chunk_bytes = 0;
+
+        if !hit_eof
+            && (seg0_rows >= PROGRESSIVE_SYNC_GRACE_ROWS
+                || seg0_bytes >= STREAM_BATCH_MAX_BYTES
+                || started.elapsed() >= PROGRESSIVE_SYNC_GRACE_DURATION)
+        {
+            // Peek one row to check whether we actually hit exact EOF right at the boundary.
+            match rows_cursor.next().map_err(map_sqlite_error) {
+                Ok(Some(row)) => match read_row_values(row, col_count).map_err(map_sqlite_error) {
+                    Ok(vals) => peeked_row = Some(vals),
+                    Err(e) => {
+                        let _ = first_tx.send(Err(e));
+                        return;
+                    }
+                },
+                Ok(None) => hit_eof = true,
+                Err(e) => {
+                    let _ = first_tx.send(Err(e));
+                    return;
+                }
+            }
+        }
+    }
+
+    let seg0 = match seg0_writer.finish() {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = first_tx.send(Err(e));
+            return;
+        }
+    };
+
+    let first_page_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if hit_eof && deferred_chunk.is_none() && peeked_row.is_none() {
+        let _ = first_tx.send(Ok(ProgressiveExecutionOutcome::Complete(
+            RelationalExecutionOutcome::ResultSet {
+                handle: seg0,
+                columns: summaries,
+                elapsed_ms: first_page_ms,
+            },
+        )));
+        return;
+    }
+
+    let prog = ProgressiveArrowHandle::from_first_segment(seg0, cancel.clone(), started, false);
+    if let Ok(mut slot) = active_stream.lock() {
+        *slot = Some(Arc::clone(&prog));
+    }
+
+    // Deliver Segment 0 immediately so the UI renders Page 0 in milliseconds.
+    if first_tx
+        .send(Ok(ProgressiveExecutionOutcome::Streaming {
+            handle: Arc::clone(&prog),
+            columns: summaries,
+            first_page_ms,
+        }))
+        .is_err()
+    {
+        prog.cancel();
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        prog.mark_failed("Query cancelled".to_string(), elapsed);
+        clear_active_stream_if_matching(active_stream, prog.session_id);
+        return;
+    }
+
+    // Continue spilling remaining rows into finalized background segments until EOF or cancel.
+    let tail_res: CairnResult<()> = (|| {
+        let mut seg_writer = ArrowPageWriter::create(spill_dir, Arc::clone(&schema))?;
+        let mut seg_rows: usize = 0;
+        let mut seg_bytes: usize = 0;
+        let mut seg_started = Instant::now();
+
+        if let Some(prev_chunk) = deferred_chunk.take() {
+            chunk = prev_chunk;
+            chunk_bytes = deferred_chunk_bytes;
+        } else if let Some(vals) = peeked_row.take() {
+            chunk_bytes = chunk_bytes.saturating_add(estimate_sqlite_row_bytes(&vals));
+            chunk.push(vals);
+        }
+
+        let mut stream_eof = false;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(CairnError::Cancelled);
+            }
+
+            while chunk.len() < STREAM_BATCH_ROWS && chunk_bytes < STREAM_BATCH_MAX_BYTES {
+                if (chunk.len() & 0xff) == 0 && cancel.is_cancelled() {
+                    return Err(CairnError::Cancelled);
+                }
+                match rows_cursor.next().map_err(map_sqlite_error)? {
+                    Some(row) => {
+                        let vals = read_row_values(row, col_count).map_err(map_sqlite_error)?;
+                        chunk_bytes = chunk_bytes.saturating_add(estimate_sqlite_row_bytes(&vals));
+                        chunk.push(vals);
+                    }
+                    None => {
+                        stream_eof = true;
+                        break;
+                    }
+                }
+            }
+
+            if !chunk.is_empty() {
+                if cancel.is_cancelled() {
+                    return Err(CairnError::Cancelled);
+                }
+
+                // If a later chunk introduces mixed-affinity values, publish any pending rows in the
+                // current segment first, widen `kinds`/`schema`, and start a fresh segment with the
+                // widened schema. `ProgressiveArrowHandle` widens earlier segments on-the-fly on read.
+                let incompatible = detect_incompatible_columns(&kinds, &chunk);
+                if !incompatible.is_empty() {
+                    if seg_rows > 0 {
+                        let old_seg = seg_writer.finish()?;
+                        prog.push_segment(old_seg)?;
+                    }
+                    for col_idx in incompatible {
+                        kinds[col_idx] = InferredKind::Utf8;
+                    }
+                    let (new_schema, _) = build_schema_and_summaries(&col_names, &kinds);
+                    schema = new_schema;
+                    seg_writer = ArrowPageWriter::create(spill_dir, Arc::clone(&schema))?;
+                    seg_rows = 0;
+                    seg_bytes = 0;
+                    seg_started = Instant::now();
+                }
+
+                let batch = build_record_batch(&schema, &kinds, &chunk)?;
+                let batch_rows = batch.num_rows();
+                seg_writer.write_batch(&batch)?;
+                seg_rows = seg_rows.saturating_add(batch_rows);
+                seg_bytes = seg_bytes.saturating_add(chunk_bytes);
+                chunk.clear();
+                chunk_bytes = 0;
+
+                if !stream_eof
+                    && (seg_rows >= PROGRESSIVE_SEGMENT_ROWS
+                        || seg_bytes >= PROGRESSIVE_SEGMENT_MAX_BYTES
+                        || seg_started.elapsed() >= PROGRESSIVE_SEGMENT_FLUSH_INTERVAL)
+                {
+                    let finished_seg = seg_writer.finish()?;
+                    prog.push_segment(finished_seg)?;
+                    seg_writer = ArrowPageWriter::create(spill_dir, Arc::clone(&schema))?;
+                    seg_rows = 0;
+                    seg_bytes = 0;
+                    seg_started = Instant::now();
+                }
+            }
+
+            if stream_eof {
+                break;
+            }
+        }
+
+        if seg_rows > 0 {
+            let final_seg = seg_writer.finish()?;
+            prog.push_segment(final_seg)?;
+        }
+        Ok(())
+    })();
+
+    let total_elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match tail_res {
+        Ok(()) => prog.mark_complete(total_elapsed),
+        Err(CairnError::Cancelled) => {
+            prog.mark_failed("Query cancelled".to_string(), total_elapsed)
+        }
+        Err(e) => prog.mark_failed(e.to_string(), total_elapsed),
+    }
+    clear_active_stream_if_matching(active_stream, prog.session_id);
+}
+
+fn clear_active_stream_if_matching(
+    slot: &Arc<Mutex<Option<Arc<ProgressiveArrowHandle>>>>,
+    session_id: uuid::Uuid,
+) {
+    if let Ok(mut guard) = slot.lock() {
+        if guard.as_ref().is_some_and(|h| h.session_id == session_id) {
+            *guard = None;
+        }
+    }
 }
 
 /// Map `rusqlite::Error` cleanly to `CairnError` (including query cancellation and read-only enforcement).

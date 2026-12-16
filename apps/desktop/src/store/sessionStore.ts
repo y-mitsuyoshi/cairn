@@ -1987,6 +1987,8 @@ function statementResultToQueryMeta(rs: StatementResultMeta): QueryResultMeta {
     rows_affected: rs.rowsAffected,
     elapsed_ms: rs.elapsedMs,
     is_result_set: rs.isResultSet,
+    ...(rs.isStreaming !== undefined ? { is_streaming: rs.isStreaming } : {}),
+    ...(rs.streamError !== undefined ? { stream_error: rs.streamError } : {}),
   };
 }
 
@@ -2004,6 +2006,8 @@ function queryMetaToStatementResult(
     rowsAffected: meta.rows_affected,
     elapsedMs: meta.elapsed_ms,
     isResultSet: meta.is_result_set,
+    ...(meta.is_streaming !== undefined ? { isStreaming: meta.is_streaming } : {}),
+    ...(meta.stream_error !== undefined ? { streamError: meta.stream_error } : {}),
   };
 }
 
@@ -2498,10 +2502,19 @@ function buildClientPrefixTree(keys: string[], delimiter: string): KvTreeNode[] 
 export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
   let tabCounter = 1;
   const tabOpSeqs = new Map<string, number>();
+  const streamPollTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let tabPersistTimer: ReturnType<typeof setTimeout> | null = null;
   // Use native IPC inside live Tauri desktop webviews or when tests inject a mock client;
   // fall back to localStorage preview state cleanly when running dist in a plain browser.
   const canInvokeNativeIpc = (): boolean => ipc !== tauriIpcClient || isTauriRuntime();
+
+  const stopStreamPoll = (tabId: string) => {
+    const existing = streamPollTimers.get(tabId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      streamPollTimers.delete(tabId);
+    }
+  };
 
   const scheduleTabPersistence = (tabs: WorkspaceTab[], activeTabId: string) => {
     if (ipc !== tauriIpcClient) {
@@ -2879,6 +2892,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
 
         // Invalidate any in-flight operations for the closing tab
+        stopStreamPoll(tabId);
         bumpTabSeq(tabId, "query");
         bumpTabSeq(tabId, "page");
         bumpTabSeq(tabId, "doc");
@@ -6068,7 +6082,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           const previewStatus: UpdateCheckStatus = {
             allowed: !airGapped,
             updateAvailable: false,
-            currentVersion: "0.2.0",
+            currentVersion: "0.3.0",
             latestVersion: null,
             reason: airGapped
               ? "Update checks are disabled while Air-Gapped mode is active."
@@ -6746,12 +6760,86 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
               pageCacheOrder: lru.pageCacheOrder,
               resultSnapshots: nextSnapshots,
               isExecuting: false,
-              activeRequestId: null,
+              activeRequestId: primaryMeta.is_streaming ? requestId : null,
             });
             set((s) => {
               const evicted = evictBackgroundTabCaches(s.tabs, s.activeTabId);
               return evicted === s.tabs ? s : { tabs: evicted };
             });
+
+            // When progressive streaming is active, poll lightweight session status at 250ms
+            // intervals so total_rows grows smoothly until background spill finishes or stops.
+            if (primaryMeta.is_streaming && primaryMeta.session_id && ipc.getResultSessionStatus) {
+              const streamSessionId = primaryMeta.session_id;
+              const pollFn = ipc.getResultSessionStatus;
+              const scheduleNext = () => {
+                stopStreamPoll(originTabId);
+                const timer = setTimeout(() => {
+                  streamPollTimers.delete(originTabId);
+                  void (async () => {
+                    const liveTab = getTabById(originTabId);
+                    if (
+                      !liveTab ||
+                      liveTab.resultMeta?.session_id !== streamSessionId ||
+                      !liveTab.resultMeta.is_streaming
+                    ) {
+                      return;
+                    }
+                    try {
+                      const status = await pollFn(streamSessionId);
+                      const latestTab = getTabById(originTabId);
+                      if (!latestTab || latestTab.resultMeta?.session_id !== streamSessionId) {
+                        return;
+                      }
+                      const updatedMeta: QueryResultMeta = {
+                        ...latestTab.resultMeta,
+                        total_rows: status.totalRows,
+                        elapsed_ms: status.elapsedMs,
+                        is_streaming: status.isStreaming,
+                        stream_error: status.error,
+                      };
+                      const updatedSets = latestTab.resultSets.map((rs) =>
+                        rs.resultId === streamSessionId
+                          ? {
+                              ...rs,
+                              totalRows: status.totalRows,
+                              elapsedMs: status.elapsedMs,
+                              isStreaming: status.isStreaming,
+                              streamError: status.error,
+                            }
+                          : rs,
+                      );
+                      applyTabPatch(originTabId, {
+                        resultMeta: updatedMeta,
+                        resultSets: updatedSets,
+                        ...(!status.isStreaming && latestTab.activeRequestId === requestId
+                          ? { activeRequestId: null }
+                          : {}),
+                      });
+                      if (status.isStreaming) {
+                        scheduleNext();
+                      }
+                    } catch {
+                      // Session closed or evicted while polling; stop cleanly.
+                      const latestTab = getTabById(originTabId);
+                      if (latestTab && latestTab.resultMeta?.session_id === streamSessionId) {
+                        applyTabPatch(originTabId, {
+                          resultMeta: {
+                            ...latestTab.resultMeta,
+                            is_streaming: false,
+                          },
+                          ...(latestTab.activeRequestId === requestId
+                            ? { activeRequestId: null }
+                            : {}),
+                        });
+                      }
+                    }
+                  })();
+                }, 250);
+                streamPollTimers.set(originTabId, timer);
+              };
+              scheduleNext();
+            }
           } else {
             applyTabPatch(originTabId, {
               ...nextStagingPatch,
@@ -7360,6 +7448,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
 
       async closeResultSession(tabIdOverride) {
         const originTabId = tabIdOverride ?? get().activeTabId;
+        stopStreamPoll(originTabId);
         const targetTab = getTabById(originTabId);
         const resultMeta = targetTab?.resultMeta ?? null;
         const resultSets = targetTab?.resultSets ?? [];

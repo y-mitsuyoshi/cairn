@@ -136,6 +136,8 @@ export interface VirtualResultGridProps {
   onAiFilterPrompt?: ((prompt: string) => void) | undefined;
   /** True only when BYOK AI is configured and not Air-Gapped; hides AI Filter pill when false. */
   aiEnabled?: boolean | undefined;
+  /** Optional callback to stop an active background progressive result stream. */
+  onCancelStreaming?: (() => void) | undefined;
 }
 
 const ROW_HEIGHT_PX = 34;
@@ -633,6 +635,7 @@ export function VirtualResultGrid({
   onExportSqlDump,
   onAiFilterPrompt,
   aiEnabled = false,
+  onCancelStreaming,
 }: VirtualResultGridProps) {
   const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -2073,6 +2076,33 @@ export function VirtualResultGrid({
           <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
             {meta.elapsed_ms} ms
           </span>
+          {meta.is_streaming ? (
+            <span
+              data-testid="grid-streaming-pill"
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent)]"
+            >
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
+              <span>{t("grid.streaming")}</span>
+              {onCancelStreaming ? (
+                <button
+                  type="button"
+                  data-testid="grid-stop-stream-btn"
+                  onClick={onCancelStreaming}
+                  className="ml-0.5 rounded px-1 py-0 text-[10px] font-semibold underline hover:opacity-80"
+                >
+                  {t("grid.stopStreaming")}
+                </button>
+              ) : null}
+            </span>
+          ) : meta.stream_error ? (
+            <span
+              data-testid="grid-stream-stopped-pill"
+              title={meta.stream_error}
+              className="inline-flex items-center rounded-full border border-[var(--env-staging)]/40 bg-[var(--env-staging-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)]"
+            >
+              {meta.stream_error}
+            </span>
+          ) : null}
 
           <input
             type="text"
@@ -2292,7 +2322,10 @@ export function VirtualResultGrid({
                     className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px]"
                   >
                     <option value="page">Page ({rows.length})</option>
-                    <option value="all">All ({totalRows.toLocaleString()})</option>
+                    <option value="all" disabled={Boolean(meta.is_streaming)}>
+                      All ({totalRows.toLocaleString()})
+                      {meta.is_streaming ? ` — ${t("grid.streaming")}` : ""}
+                    </option>
                   </select>
                 </div>
 
@@ -2345,6 +2378,8 @@ export function VirtualResultGrid({
                         <button
                           key={fmt}
                           type="button"
+                          disabled={Boolean(meta.is_streaming)}
+                          title={meta.is_streaming ? t("grid.streamingExportDisabled") : undefined}
                           onClick={() => {
                             onExportToFile(
                               fmt,
@@ -2353,7 +2388,7 @@ export function VirtualResultGrid({
                             );
                             close();
                           }}
-                          className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[10px] font-medium uppercase hover:bg-[var(--bg-hover)]"
+                          className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[10px] font-medium uppercase hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                         >
                           Save .{fmt}
                         </button>

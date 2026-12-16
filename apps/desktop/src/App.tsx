@@ -2041,6 +2041,9 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                     viewingSnapshot ? undefined : (colIdx) => computeColumnStats(colIdx)
                   }
                   onRunVisualSql={viewingSnapshot ? undefined : handleRunVisualSql}
+                  onCancelStreaming={
+                    viewingSnapshot ? undefined : () => void store.getState().cancelActiveQuery()
+                  }
                   onFkJump={viewingSnapshot ? undefined : handleFkJump}
                   onNavigateFk={viewingSnapshot ? undefined : handleNavigateFk}
                   onFkBack={viewingSnapshot ? undefined : () => void popFkHistory()}
@@ -4020,12 +4023,10 @@ export function App({ store = useSessionStore }: AppProps) {
     !errorMessage &&
     !dismissedWelcome;
 
-  // Proactively warm Cloud Explorer on Welcome and Relational editor/grid chunks once the user leaves Welcome or connects.
+  // Defer editor/grid chunk warming until a real database connection is active so the idle
+  // Welcome screen never parses or retains unused modal/editor chunks in WebView2 heap.
   useEffect(() => {
-    if (showWelcome) {
-      void import("./components/cloud/CloudExplorerModal");
-    }
-    if (paradigm === "relational" && (!showWelcome || Boolean(connection))) {
+    if (paradigm === "relational" && !showWelcome && Boolean(connection)) {
       void import("./components/SqlEditor");
       void import("./components/VirtualResultGrid");
     }

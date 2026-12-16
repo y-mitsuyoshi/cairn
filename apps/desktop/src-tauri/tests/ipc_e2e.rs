@@ -120,7 +120,11 @@ async fn tauri_ipc_service_sqlite_e2e_binary_arrow_and_cleanup() {
 
     let spill_path = {
         let sessions = state.result_sessions.read().await;
-        sessions.get(&session_id).unwrap().file_path.clone()
+        sessions
+            .get(&session_id)
+            .unwrap()
+            .primary_file_path()
+            .unwrap()
     };
     assert!(spill_path.exists());
 
@@ -972,8 +976,16 @@ async fn tauri_ipc_multi_statement_results_rollback_and_disconnect_spill_cleanup
     let (first_path, second_path) = {
         let sessions = state.result_sessions.read().await;
         (
-            sessions.get(&first_sid).unwrap().file_path.clone(),
-            sessions.get(&second_sid).unwrap().file_path.clone(),
+            sessions
+                .get(&first_sid)
+                .unwrap()
+                .primary_file_path()
+                .unwrap(),
+            sessions
+                .get(&second_sid)
+                .unwrap()
+                .primary_file_path()
+                .unwrap(),
         )
     };
     assert!(first_path.exists());
@@ -3720,4 +3732,145 @@ async fn tauri_ipc_explain_sql_forwards_params_and_multistmt_tx_rolls_back_on_er
     disconnect_source_impl(&state, conn.connection_id)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn tauri_ipc_progressive_first_page_streaming_preemption_and_cleanup() {
+    use cairn_desktop_lib::commands::get_result_session_status_impl;
+    use std::time::{Duration, Instant};
+
+    let dir = tempdir().unwrap();
+    let spill_root = dir.path().join("spill");
+    let state = AppState::in_memory_for_test(spill_root.clone()).unwrap();
+
+    let conn = connect_sqlite_impl(
+        &state,
+        ConnectSqliteRequest {
+            file_path: Some(":memory:".to_string()),
+            profile_id: None,
+            environment: Some(EnvironmentTag::Development),
+            read_only: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1. Run a 150,000-row read query: returns first segment immediately via progressive streaming.
+    let resp = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 150000) SELECT x, 'row-' || x AS label FROM cnt".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let session_id = resp.result.session_id.expect("progressive session_id");
+    assert!(resp.result.total_rows >= 4_096);
+
+    // Page 0 MUST be immediately fetchable regardless of whether background spill finished yet.
+    let page0 = fetch_arrow_page_impl(&state, session_id, 0, 200)
+        .await
+        .unwrap();
+    let r0 = arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(page0), None).unwrap();
+    let b0: Vec<arrow_array::RecordBatch> = r0.map(|r| r.unwrap()).collect();
+    let rows0: usize = b0.iter().map(arrow_array::RecordBatch::num_rows).sum();
+    assert_eq!(rows0, 200);
+
+    // Poll until background spill completes.
+    let wait_start = Instant::now();
+    let mut final_status = get_result_session_status_impl(&state, session_id)
+        .await
+        .unwrap();
+    while final_status.is_streaming && wait_start.elapsed() < Duration::from_secs(15) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        final_status = get_result_session_status_impl(&state, session_id)
+            .await
+            .unwrap();
+    }
+    assert!(
+        !final_status.is_streaming,
+        "progressive stream should complete within timeout"
+    );
+    assert_eq!(final_status.error, None);
+    assert_eq!(final_status.total_rows, 150_000);
+
+    // Tail slice [149_800 .. 150_000) must be exact across segments.
+    let tail_bytes = fetch_arrow_page_impl(&state, session_id, 149_800, 200)
+        .await
+        .unwrap();
+    let rt =
+        arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(tail_bytes), None).unwrap();
+    let bt: Vec<arrow_array::RecordBatch> = rt.map(|r| r.unwrap()).collect();
+    let tail_rows: usize = bt.iter().map(arrow_array::RecordBatch::num_rows).sum();
+    assert_eq!(tail_rows, 200);
+
+    // Full-column stats across all progressive segments.
+    let stats = compute_column_stats_impl(&state, session_id, 0, Some(5))
+        .await
+        .unwrap();
+    assert_eq!(stats.total_rows, 150_000);
+    assert_eq!(stats.min_value.as_deref(), Some("1"));
+    assert_eq!(stats.max_value.as_deref(), Some("150000"));
+
+    // 2. Start a massive 2,000,000-row stream and immediately preempt with a new query on the same
+    //    connection: must cleanly cancel the prior stream without deadlocking or failing the new query.
+    let huge = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 2000000) SELECT x, 'v-' || x AS v FROM cnt".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    let huge_sid = huge.result.session_id.unwrap();
+
+    let quick = execute_sql_impl(
+        &state,
+        ExecuteSqlRequest {
+            connection_id: conn.connection_id,
+            sql: "SELECT 42 AS answer".to_string(),
+            confirmed_dangerous: Some(false),
+            request_id: None,
+            params: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(quick.result.total_rows, 1);
+    assert!(!quick.result.is_streaming);
+
+    // Clean up all sessions and disconnect; zero `.arrow` spill files may remain.
+    close_result_session_impl(&state, session_id).await.unwrap();
+    close_result_session_impl(&state, huge_sid).await.unwrap();
+    if let Some(qsid) = quick.result.session_id {
+        close_result_session_impl(&state, qsid).await.unwrap();
+    }
+    disconnect_source_impl(&state, conn.connection_id)
+        .await
+        .unwrap();
+
+    // Give any cancelled background task a brief moment to drop its Arc.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let pid_dir = cairn_core::pid_spill_dir(&spill_root);
+    if pid_dir.exists() {
+        let remaining: Vec<_> = std::fs::read_dir(&pid_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("arrow"))
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "expected zero leaked .arrow spill files, found {:?}",
+            remaining
+        );
+    }
 }

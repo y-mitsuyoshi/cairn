@@ -879,6 +879,16 @@ export interface QueryResultMeta {
   rows_affected: number | null;
   elapsed_ms: number;
   is_result_set: boolean;
+  is_streaming?: boolean;
+  stream_error?: string | null;
+}
+
+export interface ProgressiveSessionStatus {
+  sessionId: string;
+  totalRows: number;
+  isStreaming: boolean;
+  elapsedMs: number;
+  error: string | null;
 }
 
 export interface StatementResultMeta {
@@ -890,6 +900,8 @@ export interface StatementResultMeta {
   rowsAffected: number | null;
   elapsedMs: number;
   isResultSet: boolean;
+  isStreaming?: boolean;
+  streamError?: string | null;
 }
 
 export type ParamBindValue =
@@ -2024,6 +2036,7 @@ export interface CairnIpcClient {
   exportResultToFile?(req: ExportResultToFileRequest): Promise<ExportToFileResponse>;
   cancelQuery(requestId: string): Promise<void>;
   closeResultSession(sessionId: string): Promise<void>;
+  getResultSessionStatus?(sessionId: string): Promise<ProgressiveSessionStatus>;
   listQueryHistory?(req?: ListQueryHistoryRequest): Promise<QueryHistoryEntry[]>;
   clearQueryHistory?(profileId?: string): Promise<void>;
   listSavedQueries?(req?: ListSavedQueriesRequest): Promise<SavedQuery[]>;
@@ -2345,6 +2358,9 @@ export const tauriIpcClient: CairnIpcClient = {
   },
   closeResultSession(sessionId) {
     return invoke<void>("close_result_session", { sessionId });
+  },
+  getResultSessionStatus(sessionId) {
+    return invoke<ProgressiveSessionStatus>("get_result_session_status", { sessionId });
   },
   listQueryHistory(req = {}) {
     return invoke<QueryHistoryEntry[]>("list_query_history", {

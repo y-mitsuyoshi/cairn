@@ -1,5 +1,7 @@
 //! Multi-paradigm database driver traits and shared metadata DTOs.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -8,7 +10,7 @@ use crate::cloud_auth::CloudAuthConfig;
 use crate::context::{EnvironmentTag, ExecutionContext};
 use crate::error::{CairnError, CairnResult};
 use crate::explain::ExplainPlanResult;
-use crate::pager::{ArrowPageHandle, NdjsonPageHandle};
+use crate::pager::{ArrowPageHandle, NdjsonPageHandle, ProgressiveArrowHandle};
 
 /// Supported database engines across Relational, Document, and Key-Value paradigms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -261,6 +263,10 @@ pub struct QueryResultMeta {
     pub rows_affected: Option<u64>,
     pub elapsed_ms: u64,
     pub is_result_set: bool,
+    #[serde(default)]
+    pub is_streaming: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_error: Option<String>,
 }
 
 /// Outcome of executing a relational SQL statement.
@@ -279,6 +285,22 @@ pub enum RelationalExecutionOutcome {
     Affected {
         rows_affected: u64,
         elapsed_ms: u64,
+    },
+}
+
+/// Outcome of executing a relational query with progressive first-page streaming support.
+///
+/// Drivers that finish within the first segment (`<= 4,096` rows / `8 MiB`) or do not support
+/// background streaming return `Complete`; drivers that spill large results progressively return
+/// `Streaming` as soon as Page 0 is finalized on disk while remaining segments stream asynchronously.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum ProgressiveExecutionOutcome {
+    Complete(RelationalExecutionOutcome),
+    Streaming {
+        handle: Arc<ProgressiveArrowHandle>,
+        columns: Vec<ColumnSummary>,
+        first_page_ms: u64,
     },
 }
 
@@ -455,6 +477,20 @@ pub trait RelationalDriver: Send + Sync {
         ctx: &ExecutionContext,
         sql: &str,
     ) -> CairnResult<RelationalExecutionOutcome>;
+
+    /// Execute a single SQL statement with optional progressive first-page streaming.
+    ///
+    /// Defaults to synchronous `execute_query` so drivers without progressive streaming
+    /// continue working unchanged.
+    async fn execute_query_progressive(
+        &self,
+        ctx: &ExecutionContext,
+        sql: &str,
+    ) -> CairnResult<ProgressiveExecutionOutcome> {
+        Ok(ProgressiveExecutionOutcome::Complete(
+            self.execute_query(ctx, sql).await?,
+        ))
+    }
 
     async fn cancel_query(&self, request_id: Uuid) -> CairnResult<()>;
 

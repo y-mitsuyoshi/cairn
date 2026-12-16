@@ -864,3 +864,137 @@ fn pager_evict_cache_reparse_helper_cloud_token_cache_and_core_serde_shapes() {
     assert!(diff_json["foreignKeyDiffs"].is_array());
     assert!(diff_json["warnings"].is_array());
 }
+
+#[tokio::test]
+async fn progressive_arrow_handle_serves_segment0_widens_exports_stats_and_unlinks_on_drop() {
+    use cairn_core::ProgressiveArrowHandle;
+    use std::time::{Duration, Instant};
+
+    let dir = tempdir().unwrap();
+    let cancel = CancellationToken::new();
+
+    // Segment 0: Int64 column (500 rows)
+    let schema0 = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("mixed", DataType::Int64, true),
+    ]));
+    let mut w0 = ArrowPageWriter::create(dir.path(), Arc::clone(&schema0)).unwrap();
+    let b0 = RecordBatch::try_new(
+        Arc::clone(&schema0),
+        vec![
+            Arc::new(Int64Array::from((0..500i64).collect::<Vec<_>>())),
+            Arc::new(Int64Array::from((1000..1500i64).collect::<Vec<_>>())),
+        ],
+    )
+    .unwrap();
+    w0.write_batch(&b0).unwrap();
+    let seg0 = w0.finish().unwrap();
+    let seg0_path = seg0.file_path.clone();
+
+    let prog =
+        ProgressiveArrowHandle::from_first_segment(seg0, cancel.clone(), Instant::now(), false);
+    assert!(prog.status().is_streaming);
+    assert_eq!(prog.total_rows(), 500);
+
+    // Page 0 is readable IMMEDIATELY while streaming is still in progress.
+    let page0_bytes = prog.read_slice_ipc(0, 200).unwrap();
+    let reader0 =
+        arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(page0_bytes), None).unwrap();
+    let rows0: usize = reader0.map(|r| r.unwrap().num_rows()).sum();
+    assert_eq!(rows0, 200);
+
+    // Full export and full-column stats reject cleanly until streaming finishes.
+    let mut dummy_buf = Vec::new();
+    assert_eq!(
+        prog.export_to_writer(
+            ExportFormat::Csv,
+            &ExportOptions::default(),
+            &mut dummy_buf,
+            &cancel
+        )
+        .unwrap_err()
+        .code(),
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        prog.compute_column_stats(0, 5, &cancel).unwrap_err().code(),
+        "INVALID_INPUT"
+    );
+
+    // Segment 1: column `mixed` widens to Utf8 (500 more rows -> 1000 total)
+    let schema1 = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("mixed", DataType::Utf8, true),
+    ]));
+    let mut w1 = ArrowPageWriter::create(dir.path(), Arc::clone(&schema1)).unwrap();
+    let b1 = RecordBatch::try_new(
+        Arc::clone(&schema1),
+        vec![
+            Arc::new(Int64Array::from((500..1000i64).collect::<Vec<_>>())),
+            Arc::new(StringArray::from(
+                (500..1000).map(|i| format!("txt-{i}")).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    w1.write_batch(&b1).unwrap();
+    let seg1 = w1.finish().unwrap();
+    let seg1_path = seg1.file_path.clone();
+
+    let updated_total = prog.push_segment(seg1).unwrap();
+    assert_eq!(updated_total, 1000);
+    assert_eq!(prog.schema().field(1).data_type(), &DataType::Utf8);
+
+    // Cross-segment read [450..550) seamlessly widens Segment 0's Int64 into Utf8.
+    let cross_bytes = prog.read_slice_ipc(450, 100).unwrap();
+    let cross_reader =
+        arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(cross_bytes), None).unwrap();
+    let cross_batches: Vec<RecordBatch> = cross_reader.map(|r| r.unwrap()).collect();
+    let cross_rows: usize = cross_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(cross_rows, 100);
+    let first_str = cross_batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(first_str.value(0), "1450");
+
+    // Mark complete and verify export + column stats across all segments.
+    prog.mark_complete(12);
+    assert!(prog.wait_stopped(Duration::from_millis(50)).await);
+    assert!(!prog.status().is_streaming);
+
+    let mut csv_buf = Vec::new();
+    let summary = prog
+        .export_to_writer(
+            ExportFormat::Csv,
+            &ExportOptions::default(),
+            &mut csv_buf,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(summary.rows_exported, 1000);
+    let csv_text = String::from_utf8(csv_buf).unwrap();
+    assert!(csv_text.contains("0,1000\n"));
+    assert!(csv_text.contains("999,txt-999\n"));
+
+    let stats = prog.compute_column_stats(1, 5, &cancel).unwrap();
+    assert_eq!(stats.total_rows, 1000);
+    assert_eq!(stats.non_null_count, 1000);
+    assert_eq!(stats.distinct_count, 1000);
+
+    // Cache eviction and deterministic RAII file unlink on drop.
+    prog.evict_cache();
+    assert!(!prog.read_slice_ipc(990, 10).unwrap().is_empty());
+    assert!(seg0_path.exists());
+    assert!(seg1_path.exists());
+    drop(prog);
+    assert!(
+        !seg0_path.exists(),
+        "segment 0 spill file must unlink on drop"
+    );
+    assert!(
+        !seg1_path.exists(),
+        "segment 1 spill file must unlink on drop"
+    );
+}

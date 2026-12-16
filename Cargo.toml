@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/y-mitsuyoshi/cairn"
@@ -33,12 +33,12 @@ opt-level = 3
 # Keep default panic = "unwind" so tokio::task::spawn_blocking panic capture remains safe.
 
 [workspace.dependencies]
-cairn-core = { path = "crates/cairn-core", version = "0.2.0" }
-cairn-drivers-nosql = { path = "crates/cairn-drivers-nosql", version = "0.2.0" }
-cairn-drivers-sql = { path = "crates/cairn-drivers-sql", version = "0.2.0" }
-cairn-mcp = { path = "crates/cairn-mcp", version = "0.2.0" }
-cairn-plugin-host = { path = "crates/cairn-plugin-host", version = "0.2.0" }
-cairn-store = { path = "crates/cairn-store", version = "0.2.0" }
+cairn-core = { path = "crates/cairn-core", version = "0.3.0" }
+cairn-drivers-nosql = { path = "crates/cairn-drivers-nosql", version = "0.3.0" }
+cairn-drivers-sql = { path = "crates/cairn-drivers-sql", version = "0.3.0" }
+cairn-mcp = { path = "crates/cairn-mcp", version = "0.3.0" }
+cairn-plugin-host = { path = "crates/cairn-plugin-host", version = "0.3.0" }
+cairn-store = { path = "crates/cairn-store", version = "0.3.0" }
 
 arrow-array = { version = "60.2.0", default-features = false }
 arrow-ipc = { version = "60.2.0", default-features = false }

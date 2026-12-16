@@ -19,24 +19,27 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
+use arrow_array::builder::StringBuilder;
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array,
     Int64Array, Int8Array, LargeBinaryArray, LargeStringArray, RecordBatch, StringArray,
     UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_ipc::reader::FileReader;
 use arrow_ipc::writer::{FileWriter, StreamWriter};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::driver::SqlDialect;
 use crate::error::{CairnError, CairnResult};
 use crate::lexer::{format_sql_literal, quote_sql_identifier};
+use crate::secret::Redactor;
 
 const WRITE_BUF_CAPACITY: usize = 64 * 1024;
 const JS_MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
@@ -742,20 +745,15 @@ impl ArrowPageHandle {
         }
     }
 
-    /// Extract `[offset .. offset + limit)` rows and serialize ONLY that viewport slice
-    /// as an Arrow IPC Stream byte buffer for Tauri Binary IPC transfer.
-    ///
-    /// Uses `O(log B)` `partition_point` lookup over prefix-sum batch offsets and a byte-capped
-    /// LRU cache (`MAX_CACHED_BATCHES`, `MAX_CACHED_BATCH_BYTES`) so consecutive virtual scroll
-    /// slices serve quickly without retaining oversized wide-column batches in RAM.
-    pub fn read_slice_ipc(&self, offset: u64, limit: usize) -> CairnResult<Vec<u8>> {
-        let mut out_bytes = Vec::new();
-        let mut stream_writer = StreamWriter::try_new(&mut out_bytes, &self.schema)?;
-
+    /// Extract `[offset .. offset + limit)` rows as sliced Arrow `RecordBatch`es using `O(log B)`
+    /// prefix-sum lookup and the byte-capped LRU batch cache.
+    pub(crate) fn read_slice_batches(
+        &self,
+        offset: u64,
+        limit: usize,
+    ) -> CairnResult<Vec<RecordBatch>> {
         if limit == 0 || offset >= self.total_rows || self.batch_row_counts.is_empty() {
-            stream_writer.finish()?;
-            drop(stream_writer);
-            return Ok(out_bytes);
+            return Ok(Vec::new());
         }
 
         let start_batch_idx = self.batch_row_offsets.partition_point(|&end| end <= offset);
@@ -770,6 +768,7 @@ impl ArrowPageHandle {
             .lock()
             .map_err(|_| CairnError::internal("arrow reader cache mutex poisoned"))?;
 
+        let mut out_batches = Vec::with_capacity(2);
         let mut remaining = limit;
         for batch_idx in start_batch_idx..self.batch_row_counts.len() {
             if remaining == 0 {
@@ -828,15 +827,28 @@ impl ArrowPageHandle {
             let take = available.min(remaining);
 
             if take > 0 {
-                let sliced = batch.slice(slice_start, take);
-                stream_writer.write(&sliced)?;
+                out_batches.push(batch.slice(slice_start, take));
                 remaining -= take;
             }
 
             batch_start_row = batch_end_row;
         }
 
-        drop(state);
+        Ok(out_batches)
+    }
+
+    /// Extract `[offset .. offset + limit)` rows and serialize ONLY that viewport slice
+    /// as an Arrow IPC Stream byte buffer for Tauri Binary IPC transfer.
+    ///
+    /// Uses `O(log B)` `partition_point` lookup over prefix-sum batch offsets and a byte-capped
+    /// LRU cache (`MAX_CACHED_BATCHES`, `MAX_CACHED_BATCH_BYTES`) so consecutive virtual scroll
+    /// slices serve quickly without retaining oversized wide-column batches in RAM.
+    pub fn read_slice_ipc(&self, offset: u64, limit: usize) -> CairnResult<Vec<u8>> {
+        let mut out_bytes = Vec::new();
+        let mut stream_writer = StreamWriter::try_new(&mut out_bytes, &self.schema)?;
+        for sliced in self.read_slice_batches(offset, limit)? {
+            stream_writer.write(&sliced)?;
+        }
         stream_writer.finish()?;
         drop(stream_writer);
         Ok(out_bytes)
@@ -851,128 +863,14 @@ impl ArrowPageHandle {
         writer: &mut W,
         cancel: &CancellationToken,
     ) -> CairnResult<ExportSummary> {
-        if cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
-        }
-
-        let mut cw = CountingWriter::new(writer);
-        let fields = self.schema.fields();
-        let col_names: Vec<&str> = fields.iter().map(|f| f.name().as_str()).collect();
-        let mut rows_exported: u64 = 0;
-
-        let dialect = opts.dialect.unwrap_or(SqlDialect::Ansi);
-        let sql_prefix = if format == ExportFormat::Sql {
-            let table_ident = quote_sql_identifier(
-                opts.table_name.as_deref().unwrap_or("exported_table"),
-                dialect,
-            );
-            let cols_joined = col_names
-                .iter()
-                .map(|c| quote_sql_identifier(c, dialect))
-                .collect::<Vec<_>>()
-                .join(", ");
-            Some(format!(
-                "INSERT INTO {table_ident} ({cols_joined}) VALUES ("
-            ))
-        } else {
-            None
-        };
-
-        match format {
-            ExportFormat::Csv => {
-                for (idx, name) in col_names.iter().enumerate() {
-                    if idx > 0 {
-                        cw.write_all(b",")?;
-                    }
-                    write_csv_cell(&mut cw, Some(name), opts.csv_formula_guard)?;
-                }
-                cw.write_all(b"\n")?;
-            }
-            ExportFormat::Json => {
-                cw.write_all(b"[")?;
-            }
-            ExportFormat::Ndjson | ExportFormat::Sql => {}
-        }
-
-        if self.has_batches() {
-            // Open an independent FileReader so concurrent viewport reads are not blocked.
-            let file = File::open(&self.file_path)?;
-            let reader = FileReader::try_new(file, None)?;
-
-            for batch_res in reader {
-                if cancel.is_cancelled() {
-                    return Err(CairnError::Cancelled);
-                }
-                let batch = batch_res?;
-                let num_rows = batch.num_rows();
-                let num_cols = batch.num_columns();
-
-                for row_idx in 0..num_rows {
-                    if row_idx % 512 == 0 && cancel.is_cancelled() {
-                        return Err(CairnError::Cancelled);
-                    }
-
-                    match format {
-                        ExportFormat::Csv => {
-                            for col_idx in 0..num_cols {
-                                if col_idx > 0 {
-                                    cw.write_all(b",")?;
-                                }
-                                let cell =
-                                    arrow_cell_to_text(batch.column(col_idx).as_ref(), row_idx);
-                                write_csv_cell(&mut cw, cell.as_deref(), opts.csv_formula_guard)?;
-                            }
-                            cw.write_all(b"\n")?;
-                        }
-                        ExportFormat::Json => {
-                            if rows_exported > 0 {
-                                cw.write_all(b",\n")?;
-                            } else {
-                                cw.write_all(b"\n")?;
-                            }
-                            write_arrow_row_json(&mut cw, &batch, &col_names, row_idx)?;
-                        }
-                        ExportFormat::Ndjson => {
-                            write_arrow_row_json(&mut cw, &batch, &col_names, row_idx)?;
-                            cw.write_all(b"\n")?;
-                        }
-                        ExportFormat::Sql => {
-                            if let Some(prefix) = sql_prefix.as_deref() {
-                                cw.write_all(prefix.as_bytes())?;
-                            }
-                            for col_idx in 0..num_cols {
-                                if col_idx > 0 {
-                                    cw.write_all(b", ")?;
-                                }
-                                let lit = arrow_cell_to_sql_literal(
-                                    batch.column(col_idx).as_ref(),
-                                    row_idx,
-                                    dialect,
-                                );
-                                cw.write_all(lit.as_bytes())?;
-                            }
-                            cw.write_all(b");\n")?;
-                        }
-                    }
-
-                    rows_exported = rows_exported.saturating_add(1);
-                }
-            }
-        }
-
-        if format == ExportFormat::Json {
-            if rows_exported > 0 {
-                cw.write_all(b"\n]")?;
-            } else {
-                cw.write_all(b"]")?;
-            }
-        }
-        cw.flush()?;
-
-        Ok(ExportSummary {
-            rows_exported,
-            bytes_written: cw.bytes_written,
-        })
+        export_arrow_handles_to_writer(
+            &self.schema,
+            std::slice::from_ref(&self),
+            format,
+            opts,
+            writer,
+            cancel,
+        )
     }
 
     /// Read up to `max_rows` rows from the Arrow IPC spill file as stringified cells.
@@ -1031,6 +929,532 @@ impl Drop for ArrowPageHandle {
         }
         let _ = fs::remove_file(&self.file_path);
     }
+}
+
+/// Live status snapshot of a progressive multi-segment Arrow IPC spill session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressiveSessionStatus {
+    pub session_id: Uuid,
+    pub total_rows: u64,
+    pub is_streaming: bool,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+struct ProgressiveArrowInner {
+    schema: SchemaRef,
+    segments: Vec<Arc<ArrowPageHandle>>,
+    segment_row_offsets: Vec<u64>,
+    total_rows: u64,
+    is_complete: bool,
+    elapsed_ms: u64,
+    error: Option<String>,
+}
+
+/// Multi-segment progressive Arrow IPC handle allowing Page 0 to be served immediately
+/// after the first batch is finalized on disk while subsequent segments stream in the background.
+///
+/// Concurrency, security & memory invariants:
+/// - Every segment is an immutable, finalized `0600` `ArrowPageHandle` on disk, eliminating
+///   concurrent reader/writer races on Arrow IPC file footers.
+/// - `read_slice_ipc` holds the `RwLock` only to snapshot overlapping `Arc<ArrowPageHandle>`
+///   segments and performs all disk I/O lock-free.
+/// - Inactive segment batch caches are evicted automatically when scrolling across segments so
+///   resident memory stays bounded (`<= 1..2` cached batches) even across 10,000,000+ rows.
+/// - Dropping `ProgressiveArrowHandle` cancels the producer token and deterministically unlinks
+///   every segment spill file once both session and producer drop their `Arc`s.
+pub struct ProgressiveArrowHandle {
+    pub session_id: Uuid,
+    inner: RwLock<ProgressiveArrowInner>,
+    cancel: CancellationToken,
+    started_at: Instant,
+    done_notify: Arc<Notify>,
+}
+
+impl fmt::Debug for ProgressiveArrowHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (total_rows, segs, complete) = match self.inner.read() {
+            Ok(g) => (g.total_rows, g.segments.len(), g.is_complete),
+            Err(_) => (0, 0, true),
+        };
+        f.debug_struct("ProgressiveArrowHandle")
+            .field("session_id", &self.session_id)
+            .field("total_rows", &total_rows)
+            .field("segment_count", &segs)
+            .field("is_complete", &complete)
+            .finish()
+    }
+}
+
+impl ProgressiveArrowHandle {
+    /// Construct a progressive handle seeded with its finalized first segment (Page 0 fast path).
+    pub fn from_first_segment(
+        first: ArrowPageHandle,
+        cancel: CancellationToken,
+        started_at: Instant,
+        is_complete: bool,
+    ) -> Arc<Self> {
+        let session_id = first.session_id;
+        let schema = Arc::clone(&first.schema);
+        let first_rows = first.total_rows;
+        let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut segments = Vec::new();
+        let mut segment_row_offsets = Vec::new();
+        if first_rows > 0 {
+            segments.push(Arc::new(first));
+            segment_row_offsets.push(first_rows);
+        }
+        Arc::new(Self {
+            session_id,
+            inner: RwLock::new(ProgressiveArrowInner {
+                schema,
+                segments,
+                segment_row_offsets,
+                total_rows: first_rows,
+                is_complete,
+                elapsed_ms,
+                error: None,
+            }),
+            cancel,
+            started_at,
+            done_notify: Arc::new(Notify::new()),
+        })
+    }
+
+    pub fn schema(&self) -> SchemaRef {
+        match self.inner.read() {
+            Ok(guard) => Arc::clone(&guard.schema),
+            Err(_) => Arc::new(Schema::empty()),
+        }
+    }
+
+    pub fn total_rows(&self) -> u64 {
+        self.inner.read().map(|g| g.total_rows).unwrap_or(0)
+    }
+
+    pub fn first_segment_path(&self) -> Option<PathBuf> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.segments.first().map(|s| s.file_path.clone()))
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.inner.read().map(|g| g.is_complete).unwrap_or(true)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Wait up to `timeout` for the background producer to finish or stop after cancellation.
+    /// Returns `true` if the stream is now complete/stopped.
+    pub async fn wait_stopped(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.done_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_complete() {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.is_complete();
+            }
+        }
+    }
+
+    /// Append a finalized spill segment to the session, widening session schema columns to `Utf8`
+    /// if a dynamic-affinity engine (SQLite) widened a column type in a later batch.
+    pub fn push_segment(&self, segment: ArrowPageHandle) -> CairnResult<u64> {
+        if segment.total_rows == 0 {
+            return Ok(self.total_rows());
+        }
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| CairnError::internal("progressive arrow handle rwlock poisoned"))?;
+
+        let current_fields = guard.schema.fields();
+        let seg_fields = segment.schema.fields();
+        if current_fields.len() != seg_fields.len() {
+            return Err(CairnError::protocol(format!(
+                "progressive segment column count mismatch: expected {}, got {}",
+                current_fields.len(),
+                seg_fields.len()
+            )));
+        }
+
+        if guard.schema.as_ref() != segment.schema.as_ref() {
+            let merged_fields: Vec<Field> = current_fields
+                .iter()
+                .zip(seg_fields.iter())
+                .map(|(cur, seg)| {
+                    if cur.data_type() == seg.data_type() {
+                        Field::new(cur.name(), cur.data_type().clone(), true)
+                    } else {
+                        Field::new(cur.name(), DataType::Utf8, true)
+                    }
+                })
+                .collect();
+            guard.schema = Arc::new(Schema::new(merged_fields));
+        }
+
+        let seg_rows = segment.total_rows;
+        let next_total = guard.total_rows.saturating_add(seg_rows);
+        guard.total_rows = next_total;
+        guard.segment_row_offsets.push(next_total);
+        guard.segments.push(Arc::new(segment));
+        guard.elapsed_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(next_total)
+    }
+
+    pub fn mark_complete(&self, elapsed_ms: u64) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.is_complete = true;
+            guard.elapsed_ms = elapsed_ms;
+        }
+        self.done_notify.notify_waiters();
+    }
+
+    pub fn mark_failed(&self, error: String, elapsed_ms: u64) {
+        let safe_err = Redactor::redact(&error);
+        if let Ok(mut guard) = self.inner.write() {
+            guard.is_complete = true;
+            guard.elapsed_ms = elapsed_ms;
+            guard.error = Some(safe_err);
+        }
+        self.done_notify.notify_waiters();
+    }
+
+    pub fn status(&self) -> ProgressiveSessionStatus {
+        match self.inner.read() {
+            Ok(guard) => {
+                let elapsed_ms = if guard.is_complete {
+                    guard.elapsed_ms
+                } else {
+                    u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+                };
+                ProgressiveSessionStatus {
+                    session_id: self.session_id,
+                    total_rows: guard.total_rows,
+                    is_streaming: !guard.is_complete,
+                    elapsed_ms,
+                    error: guard.error.clone(),
+                }
+            }
+            Err(_) => ProgressiveSessionStatus {
+                session_id: self.session_id,
+                total_rows: 0,
+                is_streaming: false,
+                elapsed_ms: 0,
+                error: Some("internal state lock error".to_string()),
+            },
+        }
+    }
+
+    /// Evict cached Arrow batches and close open file descriptors across every segment.
+    pub fn evict_cache(&self) {
+        let segments: Vec<Arc<ArrowPageHandle>> = match self.inner.read() {
+            Ok(guard) => guard.segments.clone(),
+            Err(_) => return,
+        };
+        for seg in segments {
+            seg.evict_cache();
+        }
+    }
+
+    /// Snapshot finalized segments for full-column statistics once streaming has completed.
+    pub(crate) fn snapshot_for_stats(&self) -> CairnResult<(SchemaRef, Vec<Arc<ArrowPageHandle>>)> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| CairnError::internal("progressive arrow handle rwlock poisoned"))?;
+        if !guard.is_complete {
+            return Err(CairnError::invalid_input(
+                "Result set is still streaming; wait for completion or stop streaming before computing full-column statistics",
+            ));
+        }
+        Ok((Arc::clone(&guard.schema), guard.segments.clone()))
+    }
+
+    /// Extract `[offset .. offset + limit)` rows across finalized segments as an Arrow IPC Stream.
+    ///
+    /// Lock-free during disk I/O and automatically evicts untouched segment caches when the
+    /// session spans > 2 segments so resident RAM stays bounded across 10M+ row results.
+    pub fn read_slice_ipc(&self, offset: u64, limit: usize) -> CairnResult<Vec<u8>> {
+        let (schema, slices, evict_candidates) = {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| CairnError::internal("progressive arrow handle rwlock poisoned"))?;
+            let schema = Arc::clone(&guard.schema);
+            if limit == 0 || offset >= guard.total_rows || guard.segments.is_empty() {
+                (schema, Vec::new(), Vec::new())
+            } else {
+                let start_seg = guard
+                    .segment_row_offsets
+                    .partition_point(|&end| end <= offset);
+                let mut seg_start_row = if start_seg == 0 {
+                    0
+                } else {
+                    guard.segment_row_offsets[start_seg - 1]
+                };
+                let mut remaining = limit;
+                let mut slices = Vec::with_capacity(2);
+                let mut touched_end = start_seg;
+
+                for seg_idx in start_seg..guard.segments.len() {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let seg_end_row = guard.segment_row_offsets[seg_idx];
+                    let local_offset = offset.saturating_sub(seg_start_row);
+                    let seg_handle = Arc::clone(&guard.segments[seg_idx]);
+                    let avail = usize::try_from(seg_handle.total_rows.saturating_sub(local_offset))
+                        .unwrap_or(usize::MAX);
+                    let take = avail.min(remaining);
+                    if take > 0 {
+                        slices.push((seg_handle, local_offset, take));
+                        remaining -= take;
+                    }
+                    touched_end = seg_idx + 1;
+                    seg_start_row = seg_end_row;
+                }
+
+                let evict_candidates: Vec<Arc<ArrowPageHandle>> = if guard.segments.len() > 2 {
+                    guard
+                        .segments
+                        .iter()
+                        .enumerate()
+                        .filter(|&(idx, _)| idx < start_seg || idx >= touched_end)
+                        .map(|(_, seg)| Arc::clone(seg))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                (schema, slices, evict_candidates)
+            }
+        };
+
+        for old_seg in evict_candidates {
+            old_seg.evict_cache();
+        }
+
+        let mut out_bytes = Vec::new();
+        let mut stream_writer = StreamWriter::try_new(&mut out_bytes, &schema)?;
+        for (seg_handle, local_offset, take) in slices {
+            for batch in seg_handle.read_slice_batches(local_offset, take)? {
+                let normalized = widen_batch_to_target_schema(&batch, &schema)?;
+                stream_writer.write(&normalized)?;
+            }
+        }
+        stream_writer.finish()?;
+        drop(stream_writer);
+        Ok(out_bytes)
+    }
+
+    /// Stream the ENTIRE completed progressive session across all segments in O(1) memory.
+    pub fn export_to_writer<W: Write>(
+        &self,
+        format: ExportFormat,
+        opts: &ExportOptions,
+        writer: &mut W,
+        cancel: &CancellationToken,
+    ) -> CairnResult<ExportSummary> {
+        let (schema, segments) = {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| CairnError::internal("progressive arrow handle rwlock poisoned"))?;
+            if !guard.is_complete {
+                return Err(CairnError::invalid_input(
+                    "Result set is still streaming; wait for completion or stop streaming before exporting all rows",
+                ));
+            }
+            (Arc::clone(&guard.schema), guard.segments.clone())
+        };
+        let refs: Vec<&ArrowPageHandle> = segments.iter().map(Arc::as_ref).collect();
+        export_arrow_handles_to_writer(&schema, &refs, format, opts, writer, cancel)
+    }
+}
+
+impl Drop for ProgressiveArrowHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.done_notify.notify_waiters();
+    }
+}
+
+fn widen_batch_to_target_schema(
+    batch: &RecordBatch,
+    target_schema: &SchemaRef,
+) -> CairnResult<RecordBatch> {
+    if batch.schema().as_ref() == target_schema.as_ref() {
+        return Ok(batch.clone());
+    }
+    let row_count = batch.num_rows();
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
+    for (col_idx, target_field) in target_schema.fields().iter().enumerate() {
+        let col = batch.column(col_idx);
+        if col.data_type() == target_field.data_type() {
+            arrays.push(Arc::clone(col));
+        } else {
+            let mut builder = StringBuilder::with_capacity(row_count, row_count.saturating_mul(16));
+            for row_idx in 0..row_count {
+                match arrow_cell_to_text(col.as_ref(), row_idx) {
+                    Some(text) => builder.append_value(text),
+                    None => builder.append_null(),
+                }
+            }
+            arrays.push(Arc::new(builder.finish()));
+        }
+    }
+    Ok(RecordBatch::try_new(Arc::clone(target_schema), arrays)?)
+}
+
+fn export_arrow_handles_to_writer<W: Write>(
+    schema: &SchemaRef,
+    handles: &[&ArrowPageHandle],
+    format: ExportFormat,
+    opts: &ExportOptions,
+    writer: &mut W,
+    cancel: &CancellationToken,
+) -> CairnResult<ExportSummary> {
+    if cancel.is_cancelled() {
+        return Err(CairnError::Cancelled);
+    }
+
+    let mut cw = CountingWriter::new(writer);
+    let fields = schema.fields();
+    let col_names: Vec<&str> = fields.iter().map(|f| f.name().as_str()).collect();
+    let mut rows_exported: u64 = 0;
+
+    let dialect = opts.dialect.unwrap_or(SqlDialect::Ansi);
+    let sql_prefix = if format == ExportFormat::Sql {
+        let table_ident = quote_sql_identifier(
+            opts.table_name.as_deref().unwrap_or("exported_table"),
+            dialect,
+        );
+        let cols_joined = col_names
+            .iter()
+            .map(|c| quote_sql_identifier(c, dialect))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "INSERT INTO {table_ident} ({cols_joined}) VALUES ("
+        ))
+    } else {
+        None
+    };
+
+    match format {
+        ExportFormat::Csv => {
+            for (idx, name) in col_names.iter().enumerate() {
+                if idx > 0 {
+                    cw.write_all(b",")?;
+                }
+                write_csv_cell(&mut cw, Some(name), opts.csv_formula_guard)?;
+            }
+            cw.write_all(b"\n")?;
+        }
+        ExportFormat::Json => {
+            cw.write_all(b"[")?;
+        }
+        ExportFormat::Ndjson | ExportFormat::Sql => {}
+    }
+
+    for handle in handles {
+        if !handle.has_batches() {
+            continue;
+        }
+        let file = File::open(&handle.file_path)?;
+        let reader = FileReader::try_new(file, None)?;
+
+        for batch_res in reader {
+            if cancel.is_cancelled() {
+                return Err(CairnError::Cancelled);
+            }
+            let raw_batch = batch_res?;
+            let batch = widen_batch_to_target_schema(&raw_batch, schema)?;
+            let num_rows = batch.num_rows();
+            let num_cols = batch.num_columns();
+
+            for row_idx in 0..num_rows {
+                if row_idx % 512 == 0 && cancel.is_cancelled() {
+                    return Err(CairnError::Cancelled);
+                }
+
+                match format {
+                    ExportFormat::Csv => {
+                        for col_idx in 0..num_cols {
+                            if col_idx > 0 {
+                                cw.write_all(b",")?;
+                            }
+                            let cell = arrow_cell_to_text(batch.column(col_idx).as_ref(), row_idx);
+                            write_csv_cell(&mut cw, cell.as_deref(), opts.csv_formula_guard)?;
+                        }
+                        cw.write_all(b"\n")?;
+                    }
+                    ExportFormat::Json => {
+                        if rows_exported > 0 {
+                            cw.write_all(b",\n")?;
+                        } else {
+                            cw.write_all(b"\n")?;
+                        }
+                        write_arrow_row_json(&mut cw, &batch, &col_names, row_idx)?;
+                    }
+                    ExportFormat::Ndjson => {
+                        write_arrow_row_json(&mut cw, &batch, &col_names, row_idx)?;
+                        cw.write_all(b"\n")?;
+                    }
+                    ExportFormat::Sql => {
+                        if let Some(prefix) = sql_prefix.as_deref() {
+                            cw.write_all(prefix.as_bytes())?;
+                        }
+                        for col_idx in 0..num_cols {
+                            if col_idx > 0 {
+                                cw.write_all(b", ")?;
+                            }
+                            let lit = arrow_cell_to_sql_literal(
+                                batch.column(col_idx).as_ref(),
+                                row_idx,
+                                dialect,
+                            );
+                            cw.write_all(lit.as_bytes())?;
+                        }
+                        cw.write_all(b");\n")?;
+                    }
+                }
+
+                rows_exported = rows_exported.saturating_add(1);
+            }
+        }
+    }
+
+    if format == ExportFormat::Json {
+        if rows_exported > 0 {
+            cw.write_all(b"\n]")?;
+        } else {
+            cw.write_all(b"]")?;
+        }
+    }
+    cw.flush()?;
+
+    Ok(ExportSummary {
+        rows_exported,
+        bytes_written: cw.bytes_written,
+    })
 }
 
 /// Incremental writer spilling JSON documents to a `0600` NDJSON file plus an O(1) offset index.

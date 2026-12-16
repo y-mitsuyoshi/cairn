@@ -174,6 +174,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::export_result_to_file,
             commands::cancel_query,
             commands::close_result_session,
+            commands::get_result_session_status,
             commands::list_query_history,
             commands::clear_query_history,
             commands::list_saved_queries,

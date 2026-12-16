@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use cairn_core::{
-    diff_schemas, split_statements, ColumnMeta, EngineId, EnvironmentTag, ExecutionContext,
-    ExportFormat, ExportOptions, ForeignKeyMeta, IndexMeta, NdjsonPageWriter, RelationalDriver,
-    RelationalExecutionOutcome, RelationalSchema, SchemaDiffOptions, SchemaNamespace, SecretString,
-    SqlDialect, StatementKind, TableMeta,
+    diff_schemas, split_statements, ColumnMeta, DataSourceDriver, EngineId, EnvironmentTag,
+    ExecutionContext, ExportFormat, ExportOptions, ForeignKeyMeta, IndexMeta, NdjsonPageWriter,
+    ProgressiveExecutionOutcome, RelationalDriver, RelationalExecutionOutcome, RelationalSchema,
+    SchemaDiffOptions, SchemaNamespace, SecretString, SqlDialect, StatementKind, TableMeta,
 };
 use cairn_drivers_sql::{PostgresConnectOptions, PostgresDriver, SqliteDriver, TlsConfig};
 use rusqlite::Connection;
@@ -193,6 +193,282 @@ fn bench_sqlite_cairn(
 
         println!(
             "SQLITE_CAIRN rows={total_rows} query_spill_ms={query_ms:.1} spill_file_mib={spill_size_mib:.2} page0_bytes={} p0_ms={p0_ms:.3} mid_ms={mid_ms:.3} last_ms={last_ms:.3} seek100_avg_ms={avg_seek:.3} seek100_p50_ms={p50_seek:.3} seek100_p95_ms={p95_seek:.3} rss_start_mib={rss_start:.2} rss_after_spill_mib={rss_after_spill:.2} rss_after_seeks_mib={rss_after_seeks:.2} rss_after_drop_mib={rss_after_drop:.2} hwm_after_spill_mib={hwm_after_spill:.2} hwm_peak_mib={hwm_peak:.2} spill_unlinked={unlinked}",
+            page0.len()
+        );
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+}
+
+fn bench_sqlite_progressive_db(db_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()?;
+
+    rt.block_on(async move {
+        let spill_dir = tempfile::tempdir()?;
+        let rss_start = rss_mib();
+        let driver = SqliteDriver::open_file(db_path, true, Some(spill_dir.path().to_path_buf()))?;
+        let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, true);
+
+        let t0 = Instant::now();
+        let outcome = driver
+            .execute_query_progressive(&ctx, "SELECT * FROM orders")
+            .await?;
+        let meta_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let handle = match outcome {
+            ProgressiveExecutionOutcome::Streaming { handle, .. } => handle,
+            ProgressiveExecutionOutcome::Complete(_) => {
+                return Err("expected ProgressiveExecutionOutcome::Streaming for large table".into());
+            }
+        };
+
+        let page0 = handle.read_slice_ipc(0, 200)?;
+        let ttfr_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let rows_at_ttfr = handle.total_rows();
+        let rss_at_ttfr = rss_mib();
+
+        let completed = handle.wait_stopped(Duration::from_secs(120)).await;
+        let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let total_rows = handle.total_rows();
+
+        let t_tail = Instant::now();
+        let _tail = handle.read_slice_ipc(total_rows.saturating_sub(200), 200)?;
+        let tail_ms = t_tail.elapsed().as_secs_f64() * 1000.0;
+
+        let hwm_peak = hwm_mib();
+        let rss_after = rss_mib();
+        drop(handle);
+        let pid_dir = cairn_core::pid_spill_dir(spill_dir.path());
+        let leaked = if pid_dir.exists() {
+            fs::read_dir(&pid_dir)?
+                .filter_map(Result::ok)
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("arrow"))
+                .count()
+        } else {
+            0
+        };
+
+        println!(
+            "SQLITE_PROGRESSIVE_DB rows={total_rows} completed={completed} meta_ms={meta_ms:.2} ttfr_page0_ms={ttfr_ms:.2} rows_at_ttfr={rows_at_ttfr} page0_bytes={} full_spill_ms={full_ms:.1} tail_seek_ms={tail_ms:.3} rss_start_mib={rss_start:.2} rss_at_ttfr_mib={rss_at_ttfr:.2} rss_after_mib={rss_after:.2} hwm_peak_mib={hwm_peak:.2} leaked_files={leaked}",
+            page0.len()
+        );
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+}
+
+fn bench_sqlite_progressive_cte(rows: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()?;
+
+    rt.block_on(async move {
+        let spill_dir = tempfile::tempdir()?;
+        let rss_start = rss_mib();
+        let driver = SqliteDriver::open_in_memory(true, Some(spill_dir.path().to_path_buf()))?;
+        let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, true);
+        let sql = format!(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < {rows}) \
+             SELECT x AS id, (x % 50000) + 1 AS customer_id, 'paid' AS status, \
+                    'ap-northeast-1' AS region, (x % 9999) * 1.25 AS amount, \
+                    'note-' || (x % 1000) AS note FROM cnt"
+        );
+
+        let t0 = Instant::now();
+        let outcome = driver.execute_query_progressive(&ctx, &sql).await?;
+        let meta_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let handle = match outcome {
+            ProgressiveExecutionOutcome::Streaming { handle, .. } => handle,
+            ProgressiveExecutionOutcome::Complete(_) => {
+                return Err("expected ProgressiveExecutionOutcome::Streaming".into());
+            }
+        };
+
+        let page0 = handle.read_slice_ipc(0, 200)?;
+        let ttfr_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let rows_at_ttfr = handle.total_rows();
+        let rss_at_ttfr = rss_mib();
+
+        let completed = handle.wait_stopped(Duration::from_secs(300)).await;
+        let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let total_rows = handle.total_rows();
+
+        let t_mid = Instant::now();
+        let _mid = handle.read_slice_ipc(total_rows / 2, 200)?;
+        let mid_ms = t_mid.elapsed().as_secs_f64() * 1000.0;
+
+        let t_tail = Instant::now();
+        let _tail = handle.read_slice_ipc(total_rows.saturating_sub(200), 200)?;
+        let tail_ms = t_tail.elapsed().as_secs_f64() * 1000.0;
+
+        let hwm_peak = hwm_mib();
+        let rss_after = rss_mib();
+        drop(handle);
+        let pid_dir = cairn_core::pid_spill_dir(spill_dir.path());
+        let leaked = if pid_dir.exists() {
+            fs::read_dir(&pid_dir)?
+                .filter_map(Result::ok)
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("arrow"))
+                .count()
+        } else {
+            0
+        };
+
+        println!(
+            "SQLITE_PROGRESSIVE_CTE rows={total_rows} completed={completed} meta_ms={meta_ms:.2} ttfr_page0_ms={ttfr_ms:.2} rows_at_ttfr={rows_at_ttfr} page0_bytes={} full_spill_ms={full_ms:.1} mid_seek_ms={mid_ms:.3} tail_seek_ms={tail_ms:.3} rss_start_mib={rss_start:.2} rss_at_ttfr_mib={rss_at_ttfr:.2} rss_after_mib={rss_after:.2} hwm_peak_mib={hwm_peak:.2} leaked_files={leaked}",
+            page0.len()
+        );
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+}
+
+fn bench_postgres_progressive_table(
+    host: &str,
+    port: u16,
+    user: &str,
+    pass: &str,
+    db: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()?;
+
+    rt.block_on(async move {
+        let spill_dir = tempfile::tempdir()?;
+        let rss_start = rss_mib();
+        let opts = PostgresConnectOptions {
+            engine: EngineId::Postgres,
+            host: host.to_string(),
+            port,
+            database: db.to_string(),
+            username: user.to_string(),
+            password: Some(SecretString::new(pass)),
+            read_only: true,
+            tls: TlsConfig::default(),
+            spill_dir: Some(spill_dir.path().to_path_buf()),
+            connect_timeout: Some(Duration::from_secs(10)),
+        };
+        let driver = PostgresDriver::connect(opts, None).await?;
+        let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, true);
+
+        let t0 = Instant::now();
+        let outcome = driver
+            .execute_query_progressive(&ctx, "SELECT * FROM bench_orders")
+            .await?;
+        let meta_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let handle = match outcome {
+            ProgressiveExecutionOutcome::Streaming { handle, .. } => handle,
+            ProgressiveExecutionOutcome::Complete(_) => {
+                return Err("expected ProgressiveExecutionOutcome::Streaming".into());
+            }
+        };
+
+        let page0 = handle.read_slice_ipc(0, 200)?;
+        let ttfr_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let rows_at_ttfr = handle.total_rows();
+        let rss_at_ttfr = rss_mib();
+
+        let completed = handle.wait_stopped(Duration::from_secs(300)).await;
+        let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let total_rows = handle.total_rows();
+        let status = handle.status();
+
+        let t_tail = Instant::now();
+        let _tail = handle.read_slice_ipc(total_rows.saturating_sub(200), 200)?;
+        let tail_ms = t_tail.elapsed().as_secs_f64() * 1000.0;
+
+        let hwm_peak = hwm_mib();
+        let rss_after = rss_mib();
+        drop(handle);
+        let _ = driver.disconnect().await;
+
+        println!(
+            "POSTGRES_PROGRESSIVE_TABLE rows={total_rows} completed={completed} err={:?} meta_ms={meta_ms:.2} ttfr_page0_ms={ttfr_ms:.2} rows_at_ttfr={rows_at_ttfr} page0_bytes={} full_spill_ms={full_ms:.1} tail_seek_ms={tail_ms:.3} rss_start_mib={rss_start:.2} rss_at_ttfr_mib={rss_at_ttfr:.2} rss_after_mib={rss_after:.2} hwm_peak_mib={hwm_peak:.2}",
+            status.error,
+            page0.len()
+        );
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+}
+
+fn bench_postgres_progressive(
+    host: &str,
+    port: u16,
+    user: &str,
+    pass: &str,
+    db: &str,
+    rows: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()?;
+
+    rt.block_on(async move {
+        let spill_dir = tempfile::tempdir()?;
+        let rss_start = rss_mib();
+        let opts = PostgresConnectOptions {
+            engine: EngineId::Postgres,
+            host: host.to_string(),
+            port,
+            database: db.to_string(),
+            username: user.to_string(),
+            password: Some(SecretString::new(pass)),
+            read_only: true,
+            tls: TlsConfig::default(),
+            spill_dir: Some(spill_dir.path().to_path_buf()),
+            connect_timeout: Some(Duration::from_secs(10)),
+        };
+        let driver = PostgresDriver::connect(opts, None).await?;
+        let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, true);
+        let sql = format!(
+            "SELECT g::bigint AS id, ((g % 50000) + 1)::bigint AS customer_id, \
+                    'paid'::text AS status, 'ap-northeast-1'::text AS region, \
+                    ((g % 9999) * 1.25)::double precision AS amount, \
+                    ('note-' || (g % 1000))::text AS note \
+             FROM generate_series(1, {rows}) AS g"
+        );
+
+        let t0 = Instant::now();
+        let outcome = driver.execute_query_progressive(&ctx, &sql).await?;
+        let meta_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let handle = match outcome {
+            ProgressiveExecutionOutcome::Streaming { handle, .. } => handle,
+            ProgressiveExecutionOutcome::Complete(_) => {
+                return Err("expected ProgressiveExecutionOutcome::Streaming".into());
+            }
+        };
+
+        let page0 = handle.read_slice_ipc(0, 200)?;
+        let ttfr_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let rows_at_ttfr = handle.total_rows();
+        let rss_at_ttfr = rss_mib();
+
+        let completed = handle.wait_stopped(Duration::from_secs(300)).await;
+        let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let total_rows = handle.total_rows();
+
+        let t_tail = Instant::now();
+        let _tail = handle.read_slice_ipc(total_rows.saturating_sub(200), 200)?;
+        let tail_ms = t_tail.elapsed().as_secs_f64() * 1000.0;
+
+        let hwm_peak = hwm_mib();
+        let rss_after = rss_mib();
+        drop(handle);
+        let _ = driver.disconnect().await;
+
+        println!(
+            "POSTGRES_PROGRESSIVE rows={total_rows} completed={completed} meta_ms={meta_ms:.2} ttfr_page0_ms={ttfr_ms:.2} rows_at_ttfr={rows_at_ttfr} page0_bytes={} full_spill_ms={full_ms:.1} tail_seek_ms={tail_ms:.3} rss_start_mib={rss_start:.2} rss_at_ttfr_mib={rss_at_ttfr:.2} rss_after_mib={rss_after:.2} hwm_peak_mib={hwm_peak:.2}",
             page0.len()
         );
         Ok::<(), Box<dyn std::error::Error>>(())
@@ -980,6 +1256,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("--bench-sqlite-naive") => {
             let db = PathBuf::from(args.get(2).ok_or("missing db path")?);
             bench_sqlite_naive(&db)?;
+        }
+        Some("--bench-sqlite-progressive-db") => {
+            let db = PathBuf::from(args.get(2).ok_or("missing db path")?);
+            bench_sqlite_progressive_db(&db)?;
+        }
+        Some("--bench-sqlite-progressive-cte") => {
+            let rows: usize = args
+                .get(2)
+                .map_or(10_000_000, |s| s.parse().unwrap_or(10_000_000));
+            bench_sqlite_progressive_cte(rows)?;
+        }
+        Some("--bench-postgres-progressive-table") => {
+            let host = args.get(2).ok_or("missing host")?;
+            let port: u16 = args.get(3).ok_or("missing port")?.parse()?;
+            let user = args.get(4).ok_or("missing user")?;
+            let pass = args.get(5).ok_or("missing password")?;
+            let db = args.get(6).ok_or("missing db")?;
+            bench_postgres_progressive_table(host, port, user, pass, db)?;
+        }
+        Some("--bench-postgres-progressive") => {
+            let host = args.get(2).ok_or("missing host")?;
+            let port: u16 = args.get(3).ok_or("missing port")?.parse()?;
+            let user = args.get(4).ok_or("missing user")?;
+            let pass = args.get(5).ok_or("missing password")?;
+            let db = args.get(6).ok_or("missing db")?;
+            let rows: usize = args
+                .get(7)
+                .map_or(10_000_000, |s| s.parse().unwrap_or(10_000_000));
+            bench_postgres_progressive(host, port, user, pass, db, rows)?;
         }
         Some("--setup-wide") => {
             let db = PathBuf::from(args.get(2).ok_or("missing db path")?);

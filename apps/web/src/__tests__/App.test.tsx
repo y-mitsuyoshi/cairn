@@ -702,9 +702,9 @@ describe("cairn Landing Page (App.tsx)", () => {
     }
   });
 
-  it("ships up-to-date v0.2.0 FALLBACK_MANIFEST with Microsoft Store URL and preserves OS badge for Linux/macOS", () => {
-    expect(FALLBACK_MANIFEST.version).toBe("0.2.0");
-    expect(FALLBACK_MANIFEST.tag).toBe("v0.2.0");
+  it("ships up-to-date v0.3.0 FALLBACK_MANIFEST with Microsoft Store URL and preserves OS badge for Linux/macOS", () => {
+    expect(FALLBACK_MANIFEST.version).toBe("0.3.0");
+    expect(FALLBACK_MANIFEST.tag).toBe("v0.3.0");
     expect(FALLBACK_MANIFEST.microsoftStoreUrl).toBe(
       "https://apps.microsoft.com/detail/9NBF1X9TBDKD",
     );

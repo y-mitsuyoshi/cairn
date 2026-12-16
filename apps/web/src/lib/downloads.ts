@@ -52,7 +52,7 @@ const DEFAULT_WINDOWS_PLATFORM: PlatformDownload = {
   filename: "cairn-windows-x64-setup.exe",
   url: "/download/cairn-windows-x64-setup.exe",
   versionedUrl:
-    "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-windows-x64-setup.exe",
+    "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.0/cairn-windows-x64-setup.exe",
   sizeBytes: 0,
   sha256: "",
   osRequirement: "Windows 10 / 11 (64-bit)",
@@ -62,12 +62,12 @@ const DEFAULT_WINDOWS_PLATFORM: PlatformDownload = {
 export const FALLBACK_MANIFEST: DownloadsManifest = {
   schemaVersion: 1,
   product: "cairn",
-  version: "0.2.0",
-  tag: "v0.2.0",
+  version: "0.3.0",
+  tag: "v0.3.0",
   channel: "stable",
-  releaseDate: "2026-12-14T00:00:00Z",
+  releaseDate: "2026-12-16T00:00:00Z",
   repository: "y-mitsuyoshi/cairn",
-  releaseNotesUrl: "https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.2.0",
+  releaseNotesUrl: "https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.3.0",
   checksumsUrl: "/SHA256SUMS.txt",
   microsoftStoreUrl: "https://apps.microsoft.com/detail/9NBF1X9TBDKD",
   signed: {
@@ -86,7 +86,7 @@ export const FALLBACK_MANIFEST: DownloadsManifest = {
       filename: "cairn-windows-x64.msi",
       url: "/download/cairn-windows-x64.msi",
       versionedUrl:
-        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-windows-x64.msi",
+        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.0/cairn-windows-x64.msi",
       sizeBytes: 0,
       sha256: "",
       osRequirement: "Windows 10 / 11 (64-bit)",
@@ -101,7 +101,7 @@ export const FALLBACK_MANIFEST: DownloadsManifest = {
       filename: "cairn-macos-arm64.dmg",
       url: "/download/cairn-macos-arm64.dmg",
       versionedUrl:
-        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-macos-arm64.dmg",
+        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.0/cairn-macos-arm64.dmg",
       sizeBytes: 0,
       sha256: "",
       osRequirement: "macOS 12.0+ (Apple Silicon)",
@@ -116,7 +116,7 @@ export const FALLBACK_MANIFEST: DownloadsManifest = {
       filename: "cairn-linux-x64.deb",
       url: "/download/cairn-linux-x64.deb",
       versionedUrl:
-        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-linux-x64.deb",
+        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.0/cairn-linux-x64.deb",
       sizeBytes: 0,
       sha256: "",
       osRequirement: "Ubuntu 22.04+ / Debian 12+ (x86_64)",
@@ -131,7 +131,7 @@ export const FALLBACK_MANIFEST: DownloadsManifest = {
       filename: "cairn-linux-x64.AppImage",
       url: "/download/cairn-linux-x64.AppImage",
       versionedUrl:
-        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.2.0/cairn-linux-x64.AppImage",
+        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.0/cairn-linux-x64.AppImage",
       sizeBytes: 0,
       sha256: "",
       osRequirement: "Linux x86_64 (FUSE2)",

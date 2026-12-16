@@ -85,9 +85,9 @@ pub use driver::{
     CollectionMeta, ColumnMeta, ColumnSummary, ConnectionConfig, DataSourceDriver, DocumentDriver,
     DocumentExecutionOutcome, DocumentQuerySpec, EngineId, ForeignKeyMeta, HealthStatus, IndexMeta,
     KeyValueDriver, KvCommandOutcome, KvKeySummary, KvScanPage, KvTopology, KvValueEntry,
-    KvValueType, Paradigm, QueryResultMeta, RelationalDriver, RelationalExecutionOutcome,
-    RelationalSchema, SchemaNamespace, ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry,
-    SqlDialect, TableInfoSummary, TableMeta,
+    KvValueType, Paradigm, ProgressiveExecutionOutcome, QueryResultMeta, RelationalDriver,
+    RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, ServerMetricItem,
+    ServerMetricsSnapshot, ServerProcessEntry, SqlDialect, TableInfoSummary, TableMeta,
 };
 pub use error::{CairnError, CairnResult};
 pub use explain::{
@@ -125,7 +125,8 @@ pub use pager::{
     default_spill_dir, ensure_spill_dir, is_safe_windows_principal, is_symlink_or_reparse_point,
     needs_csv_formula_guard, parse_windows_whoami_sid, pid_spill_dir, sweep_orphan_spill_files,
     validate_windows_system_root, ArrowPageHandle, ArrowPageWriter, ExportFormat, ExportOptions,
-    ExportSummary, NdjsonPageHandle, NdjsonPageWriter,
+    ExportSummary, NdjsonPageHandle, NdjsonPageWriter, ProgressiveArrowHandle,
+    ProgressiveSessionStatus,
 };
 pub use params::{
     bind_query_params, extract_query_params, ParamBindValue, ParamStyle, QueryParamSpec,

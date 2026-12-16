@@ -8,9 +8,10 @@ use std::sync::{Arc, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairn_core::{
-    default_spill_dir, ArrowPageHandle, AuditSink, CairnResult, CloudTokenCache,
-    CredentialProvider, DataSourceDriver, DefaultSafetyPolicy, EnvironmentTag,
-    MemoryCredentialProvider, NdjsonPageHandle, PreExecutionPolicy, Redactor, SecretString,
+    default_spill_dir, ArrowPageHandle, AuditSink, CairnResult, CloudTokenCache, ColumnStats,
+    CredentialProvider, DataSourceDriver, DefaultSafetyPolicy, EnvironmentTag, ExportFormat,
+    ExportOptions, ExportSummary, MemoryCredentialProvider, NdjsonPageHandle, PreExecutionPolicy,
+    ProgressiveArrowHandle, ProgressiveSessionStatus, Redactor, SecretString,
 };
 use cairn_store::{KeyringCredentialProvider, Store, StoreAuditSink};
 use tokio::sync::RwLock;
@@ -114,10 +115,92 @@ pub struct ActiveConnection {
     pub driver: Arc<dyn DataSourceDriver>,
 }
 
+/// Unified Arrow IPC result session supporting both completed single-file handles
+/// and live multi-segment progressive handles.
+#[derive(Clone, Debug)]
+pub enum ArrowSession {
+    Static(Arc<ArrowPageHandle>),
+    Progressive(Arc<ProgressiveArrowHandle>),
+}
+
+impl ArrowSession {
+    pub fn session_id(&self) -> Uuid {
+        match self {
+            Self::Static(h) => h.session_id,
+            Self::Progressive(h) => h.session_id,
+        }
+    }
+
+    pub fn primary_file_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Static(h) => Some(h.file_path.clone()),
+            Self::Progressive(h) => h.first_segment_path(),
+        }
+    }
+
+    pub fn read_slice_ipc(&self, offset: u64, limit: usize) -> CairnResult<Vec<u8>> {
+        match self {
+            Self::Static(h) => h.read_slice_ipc(offset, limit),
+            Self::Progressive(h) => h.read_slice_ipc(offset, limit),
+        }
+    }
+
+    pub fn export_to_writer<W: std::io::Write>(
+        &self,
+        format: ExportFormat,
+        opts: &ExportOptions,
+        writer: &mut W,
+        cancel: &CancellationToken,
+    ) -> CairnResult<ExportSummary> {
+        match self {
+            Self::Static(h) => h.export_to_writer(format, opts, writer, cancel),
+            Self::Progressive(h) => h.export_to_writer(format, opts, writer, cancel),
+        }
+    }
+
+    pub fn compute_column_stats(
+        &self,
+        column_index: usize,
+        top_k: usize,
+        cancel: &CancellationToken,
+    ) -> CairnResult<ColumnStats> {
+        match self {
+            Self::Static(h) => h.compute_column_stats(column_index, top_k, cancel),
+            Self::Progressive(h) => h.compute_column_stats(column_index, top_k, cancel),
+        }
+    }
+
+    pub fn evict_cache(&self) {
+        match self {
+            Self::Static(h) => h.evict_cache(),
+            Self::Progressive(h) => h.evict_cache(),
+        }
+    }
+
+    pub fn cancel(&self) {
+        if let Self::Progressive(h) = self {
+            h.cancel();
+        }
+    }
+
+    pub fn status(&self) -> ProgressiveSessionStatus {
+        match self {
+            Self::Static(h) => ProgressiveSessionStatus {
+                session_id: h.session_id,
+                total_rows: h.total_rows,
+                is_streaming: false,
+                elapsed_ms: 0,
+                error: None,
+            },
+            Self::Progressive(h) => h.status(),
+        }
+    }
+}
+
 /// Thread-safe application state wired through open-core DI trait hooks.
 pub struct AppState {
     pub connections: RwLock<HashMap<Uuid, ActiveConnection>>,
-    pub result_sessions: RwLock<HashMap<Uuid, Arc<ArrowPageHandle>>>,
+    pub result_sessions: RwLock<HashMap<Uuid, ArrowSession>>,
     pub ndjson_sessions: RwLock<HashMap<Uuid, Arc<NdjsonPageHandle>>>,
     pub result_session_last_used: RwLock<HashMap<Uuid, (Instant, u64)>>,
     pub ndjson_session_last_used: RwLock<HashMap<Uuid, (Instant, u64)>>,
@@ -126,9 +209,9 @@ pub struct AppState {
     max_ndjson_sessions: usize,
     result_session_idle_ttl: Duration,
     pub session_owners: RwLock<HashMap<Uuid, Uuid>>,
-    pub active_cancels: RwLock<HashMap<Uuid, CancellationToken>>,
-    pub cancel_owners: RwLock<HashMap<Uuid, Uuid>>,
-    pub tracked_operations: RwLock<HashMap<Uuid, TrackedOperation>>,
+    pub active_cancels: Arc<RwLock<HashMap<Uuid, CancellationToken>>>,
+    pub cancel_owners: Arc<RwLock<HashMap<Uuid, Uuid>>>,
+    pub tracked_operations: Arc<RwLock<HashMap<Uuid, TrackedOperation>>>,
     pub cloud_tokens: Arc<CloudTokenCache>,
     pub azure_device_flows: RwLock<HashMap<Uuid, PendingAzureDeviceFlow>>,
     pub credentials: Arc<dyn CredentialProvider>,
@@ -163,9 +246,9 @@ impl AppState {
             max_ndjson_sessions: MAX_LIVE_NDJSON_SESSIONS,
             result_session_idle_ttl: RESULT_SESSION_IDLE_TTL,
             session_owners: RwLock::new(HashMap::new()),
-            active_cancels: RwLock::new(HashMap::new()),
-            cancel_owners: RwLock::new(HashMap::new()),
-            tracked_operations: RwLock::new(HashMap::new()),
+            active_cancels: Arc::new(RwLock::new(HashMap::new())),
+            cancel_owners: Arc::new(RwLock::new(HashMap::new())),
+            tracked_operations: Arc::new(RwLock::new(HashMap::new())),
             cloud_tokens: Arc::new(CloudTokenCache::new()),
             azure_device_flows: RwLock::new(HashMap::new()),
             credentials,
@@ -276,7 +359,7 @@ impl AppState {
     }
 
     /// Look up an active Arrow result session and refresh its LRU access timestamp.
-    pub async fn get_arrow_session(&self, session_id: Uuid) -> Option<Arc<ArrowPageHandle>> {
+    pub async fn get_arrow_session(&self, session_id: Uuid) -> Option<ArrowSession> {
         let handle = {
             let sessions = self.result_sessions.read().await;
             sessions.get(&session_id).cloned()
@@ -349,6 +432,9 @@ impl AppState {
                     }
                 }
             }
+            for h in &dropped_handles {
+                h.cancel();
+            }
             drop(dropped_handles);
         }
 
@@ -378,13 +464,9 @@ impl AppState {
         evicted_count
     }
 
-    pub async fn register_arrow_session(
-        &self,
-        connection_id: Uuid,
-        handle: ArrowPageHandle,
-    ) -> Uuid {
+    async fn register_arrow_session_entry(&self, connection_id: Uuid, entry: ArrowSession) -> Uuid {
         let _ = self.evict_idle_result_sessions().await;
-        let session_id = handle.session_id;
+        let session_id = entry.session_id();
         let stamp = self.next_session_access();
         let mut evicted_handles = Vec::new();
         {
@@ -405,13 +487,34 @@ impl AppState {
                 last_used.remove(&evict_id);
                 owners.remove(&evict_id);
             }
-            sessions.insert(session_id, Arc::new(handle));
+            sessions.insert(session_id, entry);
             last_used.insert(session_id, stamp);
             owners.insert(session_id, connection_id);
         }
-        // Drop evicted handles outside locks so temp Arrow IPC spill files unlink immediately.
+        // Cancel and drop evicted handles outside locks so temp Arrow IPC spill files unlink immediately.
+        for h in &evicted_handles {
+            h.cancel();
+        }
         drop(evicted_handles);
         session_id
+    }
+
+    pub async fn register_arrow_session(
+        &self,
+        connection_id: Uuid,
+        handle: ArrowPageHandle,
+    ) -> Uuid {
+        self.register_arrow_session_entry(connection_id, ArrowSession::Static(Arc::new(handle)))
+            .await
+    }
+
+    pub async fn register_progressive_session(
+        &self,
+        connection_id: Uuid,
+        handle: Arc<ProgressiveArrowHandle>,
+    ) -> Uuid {
+        self.register_arrow_session_entry(connection_id, ArrowSession::Progressive(handle))
+            .await
     }
 
     pub async fn register_ndjson_session(
@@ -460,6 +563,9 @@ impl AppState {
             owners.remove(&session_id);
             sessions.remove(&session_id)
         };
+        if let Some(h) = &removed {
+            h.cancel();
+        }
         drop(removed);
     }
 
@@ -616,6 +722,9 @@ impl AppState {
                     }
                     ndjson_ts.remove(sid);
                 }
+            }
+            for h in &dropped_arrow {
+                h.cancel();
             }
             drop(dropped_arrow);
             drop(dropped_ndjson);

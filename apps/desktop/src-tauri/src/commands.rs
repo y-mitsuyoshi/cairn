@@ -21,11 +21,11 @@ use cairn_core::{
     DocumentQuerySpec, EngineId, EnvironmentTag, ExecutionContext, ExecutionIntent,
     ExplainPlanResult, ExportFormat, ExportOptions, HealthStatus, ImportFormat, ImportPreview,
     KvCommandOutcome, KvScanPage, KvTopology, KvValueEntry, KvValueType, ParamBindValue,
-    PolicyDecision, QueryParamSpec, QueryResultMeta, RedactedAuditEvent, Redactor,
-    RelationalExecutionOutcome, RelationalSchema, SchemaDiffOptions, SchemaDiffReport,
-    SchemaDiffResult, SchemaSnapshot, SecretString, ServerMetricsSnapshot, ServerProcessEntry,
-    SqlDialect, SqlStatement, SqlToken, SqlTokenKind, TableInfoSummary, TableMeta,
-    GCP_CLOUD_PLATFORM_SCOPE, MAX_IMPORT_BYTES,
+    PolicyDecision, ProgressiveArrowHandle, ProgressiveExecutionOutcome, ProgressiveSessionStatus,
+    QueryParamSpec, QueryResultMeta, RedactedAuditEvent, Redactor, RelationalExecutionOutcome,
+    RelationalSchema, SchemaDiffOptions, SchemaDiffReport, SchemaDiffResult, SchemaSnapshot,
+    SecretString, ServerMetricsSnapshot, ServerProcessEntry, SqlDialect, SqlStatement, SqlToken,
+    SqlTokenKind, TableInfoSummary, TableMeta, GCP_CLOUD_PLATFORM_SCOPE, MAX_IMPORT_BYTES,
 };
 use cairn_drivers_nosql::{
     build_prefix_tree, CosmosDbAuth, CosmosDbConnectOptions, CosmosDbDriver, CouchDbAuth,
@@ -594,6 +594,10 @@ pub struct StatementResultMeta {
     pub rows_affected: Option<u64>,
     pub elapsed_ms: u64,
     pub is_result_set: bool,
+    #[serde(default)]
+    pub is_streaming: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8176,6 +8180,8 @@ pub async fn explain_sql_impl(
             rows_affected: None,
             elapsed_ms,
             is_result_set: true,
+            is_streaming: false,
+            stream_error: None,
         };
         let stmt_meta = StatementResultMeta {
             statement_index: 0,
@@ -8186,6 +8192,8 @@ pub async fn explain_sql_impl(
             rows_affected: None,
             elapsed_ms,
             is_result_set: true,
+            is_streaming: false,
+            stream_error: None,
         };
         return Ok(ExecuteSqlResponse {
             request_id: req_id,
@@ -8352,11 +8360,129 @@ pub async fn execute_sql_impl(
     let mut created_session_ids: Vec<Uuid> = Vec::new();
     let mut stmt_results: Vec<StatementResultMeta> = Vec::with_capacity(statements.len());
     let mut last_meta: Option<QueryResultMeta> = None;
+    let mut active_progressive_handle: Option<Arc<ProgressiveArrowHandle>> = None;
     let explicit_tx_cmds = explicit_tx_commands_for_engine(engine);
     let mut script_opened_tx = false;
 
     let exec_result: CairnResult<(QueryResultMeta, Vec<StatementResultMeta>)> = async {
         for (statement_index, stmt) in statements.iter().enumerate() {
+            let sql_preview = build_sql_preview(&stmt.raw_slice);
+
+            // Enable progressive first-page streaming on single-statement read queries so
+            // 1M–10M+ row scans render Page 0 in milliseconds while spilling the remainder in the background.
+            if statements.len() == 1 && stmt.kind == cairn_core::StatementKind::Read {
+                match rel.execute_query_progressive(&ctx, &stmt.raw_slice).await? {
+                    ProgressiveExecutionOutcome::Streaming {
+                        handle,
+                        columns,
+                        first_page_ms,
+                    } => {
+                        total_elapsed_ms = total_elapsed_ms.saturating_add(first_page_ms);
+                        let status = handle.status();
+                        let session_id = state
+                            .register_progressive_session(req.connection_id, Arc::clone(&handle))
+                            .await;
+                        created_session_ids.push(session_id);
+                        active_progressive_handle = Some(handle);
+
+                        stmt_results.push(StatementResultMeta {
+                            statement_index,
+                            sql_preview,
+                            result_id: Some(session_id),
+                            columns: columns.clone(),
+                            total_rows: status.total_rows,
+                            rows_affected: None,
+                            elapsed_ms: first_page_ms,
+                            is_result_set: true,
+                            is_streaming: status.is_streaming,
+                            stream_error: status.error.clone(),
+                        });
+
+                        last_meta = Some(QueryResultMeta {
+                            session_id: Some(session_id),
+                            columns,
+                            total_rows: status.total_rows,
+                            rows_affected: None,
+                            elapsed_ms: total_elapsed_ms,
+                            is_result_set: true,
+                            is_streaming: status.is_streaming,
+                            stream_error: status.error,
+                        });
+                        continue;
+                    }
+                    ProgressiveExecutionOutcome::Complete(outcome) => match outcome {
+                        RelationalExecutionOutcome::ResultSet {
+                            handle,
+                            columns,
+                            elapsed_ms,
+                        } => {
+                            total_elapsed_ms = total_elapsed_ms.saturating_add(elapsed_ms);
+                            let total_rows = handle.total_rows;
+                            let session_id = state
+                                .register_arrow_session(req.connection_id, handle)
+                                .await;
+                            created_session_ids.push(session_id);
+
+                            stmt_results.push(StatementResultMeta {
+                                statement_index,
+                                sql_preview,
+                                result_id: Some(session_id),
+                                columns: columns.clone(),
+                                total_rows,
+                                rows_affected: None,
+                                elapsed_ms,
+                                is_result_set: true,
+                                is_streaming: false,
+                                stream_error: None,
+                            });
+
+                            last_meta = Some(QueryResultMeta {
+                                session_id: Some(session_id),
+                                columns,
+                                total_rows,
+                                rows_affected: None,
+                                elapsed_ms: total_elapsed_ms,
+                                is_result_set: true,
+                                is_streaming: false,
+                                stream_error: None,
+                            });
+                            continue;
+                        }
+                        RelationalExecutionOutcome::Affected {
+                            rows_affected,
+                            elapsed_ms,
+                        } => {
+                            total_elapsed_ms = total_elapsed_ms.saturating_add(elapsed_ms);
+
+                            stmt_results.push(StatementResultMeta {
+                                statement_index,
+                                sql_preview,
+                                result_id: None,
+                                columns: Vec::new(),
+                                total_rows: 0,
+                                rows_affected: Some(rows_affected),
+                                elapsed_ms,
+                                is_result_set: false,
+                                is_streaming: false,
+                                stream_error: None,
+                            });
+
+                            last_meta = Some(QueryResultMeta {
+                                session_id: None,
+                                columns: Vec::new(),
+                                total_rows: 0,
+                                rows_affected: Some(rows_affected),
+                                elapsed_ms: total_elapsed_ms,
+                                is_result_set: false,
+                                is_streaming: false,
+                                stream_error: None,
+                            });
+                            continue;
+                        }
+                    },
+                }
+            }
+
             let outcome = rel.execute_query(&ctx, &stmt.raw_slice).await?;
             if statements.len() > 1 && explicit_tx_cmds.is_some() {
                 match classify_tx_control_statement(&stmt.raw_slice, dialect) {
@@ -8365,7 +8491,6 @@ pub async fn execute_sql_impl(
                     None => {}
                 }
             }
-            let sql_preview = build_sql_preview(&stmt.raw_slice);
 
             match outcome {
                 RelationalExecutionOutcome::ResultSet {
@@ -8389,6 +8514,8 @@ pub async fn execute_sql_impl(
                         rows_affected: None,
                         elapsed_ms,
                         is_result_set: true,
+                        is_streaming: false,
+                        stream_error: None,
                     });
 
                     last_meta = Some(QueryResultMeta {
@@ -8398,6 +8525,8 @@ pub async fn execute_sql_impl(
                         rows_affected: None,
                         elapsed_ms: total_elapsed_ms,
                         is_result_set: true,
+                        is_streaming: false,
+                        stream_error: None,
                     });
                 }
                 RelationalExecutionOutcome::Affected {
@@ -8415,6 +8544,8 @@ pub async fn execute_sql_impl(
                         rows_affected: Some(rows_affected),
                         elapsed_ms,
                         is_result_set: false,
+                        is_streaming: false,
+                        stream_error: None,
                     });
 
                     last_meta = Some(QueryResultMeta {
@@ -8424,6 +8555,8 @@ pub async fn execute_sql_impl(
                         rows_affected: Some(rows_affected),
                         elapsed_ms: total_elapsed_ms,
                         is_result_set: false,
+                        is_streaming: false,
+                        stream_error: None,
                     });
                 }
             }
@@ -8434,7 +8567,21 @@ pub async fn execute_sql_impl(
     }
     .await;
 
-    state.remove_cancel(request_id).await;
+    if let Some(prog) = active_progressive_handle {
+        // Keep cancel/activity registration alive while background streaming runs, then clean up
+        // deterministically as soon as streaming finishes or is cancelled.
+        let cancels = Arc::clone(&state.active_cancels);
+        let owners = Arc::clone(&state.cancel_owners);
+        let ops = Arc::clone(&state.tracked_operations);
+        tokio::spawn(async move {
+            let _ = prog.wait_stopped(Duration::from_secs(24 * 3600)).await;
+            cancels.write().await.remove(&request_id);
+            owners.write().await.remove(&request_id);
+            ops.write().await.remove(&request_id);
+        });
+    } else {
+        state.remove_cancel(request_id).await;
+    }
 
     match exec_result {
         Ok((meta, results)) => {
@@ -9352,6 +9499,17 @@ pub async fn cancel_query_impl(state: &AppState, request_id: Uuid) -> CairnResul
 pub async fn close_result_session_impl(state: &AppState, session_id: Uuid) -> CairnResult<()> {
     state.remove_arrow_session(session_id).await;
     Ok(())
+}
+
+pub async fn get_result_session_status_impl(
+    state: &AppState,
+    session_id: Uuid,
+) -> CairnResult<ProgressiveSessionStatus> {
+    let session = state
+        .get_arrow_session(session_id)
+        .await
+        .ok_or_else(|| CairnError::not_found("result session not found"))?;
+    Ok(session.status())
 }
 
 pub async fn list_query_history_impl(
@@ -14212,6 +14370,16 @@ pub async fn close_result_session(
     session_id: Uuid,
 ) -> Result<(), IpcError> {
     close_result_session_impl(&state, session_id)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn get_result_session_status(
+    state: State<'_, AppState>,
+    session_id: Uuid,
+) -> Result<ProgressiveSessionStatus, IpcError> {
+    get_result_session_status_impl(&state, session_id)
         .await
         .map_err(Into::into)
 }

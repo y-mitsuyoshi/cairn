@@ -13,16 +13,19 @@ use cairn_core::driver::TableInfoSummary;
 use cairn_core::{
     default_spill_dir, now_epoch_ms, parse_sqlite_explain_rows, split_statements, CairnError,
     CairnResult, ColumnMeta, DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult,
-    ForeignKeyMeta, HealthStatus, IndexMeta, Paradigm, RelationalDriver,
-    RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, ServerMetricItem,
-    ServerMetricsSnapshot, SqlDialect, StatementKind, TableMeta,
+    ForeignKeyMeta, HealthStatus, IndexMeta, Paradigm, ProgressiveArrowHandle,
+    ProgressiveExecutionOutcome, RelationalDriver, RelationalExecutionOutcome, RelationalSchema,
+    SchemaNamespace, ServerMetricItem, ServerMetricsSnapshot, SqlDialect, StatementKind, TableMeta,
 };
 use rusqlite::limits::Limit;
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::sqlite::arrow_bridge::{map_sqlite_error, stream_statement_to_arrow_cancellable};
+use crate::sqlite::arrow_bridge::{
+    map_sqlite_error, stream_statement_progressive, stream_statement_to_arrow_cancellable,
+};
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
 const INTERRUPT_RETRY_INTERVAL: Duration = Duration::from_millis(5);
@@ -35,6 +38,7 @@ pub struct SqliteDriver {
     conn: Arc<Mutex<Connection>>,
     interrupt_handle: Arc<InterruptHandle>,
     active_requests: Arc<Mutex<ActiveRequests>>,
+    active_stream: Arc<Mutex<Option<Arc<ProgressiveArrowHandle>>>>,
     spill_dir: PathBuf,
     opened_read_only: bool,
     read_only: Arc<AtomicBool>,
@@ -97,10 +101,22 @@ impl SqliteDriver {
             conn: Arc::new(Mutex::new(conn)),
             interrupt_handle,
             active_requests: Arc::new(Mutex::new(HashMap::new())),
+            active_stream: Arc::new(Mutex::new(None)),
             spill_dir: spill_dir.unwrap_or_else(default_spill_dir),
             opened_read_only,
             read_only: Arc::new(AtomicBool::new(read_only)),
         })
+    }
+
+    /// Stop any background progressive stream currently holding the SQLite connection mutex
+    /// and wait briefly for it to release the lock cleanly.
+    async fn stop_active_stream(&self) {
+        let prev = self.active_stream.lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = prev {
+            handle.cancel();
+            self.interrupt_handle.interrupt();
+            let _ = handle.wait_stopped(Duration::from_secs(5)).await;
+        }
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -317,6 +333,7 @@ impl DataSourceDriver for SqliteDriver {
     }
 
     async fn disconnect(&self) -> CairnResult<()> {
+        self.stop_active_stream().await;
         self.interrupt_handle.interrupt();
         // Flush and truncate WAL on read-write connections so Windows file deletion/reset
         // never hits lingering `-wal`/`-shm` handles.
@@ -513,6 +530,7 @@ impl RelationalDriver for SqliteDriver {
         if ctx.cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
+        self.stop_active_stream().await;
 
         let stmts = split_statements(sql, SqlDialect::Sqlite);
         if (self.is_read_only() || ctx.read_only)
@@ -642,6 +660,150 @@ impl RelationalDriver for SqliteDriver {
         }
 
         exec_res.map_err(|e| CairnError::internal(format!("sqlite execute task failed: {e}")))?
+    }
+
+    async fn execute_query_progressive(
+        &self,
+        ctx: &ExecutionContext,
+        sql: &str,
+    ) -> CairnResult<ProgressiveExecutionOutcome> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+
+        let stmts = split_statements(sql, SqlDialect::Sqlite);
+        if (self.is_read_only() || ctx.read_only)
+            && stmts.iter().any(|s| s.kind != StatementKind::Read)
+        {
+            return Err(CairnError::read_only_violation(
+                "SQLite Read-Only mode blocks write, DDL, session-mutating PRAGMA, and transaction statements",
+            ));
+        }
+        if stmts.len() != 1 || stmts[0].kind != StatementKind::Read {
+            return Ok(ProgressiveExecutionOutcome::Complete(
+                self.execute_query(ctx, sql).await?,
+            ));
+        }
+
+        self.stop_active_stream().await;
+        let stmt_sql = stmts[0].raw_slice.clone();
+
+        let request_id = ctx.request_id;
+        let conn = Arc::clone(&self.conn);
+        let interrupt = Arc::clone(&self.interrupt_handle);
+        let active_requests = Arc::clone(&self.active_requests);
+        let active_stream = Arc::clone(&self.active_stream);
+        let spill_dir = self.spill_dir.clone();
+        let request_cancel = ctx.cancel.child_token();
+
+        let in_flight = Arc::new(AtomicBool::new(false));
+        {
+            let mut active = active_requests
+                .lock()
+                .map_err(|_| CairnError::internal("active requests mutex poisoned"))?;
+            active.insert(request_id, (Arc::clone(&in_flight), request_cancel.clone()));
+        }
+
+        let watcher_interrupt = Arc::clone(&interrupt);
+        let watcher_done = CancellationToken::new();
+        let watcher_done_child = watcher_done.clone();
+        let watcher_done_blocking = watcher_done.clone();
+        let watcher_cancel = request_cancel.clone();
+        let in_flight_watcher = Arc::clone(&in_flight);
+        let in_flight_blocking = Arc::clone(&in_flight);
+        let watcher_handle = tokio::spawn(async move {
+            tokio::select! {
+                () = watcher_cancel.cancelled() => {
+                    loop {
+                        if in_flight_watcher.load(Ordering::Acquire) {
+                            watcher_interrupt.interrupt();
+                        }
+                        tokio::select! {
+                            () = watcher_done_child.cancelled() => break,
+                            () = tokio::time::sleep(INTERRUPT_RETRY_INTERVAL) => {}
+                        }
+                    }
+                }
+                () = watcher_done_child.cancelled() => {}
+            }
+        });
+
+        let (first_tx, first_rx) = oneshot::channel();
+        let started = Instant::now();
+        let blocking_cancel = request_cancel;
+
+        // Supervisor task owns the blocking streaming worker and guarantees cleanup of
+        // `in_flight`, `watcher_handle`, and `active_requests` even after `execute_query_progressive`
+        // returns Segment 0 early.
+        tokio::spawn(async move {
+            let active_stream_blocking = Arc::clone(&active_stream);
+            let in_flight_post = Arc::clone(&in_flight);
+            let join_res = tokio::task::spawn_blocking(move || {
+                let guard = match conn.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        let _ = first_tx.send(Err(CairnError::internal(
+                            "sqlite connection mutex poisoned",
+                        )));
+                        return;
+                    }
+                };
+                in_flight_blocking.store(true, Ordering::Release);
+
+                if blocking_cancel.is_cancelled() {
+                    let _ = first_tx.send(Err(CairnError::Cancelled));
+                } else {
+                    match guard.prepare(&stmt_sql).map_err(map_sqlite_error) {
+                        Ok(mut stmt) => {
+                            if blocking_cancel.is_cancelled() {
+                                let _ = first_tx.send(Err(CairnError::Cancelled));
+                            } else if stmt.column_count() > 0 {
+                                stream_statement_progressive(
+                                    &mut stmt,
+                                    &spill_dir,
+                                    &blocking_cancel,
+                                    started,
+                                    &active_stream_blocking,
+                                    first_tx,
+                                );
+                            } else {
+                                let exec = stmt.execute([]).map_err(map_sqlite_error);
+                                let elapsed_ms = u64::try_from(started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX);
+                                let _ = first_tx.send(exec.map(|affected| {
+                                    ProgressiveExecutionOutcome::Complete(
+                                        RelationalExecutionOutcome::Affected {
+                                            rows_affected: affected as u64,
+                                            elapsed_ms,
+                                        },
+                                    )
+                                }));
+                            }
+                        }
+                        Err(e) => {
+                            let _ = first_tx.send(Err(e));
+                        }
+                    }
+                }
+
+                in_flight_blocking.store(false, Ordering::Release);
+                watcher_done_blocking.cancel();
+                drop(guard);
+            })
+            .await;
+
+            let _ = join_res;
+            in_flight_post.store(false, Ordering::Release);
+            watcher_done.cancel();
+            let _ = watcher_handle.await;
+            if let Ok(mut active) = active_requests.lock() {
+                active.remove(&request_id);
+            }
+        });
+
+        first_rx.await.map_err(|_| {
+            CairnError::internal("sqlite progressive query worker terminated unexpectedly")
+        })?
     }
 
     async fn cancel_query(&self, request_id: Uuid) -> CairnResult<()> {

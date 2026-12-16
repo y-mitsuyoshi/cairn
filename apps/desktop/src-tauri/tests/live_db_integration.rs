@@ -396,7 +396,11 @@ async fn live_postgres_e2e_binary_types_introspection_ro_cancel_and_arrow_spill(
         .is_some_and(|m| (m - 2500.5).abs() < 0.01));
     let spill_path = {
         let sessions = state.result_sessions.read().await;
-        sessions.get(&large_sid).unwrap().file_path.clone()
+        sessions
+            .get(&large_sid)
+            .unwrap()
+            .primary_file_path()
+            .unwrap()
     };
     let exported = export_result_session_impl(
         &state,

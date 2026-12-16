@@ -1,6 +1,6 @@
 # cairn Reproducible Benchmarks
 
-This document records **reproducible, release-mode (`--release`) measurements** of `cairn` across 11 backend/frontend workloads plus live **Windows 11 Microsoft Store (`v0.2.2.0`)** launch time and memory usage.
+This document records **reproducible, release-mode (`--release`) measurements** of `cairn` (`v0.3.0`) across 15 backend/frontend workloads — including **10,000,000-row progressive first-page streaming** and **real Chromium 1,000,000-row continuous virtual-scroll FPS** — plus live **Windows 11 Microsoft Store (`v0.2.2.0`)** launch time and memory usage.
 
 > **Fairness & Legal Policy**: All comparative measurements below are run **on the exact same machine and identical datasets** against open, self-contained **naive in-memory materialization baselines** (loading all rows/documents into RAM, as non-spilling database clients typically do) and **generic desktop runtime architectures**. No third-party commercial database client products are named or benchmarked here.
 
@@ -71,13 +71,37 @@ Measured directly on the installed Microsoft Store MSIX package (`YumaMitsuyoshi
 | **Schema Diff (`100` tables × `15` cols = 1,500 cols)** | **0.662 ms** | — | Full PostgreSQL migration DDL generation (45 diffs) |
 | **SQL Lexer + Safety Classifier (`10,000` stmts / `854 KiB`)** | **9.43 ms** (**86.3 MiB/s**) | — | Full read/write/DDL/transaction classification |
 
-### 3.3 Frontend Arrow IPC Page Decode (`apache-arrow`, 200 rows/page)
+### 3.3 Progressive First-Page Streaming (1,000,000 & 10,000,000 Rows, 3-run median, `--release`)
+
+`cairn v0.3.0` introduces multi-segment progressive Apache Arrow IPC streaming (`ProgressiveArrowHandle`) for SQLite and PostgreSQL. Queries within `<= 16,384` rows / `8 MiB` / `50 ms` complete synchronously with zero streaming UI overhead; larger or slower queries finalize Segment 0 immediately so Page 0 renders in milliseconds while remaining segments (`65,536` rows / `32 MiB` / `250 ms` cadence) stream into immutable `0600` spill files in the background with bounded RAM and full cancellation support:
+
+| Workload | TTFR (Page 0 Ready) | Full Background Spill | Speedup to First Page | Mid / Tail Seek (200 rows) | Peak RSS (`VmHWM`) | Leaked Spill Files |
+|---|---:|---:|---:|---:|---:|---:|
+| **SQLite 1,000,000 rows (`orders`, 96.2 MiB DB)** | **17.31 ms** (16.6–19.1) | **727.0 ms** (716–796) | **42× faster** | Tail: **0.156 ms** | **14.13 MiB** (14.0–14.1) | **0** |
+| **SQLite 10,000,000 rows (10M-row recursive CTE)** | **12.83 ms** (12.5–13.6) | **6,515.8 ms** (6,168–6,750) | **508× faster** | Mid 5M: **0.497 ms** / Tail: **0.060 ms** | **9.61 MiB** (9.5–9.7) | **0** |
+| **PostgreSQL 17 1,000,000 rows (TCP, `bench_orders`)** | **28.04 ms** (27.6–30.1) | **1,376.8 ms** (1,374–1,382) | **49× faster** | Tail: **0.200 ms** | **12.69 MiB** (12.6–12.8) | **0** |
+| **PostgreSQL 17 10,000,000 rows (TCP, `generate_series`)** | **669.80 ms** (608–674)* | **8,820.0 ms** (8,503–9,252) | **13× faster** | Tail: **0.277 ms** | **10.84 MiB** (10.4–12.6) | **0** |
+
+*\*Note*: PostgreSQL's set-returning function `generate_series(1, 10000000)` materializes its server-side tuplestore (~600–650 ms) before emitting row 1; against a regular heap table (`bench_orders`), Page 0 arrives in **28.0 ms**. Even across **10,000,000 rows**, client peak RSS stays at **`9.6–10.8 MiB`**.
+
+### 3.4 Frontend Arrow IPC Page Decode & Real Chromium 1,000,000-Row Continuous-Scroll FPS
+
+#### Arrow IPC Page Decode (`apache-arrow`, 200 rows/page)
 
 | Page Shape | Arrow IPC Size | Decode p50 | Decode p95 | Retained Binary (`rawBinaryCells`) | Uncapped Binary |
 |---|---:|---:|---:|---:|---:|
 | **Standard (200 rows × 8 cols)** | `24 KiB` | **0.385 ms** | 1.005 ms | `0.00 MiB` | `0.00 MiB` |
 | **Wide (200 rows × 50 cols)** | `128 KiB` | **1.430 ms** | 2.751 ms | `0.00 MiB` | `0.00 MiB` |
 | **BLOB-Heavy (200 rows × 128 KiB)** | `25.01 MiB` | **0.822 ms** | 4.555 ms | **`4.00 MiB`** (**-84%**) | `25.00 MiB` |
+
+#### Real Chromium Continuous Virtual-Scroll FPS (`VirtualResultGrid`, 1,000,000 rows, `1440×900`, 3-run median)
+
+Measured against the production `apps/desktop/dist` bundle inside real headless Chromium (`scripts/bench/bench_grid_fps.py`, Chrome DevTools Protocol `requestAnimationFrame` + `Performance.getMetrics`) serving real `24.5 KiB` 200-row Apache Arrow IPC stream buffers across `1,000,000` virtual rows (`33,554,432 px` scroll height):
+
+| Scroll Pattern (1,000,000 virtual rows) | Avg FPS | Frame Time p50 / p95 / p99 | Dropped Frames (>33.3 ms) | Live Arrow IPC Fetches | Rendered DOM Grid Rows | Chromium JS Heap Used |
+|---|---:|---:|---:|---:|---:|---:|
+| **Smooth Continuous Scroll** (`239` rAF frames, `+680 px/frame`) | **60.0 FPS** (`60.0` all 3 runs) | **16.7 / 16.7 / 16.8 ms** (max `16.8 ms`) | **0 / 239** | `24` | **39** | **22.49 MiB** (base `11.75 MiB`) |
+| **Full-Range 1M-Row Scrub** (`119` rAF frames, row `1` → `1,000,000`) | **59.5 FPS** (`58.5–60.0`) | **16.7 / 16.8 / 16.8 ms** (max `16.8–33.3 ms`) | **0 / 119** | `261` | **40** | **28.07 MiB** (27.1–32.6 MiB) |
 
 ---
 
@@ -112,4 +136,7 @@ docker run -d --rm --name bench-vk -p 56379:6379 valkey/valkey:8-alpine
 BENCH_PG_HOST=127.0.0.1 BENCH_PG_PORT=55432 BENCH_VALKEY_URL=redis://127.0.0.1:56379 \
   bash scripts/bench/run_benchmarks.sh
 docker stop bench-pg bench-vk
+# Progressive 10M-row TTFR & real Chromium 1M-row continuous-scroll FPS:
+cargo run --release -p cairn-drivers-sql --example bench_sql_pager -- --bench-sqlite-progressive-cte 10000000
+python3 scripts/bench/bench_grid_fps.py apps/desktop/dist /tmp/page0_1m.arrow 1000000
 ```
