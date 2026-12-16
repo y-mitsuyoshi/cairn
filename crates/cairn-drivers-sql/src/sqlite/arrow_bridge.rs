@@ -17,6 +17,22 @@ use tokio_util::sync::CancellationToken;
 /// Number of rows accumulated per Arrow `RecordBatch` before spilling to disk.
 pub const STREAM_BATCH_ROWS: usize = 4_096;
 
+/// Approximate payload byte budget per Arrow `RecordBatch` so BLOB/wide-TEXT tables
+/// flush early with bounded memory instead of waiting for `STREAM_BATCH_ROWS`.
+pub const STREAM_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+fn estimate_sqlite_row_bytes(row: &[Value]) -> usize {
+    let mut total = 32usize.saturating_add(row.len().saturating_mul(16));
+    for v in row {
+        match v {
+            Value::Text(s) => total = total.saturating_add(s.len()),
+            Value::Blob(b) => total = total.saturating_add(b.len()),
+            Value::Integer(_) | Value::Real(_) | Value::Null => {}
+        }
+    }
+    total
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InferredKind {
     Int64,
@@ -164,7 +180,16 @@ fn build_record_batch(
                 Arc::new(builder.finish())
             }
             InferredKind::Binary => {
-                let mut builder = BinaryBuilder::with_capacity(row_count, row_count * 16);
+                let data_cap: usize = rows
+                    .iter()
+                    .map(|row| match row.get(col_idx) {
+                        Some(Value::Blob(bytes)) => bytes.len(),
+                        Some(Value::Text(text)) => text.len(),
+                        Some(Value::Integer(_) | Value::Real(_)) => 24,
+                        Some(Value::Null) | None => 0,
+                    })
+                    .sum();
+                let mut builder = BinaryBuilder::with_capacity(row_count, data_cap);
                 for row in rows {
                     match row.get(col_idx) {
                         Some(Value::Blob(bytes)) => builder.append_value(bytes),
@@ -177,7 +202,16 @@ fn build_record_batch(
                 Arc::new(builder.finish())
             }
             InferredKind::Utf8 => {
-                let mut builder = StringBuilder::with_capacity(row_count, row_count * 16);
+                let data_cap: usize = rows
+                    .iter()
+                    .map(|row| match row.get(col_idx) {
+                        Some(Value::Text(s)) => s.len(),
+                        Some(Value::Blob(bytes)) => 2 + bytes.len() * 2,
+                        Some(Value::Integer(_) | Value::Real(_)) => 24,
+                        Some(Value::Null) | None => 0,
+                    })
+                    .sum();
+                let mut builder = StringBuilder::with_capacity(row_count, data_cap);
                 for row in rows {
                     match row.get(col_idx) {
                         Some(Value::Text(s)) => builder.append_value(s),
@@ -386,14 +420,20 @@ pub fn stream_statement_to_arrow_cancellable(
 
     let mut rows_cursor = stmt.query([]).map_err(map_sqlite_error)?;
 
-    // Buffer first chunk to lock down exact Arrow schema without losing BigInt/Blob fidelity.
+    // Buffer first chunk to lock down exact Arrow schema without losing BigInt/Blob fidelity,
+    // bounded by both row count and `STREAM_BATCH_MAX_BYTES` so BLOB tables stay lean.
     let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(STREAM_BATCH_ROWS.min(256));
-    while chunk.len() < STREAM_BATCH_ROWS {
+    let mut chunk_bytes: usize = 0;
+    while chunk.len() < STREAM_BATCH_ROWS && chunk_bytes < STREAM_BATCH_MAX_BYTES {
         if (chunk.len() & 0xff) == 0 && cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
         match rows_cursor.next().map_err(map_sqlite_error)? {
-            Some(row) => chunk.push(read_row_values(row, col_count).map_err(map_sqlite_error)?),
+            Some(row) => {
+                let vals = read_row_values(row, col_count).map_err(map_sqlite_error)?;
+                chunk_bytes = chunk_bytes.saturating_add(estimate_sqlite_row_bytes(&vals));
+                chunk.push(vals);
+            }
             None => break,
         }
     }
@@ -410,6 +450,7 @@ pub fn stream_statement_to_arrow_cancellable(
         let batch = build_record_batch(&schema, &kinds, &chunk)?;
         writer.write_batch(&batch)?;
         chunk.clear();
+        chunk_bytes = 0;
     }
 
     // Stream remaining chunks with bounded memory usage and automatic mixed-affinity widening.
@@ -417,13 +458,15 @@ pub fn stream_statement_to_arrow_cancellable(
         if cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
-        while chunk.len() < STREAM_BATCH_ROWS {
+        while chunk.len() < STREAM_BATCH_ROWS && chunk_bytes < STREAM_BATCH_MAX_BYTES {
             if (chunk.len() & 0xff) == 0 && cancel.is_cancelled() {
                 return Err(CairnError::Cancelled);
             }
             match rows_cursor.next().map_err(map_sqlite_error)? {
                 Some(row) => {
-                    chunk.push(read_row_values(row, col_count).map_err(map_sqlite_error)?);
+                    let vals = read_row_values(row, col_count).map_err(map_sqlite_error)?;
+                    chunk_bytes = chunk_bytes.saturating_add(estimate_sqlite_row_bytes(&vals));
+                    chunk.push(vals);
                 }
                 None => break,
             }
@@ -467,6 +510,7 @@ pub fn stream_statement_to_arrow_cancellable(
         let batch = build_record_batch(&schema, &kinds, &chunk)?;
         writer.write_batch(&batch)?;
         chunk.clear();
+        chunk_bytes = 0;
     }
 
     let handle = writer.finish()?;
@@ -488,4 +532,64 @@ pub fn map_sqlite_error(err: rusqlite::Error) -> CairnError {
         }
     }
     CairnError::protocol(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_ipc::reader::FileReader;
+    use rusqlite::Connection;
+
+    #[test]
+    fn blob_rows_flush_by_byte_budget_before_row_limit() -> CairnResult<()> {
+        let conn = Connection::open_in_memory().map_err(map_sqlite_error)?;
+        conn.execute_batch("CREATE TABLE blobs (id INTEGER PRIMARY KEY, payload BLOB NOT NULL);")
+            .map_err(map_sqlite_error)?;
+
+        let row_count = 160usize;
+        let payload_len = 128 * 1024;
+        let mut payload = vec![0x5Au8; payload_len];
+        {
+            let mut ins = conn
+                .prepare("INSERT INTO blobs (id, payload) VALUES (?1, ?2)")
+                .map_err(map_sqlite_error)?;
+            for i in 0..row_count {
+                payload[0] = (i & 0xFF) as u8;
+                ins.execute(rusqlite::params![i as i64, &payload])
+                    .map_err(map_sqlite_error)?;
+            }
+        }
+
+        let spill_dir = tempfile::tempdir()?;
+        let mut stmt = conn
+            .prepare("SELECT id, payload FROM blobs ORDER BY id")
+            .map_err(map_sqlite_error)?;
+        let cancel = CancellationToken::new();
+        let (handle, _) =
+            stream_statement_to_arrow_cancellable(&mut stmt, spill_dir.path(), &cancel)?;
+
+        assert_eq!(handle.total_rows, row_count as u64);
+        let reader = FileReader::try_new(File::open(&handle.file_path)?, None)?;
+        let num_batches = reader.num_batches();
+        // 160 * 128 KiB = 20 MiB > 2 * 8 MiB, so must split into >= 3 batches even though 160 < 4096.
+        assert!(
+            num_batches >= 3,
+            "expected >= 3 byte-budgeted batches, got {num_batches}"
+        );
+
+        let slice_bytes = handle.read_slice_ipc(100, 10)?;
+        let stream_reader =
+            arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(slice_bytes), None)?;
+        let batches: Vec<RecordBatch> = stream_reader.collect::<Result<Vec<_>, _>>()?;
+        let fetched_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(fetched_rows, 10);
+        let first_bin = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or_else(|| CairnError::internal("expected BinaryArray"))?;
+        assert_eq!(first_bin.value(0).len(), payload_len);
+        assert_eq!(first_bin.value(0)[0], 100u8);
+        Ok(())
+    }
 }

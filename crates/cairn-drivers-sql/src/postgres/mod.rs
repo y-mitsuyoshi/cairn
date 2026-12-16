@@ -49,6 +49,7 @@ use crate::tls::{build_rustls_config, ensure_rustls_ring_provider, TlsConfig};
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
 const STREAM_BATCH_ROWS: usize = 4_096;
+const STREAM_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 type TableKey = (String, String);
 type FkGroupMap = HashMap<TableKey, BTreeMap<String, (String, Vec<String>, Vec<String>)>>;
@@ -1887,6 +1888,32 @@ impl<'a> tokio_postgres::types::FromSql<'a> for RawTextCell {
     }
 }
 
+/// Zero-allocation wire-byte length probe for PostgreSQL row byte-budget batch flushing.
+struct RawCellLen(usize);
+
+impl<'a> tokio_postgres::types::FromSql<'a> for RawCellLen {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(raw.len()))
+    }
+
+    fn accepts(_ty: &Type) -> bool {
+        true
+    }
+}
+
+fn estimate_pg_row_bytes(row: &Row, var_len_cols: &[usize]) -> usize {
+    let mut total = 32usize.saturating_add(row.len().saturating_mul(16));
+    for &idx in var_len_cols {
+        if let Ok(Some(RawCellLen(len))) = row.try_get::<_, Option<RawCellLen>>(idx) {
+            total = total.saturating_add(len);
+        }
+    }
+    total
+}
+
 async fn stream_pg_rows_to_arrow(
     client: &Client,
     stmt: &tokio_postgres::Statement,
@@ -1921,7 +1948,15 @@ async fn stream_pg_rows_to_arrow(
     };
     futures_util::pin_mut!(stream);
 
+    let var_len_cols: Vec<usize> = kinds
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, kind)| {
+            matches!(kind, PgArrowKind::Binary | PgArrowKind::Utf8).then_some(idx)
+        })
+        .collect();
     let mut chunk: Vec<Row> = Vec::with_capacity(STREAM_BATCH_ROWS.min(256));
+    let mut chunk_bytes: usize = 0;
     loop {
         let next_row = tokio::select! {
             () = cancel.cancelled() => return Err(CairnError::Cancelled),
@@ -1930,11 +1965,13 @@ async fn stream_pg_rows_to_arrow(
         let Some(row) = next_row else {
             break;
         };
+        chunk_bytes = chunk_bytes.saturating_add(estimate_pg_row_bytes(&row, &var_len_cols));
         chunk.push(row);
-        if chunk.len() >= STREAM_BATCH_ROWS {
+        if chunk.len() >= STREAM_BATCH_ROWS || chunk_bytes >= STREAM_BATCH_MAX_BYTES {
             let batch = build_pg_batch(&schema, &kinds, &pg_types, &chunk)?;
             writer.write_batch(&batch)?;
             chunk.clear();
+            chunk_bytes = 0;
         }
     }
 

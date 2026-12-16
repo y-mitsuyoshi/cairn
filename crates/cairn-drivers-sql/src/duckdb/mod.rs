@@ -43,6 +43,7 @@ use crate::tls::{ensure_rustls_ring_provider, TlsConfig};
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
 const STREAM_BATCH_ROWS: usize = 4_096;
+const STREAM_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CLI_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -858,6 +859,7 @@ impl DuckDbDriver {
             let read_stream = async {
                 let mut chunk: Vec<serde_json::Map<String, serde_json::Value>> =
                     Vec::with_capacity(STREAM_BATCH_ROWS.min(256));
+                let mut chunk_bytes: usize = 0;
                 let mut writer: Option<ArrowPageWriter> = None;
                 let mut layout: Option<DuckArrowLayout> = None;
                 let mut total_rows_seen: u64 = 0;
@@ -867,14 +869,18 @@ impl DuckDbDriver {
                     if trimmed.is_empty() {
                         continue;
                     }
+                    let line_bytes = trimmed.len();
                     let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
                         CairnError::protocol(format!("invalid DuckDB JSONL output: {e}"))
                     })?;
                     let row_maps = extract_rows_from_json_value(val)?;
+                    let per_row_bytes = (line_bytes / row_maps.len().max(1)).max(32);
                     for row in row_maps {
                         total_rows_seen = total_rows_seen.saturating_add(1);
+                        chunk_bytes = chunk_bytes.saturating_add(per_row_bytes);
                         chunk.push(row);
-                        if chunk.len() >= STREAM_BATCH_ROWS {
+                        if chunk.len() >= STREAM_BATCH_ROWS || chunk_bytes >= STREAM_BATCH_MAX_BYTES
+                        {
                             let (schema, _, col_names, ordered_kinds) = match layout.as_ref() {
                                 Some(l) => l,
                                 None => {
@@ -899,6 +905,7 @@ impl DuckDbDriver {
                                 w.write_batch(&batch)?;
                             }
                             chunk.clear();
+                            chunk_bytes = 0;
                         }
                     }
                 }

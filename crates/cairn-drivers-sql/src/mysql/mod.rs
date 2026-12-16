@@ -52,6 +52,17 @@ use crate::tls::{ensure_rustls_ring_provider, TlsConfig};
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Relational];
 const STREAM_BATCH_ROWS: usize = 4_096;
+const STREAM_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+fn estimate_mysql_row_bytes(vals: &[Value]) -> usize {
+    let mut total = 32usize.saturating_add(vals.len().saturating_mul(16));
+    for val in vals {
+        if let Value::Bytes(bytes) = val {
+            total = total.saturating_add(bytes.len());
+        }
+    }
+    total
+}
 /// MySQL binary character set ID (`charsetnr == 63`), distinguishing `BINARY`/`VARBINARY`/`BLOB`
 /// from UTF-8 text columns using a `*_bin` collation.
 const MYSQL_BINARY_CHARSET_ID: u16 = 63;
@@ -1424,6 +1435,7 @@ impl RelationalDriver for MysqlDriver {
             };
 
             let mut chunk: Vec<Vec<Value>> = Vec::with_capacity(STREAM_BATCH_ROWS.min(256));
+            let mut chunk_bytes: usize = 0;
 
             let maybe_stream = match result_set.stream::<Row>().await {
                 Ok(s) => s,
@@ -1455,8 +1467,9 @@ impl RelationalDriver for MysqlDriver {
                     let vals: Vec<Value> = (0..row.len())
                         .map(|i| row.as_ref(i).cloned().unwrap_or(Value::NULL))
                         .collect();
+                    chunk_bytes = chunk_bytes.saturating_add(estimate_mysql_row_bytes(&vals));
                     chunk.push(vals);
-                    if chunk.len() >= STREAM_BATCH_ROWS {
+                    if chunk.len() >= STREAM_BATCH_ROWS || chunk_bytes >= STREAM_BATCH_MAX_BYTES {
                         let batch = match build_mysql_batch_from_values(&schema, &kinds, &chunk) {
                             Ok(b) => b,
                             Err(e) => {
@@ -1469,6 +1482,7 @@ impl RelationalDriver for MysqlDriver {
                             return Err(e);
                         }
                         chunk.clear();
+                        chunk_bytes = 0;
                     }
                 }
             }
