@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 import { type LocaleId, normalizeLocaleId, useI18nStore } from "../i18n";
+import { copyTextWithToast } from "../utils/clipboard";
 import {
   type ActiveDbSession,
   type ActiveSessionsResponse,
@@ -387,6 +388,7 @@ export interface WorkspaceTab {
 
   // Relational SQL state
   sql: string;
+  sqlDirty?: boolean;
   resultSets: StatementResultMeta[];
   activeResultIndex: number;
   resultMeta: QueryResultMeta | null;
@@ -823,7 +825,11 @@ export interface SessionState {
   refreshSchema(forceInvalidate?: boolean, tabIdOverride?: string): Promise<void>;
   refreshDatabases(tabIdOverride?: string): Promise<void>;
   switchDatabase(database: string): Promise<boolean>;
-  getTableDdl(namespace: string | undefined, table: string): Promise<string | null>;
+  getTableDdl(
+    namespace: string | undefined,
+    table: string,
+    options?: { throwOnError?: boolean; tabIdOverride?: string },
+  ): Promise<string | null>;
   buildDdlSql(op: LocalDdlOperation): Promise<string>;
   diffTableSchemas(
     source: TableMeta,
@@ -899,6 +905,7 @@ export interface SessionState {
     analyze?: boolean,
     confirmedDangerous?: boolean,
     params?: Record<string, ParamBindValue>,
+    options?: { tabIdOverride?: string; sqlOverride?: string },
   ): Promise<void>;
   selectResultSet(index: number): Promise<void>;
   loadPage(offset: number): Promise<void>;
@@ -1011,7 +1018,11 @@ export interface SessionState {
   refreshActiveSessions(connectionId?: string): Promise<ActiveSessionsResponse | null>;
   refreshLiveTemplates(): void;
   saveCurrentWorkspace(name: string): SavedWorkspaceSnapshot | null;
-  restoreSavedWorkspace(id: string): boolean;
+  hasUnsavedWorkspaceChanges(): boolean;
+  restoreSavedWorkspace(
+    id: string,
+    options?: boolean | { confirmed?: boolean },
+  ): boolean;
   deleteSavedWorkspace(id: string): boolean;
 
   // Cloud IAM & Cloud Explorer actions
@@ -1121,9 +1132,7 @@ function pushFileSavedToast(message: string, savedPath: string): void {
   useToastStore.getState().pushToast(message, "success", 6000, {
     label: "Copy Path",
     onClick: () => {
-      if (typeof navigator !== "undefined" && navigator.clipboard) {
-        void navigator.clipboard.writeText(savedPath).catch(() => undefined);
-      }
+      void copyTextWithToast(savedPath, "Copied path", 2000);
     },
   });
 }
@@ -2044,6 +2053,7 @@ function createWorkspaceTab(
     pinnedResults: [],
     resultSnapshots: [],
     sql,
+    sqlDirty: false,
     resultSets: [],
     activeResultIndex: 0,
     resultMeta: null,
@@ -2118,6 +2128,7 @@ function snapshotActiveTabFromState(state: SessionState): WorkspaceTab {
     pinnedResults: state.pinnedResults,
     resultSnapshots: state.resultSnapshots,
     sql: state.sql,
+    sqlDirty: Boolean(existing?.sqlDirty),
     resultSets: state.resultSets,
     activeResultIndex: state.activeResultIndex,
     resultMeta: state.resultMeta,
@@ -2571,6 +2582,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             paradigm: _p,
             targetTableName: _tn,
             staging: _st,
+            sqlDirty: _sd,
             ...rest
           } = patch;
           return {
@@ -3180,7 +3192,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         const prev = get();
         const patch: Partial<WorkspaceTab> = {
           sql,
-          ...(prev.sql !== sql ? { pendingConfirmation: null } : {}),
+          ...(prev.sql !== sql ? { pendingConfirmation: null, sqlDirty: true } : {}),
         };
         applyTabPatch(prev.activeTabId, patch);
         const after = get();
@@ -5059,20 +5071,25 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
       },
 
-      async getTableDdl(namespace, table) {
-        const { connection } = get();
-        if (!connection || !ipc.getTableDdl) {
+      async getTableDdl(namespace, table, options) {
+        const originTabId = options?.tabIdOverride ?? get().activeTabId;
+        const conn = getTabById(originTabId)?.connection ?? null;
+        if (!conn || !ipc.getTableDdl) {
           return null;
         }
         try {
           const resp = await ipc.getTableDdl({
-            connectionId: connection.connectionId,
+            connectionId: conn.connectionId,
             ...(namespace ? { namespace } : {}),
             table,
           });
           return resp.ddl;
         } catch (err) {
-          applyTabPatch(get().activeTabId, { errorMessage: formatError(err) });
+          const formatted = formatError(err);
+          if (options?.throwOnError) {
+            throw new Error(formatted);
+          }
+          applyTabPatch(originTabId, { errorMessage: formatted });
           return null;
         }
       },
@@ -6082,7 +6099,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           const previewStatus: UpdateCheckStatus = {
             allowed: !airGapped,
             updateAvailable: false,
-            currentVersion: "0.3.0",
+            currentVersion: "0.3.1",
             latestVersion: null,
             reason: airGapped
               ? "Update checks are disabled while Air-Gapped mode is active."
@@ -6137,6 +6154,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
         set({
           updateInstallState: "downloading",
+          updateBannerDismissed: false,
           updateInstallError: null,
           updateProgress: {
             downloadedBytes: 0,
@@ -6493,6 +6511,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             Boolean(pending.explainAnalyze),
             true,
             pending.params,
+            { tabIdOverride: originTabId, sqlOverride: pending.sql },
           );
           return;
         }
@@ -6791,31 +6810,38 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
                       if (!latestTab || latestTab.resultMeta?.session_id !== streamSessionId) {
                         return;
                       }
-                      const updatedMeta: QueryResultMeta = {
-                        ...latestTab.resultMeta,
-                        total_rows: status.totalRows,
-                        elapsed_ms: status.elapsedMs,
-                        is_streaming: status.isStreaming,
-                        stream_error: status.error,
-                      };
-                      const updatedSets = latestTab.resultSets.map((rs) =>
-                        rs.resultId === streamSessionId
-                          ? {
-                              ...rs,
-                              totalRows: status.totalRows,
-                              elapsedMs: status.elapsedMs,
-                              isStreaming: status.isStreaming,
-                              streamError: status.error,
-                            }
-                          : rs,
-                      );
-                      applyTabPatch(originTabId, {
-                        resultMeta: updatedMeta,
-                        resultSets: updatedSets,
-                        ...(!status.isStreaming && latestTab.activeRequestId === requestId
-                          ? { activeRequestId: null }
-                          : {}),
-                      });
+                      const unchanged =
+                        latestTab.resultMeta.total_rows === status.totalRows &&
+                        latestTab.resultMeta.elapsed_ms === status.elapsedMs &&
+                        Boolean(latestTab.resultMeta.is_streaming) === status.isStreaming &&
+                        (latestTab.resultMeta.stream_error ?? null) === (status.error ?? null);
+                      if (!unchanged) {
+                        const updatedMeta: QueryResultMeta = {
+                          ...latestTab.resultMeta,
+                          total_rows: status.totalRows,
+                          elapsed_ms: status.elapsedMs,
+                          is_streaming: status.isStreaming,
+                          stream_error: status.error,
+                        };
+                        const updatedSets = latestTab.resultSets.map((rs) =>
+                          rs.resultId === streamSessionId
+                            ? {
+                                ...rs,
+                                totalRows: status.totalRows,
+                                elapsedMs: status.elapsedMs,
+                                isStreaming: status.isStreaming,
+                                streamError: status.error,
+                              }
+                            : rs,
+                        );
+                        applyTabPatch(originTabId, {
+                          resultMeta: updatedMeta,
+                          resultSets: updatedSets,
+                          ...(!status.isStreaming && latestTab.activeRequestId === requestId
+                            ? { activeRequestId: null }
+                            : {}),
+                        });
+                      }
                       if (status.isStreaming) {
                         scheduleNext();
                       }
@@ -6928,9 +6954,12 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         useToastStore.getState().pushToast("SQL formatted", "success");
       },
 
-      async explainActiveSql(analyze = false, confirmedDangerous = false, params) {
-        const originTabId = get().activeTabId;
-        const { connection, sql, pageSize } = get();
+      async explainActiveSql(analyze = false, confirmedDangerous = false, params, options) {
+        const originTabId = options?.tabIdOverride ?? get().activeTabId;
+        const originTab = getTabById(originTabId);
+        const connection = originTab?.connection ?? null;
+        const sql = options?.sqlOverride ?? originTab?.sql ?? get().sql;
+        const pageSize = get().pageSize;
         if (!connection || !sql.trim()) {
           return;
         }
@@ -6997,6 +7026,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           const prefix = analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ";
           await get().executeSqlText(`${prefix}${sql.trim()}`, {
             confirmedDangerous,
+            tabIdOverride: originTabId,
             ...(params && Object.keys(params).length > 0 ? { params } : {}),
           });
           return;
@@ -7081,6 +7111,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           activeResultIndex: index,
           resultMeta: targetMeta,
           pageOffset: 0,
+          pageData: null,
           pageCache: {},
           pageCacheOrder: [],
           isLoadingPage: Boolean(targetMeta.is_result_set && targetMeta.session_id),
@@ -7100,7 +7131,13 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             });
           } catch (err) {
             if (opId !== getTabSeq(originTabId, "page")) return;
-            applyTabPatch(originTabId, { isLoadingPage: false, errorMessage: formatError(err) });
+            applyTabPatch(originTabId, {
+              pageData: null,
+              pageCache: {},
+              pageCacheOrder: [],
+              isLoadingPage: false,
+              errorMessage: formatError(err),
+            });
           }
         } else {
           applyTabPatch(originTabId, { pageData: null, isLoadingPage: false });
@@ -7563,6 +7600,16 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           errorMessage: null,
         });
 
+        let createdSessionId: string | null = null;
+        const closeLeakedDocSession = (sid: string | null) => {
+          if (!sid) return;
+          if (ipc.closeNdjsonSession) {
+            void ipc.closeNdjsonSession(sid).catch(() => undefined);
+          } else if (ipc.closeResultSession) {
+            void ipc.closeResultSession(sid).catch(() => undefined);
+          }
+        };
+
         try {
           const meta = await ipc.executeDocumentFind({
             connectionId: targetConnId,
@@ -7575,6 +7622,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             ...(confirmedDangerous ? { confirmedDangerous: true } : {}),
             requestId,
           });
+          createdSessionId = meta.sessionId;
 
           const liveTab = getTabById(originTabId);
           if (
@@ -7582,19 +7630,26 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             !liveTab?.connection ||
             liveTab.connection.connectionId !== targetConnId
           ) {
-            if (ipc.closeNdjsonSession) {
-              void ipc.closeNdjsonSession(meta.sessionId).catch(() => undefined);
-            }
+            closeLeakedDocSession(createdSessionId);
+            createdSessionId = null;
             return;
           }
 
           const docs =
             meta.totalItems > 0 ? await ipc.fetchNdjsonPage(meta.sessionId, 0, docPageSize) : [];
 
-          if (opId !== getTabSeq(originTabId, "doc")) {
+          const afterFetchTab = getTabById(originTabId);
+          if (
+            opId !== getTabSeq(originTabId, "doc") ||
+            !afterFetchTab?.connection ||
+            afterFetchTab.connection.connectionId !== targetConnId
+          ) {
+            closeLeakedDocSession(createdSessionId);
+            createdSessionId = null;
             return;
           }
 
+          createdSessionId = null;
           applyTabPatch(originTabId, {
             docSessionId: meta.sessionId,
             docTotalItems: meta.totalItems,
@@ -7614,6 +7669,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             rowCount: meta.totalItems,
           });
         } catch (err) {
+          if (createdSessionId) {
+            closeLeakedDocSession(createdSessionId);
+            createdSessionId = null;
+          }
           if (opId !== getTabSeq(originTabId, "doc")) return;
           if (isIpcError(err) && err.code === "CONFIRMATION_REQUIRED") {
             applyTabPatch(originTabId, {
@@ -7682,6 +7741,16 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           errorMessage: null,
         });
 
+        let createdSessionId: string | null = null;
+        const closeLeakedDocSession = (sid: string | null) => {
+          if (!sid) return;
+          if (ipc.closeNdjsonSession) {
+            void ipc.closeNdjsonSession(sid).catch(() => undefined);
+          } else if (ipc.closeResultSession) {
+            void ipc.closeResultSession(sid).catch(() => undefined);
+          }
+        };
+
         try {
           const meta = await ipc.executeDocumentAggregate({
             connectionId: targetConnId,
@@ -7691,6 +7760,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             confirmedDangerous,
             requestId,
           });
+          createdSessionId = meta.sessionId;
 
           const liveTab = getTabById(originTabId);
           if (
@@ -7698,19 +7768,26 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             !liveTab?.connection ||
             liveTab.connection.connectionId !== targetConnId
           ) {
-            if (ipc.closeNdjsonSession) {
-              void ipc.closeNdjsonSession(meta.sessionId).catch(() => undefined);
-            }
+            closeLeakedDocSession(createdSessionId);
+            createdSessionId = null;
             return;
           }
 
           const docs =
             meta.totalItems > 0 ? await ipc.fetchNdjsonPage(meta.sessionId, 0, docPageSize) : [];
 
-          if (opId !== getTabSeq(originTabId, "doc")) {
+          const afterFetchTab = getTabById(originTabId);
+          if (
+            opId !== getTabSeq(originTabId, "doc") ||
+            !afterFetchTab?.connection ||
+            afterFetchTab.connection.connectionId !== targetConnId
+          ) {
+            closeLeakedDocSession(createdSessionId);
+            createdSessionId = null;
             return;
           }
 
+          createdSessionId = null;
           applyTabPatch(originTabId, {
             docSessionId: meta.sessionId,
             docTotalItems: meta.totalItems,
@@ -7721,6 +7798,10 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             activeDocRequestId: null,
           });
         } catch (err) {
+          if (createdSessionId) {
+            closeLeakedDocSession(createdSessionId);
+            createdSessionId = null;
+          }
           if (opId !== getTabSeq(originTabId, "doc")) return;
           if (isIpcError(err) && err.code === "CONFIRMATION_REQUIRED") {
             applyTabPatch(originTabId, {
@@ -8934,7 +9015,9 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
         }
         const state = get();
         const savedCurrent = snapshotActiveTabFromState(state);
-        const syncedTabs = state.tabs.map((t) => (t.id === state.activeTabId ? savedCurrent : t));
+        const syncedTabs = state.tabs.map((t) =>
+          t.id === state.activeTabId ? { ...savedCurrent, sqlDirty: false } : { ...t, sqlDirty: false },
+        );
         const activeIdx = Math.max(
           0,
           syncedTabs.findIndex((t) => t.id === state.activeTabId),
@@ -8948,15 +9031,39 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
             viewMode: t.sqlViewMode,
           })),
         });
-        set({ savedWorkspaces: listSavedWorkspaces() });
+        set({ tabs: syncedTabs, savedWorkspaces: listSavedWorkspaces() });
         return snapshot;
       },
 
-      restoreSavedWorkspace(id) {
+      hasUnsavedWorkspaceChanges() {
+        if (useStagingStore.getState().pendingCount() > 0) {
+          return true;
+        }
+        const state = get();
+        const currentActive = snapshotActiveTabFromState(state);
+        const syncedTabs = state.tabs.map((t) =>
+          t.id === state.activeTabId ? currentActive : t,
+        );
+        return syncedTabs.some((t) => {
+          if (t.sqlDirty) return true;
+          const stagedCount =
+            Object.keys(t.staging.updates).length +
+            t.staging.inserts.length +
+            Object.keys(t.staging.deletes).length;
+          return stagedCount > 0;
+        });
+      },
+
+      restoreSavedWorkspace(id, options) {
+        const confirmed =
+          typeof options === "boolean" ? options : Boolean(options?.confirmed);
         const list = listSavedWorkspaces();
         const snapshot =
           list.find((w) => w.id === id) ?? get().savedWorkspaces.find((w) => w.id === id);
         if (!snapshot || snapshot.tabs.length === 0) {
+          return false;
+        }
+        if (!confirmed && get().hasUnsavedWorkspaceChanges()) {
           return false;
         }
         const state = get();
@@ -8971,6 +9078,7 @@ export function createSessionStore(ipc: CairnIpcClient = tauriIpcClient) {
           );
           nextTab.sqlViewMode = savedTab.viewMode === "notebook" ? "notebook" : "editor";
           nextTab.workspaceMode = "query";
+          nextTab.sqlDirty = false;
           return nextTab;
         });
 

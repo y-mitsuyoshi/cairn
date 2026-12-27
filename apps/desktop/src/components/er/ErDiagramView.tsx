@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { EngineId, RelationalSchema } from "../../ipc/tauriClient";
+import { copyTextWithToast } from "../../utils/clipboard";
 import { useToastStore } from "../../store/toastStore";
 import {
   ER_CARD_HEADER_H,
@@ -378,10 +379,7 @@ export function ErDiagramView({
 
   const handleCopyMermaid = () => {
     const mermaid = buildMermaidErDiagram(nodes, edges);
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(mermaid).catch(() => undefined);
-    }
-    useToastStore.getState().pushToast(t("er.copiedMermaid"), "info", 2400);
+    void copyTextWithToast(mermaid, t("er.copiedMermaid"), 2400);
   };
 
   const selectedNode = selectedNodeId ? nodeMap.get(selectedNodeId) ?? null : null;

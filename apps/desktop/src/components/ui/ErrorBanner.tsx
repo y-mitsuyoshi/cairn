@@ -1,6 +1,8 @@
 import { useState } from "react";
 
 import { useI18n } from "../../i18n";
+import { useToastStore } from "../../store/toastStore";
+import { writeTextToClipboard } from "../../utils/clipboard";
 import { diagnoseError, type ErrorRecoveryAction } from "../../utils/errorDiagnosis";
 import { IconAlertTriangle, IconChevronDown, IconChevronRight, IconClose, IconCopy } from "./Icons";
 
@@ -20,7 +22,7 @@ export function ErrorBanner({
   const { t } = useI18n();
   const [showRaw, setShowRaw] = useState(false);
   const [copied, setCopied] = useState(false);
-  const diagnosed = diagnoseError(message);
+  const diagnosed = diagnoseError(message, t);
 
   const actionLabel =
     diagnosed.action === "open_connections"
@@ -31,9 +33,11 @@ export function ErrorBanner({
           ? t("error.openSecurity")
           : null;
 
-  const copyRaw = () => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(diagnosed.raw).catch(() => undefined);
+  const copyRaw = async () => {
+    const ok = await writeTextToClipboard(diagnosed.raw);
+    if (!ok) {
+      useToastStore.getState().pushToast(t("common.copyFailed"), "error", 3000);
+      return;
     }
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);

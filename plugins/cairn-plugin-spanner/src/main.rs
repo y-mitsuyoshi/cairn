@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex as StdMutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder,
+    BinaryBuilder, BooleanBuilder, Float32Builder, Float64Builder, Int64Builder, StringBuilder,
 };
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_ipc::writer::StreamWriter;
@@ -45,6 +45,9 @@ use uuid::Uuid;
 
 const STREAM_BATCH_ROWS: usize = 4_096;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(60);
+const DDL_LRO_TIMEOUT: Duration = Duration::from_secs(300);
+const DDL_LRO_INITIAL_POLL_DELAY: Duration = Duration::from_millis(100);
+const DDL_LRO_MAX_POLL_DELAY: Duration = Duration::from_secs(2);
 /// Hard cap on buffered HTTP response size (64 MiB) to prevent OOM DoS (H1).
 const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GCP_RESOURCE_ID_LEN: usize = 128;
@@ -123,6 +126,156 @@ fn validate_spanner_session_name(
         });
     }
     Ok(())
+}
+
+fn validate_spanner_operation_name(
+    project_id: &str,
+    instance_id: &str,
+    database_id: &str,
+    op_name: &str,
+) -> Result<(), HttpJsonError> {
+    let expected_prefix = format!(
+        "projects/{project_id}/instances/{instance_id}/databases/{database_id}/operations/"
+    );
+    let Some(suffix) = op_name.strip_prefix(&expected_prefix) else {
+        return Err(HttpJsonError {
+            rpc_code: -32000,
+            message: "Spanner server returned unexpected DDL operation name prefix".to_string(),
+        });
+    };
+    if suffix.is_empty()
+        || suffix.len() > 256
+        || suffix.contains("..")
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(HttpJsonError {
+            rpc_code: -32000,
+            message: "Spanner server returned invalid DDL operation identifier".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn extract_spanner_lro_error(op: &serde_json::Value) -> Option<HttpJsonError> {
+    let err_obj = op.get("error").filter(|v| !v.is_null())?;
+    let grpc_code = err_obj.get("code").and_then(serde_json::Value::as_i64);
+    let msg = err_obj
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| err_obj.to_string());
+    let rpc_code = match grpc_code {
+        Some(1) => -32002,      // CANCELLED
+        Some(3) => -32602,      // INVALID_ARGUMENT
+        Some(5) => -32004,      // NOT_FOUND
+        Some(7 | 16) => -32003, // PERMISSION_DENIED | UNAUTHENTICATED
+        _ => -32000,
+    };
+    Some(HttpJsonError {
+        rpc_code,
+        message: format!("Spanner DDL operation failed: {msg}"),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_spanner_lro(
+    endpoint: &RestEndpoint,
+    project_id: &str,
+    instance_id: &str,
+    database_id: &str,
+    initial_op: serde_json::Value,
+    cancel: &CancellationToken,
+    timeout: Duration,
+    initial_poll_delay: Duration,
+    max_poll_delay: Duration,
+) -> Result<serde_json::Value, HttpJsonError> {
+    if let Some(err) = extract_spanner_lro_error(&initial_op) {
+        return Err(err);
+    }
+    if initial_op.get("done").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Ok(initial_op);
+    }
+
+    let op_name = initial_op
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| HttpJsonError {
+            rpc_code: -32000,
+            message: "Spanner DDL operation response missing `name`".to_string(),
+        })?
+        .to_string();
+    validate_spanner_operation_name(project_id, instance_id, database_id, &op_name)?;
+
+    let poll_path = format!("/v1/{op_name}");
+    let deadline = Instant::now() + timeout;
+    let mut delay = initial_poll_delay.max(Duration::from_millis(1));
+    let max_delay = max_poll_delay.max(delay);
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(HttpJsonError {
+                rpc_code: -32002,
+                message: "Spanner DDL operation cancelled".to_string(),
+            });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(HttpJsonError {
+                rpc_code: -32000,
+                message: format!(
+                    "Spanner DDL operation `{op_name}` timed out after {}s",
+                    timeout.as_secs()
+                ),
+            });
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let sleep_dur = delay.min(remaining);
+
+        tokio::select! {
+            () = cancel.cancelled() => {
+                return Err(HttpJsonError {
+                    rpc_code: -32002,
+                    message: "Spanner DDL operation cancelled".to_string(),
+                });
+            }
+            () = tokio::time::sleep(sleep_dur) => {}
+        }
+
+        let rem_io = deadline.saturating_duration_since(Instant::now());
+        if rem_io.is_zero() {
+            return Err(HttpJsonError {
+                rpc_code: -32000,
+                message: format!(
+                    "Spanner DDL operation `{op_name}` timed out after {}s",
+                    timeout.as_secs()
+                ),
+            });
+        }
+
+        let polled = http_json_request(
+            endpoint.clone(),
+            "GET",
+            poll_path.clone(),
+            None,
+            Duration::from_secs(10).min(rem_io),
+            HTTP_IO_TIMEOUT.min(rem_io),
+            cancel,
+        )
+        .await?;
+
+        if let Some(err) = extract_spanner_lro_error(&polled) {
+            return Err(err);
+        }
+        if polled.get("done").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Ok(polled);
+        }
+
+        delay = delay.saturating_mul(2).min(max_delay);
+    }
 }
 
 static RUSTLS_PROVIDER_INIT: Once = Once::new();
@@ -1515,7 +1668,7 @@ impl SpannerSession {
                 "/v1/projects/{}/instances/{}/databases/{}/ddl",
                 self.config.project_id, self.config.instance_id, self.config.database_id
             );
-            let _ = http_json_request(
+            let initial_op = http_json_request(
                 rest.endpoint.clone(),
                 "PATCH",
                 ddl_path,
@@ -1523,6 +1676,19 @@ impl SpannerSession {
                 Duration::from_secs(10),
                 HTTP_IO_TIMEOUT,
                 cancel,
+            )
+            .await?;
+
+            let _completed_op = wait_for_spanner_lro(
+                &rest.endpoint,
+                &self.config.project_id,
+                &self.config.instance_id,
+                &self.config.database_id,
+                initial_op,
+                cancel,
+                DDL_LRO_TIMEOUT,
+                DDL_LRO_INITIAL_POLL_DELAY,
+                DDL_LRO_MAX_POLL_DELAY,
             )
             .await?;
 
@@ -1957,6 +2123,7 @@ fn parse_mock_delay_ms(sql: &str) -> Option<u64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpannerArrowKind {
     Int64,
+    Float32,
     Float64,
     Bool,
     Binary,
@@ -1967,7 +2134,8 @@ impl SpannerArrowKind {
     fn from_code(code: &str) -> Self {
         match code.trim().to_ascii_uppercase().as_str() {
             "INT64" => Self::Int64,
-            "FLOAT64" | "FLOAT32" => Self::Float64,
+            "FLOAT32" => Self::Float32,
+            "FLOAT64" => Self::Float64,
             "BOOL" => Self::Bool,
             "BYTES" => Self::Binary,
             _ => Self::Utf8,
@@ -1977,6 +2145,7 @@ impl SpannerArrowKind {
     fn arrow_type(self) -> DataType {
         match self {
             Self::Int64 => DataType::Int64,
+            Self::Float32 => DataType::Float32,
             Self::Float64 => DataType::Float64,
             Self::Bool => DataType::Boolean,
             Self::Binary => DataType::Binary,
@@ -2064,6 +2233,40 @@ fn build_spanner_rest_arrow_chunk(
                 }
                 Arc::new(b.finish())
             }
+            SpannerArrowKind::Float32 => {
+                let mut b = Float32Builder::with_capacity(n);
+                for row in rows {
+                    let cell = row.as_array().and_then(|arr| arr.get(col_idx));
+                    match cell {
+                        None | Some(serde_json::Value::Null) => b.append_null(),
+                        Some(serde_json::Value::Number(num)) => match num.as_f64() {
+                            Some(v) => b.append_value(v as f32),
+                            None => {
+                                return Err(format!(
+                                    "Spanner FLOAT32 column {col_idx} invalid number: {num}"
+                                ));
+                            }
+                        },
+                        Some(serde_json::Value::String(s)) => match s.as_str() {
+                            "NaN" => b.append_value(f32::NAN),
+                            "Infinity" => b.append_value(f32::INFINITY),
+                            "-Infinity" => b.append_value(f32::NEG_INFINITY),
+                            other => {
+                                let v = other.parse::<f32>().map_err(|e| {
+                                    format!("invalid Spanner FLOAT32 `{other}`: {e}")
+                                })?;
+                                b.append_value(v);
+                            }
+                        },
+                        Some(other) => {
+                            return Err(format!(
+                                "unexpected Spanner FLOAT32 JSON value in column {col_idx}: {other}"
+                            ));
+                        }
+                    }
+                }
+                Arc::new(b.finish())
+            }
             SpannerArrowKind::Float64 => {
                 let mut b = Float64Builder::with_capacity(n);
                 for row in rows {
@@ -2124,12 +2327,16 @@ fn build_spanner_rest_arrow_chunk(
                     match cell {
                         None | Some(serde_json::Value::Null) => b.append_null(),
                         Some(serde_json::Value::String(s)) => {
-                            let decoded = BASE64_STANDARD
-                                .decode(s)
-                                .unwrap_or_else(|_| s.as_bytes().to_vec());
+                            let decoded = BASE64_STANDARD.decode(s).map_err(|e| {
+                                format!("invalid Spanner BYTES base64 in column {col_idx}: {e}")
+                            })?;
                             b.append_value(decoded);
                         }
-                        Some(other) => b.append_value(other.to_string().as_bytes()),
+                        Some(other) => {
+                            return Err(format!(
+                                "unexpected Spanner BYTES JSON value in column {col_idx}: {other}"
+                            ));
+                        }
                     }
                 }
                 Arc::new(b.finish())
@@ -2808,5 +3015,236 @@ mod tests {
         assert!(ddl.contains("CREATE TABLE \"Singers\""));
         assert!(ddl.contains("PRIMARY KEY (\"SingerId\")\n)"));
         assert!(!ddl.contains('`'));
+    }
+
+    #[test]
+    fn spanner_float32_emits_float32_arrow_type_and_bytes_rejects_invalid_base64() {
+        use arrow_array::{Array, BinaryArray, Float32Array};
+        use arrow_ipc::reader::StreamReader;
+        use std::io::Cursor;
+
+        let resp = serde_json::json!({
+            "metadata": {
+                "rowType": {
+                    "fields": [
+                        { "name": "score", "type": { "code": "FLOAT32" } },
+                        { "name": "payload", "type": { "code": "BYTES" } }
+                    ]
+                }
+            },
+            "rows": [
+                [1.5, BASE64_STANDARD.encode(b"\xde\xad\xbe\xef")],
+                ["Infinity", null],
+                [null, BASE64_STANDARD.encode(b"ok")]
+            ]
+        });
+
+        let (schema, summaries, kinds) = parse_spanner_rest_schema(&resp);
+        assert_eq!(
+            kinds,
+            vec![SpannerArrowKind::Float32, SpannerArrowKind::Binary]
+        );
+        assert_eq!(schema.field(0).data_type(), &DataType::Float32);
+        assert_eq!(summaries[0].data_type, "FLOAT32");
+        assert_eq!(schema.field(1).data_type(), &DataType::Binary);
+
+        let rows = resp["rows"].as_array().unwrap();
+        let ipc = build_spanner_rest_arrow_chunk(&schema, &kinds, rows).unwrap();
+        let mut reader = StreamReader::try_new(Cursor::new(ipc), None).unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        let f32_col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .expect("FLOAT32 must emit Float32Array");
+        assert!((f32_col.value(0) - 1.5f32).abs() < 1e-6);
+        assert!(f32_col.value(1).is_infinite() && f32_col.value(1).is_sign_positive());
+        assert!(f32_col.is_null(2));
+
+        let bin_col = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        assert_eq!(bin_col.value(0), b"\xde\xad\xbe\xef");
+        assert!(bin_col.is_null(1));
+        assert_eq!(bin_col.value(2), b"ok");
+
+        // Invalid base64 in BYTES MUST return an explicit error (never silently corrupt)
+        let bad_rows = vec![serde_json::json!([1.0, "!!!not-valid-base64!!!"])];
+        let err = build_spanner_rest_arrow_chunk(&schema, &kinds, &bad_rows).unwrap_err();
+        assert!(
+            err.contains("invalid Spanner BYTES base64"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spanner_ddl_lro_polls_until_done_handles_errors_cancel_and_path_validation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ok_polls = Arc::new(AtomicUsize::new(0));
+        let err_polls = Arc::new(AtomicUsize::new(0));
+        let ok_polls_bg = Arc::clone(&ok_polls);
+        let err_polls_bg = Arc::clone(&err_polls);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let ok_p = Arc::clone(&ok_polls_bg);
+                let err_p = Arc::clone(&err_polls_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let body = if req_line.contains("/operations/op-ok") {
+                        let count = ok_p.fetch_add(1, Ordering::SeqCst);
+                        if count < 2 {
+                            serde_json::json!({
+                                "name": "projects/p/instances/i/databases/d/operations/op-ok",
+                                "done": false
+                            })
+                        } else {
+                            serde_json::json!({
+                                "name": "projects/p/instances/i/databases/d/operations/op-ok",
+                                "done": true,
+                                "response": {}
+                            })
+                        }
+                    } else if req_line.contains("/operations/op-fail") {
+                        let count = err_p.fetch_add(1, Ordering::SeqCst);
+                        if count == 0 {
+                            serde_json::json!({
+                                "name": "projects/p/instances/i/databases/d/operations/op-fail",
+                                "done": false
+                            })
+                        } else {
+                            serde_json::json!({
+                                "name": "projects/p/instances/i/databases/d/operations/op-fail",
+                                "done": true,
+                                "error": {
+                                    "code": 3,
+                                    "message": "Duplicate column name: Email"
+                                }
+                            })
+                        }
+                    } else {
+                        serde_json::json!({
+                            "name": "projects/p/instances/i/databases/d/operations/op-slow",
+                            "done": false
+                        })
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let ep = RestEndpoint::parse(&format!("http://127.0.0.1:{port}"), None).unwrap();
+        let cancel = CancellationToken::new();
+
+        // 1. Success after 3 polls (2 pending + 1 done)
+        let init_ok = serde_json::json!({
+            "name": "projects/p/instances/i/databases/d/operations/op-ok",
+            "done": false
+        });
+        let done = wait_for_spanner_lro(
+            &ep,
+            "p",
+            "i",
+            "d",
+            init_ok,
+            &cancel,
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done["done"], true);
+        assert_eq!(ok_polls.load(Ordering::SeqCst), 3);
+
+        // 2. Async operation error surfaced cleanly
+        let init_fail = serde_json::json!({
+            "name": "projects/p/instances/i/databases/d/operations/op-fail",
+            "done": false
+        });
+        let err = wait_for_spanner_lro(
+            &ep,
+            "p",
+            "i",
+            "d",
+            init_fail,
+            &cancel,
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.rpc_code, -32602);
+        assert!(err.message.contains("Duplicate column name: Email"));
+        assert_eq!(err_polls.load(Ordering::SeqCst), 2);
+
+        // 3. Cancellation stops polling immediately
+        let cancel_tok = CancellationToken::new();
+        cancel_tok.cancel();
+        let init_slow = serde_json::json!({
+            "name": "projects/p/instances/i/databases/d/operations/op-slow",
+            "done": false
+        });
+        let cancel_err = wait_for_spanner_lro(
+            &ep,
+            "p",
+            "i",
+            "d",
+            init_slow,
+            &cancel_tok,
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cancel_err.rpc_code, -32002);
+
+        // 4. Path traversal operation name is rejected before any GET poll
+        let init_bad = serde_json::json!({
+            "name": "projects/p/instances/i/databases/d/operations/../../evil",
+            "done": false
+        });
+        let bad_err = wait_for_spanner_lro(
+            &ep,
+            "p",
+            "i",
+            "d",
+            init_bad,
+            &cancel,
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(bad_err.message.contains("invalid DDL operation identifier"));
+
+        server.abort();
     }
 }

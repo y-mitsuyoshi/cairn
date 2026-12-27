@@ -4,6 +4,7 @@ import type { DecodedArrowColumn, EngineId, RelationalSchema } from "../../ipc/t
 import type { ExecuteSqlTextResult } from "../../store/sessionStore";
 import { resolveTableColumnTypes, useStagingStore } from "../../store/stagingStore";
 import { useToastStore } from "../../store/toastStore";
+import { copyTextWithToast } from "../../utils/clipboard";
 import { type SpannerDialectKind, listSchemaTableNames } from "../../utils/sqlUtils";
 import { IconCopy } from "../ui/Icons";
 import { ModalShell } from "../ui/ModalShell";
@@ -109,10 +110,7 @@ export function StagingDiffModal({
               type="button"
               disabled={!sqlPreview}
               onClick={() => {
-                if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                  void navigator.clipboard.writeText(sqlPreview).catch(() => undefined);
-                }
-                useToastStore.getState().pushToast("Copied staged SQL diff", "info", 2000);
+                void copyTextWithToast(sqlPreview, "Copied staged SQL diff", 2000);
               }}
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-40"
             >

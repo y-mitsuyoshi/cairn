@@ -452,6 +452,16 @@ const WorkspaceTabBar = memo(function WorkspaceTabBar({
   );
 });
 
+function getTabConnectionId(
+  state: ReturnType<typeof useSessionStore.getState>,
+  tabId: string,
+): string | null {
+  if (state.activeTabId === tabId) {
+    return state.connection?.connectionId ?? null;
+  }
+  return state.tabs.find((tab) => tab.id === tabId)?.connection?.connectionId ?? null;
+}
+
 /** Isolated SQL Editor + Toolbar section so typing keystrokes never re-renders SchemaExplorer or Grid. */
 const SqlEditorSection = memo(function SqlEditorSection({
   store,
@@ -463,6 +473,7 @@ const SqlEditorSection = memo(function SqlEditorSection({
   onGoToDefinition,
   onCursorOffsetChange,
   inlineAiOpen,
+  inlineAiTabId,
   inlineAiSelection,
   onOpenInlineAi,
   onCloseInlineAi,
@@ -475,15 +486,18 @@ const SqlEditorSection = memo(function SqlEditorSection({
     sql: string,
     specs: QueryParamSpec[],
     mode: "execute" | "explain" | "explain_analyze",
+    originTabId: string,
   ) => void;
   onPromptNamedParams: (
     sql: string,
     params: NamedSqlParam[],
     mode: "execute" | "explain" | "explain_analyze",
+    originTabId: string,
   ) => void;
   onGoToDefinition: (target: SqlGoToDefinitionTarget) => void;
   onCursorOffsetChange: (byteOffset: number) => void;
   inlineAiOpen: boolean;
+  inlineAiTabId: string | null;
   inlineAiSelection: SqlInlineAiSelection | null;
   onOpenInlineAi: (selection?: SqlInlineAiSelection | null) => void;
   onCloseInlineAi: () => void;
@@ -568,6 +582,8 @@ const SqlEditorSection = memo(function SqlEditorSection({
       if (!cur.connection || cur.isExecuting) {
         return;
       }
+      const originTabId = cur.activeTabId;
+      const originConnectionId = cur.connection.connectionId;
       const offsets = editorRef.current?.getSelectionOffsets() ?? { cursor: 0, start: 0, end: 0 };
       const selText = selectedSqlOverride ?? editorRef.current?.getSelectedSql() ?? "";
       const hasSel = selText.trim().length > 0;
@@ -599,17 +615,21 @@ const SqlEditorSection = memo(function SqlEditorSection({
 
       const namedParams = extractNamedSqlParams(sqlToRun);
       if (namedParams.length > 0) {
-        onPromptNamedParams(sqlToRun, namedParams, "execute");
+        onPromptNamedParams(sqlToRun, namedParams, "execute", originTabId);
         return;
       }
 
       void extractSqlParams(sqlToRun).then((specs) => {
+        // Cross-tab async race guard: ensure originTabId still holds the exact connection captured at click time
+        if (getTabConnectionId(store.getState(), originTabId) !== originConnectionId) {
+          return;
+        }
         if (specs.length > 0) {
-          onPromptParams(sqlToRun, specs, "execute");
+          onPromptParams(sqlToRun, specs, "execute", originTabId);
         } else if (isFullActiveEditor) {
-          void executeQuery(false);
+          void executeQuery(false, originTabId);
         } else {
-          void executeSqlText(sqlToRun);
+          void executeSqlText(sqlToRun, { tabIdOverride: originTabId });
         }
       });
     },
@@ -641,16 +661,35 @@ const SqlEditorSection = memo(function SqlEditorSection({
       if (!cur.connection || cur.isExecuting || !cur.sql.trim()) {
         return;
       }
-      const namedParams = extractNamedSqlParams(cur.sql);
+      const originTabId = cur.activeTabId;
+      const originConnectionId = cur.connection.connectionId;
+      const capturedSql = cur.sql;
+      const namedParams = extractNamedSqlParams(capturedSql);
       if (namedParams.length > 0) {
-        onPromptNamedParams(cur.sql, namedParams, analyze ? "explain_analyze" : "explain");
+        onPromptNamedParams(
+          capturedSql,
+          namedParams,
+          analyze ? "explain_analyze" : "explain",
+          originTabId,
+        );
         return;
       }
-      void extractSqlParams(cur.sql).then((specs) => {
+      void extractSqlParams(capturedSql).then((specs) => {
+        if (getTabConnectionId(store.getState(), originTabId) !== originConnectionId) {
+          return;
+        }
         if (specs.length > 0) {
-          onPromptParams(cur.sql, specs, analyze ? "explain_analyze" : "explain");
+          onPromptParams(
+            capturedSql,
+            specs,
+            analyze ? "explain_analyze" : "explain",
+            originTabId,
+          );
         } else {
-          void explainActiveSql(analyze);
+          void explainActiveSql(analyze, false, undefined, {
+            tabIdOverride: originTabId,
+            sqlOverride: capturedSql,
+          });
         }
       });
     },
@@ -958,9 +997,10 @@ const SqlEditorSection = memo(function SqlEditorSection({
         </Suspense>
       ) : (
         <>
-          {inlineAiOpen ? (
+          {inlineAiOpen && (!inlineAiTabId || inlineAiTabId === activeTabId) ? (
             <Suspense fallback={null}>
               <LazyInlineAiBar
+                key={activeTabId}
                 open={inlineAiOpen}
                 currentSql={sql}
                 selection={inlineAiSelection}
@@ -982,8 +1022,17 @@ const SqlEditorSection = memo(function SqlEditorSection({
                 }}
                 onGenerate={(req) => runInlineAiEdit(req)}
                 onAccept={(proposedSql, range) => {
+                  // Never overwrite a different tab's SQL if activeTabId shifted
+                  const curState = store.getState();
+                  if (
+                    curState.activeTabId !== activeTabId ||
+                    (inlineAiTabId && inlineAiTabId !== curState.activeTabId)
+                  ) {
+                    return;
+                  }
+                  const liveSql = curState.sql;
                   if (range.isSelection && range.to > range.from) {
-                    const next = `${sql.slice(0, range.from)}${proposedSql}${sql.slice(range.to)}`;
+                    const next = `${liveSql.slice(0, range.from)}${proposedSql}${liveSql.slice(range.to)}`;
                     setSql(next);
                   } else {
                     setSql(proposedSql);
@@ -1046,6 +1095,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   onLaunchDemo,
   onErrorRecoveryAction,
   inlineAiOpen,
+  inlineAiTabId,
   inlineAiSelection,
   onOpenInlineAi,
   onCloseInlineAi,
@@ -1062,16 +1112,19 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
     sql: string,
     specs: QueryParamSpec[],
     mode: "execute" | "explain" | "explain_analyze",
+    originTabId: string,
   ) => void;
   onPromptNamedParams: (
     sql: string,
     params: NamedSqlParam[],
     mode: "execute" | "explain" | "explain_analyze",
+    originTabId: string,
   ) => void;
   onCursorOffsetChange: (byteOffset: number) => void;
   onLaunchDemo: () => void;
   onErrorRecoveryAction: (action: ErrorRecoveryAction) => void;
   inlineAiOpen: boolean;
+  inlineAiTabId: string | null;
   inlineAiSelection: SqlInlineAiSelection | null;
   onOpenInlineAi: (selection?: SqlInlineAiSelection | null) => void;
   onCloseInlineAi: () => void;
@@ -1168,6 +1221,12 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
       setActiveSnapshotId(null);
     }
   }, [activeSnapshotId, resultSnapshots]);
+
+  // Reset snapshot/pinned selection whenever a new live execution (SELECT or DML) completes
+  useEffect(() => {
+    setActivePinId(null);
+    setActiveSnapshotId(null);
+  }, [resultMeta]);
 
   const activeEngine = connection?.engine ?? engine;
   const effectiveRo = connection?.readOnly ?? readOnly;
@@ -1549,6 +1608,8 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
   const showSqlEditor = !showModeBar || workspaceMode === "query";
   const isNotebookActive = showSqlEditor && sqlViewMode === "notebook";
   const canCompareResults = resultSnapshots.length >= 2 || pinnedResults.length > 0;
+  const hasLiveTabularResult = Boolean(resultMeta?.is_result_set && pageData);
+  const hasLiveDmlResult = Boolean(resultMeta && !resultMeta.is_result_set);
 
   const commitSnapRename = () => {
     if (renamingSnapId) {
@@ -1793,6 +1854,7 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                   onGoToDefinition={handleGoToDefinition}
                   onCursorOffsetChange={onCursorOffsetChange}
                   inlineAiOpen={inlineAiOpen}
+                  inlineAiTabId={inlineAiTabId}
                   inlineAiSelection={inlineAiSelection}
                   onOpenInlineAi={onOpenInlineAi}
                   onCloseInlineAi={onCloseInlineAi}
@@ -1849,75 +1911,97 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
                       </button>
                     ))
                   ) : resultSnapshots.length > 0 ? (
-                    resultSnapshots.map((snap, idx) => {
-                      const isLatest = idx === resultSnapshots.length - 1;
-                      const selected =
-                        !activePinId &&
-                        (activeSnapshotId === snap.id || (!activeSnapshotId && isLatest));
-                      return (
-                        <div
-                          key={snap.id}
-                          data-testid="named-result-tab"
-                          className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono transition ${
-                            selected
-                              ? "border-[var(--accent)]/50 bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
-                              : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                    <>
+                      {resultSnapshots.map((snap, idx) => {
+                        const isLatest = idx === resultSnapshots.length - 1;
+                        const latestIsLive = hasLiveTabularResult && isLatest;
+                        const selected =
+                          !activePinId &&
+                          (activeSnapshotId === snap.id || (!activeSnapshotId && latestIsLive));
+                        return (
+                          <div
+                            key={snap.id}
+                            data-testid="named-result-tab"
+                            className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono transition ${
+                              selected
+                                ? "border-[var(--accent)]/50 bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                                : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                            }`}
+                          >
+                            {renamingSnapId === snap.id ? (
+                              <input
+                                type="text"
+                                aria-label="Rename result tab"
+                                autoFocus
+                                value={renameSnapDraft}
+                                onChange={(e) => setRenameSnapDraft(e.target.value)}
+                                onBlur={commitSnapRename}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    commitSnapRename();
+                                  } else if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    setRenamingSnapId(null);
+                                  }
+                                }}
+                                className="w-24 rounded border border-[var(--accent)] bg-[var(--bg-canvas)] px-1 py-0 text-[11px] text-[var(--text-primary)] focus:outline-none"
+                              />
+                            ) : (
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={selected}
+                                title={`${snap.label} — ${snap.sqlPreview} (double-click to rename)`}
+                                onClick={() => {
+                                  setActivePinId(null);
+                                  setActiveSnapshotId(latestIsLive ? null : snap.id);
+                                }}
+                                onDoubleClick={() => {
+                                  setRenamingSnapId(snap.id);
+                                  setRenameSnapDraft(snap.label);
+                                }}
+                                className="max-w-36 truncate"
+                              >
+                                {snap.label} ({snap.totalRows.toLocaleString()})
+                              </button>
+                            )}
+                            {resultSnapshots.length > 1 ? (
+                              <button
+                                type="button"
+                                aria-label={`Close result ${snap.label}`}
+                                onClick={() => {
+                                  if (activeSnapshotId === snap.id) setActiveSnapshotId(null);
+                                  removeResultSnapshot(snap.id);
+                                }}
+                                className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--env-prod)]"
+                              >
+                                <IconClose size={9} />
+                              </button>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                      {hasLiveDmlResult ? (
+                        <button
+                          type="button"
+                          role="tab"
+                          data-testid="live-dml-result-tab"
+                          aria-selected={!viewingSnapshot}
+                          onClick={() => {
+                            setActivePinId(null);
+                            setActiveSnapshotId(null);
+                          }}
+                          className={`rounded-md px-2 py-0.5 font-mono transition ${
+                            !viewingSnapshot
+                              ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                           }`}
                         >
-                          {renamingSnapId === snap.id ? (
-                            <input
-                              type="text"
-                              aria-label="Rename result tab"
-                              autoFocus
-                              value={renameSnapDraft}
-                              onChange={(e) => setRenameSnapDraft(e.target.value)}
-                              onBlur={commitSnapRename}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") {
-                                  e.preventDefault();
-                                  commitSnapRename();
-                                } else if (e.key === "Escape") {
-                                  e.preventDefault();
-                                  setRenamingSnapId(null);
-                                }
-                              }}
-                              className="w-24 rounded border border-[var(--accent)] bg-[var(--bg-canvas)] px-1 py-0 text-[11px] text-[var(--text-primary)] focus:outline-none"
-                            />
-                          ) : (
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={selected}
-                              title={`${snap.label} — ${snap.sqlPreview} (double-click to rename)`}
-                              onClick={() => {
-                                setActivePinId(null);
-                                setActiveSnapshotId(isLatest ? null : snap.id);
-                              }}
-                              onDoubleClick={() => {
-                                setRenamingSnapId(snap.id);
-                                setRenameSnapDraft(snap.label);
-                              }}
-                              className="max-w-36 truncate"
-                            >
-                              {snap.label} ({snap.totalRows.toLocaleString()})
-                            </button>
-                          )}
-                          {resultSnapshots.length > 1 ? (
-                            <button
-                              type="button"
-                              aria-label={`Close result ${snap.label}`}
-                              onClick={() => {
-                                if (activeSnapshotId === snap.id) setActiveSnapshotId(null);
-                                removeResultSnapshot(snap.id);
-                              }}
-                              className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--env-prod)]"
-                            >
-                              <IconClose size={9} />
-                            </button>
-                          ) : null}
-                        </div>
-                      );
-                    })
+                          {t("grid.liveDmlTab", { count: resultMeta?.rows_affected ?? 0 })}
+                        </button>
+                      ) : null}
+                    </>
                   ) : pageData ? (
                     <button
                       type="button"
@@ -2016,6 +2100,9 @@ const RelationalWorkspace = memo(function RelationalWorkspace({
               >
                 <LazyVirtualResultGrid
                   meta={viewingSnapshot ? pinnedMeta : resultMeta}
+                  resultId={
+                    viewingSnapshot ? viewingSnapshot.id : (resultMeta?.session_id ?? null)
+                  }
                   pageData={viewingSnapshot ? viewingSnapshot.pageData : pageData}
                   pageCache={viewingSnapshot ? undefined : pageCache}
                   pageOffset={viewingSnapshot ? 0 : pageOffset}
@@ -2499,6 +2586,7 @@ export function App({ store = useSessionStore }: AppProps) {
   const [activityMonitorOpen, setActivityMonitorOpen] = useState(false);
   const [mcpServerOpen, setMcpServerOpen] = useState(false);
   const [inlineAiOpen, setInlineAiOpen] = useState(false);
+  const [inlineAiTabId, setInlineAiTabId] = useState<string | null>(null);
   const [inlineAiSelection, setInlineAiSelection] = useState<SqlInlineAiSelection | null>(null);
   const [aiAdvisor, setAiAdvisor] = useState<{
     open: boolean;
@@ -2522,13 +2610,15 @@ export function App({ store = useSessionStore }: AppProps) {
     sql: string;
     specs: QueryParamSpec[];
     mode: "execute" | "explain" | "explain_analyze";
-  }>({ open: false, sql: "", specs: [], mode: "execute" });
+    originTabId: string;
+  }>({ open: false, sql: "", specs: [], mode: "execute", originTabId: "" });
   const [namedParamPrompt, setNamedParamPrompt] = useState<{
     open: boolean;
     sql: string;
     params: NamedSqlParam[];
     mode: "execute" | "explain" | "explain_analyze";
-  }>({ open: false, sql: "", params: [], mode: "execute" });
+    originTabId: string;
+  }>({ open: false, sql: "", params: [], mode: "execute", originTabId: "" });
   const [recentParamsByTab, setRecentParamsByTab] = useState<
     Record<string, Record<string, ParamBindValue>>
   >({});
@@ -2537,6 +2627,7 @@ export function App({ store = useSessionStore }: AppProps) {
   >({});
   const cursorByteOffsetRef = useRef(0);
   const startupUpdateCheckedRef = useRef(false);
+  const ddlReqSeqRef = useRef(0);
   const handleCursorOffsetChange = useCallback((byteOffset: number) => {
     cursorByteOffsetRef.current = byteOffset;
   }, []);
@@ -2544,8 +2635,18 @@ export function App({ store = useSessionStore }: AppProps) {
     open: boolean;
     title: string;
     ddl: string | null;
+    error: string | null;
     isLoading: boolean;
-  }>({ open: false, title: "", ddl: null, isLoading: false });
+  }>({ open: false, title: "", ddl: null, error: null, isLoading: false });
+
+  // Reset Inline AI bar and selection whenever activeTabId changes so Tab A's selection never leaks into Tab B
+  useEffect(() => {
+    if (inlineAiTabId && inlineAiTabId !== activeTabId) {
+      setInlineAiOpen(false);
+      setInlineAiSelection(null);
+      setInlineAiTabId(null);
+    }
+  }, [activeTabId, inlineAiTabId]);
 
   // Prune per-tab recent parameter cache when tabs are closed.
   useEffect(() => {
@@ -2722,6 +2823,7 @@ export function App({ store = useSessionStore }: AppProps) {
         setWorkspaceMode("query");
         setSqlViewMode("editor");
         setInlineAiSelection(null);
+        setInlineAiTabId(store.getState().activeTabId);
         setInlineAiOpen(true);
         return;
       }
@@ -2801,13 +2903,22 @@ export function App({ store = useSessionStore }: AppProps) {
 
   const handleInspectDdl = useCallback(
     (namespace: string, table: string) => {
+      const seq = ++ddlReqSeqRef.current;
+      const originTabId = store.getState().activeTabId;
       const title = namespace ? `${namespace}.${table}` : table;
-      setDdlModal({ open: true, title, ddl: null, isLoading: true });
-      void getTableDdl(namespace, table).then((ddl) => {
-        setDdlModal({ open: true, title, ddl, isLoading: false });
-      });
+      setDdlModal({ open: true, title, ddl: null, error: null, isLoading: true });
+      void getTableDdl(namespace, table, { throwOnError: true, tabIdOverride: originTabId })
+        .then((ddl) => {
+          if (ddlReqSeqRef.current !== seq) return;
+          setDdlModal({ open: true, title, ddl, error: null, isLoading: false });
+        })
+        .catch((err: unknown) => {
+          if (ddlReqSeqRef.current !== seq) return;
+          const message = err instanceof Error ? err.message : String(err);
+          setDdlModal({ open: true, title, ddl: null, error: message, isLoading: false });
+        });
     },
-    [getTableDdl],
+    [getTableDdl, store],
   );
 
   const handleImportTable = useCallback((namespace: string, table: string) => {
@@ -2841,10 +2952,12 @@ export function App({ store = useSessionStore }: AppProps) {
       targetSql: string,
       specs: QueryParamSpec[],
       mode: "execute" | "explain" | "explain_analyze",
+      originTabId?: string,
     ) => {
-      setParamPrompt({ open: true, sql: targetSql, specs, mode });
+      const tabId = originTabId ?? store.getState().activeTabId;
+      setParamPrompt({ open: true, sql: targetSql, specs, mode, originTabId: tabId });
     },
-    [],
+    [store],
   );
 
   const handlePromptNamedParams = useCallback(
@@ -2852,10 +2965,12 @@ export function App({ store = useSessionStore }: AppProps) {
       targetSql: string,
       params: NamedSqlParam[],
       mode: "execute" | "explain" | "explain_analyze",
+      originTabId?: string,
     ) => {
-      setNamedParamPrompt({ open: true, sql: targetSql, params, mode });
+      const tabId = originTabId ?? store.getState().activeTabId;
+      setNamedParamPrompt({ open: true, sql: targetSql, params, mode, originTabId: tabId });
     },
-    [],
+    [store],
   );
 
   const runActiveSqlWithParams = useCallback(() => {
@@ -2863,16 +2978,22 @@ export function App({ store = useSessionStore }: AppProps) {
     if (!cur.connection || cur.isExecuting || !cur.sql.trim()) {
       return;
     }
-    const namedParams = extractNamedSqlParams(cur.sql);
+    const originTabId = cur.activeTabId;
+    const originConnectionId = cur.connection.connectionId;
+    const capturedSql = cur.sql;
+    const namedParams = extractNamedSqlParams(capturedSql);
     if (namedParams.length > 0) {
-      handlePromptNamedParams(cur.sql, namedParams, "execute");
+      handlePromptNamedParams(capturedSql, namedParams, "execute", originTabId);
       return;
     }
-    void extractSqlParams(cur.sql).then((specs) => {
+    void extractSqlParams(capturedSql).then((specs) => {
+      if (getTabConnectionId(store.getState(), originTabId) !== originConnectionId) {
+        return;
+      }
       if (specs.length > 0) {
-        handlePromptParams(cur.sql, specs, "execute");
+        handlePromptParams(capturedSql, specs, "execute", originTabId);
       } else {
-        void executeQuery(false);
+        void executeQuery(false, originTabId);
       }
     });
   }, [executeQuery, extractSqlParams, handlePromptNamedParams, handlePromptParams, store]);
@@ -2883,20 +3004,35 @@ export function App({ store = useSessionStore }: AppProps) {
       if (!cur.connection || cur.isExecuting || !cur.sql.trim()) {
         return;
       }
-      const namedParams = extractNamedSqlParams(cur.sql);
+      const originTabId = cur.activeTabId;
+      const originConnectionId = cur.connection.connectionId;
+      const capturedSql = cur.sql;
+      const namedParams = extractNamedSqlParams(capturedSql);
       if (namedParams.length > 0) {
         handlePromptNamedParams(
-          cur.sql,
+          capturedSql,
           namedParams,
           analyze ? "explain_analyze" : "explain",
+          originTabId,
         );
         return;
       }
-      void extractSqlParams(cur.sql).then((specs) => {
+      void extractSqlParams(capturedSql).then((specs) => {
+        if (getTabConnectionId(store.getState(), originTabId) !== originConnectionId) {
+          return;
+        }
         if (specs.length > 0) {
-          handlePromptParams(cur.sql, specs, analyze ? "explain_analyze" : "explain");
+          handlePromptParams(
+            capturedSql,
+            specs,
+            analyze ? "explain_analyze" : "explain",
+            originTabId,
+          );
         } else {
-          void explainActiveSql(analyze);
+          void explainActiveSql(analyze, false, undefined, {
+            tabIdOverride: originTabId,
+            sqlOverride: capturedSql,
+          });
         }
       });
     },
@@ -2997,14 +3133,16 @@ export function App({ store = useSessionStore }: AppProps) {
       setWorkspaceMode("query");
       setSqlViewMode("editor");
       setInlineAiSelection(selection ?? null);
+      setInlineAiTabId(store.getState().activeTabId);
       setInlineAiOpen(true);
     },
-    [setActiveParadigm, setSqlViewMode, setWorkspaceMode],
+    [setActiveParadigm, setSqlViewMode, setWorkspaceMode, store],
   );
 
   const handleCloseInlineAi = useCallback(() => {
     setInlineAiOpen(false);
     setInlineAiSelection(null);
+    setInlineAiTabId(null);
   }, []);
 
   const handleOpenActivityMonitor = useCallback(() => {
@@ -3050,9 +3188,23 @@ export function App({ store = useSessionStore }: AppProps) {
         useToastStore
           .getState()
           .pushToast(t("tools.workspaceRestoredNotice"), "info", 2500);
+        return;
+      }
+      if (store.getState().hasUnsavedWorkspaceChanges()) {
+        useToastStore.getState().pushToast(t("tools.workspaceConfirmRestore"), "warning", 6000, {
+          label: t("tools.workspaceConfirmAction"),
+          onClick: () => {
+            if (restoreSavedWorkspace(id, { confirmed: true })) {
+              setDismissedWelcome(true);
+              useToastStore
+                .getState()
+                .pushToast(t("tools.workspaceRestoredNotice"), "info", 2500);
+            }
+          },
+        });
       }
     },
-    [restoreSavedWorkspace, t],
+    [restoreSavedWorkspace, store, t],
   );
 
   const handleDeleteWorkspace = useCallback(
@@ -4127,6 +4279,7 @@ export function App({ store = useSessionStore }: AppProps) {
           onLaunchDemo={launchDefaultDemo}
           onErrorRecoveryAction={handleErrorRecoveryAction}
           inlineAiOpen={inlineAiOpen}
+          inlineAiTabId={inlineAiTabId}
           inlineAiSelection={inlineAiSelection}
           onOpenInlineAi={handleOpenInlineAi}
           onCloseInlineAi={handleCloseInlineAi}
@@ -4415,8 +4568,12 @@ export function App({ store = useSessionStore }: AppProps) {
             open={ddlModal.open}
             title={ddlModal.title}
             ddl={ddlModal.ddl}
+            error={ddlModal.error}
             isLoading={ddlModal.isLoading}
-            onClose={() => setDdlModal((prev) => ({ ...prev, open: false }))}
+            onClose={() => {
+              ddlReqSeqRef.current += 1;
+              setDdlModal((prev) => ({ ...prev, open: false, isLoading: false }));
+            }}
           />
         </Suspense>
       ) : null}
@@ -4452,8 +4609,16 @@ export function App({ store = useSessionStore }: AppProps) {
             isOpen={namedParamPrompt.open}
             params={namedParamPrompt.params}
             sql={namedParamPrompt.sql}
-            dialect={engineToSqlDialect(activeEngine, spannerDialect)}
-            initialValues={recentNamedParamsByTab[activeTabId]}
+            dialect={engineToSqlDialect(
+              (namedParamPrompt.originTabId
+                ? store
+                    .getState()
+                    .tabs.find((tab) => tab.id === namedParamPrompt.originTabId)?.connection
+                    ?.engine
+                : undefined) ?? activeEngine,
+              spannerDialect,
+            )}
+            initialValues={recentNamedParamsByTab[namedParamPrompt.originTabId || activeTabId]}
             labels={{
               title: t("params.title"),
               subtitle: t("params.subtitle", { count: namedParamPrompt.params.length }),
@@ -4469,20 +4634,30 @@ export function App({ store = useSessionStore }: AppProps) {
             }}
             onClose={() => setNamedParamPrompt((prev) => ({ ...prev, open: false }))}
             onExecute={(boundValues) => {
-              setRecentNamedParamsByTab((prev) => ({ ...prev, [activeTabId]: boundValues }));
+              const targetTabId = namedParamPrompt.originTabId || activeTabId;
+              setRecentNamedParamsByTab((prev) => ({ ...prev, [targetTabId]: boundValues }));
               const targetSql = namedParamPrompt.sql;
               const mode = namedParamPrompt.mode;
-              const dialect = engineToSqlDialect(activeEngine, spannerDialect);
+              const targetTab = store.getState().tabs.find((tab) => tab.id === targetTabId);
+              const targetEngine =
+                (targetTabId === store.getState().activeTabId
+                  ? store.getState().connection?.engine
+                  : targetTab?.connection?.engine) ?? activeEngine;
+              const dialect = engineToSqlDialect(targetEngine, spannerDialect);
               const boundSql = bindNamedSqlParams(targetSql, boundValues, dialect);
               setNamedParamPrompt((prev) => ({ ...prev, open: false }));
               if (mode === "explain") {
-                setSql(boundSql);
-                void explainActiveSql(false);
+                void explainActiveSql(false, false, undefined, {
+                  tabIdOverride: targetTabId,
+                  sqlOverride: boundSql,
+                });
               } else if (mode === "explain_analyze") {
-                setSql(boundSql);
-                void explainActiveSql(true);
+                void explainActiveSql(true, false, undefined, {
+                  tabIdOverride: targetTabId,
+                  sqlOverride: boundSql,
+                });
               } else {
-                void executeSqlText(boundSql);
+                void executeSqlText(boundSql, { tabIdOverride: targetTabId });
               }
             }}
           />
@@ -4495,21 +4670,34 @@ export function App({ store = useSessionStore }: AppProps) {
             open={paramPrompt.open}
             sql={paramPrompt.sql}
             specs={paramPrompt.specs}
-            engine={activeEngine}
+            engine={
+              (paramPrompt.originTabId
+                ? store
+                    .getState()
+                    .tabs.find((tab) => tab.id === paramPrompt.originTabId)?.connection?.engine
+                : undefined) ?? activeEngine
+            }
             spannerDialect={spannerDialect}
-            initialValues={recentParamsByTab[activeTabId]}
+            initialValues={recentParamsByTab[paramPrompt.originTabId || activeTabId]}
             onClose={() => setParamPrompt((prev) => ({ ...prev, open: false }))}
             onExecute={(params) => {
-              setRecentParamsByTab((prev) => ({ ...prev, [activeTabId]: params }));
+              const targetTabId = paramPrompt.originTabId || activeTabId;
+              setRecentParamsByTab((prev) => ({ ...prev, [targetTabId]: params }));
               const targetSql = paramPrompt.sql;
               const mode = paramPrompt.mode;
               setParamPrompt((prev) => ({ ...prev, open: false }));
               if (mode === "explain") {
-                void explainActiveSql(false, false, params);
+                void explainActiveSql(false, false, params, {
+                  tabIdOverride: targetTabId,
+                  sqlOverride: targetSql,
+                });
               } else if (mode === "explain_analyze") {
-                void explainActiveSql(true, false, params);
+                void explainActiveSql(true, false, params, {
+                  tabIdOverride: targetTabId,
+                  sqlOverride: targetSql,
+                });
               } else {
-                void executeSqlText(targetSql, { params });
+                void executeSqlText(targetSql, { params, tabIdOverride: targetTabId });
               }
             }}
           />

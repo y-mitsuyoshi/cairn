@@ -3,6 +3,8 @@ import type { MessageKey } from "../i18n";
 import {
   copyToClipboard,
   formatBytes,
+  getSafeChecksumsHref,
+  getSafeDownloadHref,
   getSafeMicrosoftStoreUrl,
   isValidSha256,
   selectPrimaryPlatform,
@@ -24,6 +26,8 @@ export function HeroSection({ manifest, detectedOs, t, onOpenMacDmgGuide }: Hero
   const [copiedPrimary, setCopiedPrimary] = useState(false);
 
   const primary = selectPrimaryPlatform(manifest, detectedOs);
+  const primaryHref = getSafeDownloadHref(primary.url, primary.filename);
+  const checksumsHref = getSafeChecksumsHref(manifest.checksumsUrl);
   const primaryOsName = osDisplayName(primary.os);
   const primarySize = formatBytes(primary.sizeBytes);
   const primaryHasHash = isValidSha256(primary.sha256);
@@ -66,7 +70,7 @@ export function HeroSection({ manifest, detectedOs, t, onOpenMacDmgGuide }: Hero
 
             <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
               <a
-                href={primary.url}
+                href={primaryHref}
                 download={primary.filename}
                 data-testid="primary-download-cta"
                 onClick={() => onOpenMacDmgGuide?.()}
@@ -101,7 +105,7 @@ export function HeroSection({ manifest, detectedOs, t, onOpenMacDmgGuide }: Hero
                 </a>
 
                 <a
-                  href={primary.url}
+                  href={primaryHref}
                   download={primary.filename}
                   data-testid="primary-download-cta"
                   className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3 text-sm font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
@@ -112,7 +116,7 @@ export function HeroSection({ manifest, detectedOs, t, onOpenMacDmgGuide }: Hero
               </>
             ) : (
               <a
-                href={primary.url}
+                href={primaryHref}
                 download={primary.filename}
                 data-testid="primary-download-cta"
                 className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-6 py-3 text-sm font-medium text-[var(--accent-fg)] transition-all hover:bg-[var(--accent-hover)]"
@@ -161,7 +165,7 @@ export function HeroSection({ manifest, detectedOs, t, onOpenMacDmgGuide }: Hero
             </button>
           ) : (
             <a
-              href={manifest.checksumsUrl || "/SHA256SUMS.txt"}
+              href={checksumsHref}
               className="underline decoration-[var(--border-strong)] underline-offset-4 transition-colors hover:text-[var(--text-primary)]"
             >
               {t("hero.checksumsLink")}

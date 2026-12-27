@@ -1,6 +1,10 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from "vitest";
-import worker, { isAllowedDownloadFilename, type CairnWorkerEnv } from "../../worker/index";
+import worker, {
+  isAllowedDownloadFilename,
+  isSafeManifestUrl,
+  type CairnWorkerEnv,
+} from "../../worker/index";
 import { isSemVerNewer, parseSemVer } from "../../worker/semver";
 
 function createMockCtx(): ExecutionContext {
@@ -451,5 +455,194 @@ describe("Cloudflare Worker release download & auto-updater feed", () => {
     );
     expect(binResp.status).toBe(404);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("uses short revalidated Cache-Control (never s-maxage=3600) on mutable /download and metadata routes", async () => {
+    const env: CairnWorkerEnv = {
+      ASSETS: createMockAssets({
+        "/install.sh": { body: "#!/bin/sh\necho ok\n", contentType: "application/x-sh" },
+      }),
+      GITHUB_REPO: "y-mitsuyoshi/cairn",
+      RELEASES_BUCKET: createMockR2({
+        "latest/cairn-windows-x64-setup.exe": new Uint8Array([0x4d, 0x5a]),
+        "latest/SHA256SUMS.txt": `${"a".repeat(64)}  cairn-windows-x64-setup.exe\n`,
+        "latest/downloads.json": SAMPLE_DOWNLOADS_JSON,
+        "latest/latest.json": SAMPLE_LATEST_JSON,
+      }),
+    };
+
+    for (const path of [
+      "/download/cairn-windows-x64-setup.exe",
+      "/SHA256SUMS.txt",
+      "/api/downloads.json",
+      "/latest.json",
+      "/install.sh",
+    ]) {
+      const resp = await worker.fetch!(
+        new Request(`https://cairn.example.com${path}`),
+        env,
+        createMockCtx(),
+      );
+      expect(resp.status, `status for ${path}`).toBe(200);
+      const cc = resp.headers.get("Cache-Control") ?? "";
+      expect(cc, `s-maxage=3600 must not be set on mutable route ${path}`).not.toContain(
+        "s-maxage=3600",
+      );
+      expect(cc, `expected must-revalidate on ${path}`).toContain("must-revalidate");
+      expect(cc, `expected short s-maxage=60 on ${path}`).toContain("s-maxage=60");
+    }
+  });
+
+  it("validates manifest URLs strictly in isSafeManifestUrl, /api/downloads.json, and /latest.json", async () => {
+    expect(isSafeManifestUrl("https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.3.0")).toBe(
+      true,
+    );
+    expect(isSafeManifestUrl("/download/cairn-windows-x64-setup.exe")).toBe(true);
+    expect(isSafeManifestUrl("/download/cairn-windows-x64-setup.exe?channel=beta")).toBe(true);
+
+    for (const badUrl of [
+      "javascript:alert(1)",
+      "JAVASCRIPT:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "http://github.com/y-mitsuyoshi/cairn/releases/latest/download/cairn-windows-x64-setup.exe",
+      "//evil.example/cairn-windows-x64-setup.exe",
+      "https://user:pass@evil.example/cairn-windows-x64-setup.exe",
+      "/download/../secret",
+      "/download/evil.sh",
+      "/download/cairn-windows-x64-setup.exe?channel=evil",
+      "/arbitrary/path",
+      "vbscript:msgbox(1)",
+      "",
+    ]) {
+      expect(isSafeManifestUrl(badUrl), `should reject ${badUrl}`).toBe(false);
+    }
+
+    // Malicious /api/downloads.json entries must be sanitized or dropped
+    const poisonedDownloads = JSON.stringify({
+      schemaVersion: 1,
+      product: "cairn",
+      version: "0.3.0",
+      tag: "v0.3.0",
+      channel: "stable",
+      repository: "evil/../../escape",
+      releaseNotesUrl: "javascript:alert('notes')",
+      checksumsUrl: "data:text/plain,evil",
+      microsoftStoreUrl: "http://apps.microsoft.com/detail/insecure",
+      platforms: {
+        "windows-x64-nsis": {
+          os: "windows",
+          arch: "x64",
+          filename: "cairn-windows-x64-setup.exe",
+          url: "javascript:alert('win')",
+          versionedUrl: "//evil.example/cairn-windows-x64-setup.exe",
+        },
+        "evil-platform": {
+          os: "linux",
+          arch: "x64",
+          filename: "../not-allowed.sh",
+          url: "javascript:alert('evil')",
+        },
+        "http-platform": {
+          os: "linux",
+          arch: "x64",
+          filename: "evil.sh",
+          url: "http://evil.example/evil.sh",
+        },
+      },
+    });
+
+    const dlEnv: CairnWorkerEnv = {
+      ASSETS: createMockAssets({}),
+      GITHUB_REPO: "y-mitsuyoshi/cairn",
+      RELEASES_BUCKET: createMockR2({
+        "latest/downloads.json": poisonedDownloads,
+      }),
+    };
+
+    const dlResp = await worker.fetch!(
+      new Request("https://cairn.example.com/api/downloads.json"),
+      dlEnv,
+      createMockCtx(),
+    );
+    expect(dlResp.status).toBe(200);
+    const dlBody = (await dlResp.json()) as {
+      repository: string;
+      releaseNotesUrl: string;
+      checksumsUrl: string;
+      microsoftStoreUrl?: string;
+      platforms: Record<string, { url?: string; versionedUrl?: string }>;
+    };
+    expect(dlBody.repository).toBe("y-mitsuyoshi/cairn");
+    expect(dlBody.releaseNotesUrl).toBe("https://github.com/y-mitsuyoshi/cairn/releases");
+    expect(dlBody.checksumsUrl).toBe("https://cairn.example.com/SHA256SUMS.txt");
+    expect(dlBody.microsoftStoreUrl).toBeUndefined();
+    expect(dlBody.platforms["windows-x64-nsis"]?.url).toBe(
+      "https://cairn.example.com/download/cairn-windows-x64-setup.exe",
+    );
+    expect(dlBody.platforms["windows-x64-nsis"]?.versionedUrl).toBeUndefined();
+    expect(dlBody.platforms["evil-platform"]).toBeUndefined();
+    expect(dlBody.platforms["http-platform"]).toBeUndefined();
+
+    // Malicious /latest.json & /api/updater URLs must fail closed with 502
+    for (const badUpdaterUrl of [
+      "javascript:alert(1)",
+      "data:application/octet-stream,abc",
+      "http://evil.example/cairn-windows-x64-setup.exe",
+      "//evil.example/cairn-windows-x64-setup.exe",
+    ]) {
+      const poisonedLatest = JSON.stringify({
+        version: "0.9.0",
+        platforms: {
+          "windows-x86_64": {
+            signature: "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZQ==",
+            url: badUpdaterUrl,
+          },
+        },
+      });
+      const updEnv: CairnWorkerEnv = {
+        ASSETS: createMockAssets({}),
+        GITHUB_REPO: "y-mitsuyoshi/cairn",
+        RELEASES_BUCKET: createMockR2({ "latest/latest.json": poisonedLatest }),
+      };
+
+      const staticResp = await worker.fetch!(
+        new Request("https://cairn.example.com/latest.json"),
+        updEnv,
+        createMockCtx(),
+      );
+      expect(staticResp.status, `/latest.json should reject ${badUpdaterUrl}`).toBe(502);
+
+      const dynResp = await worker.fetch!(
+        new Request("https://cairn.example.com/api/updater/windows-x86_64/x86_64/0.1.0"),
+        updEnv,
+        createMockCtx(),
+      );
+      expect(dynResp.status, `/api/updater should reject ${badUpdaterUrl}`).toBe(502);
+    }
+  });
+
+  it("refuses to serve a beta-tagged downloads.json on the stable channel", async () => {
+    const betaManifest = JSON.stringify({
+      ...JSON.parse(SAMPLE_DOWNLOADS_JSON),
+      channel: "beta",
+      version: "0.4.0-beta.1",
+      tag: "v0.4.0-beta.1",
+    });
+    const env: CairnWorkerEnv = {
+      ASSETS: createMockAssets({
+        "/downloads.json": { body: betaManifest, contentType: "application/json" },
+      }),
+      GITHUB_REPO: "y-mitsuyoshi/cairn",
+      RELEASES_BUCKET: createMockR2({
+        "latest/downloads.json": betaManifest,
+      }),
+    };
+
+    const resp = await worker.fetch!(
+      new Request("https://cairn.example.com/api/downloads.json"),
+      env,
+      createMockCtx(),
+    );
+    expect(resp.status).toBe(404);
   });
 });

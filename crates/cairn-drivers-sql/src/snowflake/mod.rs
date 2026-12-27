@@ -364,14 +364,12 @@ impl SfArrowKind {
     fn from_row_type(sf_type: &str, scale: Option<i64>, precision: Option<i64>) -> Self {
         match sf_type.trim().to_ascii_lowercase().as_str() {
             "fixed" => {
-                let s = scale.unwrap_or(0);
-                let p = precision.unwrap_or(18);
-                if s == 0 && p <= 18 {
-                    Self::Int64
-                } else if s > 0 && p <= 15 {
-                    Self::Float64
-                } else {
-                    Self::Utf8
+                // Only exact integers with known precision 1..=18 fit losslessly in Int64.
+                // Any non-zero scale (`NUMBER(p, s)` / `DECIMAL`) or wide/unspecified precision
+                // (>18 digits / >53-bit float precision) stays exact Utf8 string.
+                match (precision, scale) {
+                    (Some(p), Some(0)) if (1..=18).contains(&p) => Self::Int64,
+                    _ => Self::Utf8,
                 }
             }
             "real" | "float" | "float4" | "float8" | "double" => Self::Float64,
@@ -1366,5 +1364,74 @@ impl RelationalDriver for SnowflakeDriver {
             SqlDialect::Snowflake,
             analyze,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::StringArray;
+
+    #[test]
+    fn snowflake_fixed_decimal_preserves_exact_string_precision() {
+        assert_eq!(
+            SfArrowKind::from_row_type("fixed", Some(0), Some(10)),
+            SfArrowKind::Int64
+        );
+        assert_eq!(
+            SfArrowKind::from_row_type("fixed", Some(0), Some(18)),
+            SfArrowKind::Int64
+        );
+        // Non-zero scale or precision > 18 or missing precision MUST stay exact Utf8
+        assert_eq!(
+            SfArrowKind::from_row_type("fixed", Some(2), Some(10)),
+            SfArrowKind::Utf8
+        );
+        assert_eq!(
+            SfArrowKind::from_row_type("fixed", Some(4), Some(15)),
+            SfArrowKind::Utf8
+        );
+        assert_eq!(
+            SfArrowKind::from_row_type("fixed", Some(0), Some(38)),
+            SfArrowKind::Utf8
+        );
+        assert_eq!(
+            SfArrowKind::from_row_type("fixed", Some(0), None),
+            SfArrowKind::Utf8
+        );
+        assert_eq!(
+            SfArrowKind::from_row_type("real", None, None),
+            SfArrowKind::Float64
+        );
+
+        let meta = serde_json::json!({
+            "rowType": [
+                {"name": "AMOUNT", "type": "fixed", "scale": 2, "precision": 10, "nullable": true},
+                {"name": "PRECISE", "type": "fixed", "scale": 6, "precision": 38, "nullable": true}
+            ]
+        });
+        let (schema, _cols, kinds) = parse_sf_schema(&meta);
+        let rows = vec![serde_json::json!(["19.90", "9007199254740993.123456"])];
+        let batch = build_sf_batch(&schema, &kinds, &rows).unwrap();
+        assert_eq!(schema.field(0).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "19.90"
+        );
+        assert_eq!(
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "9007199254740993.123456"
+        );
     }
 }

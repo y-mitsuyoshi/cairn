@@ -669,15 +669,13 @@ async fn snowflake_e2e_sync_async_202_poll_partitions_cancel_introspect_and_read
             .value(0),
         1
     );
-    assert!(
-        (b0.column(1)
+    assert_eq!(
+        b0.column(1)
             .as_any()
-            .downcast_ref::<Float64Array>()
+            .downcast_ref::<StringArray>()
             .unwrap()
-            .value(0)
-            - 12.50)
-            .abs()
-            < 1e-9
+            .value(0),
+        "12.50"
     );
     assert!(b0
         .column(2)
@@ -1251,15 +1249,13 @@ async fn oracle_ords_e2e_resultset_introspect_explain_readonly_and_airgap() {
             .value(0),
         7
     );
-    assert!(
-        (b.column(1)
+    assert_eq!(
+        b.column(1)
             .as_any()
-            .downcast_ref::<Float64Array>()
+            .downcast_ref::<StringArray>()
             .unwrap()
-            .value(0)
-            - 95000.5)
-            .abs()
-            < 1e-9
+            .value(0),
+        "95000.5"
     );
     assert!(b.column(1).is_null(1));
     assert_eq!(

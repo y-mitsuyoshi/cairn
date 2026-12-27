@@ -771,13 +771,22 @@ pub fn resolve_signed_updater_endpoints(
     };
     let origin = validate_update_feed_url(raw)?;
     if origin.ends_with("/latest.json") {
-        return Ok(vec![origin]);
+        return Ok(vec![if ch == "stable" {
+            origin
+        } else {
+            format!("{origin}?channel={ch}")
+        }]);
     }
+    let fallback = if ch == "stable" {
+        format!("{origin}/latest.json")
+    } else {
+        format!("{origin}/latest.json?channel={ch}")
+    };
     Ok(vec![
         format!(
             "{origin}/api/updater/{{{{target}}}}/{{{{arch}}}}/{{{{current_version}}}}?channel={ch}"
         ),
-        format!("{origin}/latest.json"),
+        fallback,
     ])
 }
 
@@ -1267,7 +1276,33 @@ mod tests {
             eps[0],
             "https://cairn.example.workers.dev/api/updater/{{target}}/{{arch}}/{{current_version}}?channel=beta"
         );
-        assert_eq!(eps[1], "https://cairn.example.workers.dev/latest.json");
+        assert_eq!(
+            eps[1],
+            "https://cairn.example.workers.dev/latest.json?channel=beta"
+        );
+
+        let stable_eps =
+            resolve_signed_updater_endpoints(Some("https://cairn.example.workers.dev/"), "stable")
+                .unwrap();
+        assert_eq!(stable_eps.len(), 2);
+        assert_eq!(
+            stable_eps[0],
+            "https://cairn.example.workers.dev/api/updater/{{target}}/{{arch}}/{{current_version}}?channel=stable"
+        );
+        assert_eq!(
+            stable_eps[1],
+            "https://cairn.example.workers.dev/latest.json"
+        );
+
+        let direct_beta = resolve_signed_updater_endpoints(
+            Some("https://cairn.example.workers.dev/latest.json"),
+            "beta",
+        )
+        .unwrap();
+        assert_eq!(
+            direct_beta,
+            vec!["https://cairn.example.workers.dev/latest.json?channel=beta"]
+        );
 
         assert!(resolve_signed_updater_endpoints(None, "stable")
             .unwrap()

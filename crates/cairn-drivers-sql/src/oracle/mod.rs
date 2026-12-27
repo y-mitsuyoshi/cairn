@@ -137,14 +137,12 @@ impl OracleArrowKind {
         match col_type.trim().to_ascii_uppercase().as_str() {
             "INTEGER" | "INT" | "SMALLINT" | "PLS_INTEGER" | "BINARY_INTEGER" => Self::Int64,
             "NUMBER" | "NUMERIC" | "DECIMAL" => {
-                let s = scale.unwrap_or(-1);
-                let p = precision.unwrap_or(18);
-                if s == 0 && p <= 18 {
-                    Self::Int64
-                } else if s > 0 && p <= 15 {
-                    Self::Float64
-                } else {
-                    Self::Utf8
+                // Only exact fixed integers with known precision 1..=18 fit losslessly in Int64.
+                // All fractional/scaled DECIMAL/NUMBER columns and wide (>18) or unspecified
+                // precision values stay lossless Utf8 instead of lossy IEEE-754 Float64.
+                match (precision, scale) {
+                    (Some(p), Some(0)) if (1..=18).contains(&p) => Self::Int64,
+                    _ => Self::Utf8,
                 }
             }
             "FLOAT" | "BINARY_FLOAT" | "BINARY_DOUBLE" | "DOUBLE" | "REAL" => Self::Float64,
@@ -944,7 +942,19 @@ impl RelationalDriver for OracleDriver {
         if ctx.cancel.is_cancelled() {
             return Err(CairnError::Cancelled);
         }
-        let clean = strip_leading_explain_prefix(sql);
+        let clean = strip_leading_explain_prefix(sql)
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        if self.is_read_only() || ctx.read_only {
+            Self::enforce_read_only_sql(clean)?;
+        }
+        let stmts = split_statements(clean, SqlDialect::Oracle);
+        if stmts.len() != 1 {
+            return Err(CairnError::invalid_input(
+                "Oracle EXPLAIN PLAN requires a single SQL statement",
+            ));
+        }
         let explain_stmt = explain_sql_template(SqlDialect::Oracle, clean, analyze);
         let batch_sql =
             format!("{explain_stmt};\nSELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY());");
@@ -961,5 +971,124 @@ impl RelationalDriver for OracleDriver {
             SqlDialect::Oracle,
             analyze,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::StringArray;
+    use cairn_core::EnvironmentTag;
+
+    #[test]
+    fn oracle_decimal_and_number_preserve_exact_string_precision() {
+        assert_eq!(
+            OracleArrowKind::from_ords_col("NUMBER", Some(10), Some(0)),
+            OracleArrowKind::Int64
+        );
+        // Any fractional scale, DECIMAL/NUMERIC, or wide/unspecified precision -> lossless Utf8
+        assert_eq!(
+            OracleArrowKind::from_ords_col("NUMBER", Some(10), Some(2)),
+            OracleArrowKind::Utf8
+        );
+        assert_eq!(
+            OracleArrowKind::from_ords_col("DECIMAL", Some(12), Some(4)),
+            OracleArrowKind::Utf8
+        );
+        assert_eq!(
+            OracleArrowKind::from_ords_col("NUMERIC", Some(8), Some(2)),
+            OracleArrowKind::Utf8
+        );
+        assert_eq!(
+            OracleArrowKind::from_ords_col("NUMBER", Some(38), Some(0)),
+            OracleArrowKind::Utf8
+        );
+        assert_eq!(
+            OracleArrowKind::from_ords_col("NUMBER", Some(0), Some(0)),
+            OracleArrowKind::Utf8
+        );
+        assert_eq!(
+            OracleArrowKind::from_ords_col("NUMBER", None, Some(0)),
+            OracleArrowKind::Utf8
+        );
+        assert_eq!(
+            OracleArrowKind::from_ords_col("BINARY_DOUBLE", None, None),
+            OracleArrowKind::Float64
+        );
+
+        let rs = serde_json::json!({
+            "metadata": [
+                {"columnName": "PRICE", "jsonColumnName": "price", "columnTypeName": "DECIMAL", "precision": 10, "scale": 2},
+                {"columnName": "BIG_DEC", "jsonColumnName": "big_dec", "columnTypeName": "NUMBER", "precision": 38, "scale": 8}
+            ],
+            "items": [
+                {"price": "19.90", "big_dec": "12345678901234567890.12345678"}
+            ]
+        });
+        let (schema, _cols, specs) = parse_ords_schema(&rs);
+        let batch = build_ords_batch(&schema, &specs, rs["items"].as_array().unwrap()).unwrap();
+        assert_eq!(schema.field(0).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "19.90"
+        );
+        assert_eq!(
+            batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "12345678901234567890.12345678"
+        );
+    }
+
+    #[tokio::test]
+    async fn oracle_explain_structured_enforces_read_only_and_single_statement() {
+        let (cfg, base_path) = HttpClientConfig::from_url("http://127.0.0.1:1").unwrap();
+        let driver = OracleDriver {
+            client: HttpClient::new(cfg).unwrap(),
+            base_path,
+            active_schema: std::sync::RwLock::new("hr".to_string()),
+            auth: OracleAuth::Basic {
+                username: "hr".to_string(),
+                password: SecretString::new("pw"),
+            },
+            read_only: Arc::new(AtomicBool::new(true)),
+            active_cancels: Arc::new(Mutex::new(HashMap::new())),
+            spill_dir: std::env::temp_dir(),
+        };
+
+        let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, true);
+        for blocked in [
+            "DELETE FROM EMPLOYEES",
+            "UPDATE EMPLOYEES SET SALARY = 0",
+            "DROP TABLE EMPLOYEES",
+            "SELECT 1 FROM DUAL; DROP TABLE EMPLOYEES",
+        ] {
+            let err = driver
+                .explain_structured(&ctx, blocked, false)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CairnError::ReadOnlyViolation(_)),
+                "expected ReadOnlyViolation for `{blocked}`, got: {err}"
+            );
+        }
+
+        // Even in read-write mode, multi-statement EXPLAIN injection is rejected
+        driver.set_read_only(false).await.unwrap();
+        let rw_ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+        let err = driver
+            .explain_structured(&rw_ctx, "SELECT 1 FROM DUAL; SELECT 2 FROM DUAL", false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CairnError::InvalidInput(_)), "got: {err}");
     }
 }

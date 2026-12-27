@@ -10,24 +10,26 @@
 //! - Deterministic background task abort on `Drop` and `CREATE_NO_WINDOW` on Windows.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Cursor;
-use std::path::PathBuf;
+use std::fs::{File, Metadata};
+use std::io::{Cursor, ErrorKind, Read};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use cairn_core::driver::TableInfoSummary;
 use cairn_core::{
-    default_spill_dir, parse_spanner_explain_json, ArrowPageHandle, ArrowPageWriter, CairnError,
-    CairnResult, ColumnSummary, DataSourceDriver, EngineId, ExecutionContext, ExplainPlanResult,
-    HealthStatus, Paradigm, Redactor, RelationalDriver, RelationalExecutionOutcome,
-    RelationalSchema, SqlDialect,
+    default_spill_dir, is_symlink_or_reparse_point, parse_spanner_explain_json, ArrowPageHandle,
+    ArrowPageWriter, CairnError, CairnResult, ColumnSummary, DataSourceDriver, EngineId,
+    ExecutionContext, ExplainPlanResult, HealthStatus, Paradigm, Redactor, RelationalDriver,
+    RelationalExecutionOutcome, RelationalSchema, SqlDialect,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -66,6 +68,8 @@ fn arrow_data_type_from_summary(data_type: &str) -> DataType {
         DataType::Int32
     } else if upper == "UINT64" {
         DataType::UInt64
+    } else if upper == "FLOAT32" {
+        DataType::Float32
     } else if upper == "FLOAT64" || upper == "DOUBLE" || upper == "REAL" || upper == "FLOAT" {
         DataType::Float64
     } else if upper == "BOOL" || upper == "BOOLEAN" {
@@ -75,6 +79,190 @@ fn arrow_data_type_from_summary(data_type: &str) -> DataType {
     } else {
         DataType::Utf8
     }
+}
+
+/// Safe minimal environment variable allowlist passed to sidecar subprocesses after `env_clear()`.
+const SIDECAR_BASE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "SPANNER_EMULATOR_HOST",
+];
+
+/// Network proxy env vars forwarded ONLY when Air-Gapped mode is disabled.
+const SIDECAR_PROXY_ENV_ALLOWLIST: &[&str] =
+    &["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+
+fn is_allowed_sidecar_env_key(key: &str, air_gapped: bool) -> bool {
+    if SIDECAR_BASE_ENV_ALLOWLIST
+        .iter()
+        .any(|allowed| key.eq_ignore_ascii_case(allowed))
+    {
+        return true;
+    }
+    if !air_gapped
+        && SIDECAR_PROXY_ENV_ALLOWLIST
+            .iter()
+            .any(|allowed| key.eq_ignore_ascii_case(allowed))
+    {
+        return true;
+    }
+    false
+}
+
+fn filter_sidecar_env<I>(vars: I, air_gapped: bool) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    vars.into_iter()
+        .filter(|(k, _)| is_allowed_sidecar_env_key(k, air_gapped))
+        .collect()
+}
+
+fn collect_sidecar_env(air_gapped: bool) -> Vec<(String, String)> {
+    filter_sidecar_env(std::env::vars(), air_gapped)
+}
+
+/// Snapshot of a verified regular non-symlink binary's filesystem identity used to detect
+/// TOCTOU substitution around subprocess spawn without requiring `unsafe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedBinaryIdentity {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl VerifiedBinaryIdentity {
+    fn from_metadata(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+fn read_verified_regular_metadata(path: &Path, label: &str) -> CairnResult<Metadata> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == ErrorKind::NotFound {
+            CairnError::not_found(format!("{label} not found at `{}`", path.display()))
+        } else {
+            CairnError::io(e)
+        }
+    })?;
+    if is_symlink_or_reparse_point(&meta) {
+        return Err(CairnError::policy_denied(format!(
+            "{label} `{}` must not be a symbolic link or directory junction",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(CairnError::not_found(format!(
+            "{label} at `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    Ok(meta)
+}
+
+fn verify_and_snapshot_sidecar_binary(
+    manifest: &PluginManifest,
+    air_gapped: bool,
+) -> CairnResult<VerifiedBinaryIdentity> {
+    verify_plugin_manifest(manifest, air_gapped)?;
+
+    let label = format!("sidecar plugin `{}` binary", manifest.plugin_id);
+    let pre_meta = read_verified_regular_metadata(&manifest.binary_path, &label)?;
+    let expected_id = VerifiedBinaryIdentity::from_metadata(&pre_meta);
+
+    let mut file = File::open(&manifest.binary_path).map_err(CairnError::io)?;
+    let fd_meta = file.metadata().map_err(CairnError::io)?;
+    if !fd_meta.file_type().is_file()
+        || VerifiedBinaryIdentity::from_metadata(&fd_meta) != expected_id
+    {
+        return Err(CairnError::policy_denied(format!(
+            "sidecar plugin `{}` binary identity changed while opening for verification",
+            manifest.plugin_id
+        )));
+    }
+
+    if let Some(expected_sha) = manifest.expected_sha256.as_deref() {
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 16_384];
+        loop {
+            let n = file.read(&mut buf).map_err(CairnError::io)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest = hasher.finalize();
+        let mut actual_hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut actual_hex, "{b:02x}");
+        }
+        if !actual_hex.eq_ignore_ascii_case(expected_sha.trim()) {
+            return Err(CairnError::policy_denied(format!(
+                "sidecar plugin `{}` SHA-256 mismatch (expected {}, got {actual_hex})",
+                manifest.plugin_id,
+                expected_sha.trim()
+            )));
+        }
+    }
+
+    verify_binary_identity_unchanged(&manifest.binary_path, &manifest.plugin_id, &expected_id)?;
+    Ok(expected_id)
+}
+
+fn verify_binary_identity_unchanged(
+    path: &Path,
+    plugin_id: &str,
+    expected: &VerifiedBinaryIdentity,
+) -> CairnResult<()> {
+    let label = format!("sidecar plugin `{plugin_id}` binary");
+    let current_meta = read_verified_regular_metadata(path, &label)?;
+    let current_id = VerifiedBinaryIdentity::from_metadata(&current_meta);
+    if &current_id != expected {
+        return Err(CairnError::policy_denied(format!(
+            "sidecar plugin `{plugin_id}` binary changed on disk after verification"
+        )));
+    }
+    Ok(())
 }
 
 fn schema_from_column_summaries(columns: &[ColumnSummary]) -> Arc<Schema> {
@@ -188,14 +376,18 @@ impl SidecarDriver {
         dialect: SqlDialect,
         spill_dir: Option<PathBuf>,
     ) -> CairnResult<Self> {
-        let manifest = tokio::task::spawn_blocking(move || {
-            verify_plugin_manifest(&manifest, air_gapped)?;
-            Ok::<PluginManifest, CairnError>(manifest)
+        let (manifest, verified_id) = tokio::task::spawn_blocking(move || {
+            let id = verify_and_snapshot_sidecar_binary(&manifest, air_gapped)?;
+            Ok::<(PluginManifest, VerifiedBinaryIdentity), CairnError>((manifest, id))
         })
         .await
         .map_err(|e| CairnError::internal(format!("manifest verification task panicked: {e}")))??;
 
         let mut cmd = Command::new(&manifest.binary_path);
+        cmd.env_clear();
+        for (k, v) in collect_sidecar_env(air_gapped) {
+            cmd.env(k, v);
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -207,12 +399,23 @@ impl SidecarDriver {
             cmd.creation_flags(0x0800_0000);
         }
 
+        verify_binary_identity_unchanged(&manifest.binary_path, &manifest.plugin_id, &verified_id)?;
+
         let mut child = cmd.spawn().map_err(|e| {
             CairnError::sidecar_crashed(format!(
                 "failed to spawn sidecar `{}`: {e}",
                 manifest.plugin_id
             ))
         })?;
+
+        if let Err(err) = verify_binary_identity_unchanged(
+            &manifest.binary_path,
+            &manifest.plugin_id,
+            &verified_id,
+        ) {
+            let _ = child.kill().await;
+            return Err(err);
+        }
 
         let stdin = child
             .stdin
@@ -294,13 +497,26 @@ impl SidecarDriver {
                             }
                         }
                     },
-                    Ok(None) | Err(_) => {
+                    Ok(None) => {
                         crashed_loop.store(true, Ordering::SeqCst);
                         let tail = format_stderr_tail(&stderr_ring_reader);
                         let mut pending = pending_loop.lock().await;
                         for (_, tx) in pending.drain() {
                             let _ = tx.send(Err(CairnError::sidecar_crashed(format!(
                                 "sidecar plugin `{plugin_label}` terminated unexpectedly{tail}"
+                            ))));
+                        }
+                        let mut streams = streams_loop.lock().await;
+                        streams.clear();
+                        break;
+                    }
+                    Err(err) => {
+                        crashed_loop.store(true, Ordering::SeqCst);
+                        let tail = format_stderr_tail(&stderr_ring_reader);
+                        let mut pending = pending_loop.lock().await;
+                        for (_, tx) in pending.drain() {
+                            let _ = tx.send(Err(CairnError::sidecar_crashed(format!(
+                                "sidecar plugin `{plugin_label}` framing error: {err}{tail}"
                             ))));
                         }
                         let mut streams = streams_loop.lock().await;
@@ -845,5 +1061,94 @@ impl RelationalDriver for SidecarDriver {
             )
             .await?;
         Ok(serde_json::from_value(val)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::compute_file_sha256;
+    use tempfile::tempdir;
+
+    #[test]
+    fn sidecar_env_filter_drops_secrets_and_gates_proxies_by_air_gap() {
+        let parent_env = vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("HOME".to_string(), "/home/dev".to_string()),
+            ("SSL_CERT_FILE".to_string(), "/etc/ssl/cert.pem".to_string()),
+            (
+                "GOOGLE_APPLICATION_CREDENTIALS".to_string(),
+                "/home/dev/adc.json".to_string(),
+            ),
+            (
+                "SPANNER_EMULATOR_HOST".to_string(),
+                "127.0.0.1:9010".to_string(),
+            ),
+            ("HTTP_PROXY".to_string(), "http://proxy:8080".to_string()),
+            ("https_proxy".to_string(), "http://proxy:8443".to_string()),
+            ("NO_PROXY".to_string(), "localhost".to_string()),
+            // Secrets that MUST NEVER be forwarded
+            (
+                "AWS_SECRET_ACCESS_KEY".to_string(),
+                "super-secret-aws".to_string(),
+            ),
+            (
+                "DATABASE_URL".to_string(),
+                "postgres://u:p@host/db".to_string(),
+            ),
+            ("GITHUB_TOKEN".to_string(), "ghp_secret".to_string()),
+        ];
+
+        let online_env = filter_sidecar_env(parent_env.clone(), false);
+        let online_keys: Vec<&str> = online_env.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(online_keys.contains(&"PATH"));
+        assert!(online_keys.contains(&"HOME"));
+        assert!(online_keys.contains(&"SSL_CERT_FILE"));
+        assert!(online_keys.contains(&"GOOGLE_APPLICATION_CREDENTIALS"));
+        assert!(online_keys.contains(&"SPANNER_EMULATOR_HOST"));
+        assert!(online_keys.contains(&"HTTP_PROXY"));
+        assert!(online_keys.contains(&"https_proxy"));
+        assert!(online_keys.contains(&"NO_PROXY"));
+        assert!(!online_keys.contains(&"AWS_SECRET_ACCESS_KEY"));
+        assert!(!online_keys.contains(&"DATABASE_URL"));
+        assert!(!online_keys.contains(&"GITHUB_TOKEN"));
+
+        let air_gapped_env = filter_sidecar_env(parent_env, true);
+        let ag_keys: Vec<&str> = air_gapped_env.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(ag_keys.contains(&"PATH"));
+        assert!(ag_keys.contains(&"SPANNER_EMULATOR_HOST"));
+        assert!(!ag_keys.contains(&"HTTP_PROXY"));
+        assert!(!ag_keys.contains(&"https_proxy"));
+        assert!(!ag_keys.contains(&"NO_PROXY"));
+        assert!(!ag_keys.contains(&"AWS_SECRET_ACCESS_KEY"));
+    }
+
+    #[test]
+    fn binary_snapshot_detects_toctou_replacement_and_maps_float32() {
+        assert_eq!(arrow_data_type_from_summary("FLOAT32"), DataType::Float32);
+        assert_eq!(arrow_data_type_from_summary("FLOAT64"), DataType::Float64);
+
+        let dir = tempdir().unwrap();
+        let bin_path = dir.path().join("plugin-bin");
+        std::fs::write(&bin_path, b"original-sidecar-binary").unwrap();
+        let sha = compute_file_sha256(&bin_path).unwrap();
+
+        let manifest = PluginManifest {
+            plugin_id: "cairn-plugin-spanner".to_string(),
+            binary_path: bin_path.clone(),
+            expected_sha256: Some(sha),
+            engine: EngineId::CloudSpanner,
+            requires_external_network: false,
+        };
+        let snapshot = verify_and_snapshot_sidecar_binary(&manifest, true).unwrap();
+        assert!(
+            verify_binary_identity_unchanged(&bin_path, &manifest.plugin_id, &snapshot).is_ok()
+        );
+
+        // Tampering with the file changes its identity and MUST be rejected
+        std::fs::write(&bin_path, b"tampered-sidecar-binary-with-extra-bytes").unwrap();
+        let err = verify_binary_identity_unchanged(&bin_path, &manifest.plugin_id, &snapshot)
+            .unwrap_err();
+        assert!(matches!(err, CairnError::PolicyDenied(_)), "got: {err}");
     }
 }

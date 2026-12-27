@@ -273,7 +273,27 @@ fn release_workflow_and_scripts_meet_lp_distribution_invariants() {
         );
     }
     assert!(release_yml.contains("scripts/generate-release-manifest.py"));
-    assert!(release_yml.contains("softprops/action-gh-release@v2"));
+    let has_sha_pinned_gh_release = release_yml.lines().any(|line| {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("uses: softprops/action-gh-release@") else {
+            return false;
+        };
+        let sha = rest.split_whitespace().next().unwrap_or("");
+        sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    assert!(
+        has_sha_pinned_gh_release,
+        "release.yml must pin softprops/action-gh-release to a 40-char commit SHA"
+    );
+    assert!(
+        release_yml.contains("needs.build-windows.outputs.windows_signed")
+            && release_yml.contains("needs.build-macos.outputs.macos_signed"),
+        "release.yml must derive signing flags from verified build job outputs (H13)"
+    );
+    assert!(
+        !release_yml.contains("|| test -f \"target/release/cairn-plugin-spanner.exe\""),
+        "release.yml must not use no-op target/release fallback for sidecar installer verification (H14)"
+    );
 
     assert!(
         root.join("scripts/generate-release-manifest.py").is_file(),

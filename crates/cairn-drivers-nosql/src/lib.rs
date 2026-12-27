@@ -27,10 +27,10 @@ pub fn ensure_rustls_ring_provider() {
 pub use cosmosdb::{
     build_cosmos_aad_auth, build_cosmos_master_key_auth, build_cosmos_query_payload,
     extract_cosmos_doc_id, extract_cosmos_partition_key_header, format_rfc1123_date_from_unix_secs,
-    format_rfc1123_date_now, parse_cosmos_partition_key_paths, resolve_cosmos_auth,
-    validate_cosmos_resource_id, CosmosDbAuth, CosmosDbConnectOptions, CosmosDbDriver,
-    CosmosDocumentMutation, CosmosMutationSummary, COSMOS_API_VERSION, DEFAULT_COSMOS_PAGE_SIZE,
-    MAX_COSMOS_PAGE_SIZE,
+    format_rfc1123_date_now, get_cosmos_path_value, parse_cosmos_partition_key_paths,
+    resolve_cosmos_auth, set_cosmos_path_value, validate_cosmos_resource_id, CosmosDbAuth,
+    CosmosDbConnectOptions, CosmosDbDriver, CosmosDocumentMutation, CosmosMutationSummary,
+    COSMOS_API_VERSION, DEFAULT_COSMOS_PAGE_SIZE, MAX_COSMOS_PAGE_SIZE,
 };
 pub use couchdb::{
     build_couchdb_mango_body, build_couchdb_metrics_snapshot, encode_couchdb_doc_id_path,
@@ -46,21 +46,24 @@ pub use dynamodb::{
     DynamoDbConnectOptions, DynamoDbDriver, DynamoFindRequest, DynamoKeyAttr,
 };
 pub use elasticsearch::{
-    build_es_aggregate_body, build_es_bulk_ndjson, build_es_metrics_snapshot, build_es_search_body,
-    extract_es_doc_id_from_filter, extract_es_search_hits, find_es_task_id_by_opaque_id,
-    find_es_task_ids_by_opaque_id, parse_cat_indices, parse_es_document_body, parse_es_root_info,
-    parse_es_tasks, validate_es_doc_id, validate_es_index, validate_es_task_id, ElasticsearchAuth,
-    ElasticsearchConnectOptions, ElasticsearchDriver, EsClusterInfo, DEFAULT_ES_SEARCH_SIZE,
-    MAX_ES_RESULT_WINDOW, MAX_ES_SEARCH_SIZE,
+    build_es_aggregate_body, build_es_bulk_ndjson, build_es_metrics_snapshot,
+    build_es_paginated_search_plan, build_es_search_body, ensure_es_deterministic_sort,
+    extract_es_doc_id_from_filter, extract_es_exact_total_hits, extract_es_last_hit_sort,
+    extract_es_search_hits, find_es_task_id_by_opaque_id, find_es_task_ids_by_opaque_id,
+    parse_cat_indices, parse_es_document_body, parse_es_root_info, parse_es_tasks,
+    validate_es_doc_id, validate_es_index, validate_es_task_id, ElasticsearchAuth,
+    ElasticsearchConnectOptions, ElasticsearchDriver, EsClusterInfo, EsSearchPlan,
+    DEFAULT_ES_SEARCH_SIZE, MAX_ES_RESULT_WINDOW, MAX_ES_SEARCH_SIZE,
 };
 pub use firestore::{
-    build_firestore_structured_query, ext_json_to_firestore_fields, ext_json_to_firestore_value,
-    extract_firestore_doc_id, firestore_document_to_ext_json, firestore_value_to_ext_json,
-    resolve_firestore_auth, validate_firestore_collection_path, validate_firestore_segment,
+    build_firestore_structured_query, compile_firestore_structured_query,
+    ext_json_to_firestore_fields, ext_json_to_firestore_value, extract_firestore_doc_id,
+    firestore_document_to_ext_json, firestore_value_to_ext_json, resolve_firestore_auth,
+    validate_firestore_collection_path, validate_firestore_segment, CompiledFirestoreQuery,
     FirestoreAuth, FirestoreConnectOptions, FirestoreDocumentMutation, FirestoreDriver,
     FirestoreMutationSummary, DEFAULT_FIRESTORE_DATABASE, DEFAULT_FIRESTORE_ENDPOINT,
-    DEFAULT_FIRESTORE_PAGE_SIZE, GCP_DATASTORE_SCOPE, MAX_FIRESTORE_PAGE_SIZE, MAX_JS_SAFE_INT,
-    MIN_JS_SAFE_INT,
+    DEFAULT_FIRESTORE_PAGE_SIZE, FIRESTORE_USER_FIELDS_KEY, GCP_DATASTORE_SCOPE,
+    MAX_FIRESTORE_PAGE_SIZE, MAX_JS_SAFE_INT, MIN_JS_SAFE_INT,
 };
 pub use http_util::{
     error_body_preview, truncate_utf8_preview, upgrade_to_https_if_requested,

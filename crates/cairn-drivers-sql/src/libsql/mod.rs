@@ -25,13 +25,13 @@ use base64::engine::general_purpose::{
 };
 use base64::Engine as _;
 use cairn_core::{
-    default_spill_dir, now_epoch_ms, parse_sqlite_explain_rows, split_statements, ArrowPageWriter,
-    CairnError, CairnResult, ColumnMeta, ColumnSummary, DataSourceDriver, EngineId,
-    ExecutionContext, ExplainPlanResult, ForeignKeyMeta, HealthStatus, HttpClient,
+    default_spill_dir, lex_sql, now_epoch_ms, parse_sqlite_explain_rows, split_statements,
+    ArrowPageWriter, CairnError, CairnResult, ColumnMeta, ColumnSummary, DataSourceDriver,
+    EngineId, ExecutionContext, ExplainPlanResult, ForeignKeyMeta, HealthStatus, HttpClient,
     HttpClientConfig, HttpRequest, HttpScheme, IndexMeta, Paradigm, RelationalDriver,
     RelationalExecutionOutcome, RelationalSchema, SchemaNamespace, SecretString, ServerMetricItem,
-    ServerMetricsSnapshot, SqlDialect, StatementKind, TableInfoSummary, TableMeta,
-    DEFAULT_HTTP_IO_TIMEOUT,
+    ServerMetricsSnapshot, SqlDialect, SqlStatement, SqlTokenKind, StatementKind, TableInfoSummary,
+    TableMeta, DEFAULT_HTTP_IO_TIMEOUT,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -329,6 +329,37 @@ fn build_hrana_batch(
 struct HranaStreamState {
     baton: Option<String>,
     redirect: Option<(HttpClient, String)>,
+    in_transaction: bool,
+}
+
+fn compute_next_sqlite_tx_state(currently_in_tx: bool, stmts: &[SqlStatement]) -> bool {
+    let mut in_tx = currently_in_tx;
+    for stmt in stmts {
+        let tokens = lex_sql(&stmt.raw_slice, SqlDialect::Sqlite);
+        let words: Vec<String> = tokens
+            .iter()
+            .filter(|t| t.kind == SqlTokenKind::Word)
+            .take(4)
+            .map(|t| stmt.raw_slice[t.start..t.end].to_ascii_uppercase())
+            .collect();
+        let Some(first) = words.first().map(String::as_str) else {
+            continue;
+        };
+        match first {
+            "BEGIN" => in_tx = true,
+            "COMMIT" | "END" => in_tx = false,
+            "ROLLBACK" => {
+                let is_savepoint = words.get(1).map(String::as_str) == Some("TO")
+                    || (words.get(1).map(String::as_str) == Some("TRANSACTION")
+                        && words.get(2).map(String::as_str) == Some("TO"));
+                if !is_savepoint {
+                    in_tx = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    in_tx
 }
 
 /// Pure-Rust LibSQL / Turso Hrana v2 HTTP driver.
@@ -388,6 +419,7 @@ impl LibsqlDriver {
             stream_state: AsyncMutex::new(HranaStreamState {
                 baton: None,
                 redirect: None,
+                in_transaction: false,
             }),
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             spill_dir: opts.spill_dir.unwrap_or_else(default_spill_dir),
@@ -396,7 +428,7 @@ impl LibsqlDriver {
 
         let cancel = CancellationToken::new();
         let _ = driver
-            .execute_pipeline(&["SELECT sqlite_version()"], true, &cancel)
+            .execute_stateless_pipeline(&["SELECT sqlite_version()"], &cancel)
             .await?;
 
         Ok(driver)
@@ -426,148 +458,29 @@ impl LibsqlDriver {
         Ok((HttpClient::new(cfg)?, redir_base_path))
     }
 
-    async fn execute_pipeline(
-        &self,
-        sqls: &[&str],
-        close_stream: bool,
-        cancel: &CancellationToken,
+    fn parse_hrana_results(
+        parsed: &serde_json::Value,
+        expected_len: usize,
     ) -> CairnResult<Vec<HranaStmtResult>> {
-        if cancel.is_cancelled() {
-            return Err(CairnError::Cancelled);
-        }
-
-        let mut requests: Vec<serde_json::Value> = sqls
-            .iter()
-            .map(|sql| {
-                serde_json::json!({
-                    "type": "execute",
-                    "stmt": { "sql": sql }
-                })
-            })
-            .collect();
-        if close_stream {
-            requests.push(serde_json::json!({ "type": "close" }));
-        }
-
-        let mut state = self.stream_state.lock().await;
-        let mut payload = serde_json::Map::new();
-        if let Some(ref b) = state.baton {
-            payload.insert("baton".to_string(), serde_json::Value::String(b.clone()));
-        }
-        payload.insert("requests".to_string(), serde_json::Value::Array(requests));
-
-        let (active_client, active_base_path) = match &state.redirect {
-            Some((c, bp)) => (c, bp.as_str()),
-            None => (&self.client, self.base_path.as_str()),
-        };
-
-        let path = format!("{active_base_path}/v2/pipeline");
-        let mut req = HttpRequest::post(path)
-            .header("Accept", "application/json")
-            .json_body(serde_json::Value::Object(payload).to_string());
-
-        if let Some(tok) = self
-            .auth_token
-            .as_ref()
-            .map(SecretString::expose)
-            .filter(|t| !t.trim().is_empty())
-        {
-            req = req.header("Authorization", format!("Bearer {tok}"));
-        }
-
-        let resp = match active_client.send(&req, cancel).await {
-            Ok(r) => r,
-            Err(e) => {
-                state.baton = None;
-                state.redirect = None;
-                return Err(e);
-            }
-        };
-        let text = resp.body_string_lossy();
-        if !resp.is_success() {
-            state.baton = None;
-            state.redirect = None;
-            return match resp.status {
-                401 | 403 => Err(CairnError::auth_failed(format!(
-                    "LibSQL HTTP {}: {}",
-                    resp.status,
-                    text.trim()
-                ))),
-                _ => Err(CairnError::protocol(format!(
-                    "LibSQL HTTP {}: {}",
-                    resp.status,
-                    text.trim()
-                ))),
-            };
-        }
-
-        let parsed: serde_json::Value = match serde_json::from_str(&text) {
-            Ok(v) => v,
-            Err(e) => {
-                state.baton = None;
-                state.redirect = None;
-                return Err(CairnError::protocol(format!(
-                    "invalid Hrana v2 pipeline JSON: {e}"
-                )));
-            }
-        };
-
-        if close_stream {
-            state.baton = None;
-            state.redirect = None;
-        } else {
-            let next_baton = parsed
-                .get("baton")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            if let Some(base_url) = parsed
-                .get("base_url")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                if next_baton.is_some() {
-                    if let Ok(redir) = self.build_redirect_client(base_url) {
-                        state.redirect = Some(redir);
-                    }
-                } else {
-                    state.redirect = None;
-                }
-            } else if next_baton.is_none() {
-                state.redirect = None;
-            }
-            state.baton = next_baton;
-        }
-
-        let results_arr = match parsed.get("results").and_then(serde_json::Value::as_array) {
-            Some(arr) => arr,
-            None => {
-                state.baton = None;
-                state.redirect = None;
-                return Err(CairnError::protocol(
-                    "Hrana v2 pipeline response missing `results`",
-                ));
-            }
-        };
-        if results_arr.len() < sqls.len() {
-            state.baton = None;
-            state.redirect = None;
+        let results_arr = parsed
+            .get("results")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| CairnError::protocol("Hrana v2 pipeline response missing `results`"))?;
+        if results_arr.len() < expected_len {
             return Err(CairnError::protocol(format!(
                 "Hrana v2 pipeline returned {} results for {} statements",
                 results_arr.len(),
-                sqls.len()
+                expected_len
             )));
         }
 
-        let mut out = Vec::with_capacity(sqls.len());
-        for entry in results_arr.iter().take(sqls.len()) {
+        let mut out = Vec::with_capacity(expected_len);
+        for entry in results_arr.iter().take(expected_len) {
             let entry_type = entry
                 .get("type")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
             if entry_type == "error" {
-                state.baton = None;
-                state.redirect = None;
                 let msg = entry
                     .get("error")
                     .and_then(|e| e.get("message"))
@@ -631,8 +544,232 @@ impl LibsqlDriver {
                 affected_row_count,
             });
         }
-
         Ok(out)
+    }
+
+    async fn close_baton_best_effort(&self, baton: String, redirect: Option<(HttpClient, String)>) {
+        let (client, base_path) = match redirect {
+            Some((c, bp)) => (c, bp),
+            None => (self.client.clone(), self.base_path.clone()),
+        };
+        let path = format!("{base_path}/v2/pipeline");
+        let mut req = HttpRequest::post(path).json_body(
+            serde_json::json!({
+                "baton": baton,
+                "requests": [{ "type": "close" }]
+            })
+            .to_string(),
+        );
+        if let Some(tok) = self
+            .auth_token
+            .as_ref()
+            .map(SecretString::expose)
+            .filter(|t| !t.trim().is_empty())
+        {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+        let cancel = CancellationToken::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), client.send(&req, &cancel)).await;
+    }
+
+    /// Execute a one-shot metadata/probe pipeline without disturbing an active user transaction stream.
+    async fn execute_stateless_pipeline(
+        &self,
+        sqls: &[&str],
+        cancel: &CancellationToken,
+    ) -> CairnResult<Vec<HranaStmtResult>> {
+        if cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+
+        let mut requests: Vec<serde_json::Value> = sqls
+            .iter()
+            .map(|sql| {
+                serde_json::json!({
+                    "type": "execute",
+                    "stmt": { "sql": sql }
+                })
+            })
+            .collect();
+        requests.push(serde_json::json!({ "type": "close" }));
+
+        let path = format!("{}/v2/pipeline", self.base_path);
+        let mut req = HttpRequest::post(path)
+            .header("Accept", "application/json")
+            .json_body(serde_json::json!({ "requests": requests }).to_string());
+
+        if let Some(tok) = self
+            .auth_token
+            .as_ref()
+            .map(SecretString::expose)
+            .filter(|t| !t.trim().is_empty())
+        {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+
+        let resp = self.client.send(&req, cancel).await?;
+        let text = resp.body_string_lossy();
+        if !resp.is_success() {
+            return match resp.status {
+                401 | 403 => Err(CairnError::auth_failed(format!(
+                    "LibSQL HTTP {}: {}",
+                    resp.status,
+                    text.trim()
+                ))),
+                _ => Err(CairnError::protocol(format!(
+                    "LibSQL HTTP {}: {}",
+                    resp.status,
+                    text.trim()
+                ))),
+            };
+        }
+
+        let parsed: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| CairnError::protocol(format!("invalid Hrana v2 pipeline JSON: {e}")))?;
+        Self::parse_hrana_results(&parsed, sqls.len())
+    }
+
+    /// Execute user SQL statements while maintaining a persistent Hrana stream/baton + `base_url`
+    /// redirect whenever a transaction (`BEGIN`..`COMMIT`/`ROLLBACK`) is active.
+    async fn execute_user_pipeline(
+        &self,
+        stmts: &[SqlStatement],
+        cancel: &CancellationToken,
+    ) -> CairnResult<Vec<HranaStmtResult>> {
+        if cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
+
+        let mut state = self.stream_state.lock().await;
+        let next_in_tx = compute_next_sqlite_tx_state(state.in_transaction, stmts);
+        let close_stream = !next_in_tx;
+
+        let mut requests: Vec<serde_json::Value> = stmts
+            .iter()
+            .map(|stmt| {
+                serde_json::json!({
+                    "type": "execute",
+                    "stmt": { "sql": stmt.raw_slice }
+                })
+            })
+            .collect();
+        if close_stream {
+            requests.push(serde_json::json!({ "type": "close" }));
+        }
+
+        let mut payload = serde_json::Map::new();
+        if let Some(ref b) = state.baton {
+            payload.insert("baton".to_string(), serde_json::Value::String(b.clone()));
+        }
+        payload.insert("requests".to_string(), serde_json::Value::Array(requests));
+
+        let (active_client, active_base_path) = match &state.redirect {
+            Some((c, bp)) => (c, bp.as_str()),
+            None => (&self.client, self.base_path.as_str()),
+        };
+
+        let path = format!("{active_base_path}/v2/pipeline");
+        let mut req = HttpRequest::post(path)
+            .header("Accept", "application/json")
+            .json_body(serde_json::Value::Object(payload).to_string());
+
+        if let Some(tok) = self
+            .auth_token
+            .as_ref()
+            .map(SecretString::expose)
+            .filter(|t| !t.trim().is_empty())
+        {
+            req = req.header("Authorization", format!("Bearer {tok}"));
+        }
+
+        let resp = match active_client.send(&req, cancel).await {
+            Ok(r) => r,
+            Err(e) => {
+                state.baton = None;
+                state.redirect = None;
+                state.in_transaction = false;
+                return Err(e);
+            }
+        };
+        let text = resp.body_string_lossy();
+        if !resp.is_success() {
+            state.baton = None;
+            state.redirect = None;
+            state.in_transaction = false;
+            return match resp.status {
+                401 | 403 => Err(CairnError::auth_failed(format!(
+                    "LibSQL HTTP {}: {}",
+                    resp.status,
+                    text.trim()
+                ))),
+                _ => Err(CairnError::protocol(format!(
+                    "LibSQL HTTP {}: {}",
+                    resp.status,
+                    text.trim()
+                ))),
+            };
+        }
+
+        let parsed: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                state.baton = None;
+                state.redirect = None;
+                state.in_transaction = false;
+                return Err(CairnError::protocol(format!(
+                    "invalid Hrana v2 pipeline JSON: {e}"
+                )));
+            }
+        };
+
+        if close_stream {
+            state.baton = None;
+            state.redirect = None;
+            state.in_transaction = false;
+        } else {
+            let next_baton = parsed
+                .get("baton")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(base_url) = parsed
+                .get("base_url")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                if next_baton.is_some() {
+                    match self.build_redirect_client(base_url) {
+                        Ok(redir) => state.redirect = Some(redir),
+                        Err(e) => {
+                            state.baton = None;
+                            state.redirect = None;
+                            state.in_transaction = false;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    state.redirect = None;
+                }
+            } else if next_baton.is_none() {
+                state.redirect = None;
+            }
+            state.in_transaction = next_baton.is_some();
+            state.baton = next_baton;
+        }
+
+        match Self::parse_hrana_results(&parsed, stmts.len()) {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                let stale_baton = state.baton.take();
+                let stale_redirect = state.redirect.take();
+                state.in_transaction = false;
+                drop(state);
+                if let Some(b) = stale_baton {
+                    self.close_baton_best_effort(b, stale_redirect).await;
+                }
+                Err(err)
+            }
+        }
     }
 }
 
@@ -652,7 +789,7 @@ impl DataSourceDriver for LibsqlDriver {
         }
         let started = Instant::now();
         let results = self
-            .execute_pipeline(&["SELECT sqlite_version()"], true, &ctx.cancel)
+            .execute_stateless_pipeline(&["SELECT sqlite_version()"], &ctx.cancel)
             .await?;
         let ver = results
             .first()
@@ -676,31 +813,11 @@ impl DataSourceDriver for LibsqlDriver {
     async fn disconnect(&self) -> CairnResult<()> {
         let (baton, redirect) = {
             let mut st = self.stream_state.lock().await;
+            st.in_transaction = false;
             (st.baton.take(), st.redirect.take())
         };
         if let Some(b) = baton {
-            let (client, base_path) = match redirect {
-                Some((c, bp)) => (c, bp),
-                None => (self.client.clone(), self.base_path.clone()),
-            };
-            let path = format!("{base_path}/v2/pipeline");
-            let mut req = HttpRequest::post(path).json_body(
-                serde_json::json!({
-                    "baton": b,
-                    "requests": [{ "type": "close" }]
-                })
-                .to_string(),
-            );
-            if let Some(tok) = self
-                .auth_token
-                .as_ref()
-                .map(SecretString::expose)
-                .filter(|t| !t.trim().is_empty())
-            {
-                req = req.header("Authorization", format!("Bearer {tok}"));
-            }
-            let cancel = CancellationToken::new();
-            let _ = tokio::time::timeout(Duration::from_secs(3), client.send(&req, &cancel)).await;
+            self.close_baton_best_effort(b, redirect).await;
         }
         Ok(())
     }
@@ -721,14 +838,13 @@ impl RelationalDriver for LibsqlDriver {
             return Err(CairnError::Cancelled);
         }
         let master_res = self
-            .execute_pipeline(
+            .execute_stateless_pipeline(
                 &["SELECT name, type FROM sqlite_master \
                    WHERE type IN ('table', 'view') \
                      AND name NOT LIKE 'sqlite_%' \
                      AND name NOT LIKE '_litestream_%' \
                      AND name NOT LIKE 'libsql_%' \
                    ORDER BY name"],
-                true,
                 &ctx.cancel,
             )
             .await?;
@@ -767,7 +883,7 @@ impl RelationalDriver for LibsqlDriver {
         }
         let pragma_refs: Vec<&str> = pragma_sqls.iter().map(String::as_str).collect();
         let pragma_results = self
-            .execute_pipeline(&pragma_refs, true, &ctx.cancel)
+            .execute_stateless_pipeline(&pragma_refs, &ctx.cancel)
             .await?;
 
         // Collect all secondary index names so we can batch PRAGMA index_info in 1 extra round-trip
@@ -791,7 +907,7 @@ impl RelationalDriver for LibsqlDriver {
         let mut indexes_by_tidx: HashMap<usize, Vec<IndexMeta>> = HashMap::new();
         if !idx_info_sqls.is_empty() {
             let refs: Vec<&str> = idx_info_sqls.iter().map(String::as_str).collect();
-            if let Ok(info_results) = self.execute_pipeline(&refs, true, &ctx.cancel).await {
+            if let Ok(info_results) = self.execute_stateless_pipeline(&refs, &ctx.cancel).await {
                 for ((t_idx, iname, unique), res) in idx_queries.into_iter().zip(info_results) {
                     let cols: Vec<String> = res
                         .rows
@@ -917,14 +1033,13 @@ impl RelationalDriver for LibsqlDriver {
             });
         }
 
-        let stmt_refs: Vec<&str> = stmts.iter().map(|s| s.raw_slice.as_str()).collect();
         let req_cancel = ctx.cancel.child_token();
         if let Ok(mut map) = self.active_cancels.lock() {
             map.insert(ctx.request_id, req_cancel.clone());
         }
 
         let started = Instant::now();
-        let pipe_res = self.execute_pipeline(&stmt_refs, true, &req_cancel).await;
+        let pipe_res = self.execute_user_pipeline(&stmts, &req_cancel).await;
 
         if let Ok(mut map) = self.active_cancels.lock() {
             map.remove(&ctx.request_id);
@@ -1006,7 +1121,9 @@ impl RelationalDriver for LibsqlDriver {
             "SELECT sql FROM sqlite_master WHERE name = '{}' AND type IN ('table', 'view') LIMIT 1",
             escape_sql_str(table)
         );
-        let res = self.execute_pipeline(&[&sql], true, &ctx.cancel).await?;
+        let res = self
+            .execute_stateless_pipeline(&[&sql], &ctx.cancel)
+            .await?;
         res.first()
             .and_then(|r| r.rows.first())
             .and_then(|row| row.first())
@@ -1024,7 +1141,7 @@ impl RelationalDriver for LibsqlDriver {
             return Err(CairnError::Cancelled);
         }
         let res = self
-            .execute_pipeline(&["PRAGMA database_list"], true, &ctx.cancel)
+            .execute_stateless_pipeline(&["PRAGMA database_list"], &ctx.cancel)
             .await?;
         let dbs: Vec<String> = res
             .first()
@@ -1043,14 +1160,13 @@ impl RelationalDriver for LibsqlDriver {
             return Err(CairnError::Cancelled);
         }
         let res = self
-            .execute_pipeline(
+            .execute_stateless_pipeline(
                 &[
                     "PRAGMA page_count",
                     "PRAGMA page_size",
                     "PRAGMA freelist_count",
                     "PRAGMA journal_mode",
                 ],
-                true,
                 &ctx.cancel,
             )
             .await?;
@@ -1121,7 +1237,7 @@ impl RelationalDriver for LibsqlDriver {
         let cleaned = crate::strip_leading_explain_prefix(sql);
         let eqp_sql = format!("EXPLAIN QUERY PLAN {cleaned}");
         let res = self
-            .execute_pipeline(&[&eqp_sql], true, &ctx.cancel)
+            .execute_stateless_pipeline(&[&eqp_sql], &ctx.cancel)
             .await?;
         let mut rows = Vec::new();
         if let Some(first) = res.first() {
@@ -1156,7 +1272,7 @@ impl RelationalDriver for LibsqlDriver {
         );
         let count_sql = format!("SELECT COUNT(*) FROM {}", quote_sqlite_ident(table));
         let res = self
-            .execute_pipeline(&[&meta_sql, &count_sql], true, &ctx.cancel)
+            .execute_stateless_pipeline(&[&meta_sql, &count_sql], &ctx.cancel)
             .await?;
 
         let meta_row = res.first().and_then(|r| r.rows.first());
@@ -1191,5 +1307,275 @@ impl RelationalDriver for LibsqlDriver {
             parent_table: None,
             ddl,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_core::EnvironmentTag;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_http_body(sock: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let content_len: usize = headers
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        Some(String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned())
+    }
+
+    async fn respond_json(sock: &mut tokio::net::TcpStream, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    }
+
+    fn ok_exec_json(affected: u64) -> serde_json::Value {
+        serde_json::json!({
+            "type": "ok",
+            "response": {
+                "type": "execute",
+                "result": {
+                    "cols": [],
+                    "rows": [],
+                    "affected_row_count": affected
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn sqlite_tx_state_classifier_handles_begin_commit_rollback_and_savepoints() {
+        let eval = |cur: bool, sql: &str| {
+            let stmts = split_statements(sql, SqlDialect::Sqlite);
+            compute_next_sqlite_tx_state(cur, &stmts)
+        };
+        assert!(eval(false, "BEGIN"));
+        assert!(eval(false, "/* start */ BEGIN IMMEDIATE;"));
+        assert!(eval(true, "INSERT INTO t VALUES (1)"));
+        assert!(eval(true, "ROLLBACK TO SAVEPOINT sp1"));
+        assert!(eval(true, "ROLLBACK TRANSACTION TO sp1"));
+        assert!(!eval(true, "COMMIT"));
+        assert!(!eval(true, "END TRANSACTION"));
+        assert!(!eval(true, "ROLLBACK"));
+        assert!(!eval(false, "BEGIN; INSERT INTO t VALUES (1); COMMIT;"));
+    }
+
+    #[tokio::test]
+    async fn libsql_reuses_hrana_baton_and_base_url_across_transaction_until_commit_or_rollback() {
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_port = primary_listener.local_addr().unwrap().port();
+        let replica_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let replica_port = replica_listener.local_addr().unwrap().port();
+
+        let primary_log: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let replica_log: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let primary_log_bg = Arc::clone(&primary_log);
+        let replica_url = format!("http://127.0.0.1:{replica_port}");
+        let primary_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = primary_listener.accept().await {
+                let log = Arc::clone(&primary_log_bg);
+                let redir_url = replica_url.clone();
+                tokio::spawn(async move {
+                    let Some(body) = read_http_body(&mut sock).await else {
+                        return;
+                    };
+                    let req: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let reqs = req["requests"].as_array().cloned().unwrap_or_default();
+                    let has_close = reqs.iter().any(|r| r["type"] == "close");
+                    log.lock().unwrap().push(req.clone());
+
+                    let mut results = Vec::new();
+                    for r in &reqs {
+                        if r["type"] == "close" {
+                            results.push(serde_json::json!({ "type": "ok", "response": { "type": "close" } }));
+                        } else {
+                            let sql = r["stmt"]["sql"].as_str().unwrap_or("");
+                            if sql.contains("sqlite_version") {
+                                results.push(serde_json::json!({
+                                    "type": "ok",
+                                    "response": {
+                                        "type": "execute",
+                                        "result": {
+                                            "cols": [{ "name": "v", "decltype": "TEXT" }],
+                                            "rows": [[{ "type": "text", "value": "3.46.0" }]],
+                                            "affected_row_count": 0
+                                        }
+                                    }
+                                }));
+                            } else {
+                                results.push(ok_exec_json(0));
+                            }
+                        }
+                    }
+
+                    let resp = if has_close {
+                        serde_json::json!({ "baton": null, "results": results })
+                    } else {
+                        serde_json::json!({
+                            "baton": "baton-1",
+                            "base_url": redir_url,
+                            "results": results
+                        })
+                    };
+                    respond_json(&mut sock, &resp.to_string()).await;
+                });
+            }
+        });
+
+        let replica_log_bg = Arc::clone(&replica_log);
+        let replica_task = tokio::spawn(async move {
+            let mut seq = 1u64;
+            while let Ok((mut sock, _)) = replica_listener.accept().await {
+                let log = Arc::clone(&replica_log_bg);
+                seq += 1;
+                let next_baton = format!("baton-{seq}");
+                tokio::spawn(async move {
+                    let Some(body) = read_http_body(&mut sock).await else {
+                        return;
+                    };
+                    let req: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let reqs = req["requests"].as_array().cloned().unwrap_or_default();
+                    let has_close = reqs.iter().any(|r| r["type"] == "close");
+                    log.lock().unwrap().push(req.clone());
+
+                    let mut results = Vec::new();
+                    for r in &reqs {
+                        if r["type"] == "close" {
+                            results.push(serde_json::json!({ "type": "ok", "response": { "type": "close" } }));
+                        } else {
+                            results.push(ok_exec_json(1));
+                        }
+                    }
+                    let resp = if has_close {
+                        serde_json::json!({ "baton": null, "results": results })
+                    } else {
+                        serde_json::json!({ "baton": next_baton, "results": results })
+                    };
+                    respond_json(&mut sock, &resp.to_string()).await;
+                });
+            }
+        });
+
+        let spill = std::env::temp_dir().join(format!("cairn-libsql-tx-{}", Uuid::new_v4()));
+        let driver = LibsqlDriver::connect(LibsqlConnectOptions {
+            url: format!("http://127.0.0.1:{primary_port}"),
+            auth_token: None,
+            read_only: false,
+            tls: TlsConfig::default(),
+            spill_dir: Some(spill),
+            connect_timeout: Some(Duration::from_secs(5)),
+            io_timeout: Some(Duration::from_secs(5)),
+        })
+        .await
+        .unwrap();
+
+        let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, false);
+
+        // 1. BEGIN opens persistent stream without `close` and captures `baton-1` + `base_url`
+        driver.execute_query(&ctx, "BEGIN").await.unwrap();
+        // 2. DML reuses `baton-1` on redirected `base_url` without closing the stream
+        driver
+            .execute_query(&ctx, "INSERT INTO t VALUES (1)")
+            .await
+            .unwrap();
+        // 3. Interleaved ping() uses a stateless pipeline and MUST NOT close the user's tx stream
+        assert!(driver.ping(&ctx).await.unwrap().ok);
+        // 4. Savepoint rollback keeps the transaction open on the same stream
+        driver
+            .execute_query(&ctx, "ROLLBACK TO SAVEPOINT sp1")
+            .await
+            .unwrap();
+        // 5. COMMIT sends the active baton + `close` on the redirected server
+        driver.execute_query(&ctx, "COMMIT").await.unwrap();
+        // 6. Post-COMMIT query returns to primary with NO baton and WITH `close`
+        driver.execute_query(&ctx, "SELECT 1").await.unwrap();
+
+        // 7. Also verify BEGIN -> INSERT -> ROLLBACK flow
+        driver.execute_query(&ctx, "BEGIN").await.unwrap();
+        driver
+            .execute_query(&ctx, "INSERT INTO t VALUES (2)")
+            .await
+            .unwrap();
+        driver.execute_query(&ctx, "ROLLBACK").await.unwrap();
+
+        let p_reqs = primary_log.lock().unwrap().clone();
+        let r_reqs = replica_log.lock().unwrap().clone();
+
+        // Primary saw: connect probe, BEGIN (no close), ping (with close, no baton), SELECT 1 (with close, no baton), second BEGIN (no close)
+        let begin_req = p_reqs
+            .iter()
+            .find(|r| r["requests"][0]["stmt"]["sql"] == "BEGIN")
+            .expect("BEGIN request on primary");
+        assert!(begin_req.get("baton").is_none());
+        assert!(!begin_req["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["type"] == "close"));
+
+        // Redirected replica saw 5 tx statements:
+        // [0] INSERT (baton-1, no close), [1] ROLLBACK TO SAVEPOINT (baton-2, no close), [2] COMMIT (baton-3, WITH close),
+        // [3] INSERT (baton-1, no close), [4] ROLLBACK (baton-..., WITH close)
+        assert_eq!(r_reqs.len(), 5, "replica requests: {r_reqs:#?}");
+        assert_eq!(r_reqs[0]["baton"], "baton-1");
+        assert!(!r_reqs[0]["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["type"] == "close"));
+        assert!(r_reqs[1]["baton"].as_str().is_some());
+        assert!(!r_reqs[1]["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["type"] == "close"));
+        assert!(r_reqs[2]["baton"].as_str().is_some());
+        assert!(r_reqs[2]["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["type"] == "close"));
+        assert_eq!(r_reqs[3]["baton"], "baton-1");
+        assert!(r_reqs[4]["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["type"] == "close"));
+
+        driver.disconnect().await.unwrap();
+        primary_task.abort();
+        replica_task.abort();
     }
 }

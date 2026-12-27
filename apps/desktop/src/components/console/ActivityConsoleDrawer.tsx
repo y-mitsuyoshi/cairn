@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { ActivityLogEntry } from "../../store/sessionStore";
-import { useToastStore } from "../../store/toastStore";
+import { copyTextWithToast } from "../../utils/clipboard";
 import { IconClose, IconCopy, IconTerminal, IconTrash } from "../ui/Icons";
 
 export interface ActivityConsoleDrawerProps {
@@ -42,10 +42,7 @@ export function ActivityConsoleDrawer({
   if (!open) return null;
 
   const copyEntry = (text: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(text).catch(() => undefined);
-    }
-    useToastStore.getState().pushToast("Copied log entry", "info", 1800);
+    void copyTextWithToast(text, "Copied log entry", 1800);
   };
 
   return (

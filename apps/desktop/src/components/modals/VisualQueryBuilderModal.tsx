@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 
+import { translate, useI18nStore } from "../../i18n";
 import type { RelationalSchema } from "../../ipc/tauriClient";
+import { useToastStore } from "../../store/toastStore";
+import { writeTextToClipboard } from "../../utils/clipboard";
 import {
   type AggregateFn,
   type FilterCombinator,
@@ -344,13 +347,15 @@ export function VisualQueryBuilderModal({
 
   const handleCopySql = async () => {
     if (!generatedSql) return;
-    try {
-      await navigator.clipboard.writeText(generatedSql);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Clipboard API unavailable in headless test env
+    const ok = await writeTextToClipboard(generatedSql);
+    if (!ok) {
+      useToastStore
+        .getState()
+        .pushToast(translate(useI18nStore.getState().locale, "common.copyFailed"), "error", 3000);
+      return;
     }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
   };
 
   return (

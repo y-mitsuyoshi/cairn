@@ -25,6 +25,7 @@ pub const CQL_VERSION_RESPONSE: u8 = 0x84;
 pub const MAX_CQL_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CQL_TYPE_DEPTH: usize = 16;
 const MAX_CQL_COLUMNS: usize = 65_535;
+const MAX_CQL_ROWS: usize = 1_048_576;
 const MAX_CQL_VARINT_BYTES: usize = 512;
 const MAX_CQL_DECIMAL_SCALE: u32 = 1_000;
 
@@ -558,8 +559,18 @@ pub fn decode_result_body(body: &[u8]) -> CairnResult<CqlResult> {
                 return Err(CairnError::protocol("negative CQL rows count"));
             }
             let rows_count = rows_count_i32 as usize;
+            if rows_count > MAX_CQL_ROWS {
+                return Err(CairnError::protocol(format!(
+                    "CQL rows count ({rows_count}) exceeds {MAX_CQL_ROWS} safety limit"
+                )));
+            }
             let remaining_bytes = body.len().saturating_sub(cur.pos);
             if rows_count > 0 {
+                if col_count == 0 {
+                    return Err(CairnError::protocol(format!(
+                        "invalid CQL ROWS frame: {rows_count} rows declared with 0 columns"
+                    )));
+                }
                 let min_bytes = rows_count
                     .checked_mul(col_count)
                     .and_then(|cells| cells.checked_mul(4));
@@ -1042,5 +1053,43 @@ pub fn decode_cql_f64(ty: &CqlType, raw: &[u8]) -> CairnResult<f64> {
             raw.len(),
             ty.display_name()
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_zero_col_rows_body(rows_count: i32) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x0002i32.to_be_bytes()); // RESULT kind = Rows
+        body.extend_from_slice(&0i32.to_be_bytes()); // flags = 0
+        body.extend_from_slice(&0i32.to_be_bytes()); // col_count = 0
+        body.extend_from_slice(&rows_count.to_be_bytes()); // rows_count
+        body
+    }
+
+    #[test]
+    fn zero_column_rows_frame_rejects_nonzero_and_huge_row_counts_without_oom() {
+        // H7 reproducers: col_count == 0 with huge rows_count MUST fail fast
+        for malicious_rows in [i32::MAX, 100_000_000, 1, -1] {
+            let body = build_zero_col_rows_body(malicious_rows);
+            let err = decode_result_body(&body).unwrap_err();
+            assert!(
+                matches!(err, CairnError::Protocol(_)),
+                "expected Protocol error for col_count=0, rows_count={malicious_rows}, got: {err}"
+            );
+        }
+
+        // Valid empty result set (0 columns, 0 rows) still succeeds
+        let empty = build_zero_col_rows_body(0);
+        let parsed = decode_result_body(&empty).unwrap();
+        match parsed {
+            CqlResult::Rows(page) => {
+                assert!(page.columns.is_empty());
+                assert!(page.rows.is_empty());
+            }
+            other => panic!("expected empty Rows page, got: {other:?}"),
+        }
     }
 }

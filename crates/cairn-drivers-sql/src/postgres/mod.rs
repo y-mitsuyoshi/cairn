@@ -26,13 +26,13 @@ use async_trait::async_trait;
 use cairn_core::driver::TableInfoSummary;
 use cairn_core::explain::parse_text_explain_plan;
 use cairn_core::{
-    default_spill_dir, now_epoch_ms, parse_postgres_explain_json, split_statements,
+    default_spill_dir, lex_sql, now_epoch_ms, parse_postgres_explain_json, split_statements,
     ArrowPageHandle, ArrowPageWriter, CairnError, CairnResult, ColumnMeta, ColumnSummary,
     ConnectionConfig, CredentialProvider, DataSourceDriver, EngineId, ExecutionContext,
     ExplainPlanResult, ForeignKeyMeta, HealthStatus, IndexMeta, Paradigm, ProgressiveArrowHandle,
     ProgressiveExecutionOutcome, RelationalDriver, RelationalExecutionOutcome, RelationalSchema,
     SchemaNamespace, SecretString, ServerMetricItem, ServerMetricsSnapshot, ServerProcessEntry,
-    SqlDialect, StatementKind, TableMeta,
+    SqlDialect, SqlTokenKind, StatementKind, TableMeta,
 };
 use futures_util::TryStreamExt;
 use tokio::net::TcpStream;
@@ -306,34 +306,53 @@ async fn open_pg_client(
 }
 
 fn update_tx_state_from_sql(in_tx: &AtomicBool, sql: &str) {
-    let mut s = sql.trim();
-    loop {
-        if let Some(rest) = s.strip_prefix("--") {
-            s = rest
-                .split_once('\n')
-                .map(|(_, tail)| tail)
-                .unwrap_or("")
-                .trim_start();
+    let mut state = in_tx.load(Ordering::SeqCst);
+    for stmt in split_statements(sql, SqlDialect::Postgres) {
+        let tokens = lex_sql(&stmt.raw_slice, SqlDialect::Postgres);
+        let words: Vec<String> = tokens
+            .iter()
+            .filter(|t| t.kind == SqlTokenKind::Word)
+            .map(|t| stmt.raw_slice[t.start..t.end].to_ascii_uppercase())
+            .collect();
+        let Some(first) = words.first().map(String::as_str) else {
             continue;
-        }
-        if let Some(rest) = s.strip_prefix("/*") {
-            if let Some((_, tail)) = rest.split_once("*/") {
-                s = tail.trim_start();
-                continue;
+        };
+
+        let has_and_chain = words.windows(2).any(|w| w[0] == "AND" && w[1] == "CHAIN");
+
+        match first {
+            // `BEGIN ATOMIC ...` starts a SQL-standard function body, not a transaction.
+            "BEGIN" if words.get(1).map(String::as_str) != Some("ATOMIC") => {
+                state = true;
             }
-            return;
+            "START" if words.get(1).map(String::as_str) == Some("TRANSACTION") => {
+                state = true;
+            }
+            "COMMIT" | "END" => {
+                // `COMMIT AND CHAIN` / `END AND CHAIN` immediately starts a new transaction;
+                // `COMMIT AND NO CHAIN` or plain `COMMIT` closes the transaction.
+                state = has_and_chain;
+            }
+            "ROLLBACK" | "ABORT" => {
+                // `ROLLBACK [WORK | TRANSACTION] TO [SAVEPOINT] <name>` rolls back only to a
+                // savepoint and keeps the outer transaction open (even across newlines/comments).
+                let is_savepoint = first == "ROLLBACK"
+                    && (words.get(1).map(String::as_str) == Some("TO")
+                        || (matches!(
+                            words.get(1).map(String::as_str),
+                            Some("WORK" | "TRANSACTION")
+                        ) && words.get(2).map(String::as_str) == Some("TO")));
+                if !is_savepoint {
+                    state = has_and_chain;
+                }
+            }
+            "PREPARE" if words.get(1).map(String::as_str) == Some("TRANSACTION") => {
+                state = false;
+            }
+            _ => {}
         }
-        break;
     }
-    let upper = s.to_ascii_uppercase();
-    if upper.starts_with("BEGIN") || upper.starts_with("START TRANSACTION") {
-        in_tx.store(true, Ordering::SeqCst);
-    } else if upper.starts_with("COMMIT")
-        || upper.starts_with("END")
-        || (upper.starts_with("ROLLBACK") && !upper.contains(" TO "))
-    {
-        in_tx.store(false, Ordering::SeqCst);
-    }
+    in_tx.store(state, Ordering::SeqCst);
 }
 
 /// Pure-Rust async PostgreSQL / CockroachDB / Amazon Redshift driver with transparent
@@ -3647,4 +3666,61 @@ fn build_info_schema_relational(
     namespaces.sort_by(|a, b| a.name.cmp(&b.name));
 
     Ok(RelationalSchema { namespaces })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pg_tx_classifier_handles_abort_multiline_savepoints_and_and_chain() {
+        let in_tx = AtomicBool::new(false);
+
+        // Start transaction (including multiline and nested comments)
+        update_tx_state_from_sql(&in_tx, "/* outer /* inner */ */ START\nTRANSACTION;");
+        assert!(in_tx.load(Ordering::SeqCst));
+
+        // Multiline / comment-separated ROLLBACK TO SAVEPOINT MUST keep transaction open
+        update_tx_state_from_sql(&in_tx, "ROLLBACK\nTO SAVEPOINT sp1;");
+        assert!(in_tx.load(Ordering::SeqCst));
+        update_tx_state_from_sql(&in_tx, "ROLLBACK WORK /* keep */ TO\nSAVEPOINT sp2;");
+        assert!(in_tx.load(Ordering::SeqCst));
+
+        // COMMIT AND CHAIN / ROLLBACK AND CHAIN / ABORT AND CHAIN keep transaction open
+        update_tx_state_from_sql(&in_tx, "COMMIT AND CHAIN;");
+        assert!(in_tx.load(Ordering::SeqCst));
+        update_tx_state_from_sql(&in_tx, "COMMIT WORK\nAND\nCHAIN;");
+        assert!(in_tx.load(Ordering::SeqCst));
+        update_tx_state_from_sql(&in_tx, "ROLLBACK TRANSACTION AND CHAIN;");
+        assert!(in_tx.load(Ordering::SeqCst));
+        update_tx_state_from_sql(&in_tx, "ABORT AND CHAIN;");
+        assert!(in_tx.load(Ordering::SeqCst));
+        update_tx_state_from_sql(&in_tx, "END AND CHAIN;");
+        assert!(in_tx.load(Ordering::SeqCst));
+
+        // ABORT closes transaction
+        update_tx_state_from_sql(&in_tx, "ABORT;");
+        assert!(!in_tx.load(Ordering::SeqCst));
+
+        // COMMIT AND NO CHAIN / ROLLBACK AND NO CHAIN close transaction
+        update_tx_state_from_sql(&in_tx, "BEGIN;");
+        assert!(in_tx.load(Ordering::SeqCst));
+        update_tx_state_from_sql(&in_tx, "COMMIT AND NO CHAIN;");
+        assert!(!in_tx.load(Ordering::SeqCst));
+
+        update_tx_state_from_sql(&in_tx, "BEGIN;");
+        update_tx_state_from_sql(&in_tx, "ROLLBACK AND NO CHAIN;");
+        assert!(!in_tx.load(Ordering::SeqCst));
+
+        // Comment containing ` TO ` must NOT prevent ROLLBACK from ending transaction
+        update_tx_state_from_sql(&in_tx, "BEGIN;");
+        update_tx_state_from_sql(&in_tx, "ROLLBACK; -- note to self");
+        assert!(!in_tx.load(Ordering::SeqCst));
+
+        // Multi-statement sequence tracks final state accurately
+        update_tx_state_from_sql(&in_tx, "BEGIN; SELECT 1; COMMIT;");
+        assert!(!in_tx.load(Ordering::SeqCst));
+        update_tx_state_from_sql(&in_tx, "COMMIT; BEGIN;");
+        assert!(in_tx.load(Ordering::SeqCst));
+    }
 }

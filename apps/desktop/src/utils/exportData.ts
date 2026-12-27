@@ -201,6 +201,44 @@ function escapeCsvCell(value: string | null, formulaGuard = true): string {
 }
 
 /**
+ * Disambiguate duplicate column names (`id`, `id_2`, `id_3`, ...) so JOIN / alias collisions
+ * never silently overwrite earlier columns when serializing rows to JSON objects.
+ */
+export function disambiguateColumnNames(
+  columns: ReadonlyArray<string | { name: string }>,
+): string[] {
+  const used = new Set<string>();
+  return columns.map((col, idx) => {
+    const base = (typeof col === "string" ? col : col.name) || `column_${idx + 1}`;
+    if (!used.has(base)) {
+      used.add(base);
+      return base;
+    }
+    let suffix = 2;
+    let candidate = `${base}_${suffix}`;
+    while (used.has(candidate)) {
+      suffix += 1;
+      candidate = `${base}_${suffix}`;
+    }
+    used.add(candidate);
+    return candidate;
+  });
+}
+
+/** Build a JSON-serializable row object while preserving duplicate column names cleanly. */
+export function buildRowJsonObject(
+  columns: ReadonlyArray<string | { name: string }>,
+  rowValues: ReadonlyArray<string | null>,
+): Record<string, string | null> {
+  const keys = disambiguateColumnNames(columns);
+  const obj: Record<string, string | null> = {};
+  for (let idx = 0; idx < keys.length; idx += 1) {
+    obj[keys[idx]!] = rowValues[idx] ?? null;
+  }
+  return obj;
+}
+
+/**
  * Export decoded Arrow result page to CSV (RFC 4180), JSON, NDJSON, or SQL INSERT script.
  * Security (M7): `csvFormulaGuard` defaults to `true`.
  */
@@ -228,26 +266,12 @@ export function exportArrowPage(
   }
 
   if (format === "json") {
-    const records = page.rows.map((row) => {
-      const obj: Record<string, string | null> = {};
-      cols.forEach((col, idx) => {
-        obj[col] = row[idx] ?? null;
-      });
-      return obj;
-    });
+    const records = page.rows.map((row) => buildRowJsonObject(cols, row));
     return JSON.stringify(records, null, 2);
   }
 
   if (format === "ndjson") {
-    return page.rows
-      .map((row) => {
-        const obj: Record<string, string | null> = {};
-        cols.forEach((col, idx) => {
-          obj[col] = row[idx] ?? null;
-        });
-        return JSON.stringify(obj);
-      })
-      .join("\n");
+    return page.rows.map((row) => JSON.stringify(buildRowJsonObject(cols, row))).join("\n");
   }
 
   if (format === "md") {

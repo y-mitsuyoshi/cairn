@@ -8,7 +8,7 @@ import type {
   RelationalSchema,
   TableMeta,
 } from "../ipc/tauriClient";
-import { useToastStore } from "../store/toastStore";
+import { copyTextWithToast } from "../utils/clipboard";
 import { buildSelectLimitSql, type SpannerDialectKind } from "../utils/sqlUtils";
 import {
   IconChevronDown,
@@ -136,10 +136,7 @@ export const SchemaExplorer = memo(function SchemaExplorer({
   }
 
   const copyName = (name: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(name).catch(() => undefined);
-    }
-    useToastStore.getState().pushToast(`Copied "${name}"`, "info", 2000);
+    void copyTextWithToast(name, `Copied "${name}"`, 2000);
   };
 
   const formatObjectDdl = (obj: DbObjectSummary): string => {
@@ -155,10 +152,7 @@ export const SchemaExplorer = memo(function SchemaExplorer({
 
   const copyObjectDdl = (obj: DbObjectSummary) => {
     const ddl = formatObjectDdl(obj);
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(ddl).catch(() => undefined);
-    }
-    useToastStore.getState().pushToast(`Copied DDL for "${obj.name}"`, "info", 2000);
+    void copyTextWithToast(ddl, `Copied DDL for "${obj.name}"`, 2000);
   };
 
   const toggleObjectGroup = (groupKey: string) => {

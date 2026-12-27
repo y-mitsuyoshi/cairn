@@ -17,6 +17,9 @@ import {
 import {
   FALLBACK_MANIFEST,
   fetchDownloadsManifest,
+  getSafeChecksumsHref,
+  getSafeExternalHttpsUrl,
+  sanitizeRepositorySlug,
   type DownloadsManifest,
 } from "./lib/downloads";
 import { detectUserOs, type DetectedOs } from "./lib/platform";
@@ -86,9 +89,10 @@ export function App({
     });
   }, []);
 
-  const repoUrl = `https://github.com/${manifest.repository || "y-mitsuyoshi/cairn"}`;
-  const releaseNotesUrl = manifest.releaseNotesUrl || `${repoUrl}/releases`;
-  const checksumsUrl = manifest.checksumsUrl || "/SHA256SUMS.txt";
+  const safeRepo = sanitizeRepositorySlug(manifest.repository);
+  const repoUrl = `https://github.com/${safeRepo}`;
+  const releaseNotesUrl = getSafeExternalHttpsUrl(manifest.releaseNotesUrl, `${repoUrl}/releases`);
+  const checksumsUrl = getSafeChecksumsHref(manifest.checksumsUrl);
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">

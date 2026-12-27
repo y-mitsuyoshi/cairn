@@ -18,7 +18,7 @@ jobs:
     name: Build macOS arm64 DMG (macos-latest)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Verify Apple Silicon arm64 runner
         shell: bash
@@ -31,11 +31,11 @@ jobs:
             exit 1
           fi
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 9.15.4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: pnpm
@@ -47,9 +47,9 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter @cairn/desktop build
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build, ad-hoc sign & stage Cloud Spanner sidecar binary
         shell: bash
@@ -83,7 +83,7 @@ jobs:
           set -euo pipefail
           pnpm --filter @cairn/desktop exec tauri build --bundles "app" --config '{"build":{"beforeBuildCommand":""}}'
 
-      - name: Verify sidecar, 0-OpenSSL Mach-O links, deep ad-hoc codesign & package DMG
+      - name: Verify sidecar, 0-OpenSSL Mach-O links, inside-out ad-hoc codesign & package DMG
         shell: bash
         run: |
           set -euo pipefail
@@ -174,7 +174,7 @@ jobs:
           shasum -a 256 macos-out/cairn-macos-arm64.dmg
 
       - name: Upload macOS arm64 DMG artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cairn-macos-arm64-dmg
           if-no-files-found: error

@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 
+import { translate, useI18nStore } from "../../i18n";
 import type { EnvironmentTag, RelationalSchema } from "../../ipc/tauriClient";
+import { useToastStore } from "../../store/toastStore";
+import { writeTextToClipboard } from "../../utils/clipboard";
 import {
   MAX_MOCK_ROW_COUNT,
   MOCK_GENERATOR_KINDS,
@@ -130,13 +133,15 @@ export function MockDataModal({
 
   const handleCopy = async () => {
     if (!generatedSql) return;
-    try {
-      await navigator.clipboard.writeText(generatedSql);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Clipboard API unavailable
+    const ok = await writeTextToClipboard(generatedSql);
+    if (!ok) {
+      useToastStore
+        .getState()
+        .pushToast(translate(useI18nStore.getState().locale, "common.copyFailed"), "error", 3000);
+      return;
     }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
   };
 
   const handleRunInTransaction = async () => {

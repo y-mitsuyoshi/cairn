@@ -23,8 +23,19 @@ pub const MAX_JS_SAFE_INT: i64 = 9_007_199_254_740_991;
 /// Minimum integer representable losslessly in IEEE-754 double / JavaScript `Number` (`-(2^53 - 1)`).
 pub const MIN_JS_SAFE_INT: i64 = -9_007_199_254_740_991;
 
+/// Extended JSON envelope key used to preserve user-authored Firestore fields whose names
+/// collide with internal document metadata keys (`_id`, `_name`, `_createTime`, `_updateTime`,
+/// or `$firestoreUserFields` itself) without overwriting authoritative document identity.
+pub const FIRESTORE_USER_FIELDS_KEY: &str = "$firestoreUserFields";
+
 /// Internal metadata keys attached when decoding Firestore documents into Extended JSON.
-const INTERNAL_DOC_META_KEYS: &[&str] = &["_id", "_name", "_createTime", "_updateTime"];
+const INTERNAL_DOC_META_KEYS: &[&str] = &[
+    "_id",
+    "_name",
+    "_createTime",
+    "_updateTime",
+    FIRESTORE_USER_FIELDS_KEY,
+];
 
 /// Validate a Firestore project ID, database ID, collection ID, or document ID segment.
 pub fn validate_firestore_segment<'a>(label: &str, raw: &'a str) -> CairnResult<&'a str> {
@@ -354,14 +365,33 @@ pub fn ext_json_to_firestore_value(val: &Value) -> CairnResult<Value> {
 }
 
 /// Decode a Firestore REST API v1 `Document` object into a flat Extended JSON object
-/// containing `_id`, `_name`, optional `_createTime`/`_updateTime`, and all decoded fields.
+/// containing authoritative `_id`, `_name`, optional `_createTime`/`_updateTime`, and all decoded
+/// user fields.
+///
+/// Any user-authored Firestore fields whose keys collide with internal metadata keys (`_id`,
+/// `_name`, `_createTime`, `_updateTime`, or `$firestoreUserFields`) are preserved losslessly
+/// inside [`FIRESTORE_USER_FIELDS_KEY`] instead of overwriting the real Firestore document identity.
 pub fn firestore_document_to_ext_json(doc: &Value) -> CairnResult<Value> {
     let obj = doc
         .as_object()
         .ok_or_else(|| CairnError::protocol("Firestore document must be a JSON object"))?;
 
     let mut out = Map::new();
+    let mut colliding_user_fields = Map::new();
 
+    if let Some(fields) = obj.get("fields").and_then(Value::as_object) {
+        for (k, v) in fields {
+            let decoded = firestore_value_to_ext_json(v)?;
+            if INTERNAL_DOC_META_KEYS.contains(&k.as_str()) {
+                colliding_user_fields.insert(k.clone(), decoded);
+            } else {
+                out.insert(k.clone(), decoded);
+            }
+        }
+    }
+
+    // Authoritative Firestore document metadata is always written after user fields so user
+    // fields named `_id` or `_name` can never clobber the real document ID / resource path.
     if let Some(full_name) = obj.get("name").and_then(Value::as_str) {
         if let Some(doc_id) = full_name.rsplit('/').next().filter(|s| !s.is_empty()) {
             out.insert("_id".to_string(), Value::String(doc_id.to_string()));
@@ -374,11 +404,11 @@ pub fn firestore_document_to_ext_json(doc: &Value) -> CairnResult<Value> {
     if let Some(ut) = obj.get("updateTime").and_then(Value::as_str) {
         out.insert("_updateTime".to_string(), Value::String(ut.to_string()));
     }
-
-    if let Some(fields) = obj.get("fields").and_then(Value::as_object) {
-        for (k, v) in fields {
-            out.insert(k.clone(), firestore_value_to_ext_json(v)?);
-        }
+    if !colliding_user_fields.is_empty() {
+        out.insert(
+            FIRESTORE_USER_FIELDS_KEY.to_string(),
+            Value::Object(colliding_user_fields),
+        );
     }
 
     Ok(Value::Object(out))
@@ -387,7 +417,8 @@ pub fn firestore_document_to_ext_json(doc: &Value) -> CairnResult<Value> {
 /// Encode an Extended JSON document object into a Firestore REST API v1 `{"fields": {...}}` map.
 ///
 /// Strips internal metadata keys (`_id`, `_name`, `_createTime`, `_updateTime`) so they are not
-/// duplicated as document fields, and returns `(optional_doc_id, fields_map)`.
+/// duplicated as document fields, restores any colliding user fields preserved under
+/// [`FIRESTORE_USER_FIELDS_KEY`], and returns `(optional_doc_id, fields_map)`.
 pub fn ext_json_to_firestore_fields(
     doc_obj: &Map<String, Value>,
 ) -> CairnResult<(Option<String>, Map<String, Value>)> {
@@ -404,6 +435,18 @@ pub fn ext_json_to_firestore_fields(
             continue;
         }
         fields.insert(k.clone(), ext_json_to_firestore_value(v)?);
+    }
+
+    if let Some(preserved_val) = doc_obj.get(FIRESTORE_USER_FIELDS_KEY) {
+        let preserved = preserved_val.as_object().ok_or_else(|| {
+            CairnError::invalid_input(format!(
+                "Firestore `{FIRESTORE_USER_FIELDS_KEY}` must be a JSON object"
+            ))
+        })?;
+        for (uk, uv) in preserved {
+            let encoded = ext_json_to_firestore_value(uv)?;
+            fields.entry(uk.clone()).or_insert(encoded);
+        }
     }
 
     Ok((explicit_id, fields))
@@ -436,9 +479,124 @@ pub fn extract_firestore_doc_id(filter_obj: &Map<String, Value>) -> CairnResult<
     ))
 }
 
-/// Build a Firestore REST API v1 `:runQuery` request body (`{"structuredQuery": ...}`)
-/// from a `DocumentQuerySpec`.
-pub fn build_firestore_structured_query(spec: &DocumentQuerySpec) -> CairnResult<Value> {
+/// Result of compiling a `DocumentQuerySpec` into a Firestore REST API v1 `:runQuery` request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompiledFirestoreQuery {
+    /// Filter is statically unsatisfiable (e.g. `{"$or": []}` or `{"$and": [{"a": 1}, {"$or": []}]}`).
+    /// Callers may short-circuit and return 0 documents without hitting Firestore.
+    MatchNone,
+    /// Valid `{"structuredQuery": ...}` payload strictly scoped to `spec.collection`.
+    Query(Value),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum CompiledFirestoreFilter {
+    AlwaysTrue,
+    AlwaysFalse,
+    Filter(Value),
+}
+
+/// Validate a raw `structuredQuery` passthrough object so it cannot escape `spec.collection`
+/// (bypassing collection-scoped `PreExecutionPolicy` or audit logging).
+fn validate_and_bind_structured_query(sq: &Value, leaf_collection: &str) -> CairnResult<Value> {
+    let mut sq_obj = sq
+        .as_object()
+        .ok_or_else(|| {
+            CairnError::invalid_input("Firestore `structuredQuery` must be a JSON object")
+        })?
+        .clone();
+
+    match sq_obj.get("from") {
+        None | Some(Value::Null) => {
+            sq_obj.insert(
+                "from".to_string(),
+                serde_json::json!([{ "collectionId": leaf_collection }]),
+            );
+        }
+        Some(Value::Array(entries)) => {
+            if entries.is_empty() {
+                return Err(CairnError::invalid_input(
+                    "Firestore `structuredQuery.from` cannot be empty",
+                ));
+            }
+            for entry in entries {
+                let entry_map = entry.as_object().ok_or_else(|| {
+                    CairnError::invalid_input(
+                        "Firestore `structuredQuery.from` entries must be JSON objects",
+                    )
+                })?;
+                let coll_id = entry_map
+                    .get("collectionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CairnError::invalid_input(
+                            "Firestore `structuredQuery.from` entries must specify a non-empty `collectionId`",
+                        )
+                    })?;
+                if coll_id != leaf_collection {
+                    return Err(CairnError::policy_denied(format!(
+                        "Firestore `structuredQuery.from` targets collection `{coll_id}`, which does not match authorized collection `{leaf_collection}`"
+                    )));
+                }
+                if let Some(all_desc_val) = entry_map.get("allDescendants") {
+                    let all_desc = all_desc_val.as_bool().ok_or_else(|| {
+                        CairnError::invalid_input(
+                            "Firestore `structuredQuery.from[].allDescendants` must be a boolean",
+                        )
+                    })?;
+                    if all_desc {
+                        return Err(CairnError::policy_denied(
+                            "Firestore `structuredQuery.from[].allDescendants: true` is denied because collection-group queries escape collection-scoped policy enforcement",
+                        ));
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            return Err(CairnError::invalid_input(
+                "Firestore `structuredQuery.from` must be a JSON array",
+            ));
+        }
+    }
+
+    Ok(serde_json::json!({ "structuredQuery": Value::Object(sq_obj) }))
+}
+
+fn build_impossible_firestore_structured_query(leaf_collection: &str) -> Value {
+    serde_json::json!({
+        "structuredQuery": {
+            "from": [{ "collectionId": leaf_collection }],
+            "where": {
+                "compositeFilter": {
+                    "op": "AND",
+                    "filters": [
+                        {
+                            "unaryFilter": {
+                                "op": "IS_NULL",
+                                "field": { "fieldPath": "__cairn_never__" }
+                            }
+                        },
+                        {
+                            "unaryFilter": {
+                                "op": "IS_NOT_NULL",
+                                "field": { "fieldPath": "__cairn_never__" }
+                            }
+                        }
+                    ]
+                }
+            },
+            "limit": 0
+        }
+    })
+}
+
+/// Compile a `DocumentQuerySpec` into a Firestore REST API v1 `:runQuery` plan, distinguishing
+/// statically unsatisfiable filters (`MatchNone`, e.g. `{"$or": []}`) from executable queries.
+pub fn compile_firestore_structured_query(
+    spec: &DocumentQuerySpec,
+) -> CairnResult<CompiledFirestoreQuery> {
     let coll_segments = validate_firestore_collection_path(&spec.collection)?;
     let leaf_collection = coll_segments
         .last()
@@ -462,14 +620,10 @@ pub fn build_firestore_structured_query(spec: &DocumentQuerySpec) -> CairnResult
         }
     };
 
-    // Allow passing an explicit `{"structuredQuery": {...}}` passthrough.
+    // Allow passing an explicit `{"structuredQuery": {...}}` passthrough, strictly bound to `spec.collection`.
     if let Some(sq) = filter_obj.get("structuredQuery") {
-        if !sq.is_object() {
-            return Err(CairnError::invalid_input(
-                "Firestore `structuredQuery` must be a JSON object",
-            ));
-        }
-        return Ok(serde_json::json!({ "structuredQuery": sq }));
+        let bound = validate_and_bind_structured_query(sq, &leaf_collection)?;
+        return Ok(CompiledFirestoreQuery::Query(bound));
     }
 
     let mut sq = Map::new();
@@ -478,9 +632,7 @@ pub fn build_firestore_structured_query(spec: &DocumentQuerySpec) -> CairnResult
         serde_json::json!([{ "collectionId": leaf_collection }]),
     );
 
-    if let Some(where_filter) = compile_firestore_filter(&filter_obj)? {
-        sq.insert("where".to_string(), where_filter);
-    }
+    let compiled_filter = compile_firestore_filter(&filter_obj)?;
 
     if let Some(raw_proj) = spec
         .projection_json
@@ -541,52 +693,156 @@ pub fn build_firestore_structured_query(spec: &DocumentQuerySpec) -> CairnResult
         }
     }
 
+    match compiled_filter {
+        CompiledFirestoreFilter::AlwaysFalse => return Ok(CompiledFirestoreQuery::MatchNone),
+        CompiledFirestoreFilter::AlwaysTrue => {}
+        CompiledFirestoreFilter::Filter(where_filter) => {
+            sq.insert("where".to_string(), where_filter);
+        }
+    }
+
     if let Some(limit) = spec.limit {
         let capped = i32::try_from(limit).unwrap_or(i32::MAX);
         sq.insert("limit".to_string(), Value::Number(capped.into()));
     }
 
-    Ok(serde_json::json!({ "structuredQuery": Value::Object(sq) }))
+    Ok(CompiledFirestoreQuery::Query(
+        serde_json::json!({ "structuredQuery": Value::Object(sq) }),
+    ))
 }
 
-fn compile_firestore_filter(obj: &Map<String, Value>) -> CairnResult<Option<Value>> {
+/// Build a Firestore REST API v1 `:runQuery` request body (`{"structuredQuery": ...}`)
+/// from a `DocumentQuerySpec`.
+///
+/// Statically unsatisfiable filters (such as `{"$or": []}`) never degenerate into an unfiltered
+/// scan: they emit an explicit impossible predicate with `limit: 0`.
+pub fn build_firestore_structured_query(spec: &DocumentQuerySpec) -> CairnResult<Value> {
+    let coll_segments = validate_firestore_collection_path(&spec.collection)?;
+    let leaf_collection = coll_segments
+        .last()
+        .cloned()
+        .ok_or_else(|| CairnError::invalid_input("Firestore collection cannot be empty"))?;
+
+    match compile_firestore_structured_query(spec)? {
+        CompiledFirestoreQuery::Query(body) => Ok(body),
+        CompiledFirestoreQuery::MatchNone => Ok(build_impossible_firestore_structured_query(
+            &leaf_collection,
+        )),
+    }
+}
+
+fn compile_firestore_filter(obj: &Map<String, Value>) -> CairnResult<CompiledFirestoreFilter> {
     if obj.is_empty() {
-        return Ok(None);
+        return Ok(CompiledFirestoreFilter::AlwaysTrue);
     }
 
     let mut filters = Vec::new();
+    let mut always_false = false;
     for (key, val) in obj {
         match key.as_str() {
-            "$and" | "$or" => {
-                let op = if key == "$and" { "AND" } else { "OR" };
+            "$and" => {
                 let arr = val.as_array().ok_or_else(|| {
-                    CairnError::invalid_input(format!(
-                        "Firestore `{key}` operator requires a JSON array"
-                    ))
+                    CairnError::invalid_input("Firestore `$and` operator requires a JSON array")
                 })?;
                 let mut sub = Vec::new();
+                let mut branch_false = false;
                 for item in arr {
                     let sub_obj = item.as_object().ok_or_else(|| {
-                        CairnError::invalid_input(format!(
-                            "Firestore `{key}` array elements must be JSON objects"
-                        ))
+                        CairnError::invalid_input(
+                            "Firestore `$and` array elements must be JSON objects",
+                        )
                     })?;
-                    if let Some(f) = compile_firestore_filter(sub_obj)? {
-                        sub.push(f);
+                    match compile_firestore_filter(sub_obj)? {
+                        CompiledFirestoreFilter::AlwaysTrue => {}
+                        CompiledFirestoreFilter::AlwaysFalse => {
+                            branch_false = true;
+                        }
+                        CompiledFirestoreFilter::Filter(f) => sub.push(f),
                     }
                 }
-                if sub.len() == 1 {
+                if branch_false {
+                    always_false = true;
+                } else if sub.len() == 1 {
                     if let Some(single) = sub.into_iter().next() {
                         filters.push(single);
                     }
                 } else if !sub.is_empty() {
                     filters.push(serde_json::json!({
                         "compositeFilter": {
-                            "op": op,
+                            "op": "AND",
                             "filters": sub
                         }
                     }));
                 }
+            }
+            "$or" => {
+                let arr = val.as_array().ok_or_else(|| {
+                    CairnError::invalid_input("Firestore `$or` operator requires a JSON array")
+                })?;
+                let mut sub = Vec::new();
+                let mut branch_true = false;
+                for item in arr {
+                    let sub_obj = item.as_object().ok_or_else(|| {
+                        CairnError::invalid_input(
+                            "Firestore `$or` array elements must be JSON objects",
+                        )
+                    })?;
+                    match compile_firestore_filter(sub_obj)? {
+                        CompiledFirestoreFilter::AlwaysTrue => {
+                            branch_true = true;
+                        }
+                        CompiledFirestoreFilter::AlwaysFalse => {}
+                        CompiledFirestoreFilter::Filter(f) => sub.push(f),
+                    }
+                }
+                if branch_true {
+                    // Disjunction with an unconditional branch matches all documents.
+                } else if sub.is_empty() {
+                    // Empty `$or: []` (or all-false branches) matches 0 documents.
+                    always_false = true;
+                } else if sub.len() == 1 {
+                    if let Some(single) = sub.into_iter().next() {
+                        filters.push(single);
+                    }
+                } else {
+                    filters.push(serde_json::json!({
+                        "compositeFilter": {
+                            "op": "OR",
+                            "filters": sub
+                        }
+                    }));
+                }
+            }
+            "$nor" => {
+                let arr = val.as_array().ok_or_else(|| {
+                    CairnError::invalid_input("Firestore `$nor` operator requires a JSON array")
+                })?;
+                let mut has_non_trivial = false;
+                let mut branch_true = false;
+                for item in arr {
+                    let sub_obj = item.as_object().ok_or_else(|| {
+                        CairnError::invalid_input(
+                            "Firestore `$nor` array elements must be JSON objects",
+                        )
+                    })?;
+                    match compile_firestore_filter(sub_obj)? {
+                        CompiledFirestoreFilter::AlwaysTrue => {
+                            branch_true = true;
+                        }
+                        CompiledFirestoreFilter::AlwaysFalse => {}
+                        CompiledFirestoreFilter::Filter(_) => {
+                            has_non_trivial = true;
+                        }
+                    }
+                }
+                if branch_true {
+                    always_false = true;
+                } else if has_non_trivial {
+                    return Err(CairnError::invalid_input(
+                        "Firestore StructuredQuery does not support non-empty `$nor` filters",
+                    ));
+                }
+                // Empty `$nor: []` (or all-false branches) is NOT(false) = true (no restriction).
             }
             other if other.starts_with('$') => {
                 return Err(CairnError::invalid_input(format!(
@@ -613,20 +869,39 @@ fn compile_firestore_filter(obj: &Map<String, Value>) -> CairnResult<Option<Valu
                         });
                     if is_op_obj {
                         for (op, op_val) in op_map {
-                            filters.push(build_field_filter(field_path, op, op_val)?);
+                            match build_field_filter(field_path, op, op_val)? {
+                                CompiledFirestoreFilter::AlwaysTrue => {}
+                                CompiledFirestoreFilter::AlwaysFalse => {
+                                    always_false = true;
+                                }
+                                CompiledFirestoreFilter::Filter(f) => filters.push(f),
+                            }
                         }
                         continue;
                     }
                 }
-                filters.push(build_field_filter(field_path, "$eq", val)?);
+                match build_field_filter(field_path, "$eq", val)? {
+                    CompiledFirestoreFilter::AlwaysTrue => {}
+                    CompiledFirestoreFilter::AlwaysFalse => {
+                        always_false = true;
+                    }
+                    CompiledFirestoreFilter::Filter(f) => filters.push(f),
+                }
             }
         }
     }
 
+    if always_false {
+        return Ok(CompiledFirestoreFilter::AlwaysFalse);
+    }
+
     match filters.len() {
-        0 => Ok(None),
-        1 => Ok(filters.into_iter().next()),
-        _ => Ok(Some(serde_json::json!({
+        0 => Ok(CompiledFirestoreFilter::AlwaysTrue),
+        1 => Ok(filters.into_iter().next().map_or(
+            CompiledFirestoreFilter::AlwaysTrue,
+            CompiledFirestoreFilter::Filter,
+        )),
+        _ => Ok(CompiledFirestoreFilter::Filter(serde_json::json!({
             "compositeFilter": {
                 "op": "AND",
                 "filters": filters
@@ -635,22 +910,39 @@ fn compile_firestore_filter(obj: &Map<String, Value>) -> CairnResult<Option<Valu
     }
 }
 
-fn build_field_filter(field_path: &str, op: &str, val: &Value) -> CairnResult<Value> {
+fn build_field_filter(
+    field_path: &str,
+    op: &str,
+    val: &Value,
+) -> CairnResult<CompiledFirestoreFilter> {
     if op == "$eq" && val.is_null() {
-        return Ok(serde_json::json!({
+        return Ok(CompiledFirestoreFilter::Filter(serde_json::json!({
             "unaryFilter": {
                 "op": "IS_NULL",
                 "field": { "fieldPath": field_path }
             }
-        }));
+        })));
     }
     if op == "$ne" && val.is_null() {
-        return Ok(serde_json::json!({
+        return Ok(CompiledFirestoreFilter::Filter(serde_json::json!({
             "unaryFilter": {
                 "op": "IS_NOT_NULL",
                 "field": { "fieldPath": field_path }
             }
-        }));
+        })));
+    }
+
+    if matches!(op, "$in" | "$nin" | "$containsAny") {
+        let arr = val.as_array().ok_or_else(|| {
+            CairnError::invalid_input(format!("Firestore `{op}` operator requires a JSON array"))
+        })?;
+        if arr.is_empty() {
+            return Ok(if op == "$nin" {
+                CompiledFirestoreFilter::AlwaysTrue
+            } else {
+                CompiledFirestoreFilter::AlwaysFalse
+            });
+        }
     }
 
     let firestore_op = match op {
@@ -672,13 +964,13 @@ fn build_field_filter(field_path: &str, op: &str, val: &Value) -> CairnResult<Va
     };
 
     let encoded_val = ext_json_to_firestore_value(val)?;
-    Ok(serde_json::json!({
+    Ok(CompiledFirestoreFilter::Filter(serde_json::json!({
         "fieldFilter": {
             "field": { "fieldPath": field_path },
             "op": firestore_op,
             "value": encoded_val
         }
-    }))
+    })))
 }
 
 /// Format Unix epoch milliseconds into an RFC 3339 UTC timestamp string (`YYYY-MM-DDTHH:MM:SS.mmmZ`).

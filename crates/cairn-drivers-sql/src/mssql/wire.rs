@@ -1174,9 +1174,7 @@ impl<'a> TdsReader<'a> {
             TdsColType::Varchar { is_plp, .. } => {
                 if *is_plp {
                     match self.read_plp_bytes()? {
-                        Some(bytes) => {
-                            Ok(TdsValue::Text(String::from_utf8_lossy(&bytes).into_owned()))
-                        }
+                        Some(bytes) => Ok(TdsValue::Text(decode_tds_varchar(&bytes))),
                         None => Ok(TdsValue::Null),
                     }
                 } else {
@@ -1185,7 +1183,7 @@ impl<'a> TdsReader<'a> {
                         Ok(TdsValue::Null)
                     } else {
                         let bytes = self.take(usize::from(len))?;
-                        Ok(TdsValue::Text(String::from_utf8_lossy(bytes).into_owned()))
+                        Ok(TdsValue::Text(decode_tds_varchar(bytes)))
                     }
                 }
             }
@@ -1221,7 +1219,7 @@ impl<'a> TdsReader<'a> {
                 match ty {
                     TdsColType::LegacyImage => Ok(TdsValue::Bytes(bytes.to_vec())),
                     TdsColType::LegacyNText => Ok(TdsValue::Text(decode_utf16le_checked(bytes)?)),
-                    _ => Ok(TdsValue::Text(String::from_utf8_lossy(bytes).into_owned())),
+                    _ => Ok(TdsValue::Text(decode_tds_varchar(bytes))),
                 }
             }
         }
@@ -1296,11 +1294,45 @@ fn format_tds_datetime4(days_since_1900: i64, mins: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:00")
 }
 
+/// Windows-1252 (CP1252) code points for bytes `0x80..=0x9F`.
+const WINDOWS_1252_80_9F: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+fn decode_windows_1252(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let ch = if (0x80..=0x9F).contains(&b) {
+            WINDOWS_1252_80_9F[usize::from(b - 0x80)]
+        } else {
+            char::from(b)
+        };
+        out.push(ch);
+    }
+    out
+}
+
+/// Decode single-byte TDS `VARCHAR` / `TEXT` bytes: accepts valid UTF-8 directly and falls
+/// back to Windows-1252 (SQL Server's default `SQL_Latin1_General_CP1_*` code page) instead
+/// of emitting U+FFFD replacement characters for valid Latin-1/Windows-1252 bytes.
+fn decode_tds_varchar(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => decode_windows_1252(bytes),
+    }
+}
+
 fn format_tds_datetime(days_since_1900: i64, ticks_300hz: i64) -> String {
-    let (y, m, d) = civil_from_unix_days(days_since_1900 - 25_567);
-    let total_ms = (ticks_300hz * 1_000) / 300;
-    let total_secs = total_ms / 1_000;
-    let ms = total_ms % 1_000;
+    // Round 1/300-second ticks to the nearest millisecond (matching SQL Server DATETIME .000/.003/.007).
+    let total_ms = (i128::from(ticks_300hz) * 1_000 + 150) / 300;
+    let extra_days = total_ms.div_euclid(86_400_000) as i64;
+    let day_ms = total_ms.rem_euclid(86_400_000) as u64;
+    let (y, m, d) = civil_from_unix_days(days_since_1900 - 25_567 + extra_days);
+    let total_secs = day_ms / 1_000;
+    let ms = day_ms % 1_000;
     let hh = total_secs / 3600;
     let mm = (total_secs % 3600) / 60;
     let ss = total_secs % 60;
@@ -1498,4 +1530,67 @@ pub fn parse_tds_token_stream(payload: &[u8]) -> CairnResult<TdsParsedResponse> 
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tds_varchar_decodes_windows_1252_and_utf8_cleanly() {
+        // Windows-1252 bytes: € (0x80), smart quotes “ (0x93) / ” (0x94), é (0xE9), — (0x97), ü (0xFC)
+        let cp1252: &[u8] = &[
+            0x80, b'1', b'0', b' ', 0x93, b'c', b'a', b'f', 0xE9, 0x94, b' ', 0x97, b' ', 0xFC,
+        ];
+        assert_eq!(decode_tds_varchar(cp1252), "€10 “café” — ü");
+
+        // Valid UTF-8 (SQL Server 2019+ *_UTF8 collation) stays intact
+        assert_eq!(
+            decode_tds_varchar("日本語テスト".as_bytes()),
+            "日本語テスト"
+        );
+
+        // End-to-end TDS token stream with VARCHAR (0xA7) column carrying Windows-1252 bytes
+        let mut payload = Vec::new();
+        payload.push(0x81); // COLMETADATA
+        payload.extend_from_slice(&1u16.to_le_bytes()); // 1 col
+        payload.extend_from_slice(&0u32.to_le_bytes()); // user_type
+        payload.extend_from_slice(&0x0001u16.to_le_bytes()); // nullable
+        payload.push(0xA7); // BIGVARCHR
+        payload.extend_from_slice(&100u16.to_le_bytes()); // max_len
+        payload.extend_from_slice(&[0x09, 0x04, 0xD0, 0x00, 0x34]); // SQL_Latin1_General_CP1_CI_AS
+        payload.push(1); // name len = 1 char
+        payload.extend_from_slice(&encode_utf16le("s"));
+        payload.push(0xD1); // ROW
+        payload.extend_from_slice(&(cp1252.len() as u16).to_le_bytes());
+        payload.extend_from_slice(cp1252);
+
+        let parsed = parse_tds_token_stream(&payload).unwrap();
+        assert_eq!(parsed.rows.len(), 1);
+        match &parsed.rows[0][0] {
+            TdsValue::Text(s) => assert_eq!(s, "€10 “café” — ü"),
+            other => panic!("expected TdsValue::Text, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tds_datetime_rounds_300hz_ticks_accurately_to_nearest_millisecond() {
+        // 1970-01-01 is 25,567 days after 1900-01-01
+        assert_eq!(format_tds_datetime(25_567, 0), "1970-01-01T00:00:00");
+        assert_eq!(format_tds_datetime(25_567, 1), "1970-01-01T00:00:00.003");
+        // 2/300 s = 6.666... ms -> MUST round to .007, not truncate to .006
+        assert_eq!(format_tds_datetime(25_567, 2), "1970-01-01T00:00:00.007");
+        assert_eq!(format_tds_datetime(25_567, 3), "1970-01-01T00:00:00.010");
+        assert_eq!(format_tds_datetime(25_567, 299), "1970-01-01T00:00:00.997");
+        // SQL Server maximum time of day: 25,919,999 ticks = 23:59:59.997
+        assert_eq!(
+            format_tds_datetime(25_567, 25_919_999),
+            "1970-01-01T23:59:59.997"
+        );
+        // Rollover at 25,920,000 ticks advances cleanly to next day
+        assert_eq!(
+            format_tds_datetime(25_567, 25_920_000),
+            "1970-01-02T00:00:00"
+        );
+    }
 }

@@ -14,7 +14,7 @@
 
 pub mod protocol;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -49,7 +49,9 @@ pub use protocol::{
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Document];
 const BULK_DOCS_CHUNK_SIZE: usize = 1_000;
-const MAX_DBS_INFO_KEYS: usize = 500;
+const ALL_DBS_PAGE_SIZE: usize = 500;
+const MAX_ALL_DBS_PAGES: usize = 200;
+const DBS_INFO_CHUNK_SIZE: usize = 100;
 const MAX_MANGO_PAGES: usize = 500;
 
 /// Authentication scheme for Apache CouchDB.
@@ -417,19 +419,81 @@ impl DataSourceDriver for CouchDbDriver {
 #[async_trait]
 impl DocumentDriver for CouchDbDriver {
     async fn list_databases(&self, ctx: &ExecutionContext) -> CairnResult<Vec<String>> {
-        let resp = self
-            .send_json(HttpRequest::get("/_all_dbs"), &ctx.cancel)
-            .await?;
-        let Some(arr) = resp.as_array() else {
-            return Err(CairnError::protocol(
-                "CouchDB /_all_dbs did not return a JSON array",
-            ));
-        };
-        let mut dbs: Vec<String> = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect();
+        let mut seen = HashSet::new();
+        let mut dbs = Vec::new();
+        let mut last_key: Option<String> = None;
+
+        for page_idx in 0..MAX_ALL_DBS_PAGES {
+            if ctx.cancel.is_cancelled() {
+                return Err(CairnError::Cancelled);
+            }
+
+            let (path, fetch_limit) = match last_key {
+                None => (
+                    format!("/_all_dbs?limit={ALL_DBS_PAGE_SIZE}"),
+                    ALL_DBS_PAGE_SIZE,
+                ),
+                Some(ref prev) => {
+                    // Request `ALL_DBS_PAGE_SIZE + 1` with inclusive `startkey` so we can
+                    // exclude `prev` safely (even if `prev` was concurrently deleted) without
+                    // losing any database between pages.
+                    let startkey_json = serde_json::to_string(prev)?;
+                    let encoded = percent_encode_query_component(&startkey_json);
+                    let limit = ALL_DBS_PAGE_SIZE.saturating_add(1);
+                    (format!("/_all_dbs?limit={limit}&startkey={encoded}"), limit)
+                }
+            };
+
+            let resp = match self.send_json(HttpRequest::get(&path), &ctx.cancel).await {
+                Ok(v) => v,
+                Err(CairnError::NotFound(_)) | Err(CairnError::Unsupported(_)) if page_idx == 0 => {
+                    // Legacy / minimal servers that only expose plain `GET /_all_dbs` without
+                    // query parameters: fall back once on page 0.
+                    let plain = self
+                        .send_json(HttpRequest::get("/_all_dbs"), &ctx.cancel)
+                        .await?;
+                    let Some(arr) = plain.as_array() else {
+                        return Err(CairnError::protocol(
+                            "CouchDB /_all_dbs did not return a JSON array",
+                        ));
+                    };
+                    for name in arr.iter().filter_map(Value::as_str) {
+                        if seen.insert(name.to_string()) {
+                            dbs.push(name.to_string());
+                        }
+                    }
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+
+            let Some(arr) = resp.as_array() else {
+                return Err(CairnError::protocol(
+                    "CouchDB /_all_dbs did not return a JSON array",
+                ));
+            };
+
+            let mut added = 0usize;
+            let mut page_last: Option<String> = None;
+            for name in arr.iter().filter_map(Value::as_str) {
+                page_last = Some(name.to_string());
+                if seen.insert(name.to_string()) {
+                    dbs.push(name.to_string());
+                    added = added.saturating_add(1);
+                }
+            }
+
+            // Stop when the server returned a short page, ignored `limit` by returning more
+            // entries than requested, or produced no new unseen database names.
+            if arr.len() < fetch_limit || arr.len() > fetch_limit || added == 0 {
+                break;
+            }
+            if page_last.is_none() || page_last == last_key {
+                break;
+            }
+            last_key = page_last;
+        }
+
         dbs.sort_by(|a, b| {
             let a_sys = a.starts_with('_');
             let b_sys = b.starts_with('_');
@@ -454,26 +518,46 @@ impl DocumentDriver for CouchDbDriver {
             return Ok(Vec::new());
         }
 
-        let keys_payload: Vec<Value> = dbs
-            .iter()
-            .take(MAX_DBS_INFO_KEYS)
-            .cloned()
-            .map(Value::String)
-            .collect();
-        let req = HttpRequest::post("/_dbs_info")
-            .json_body(serde_json::json!({ "keys": keys_payload }).to_string());
+        let mut collections = Vec::with_capacity(dbs.len());
+        let mut offset = 0usize;
+        while offset < dbs.len() {
+            if ctx.cancel.is_cancelled() {
+                return Err(CairnError::Cancelled);
+            }
+            let end = offset.saturating_add(DBS_INFO_CHUNK_SIZE).min(dbs.len());
+            let chunk = &dbs[offset..end];
+            let keys_payload: Vec<Value> = chunk.iter().cloned().map(Value::String).collect();
+            let req = HttpRequest::post("/_dbs_info")
+                .json_body(serde_json::json!({ "keys": keys_payload }).to_string());
 
-        match self.send_json(req, &ctx.cancel).await {
-            Ok(info_json) => parse_couchdb_dbs_info(&info_json),
-            Err(_) => Ok(dbs
-                .into_iter()
-                .map(|name| CollectionMeta {
-                    database: name.clone(),
-                    name,
-                    estimated_document_count: None,
-                })
-                .collect()),
+            match self.send_json(req, &ctx.cancel).await {
+                Ok(info_json) => {
+                    let parsed = parse_couchdb_dbs_info(&info_json)?;
+                    collections.extend(parsed);
+                    offset = end;
+                }
+                Err(CairnError::NotFound(_)) | Err(CairnError::Unsupported(_)) => {
+                    // Older CouchDB (< 2.2) lacks `/_dbs_info`: degrade gracefully for remaining
+                    // DBs without swallowing auth, network, protocol, or cancellation errors.
+                    for name in &dbs[offset..] {
+                        collections.push(CollectionMeta {
+                            database: name.clone(),
+                            name: name.clone(),
+                            estimated_document_count: None,
+                        });
+                    }
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
         }
+
+        collections.sort_by(|a, b| {
+            let a_sys = a.name.starts_with('_');
+            let b_sys = b.name.starts_with('_');
+            a_sys.cmp(&b_sys).then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(collections)
     }
 
     async fn execute_find(
@@ -902,7 +986,11 @@ impl DocumentDriver for CouchDbDriver {
         let stats = self
             .send_json(HttpRequest::get("/_node/_local/_stats"), &ctx.cancel)
             .await?;
-        let db_count = self.list_databases(ctx).await.ok().map(|v| v.len());
+        let db_count = match self.list_databases(ctx).await {
+            Ok(v) => Some(v.len()),
+            Err(CairnError::Cancelled) => return Err(CairnError::Cancelled),
+            Err(_) => None,
+        };
         let ver = self
             .server_version
             .read()

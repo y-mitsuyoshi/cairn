@@ -289,7 +289,7 @@ export function expandLiveTemplate(
   let body = template.body;
   if (variables) {
     for (const [k, v] of Object.entries(variables)) {
-      body = body.replaceAll(`{{${k}}}`, v);
+      body = body.replaceAll(`{{${k}}}`, () => v);
     }
   }
   const markerIdx = body.indexOf("$0");

@@ -53,9 +53,9 @@ export interface StagingState {
   inserts: StagedRowInsert[];
   deletes: Record<string, StagedRowDelete>;
 
-  /** Switch active table target; clears pending edits when switching to a different table (P0 safety). */
-  setTableName(name: string): void;
-  /** Explicit user override inside StagingDiffModal preserving current pending edits. */
+  /** Switch active table target; clears pending edits when switching to a different table unless `preserveEdits` is true. */
+  setTableName(name: string, options?: { preserveEdits?: boolean }): void;
+  /** Explicit user override preserving current pending edits (never clears staged changes). */
   renameTargetTable(name: string): void;
   stageCellEdit(edit: StagedCellUpdate): void;
   revertCellEdit(rowKey: string, column: string): void;
@@ -262,13 +262,16 @@ export function createStagingStore() {
     inserts: [],
     deletes: {},
 
-    setTableName(tableName) {
+    setTableName(tableName, options) {
       const normalized = tableName.trim() || "untitled_table";
       set((state) => {
         if (state.tableName === normalized) {
           return state;
         }
-        // P0 safety (#133): switching target table MUST clear pending staged edits from the prior table.
+        if (options?.preserveEdits) {
+          return { tableName: normalized };
+        }
+        // P0 safety (#133): switching target table clears pending staged edits from the prior table.
         return {
           tableName: normalized,
           updates: {},
@@ -279,7 +282,11 @@ export function createStagingStore() {
     },
 
     renameTargetTable(tableName) {
-      set({ tableName: tableName.trim() || "untitled_table" });
+      const trimmed = tableName.trim();
+      if (!trimmed) {
+        return;
+      }
+      set((state) => (state.tableName === trimmed ? state : { tableName: trimmed }));
     },
 
     stageCellEdit(edit) {

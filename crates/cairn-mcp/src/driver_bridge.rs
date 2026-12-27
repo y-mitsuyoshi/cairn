@@ -1,6 +1,7 @@
 //! Strictly Read-Only driver connector bridging saved `ConnectionConfig` profiles and
 //! `CredentialProvider` secrets to concrete `cairn` database drivers.
 
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -156,6 +157,143 @@ fn build_tls_config(profile: &ConnectionConfig) -> TlsConfig {
     build_profile_tls_config(profile)
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Strictly check whether a bare host, `host:port`, or endpoint URL points exclusively to a
+/// local loopback host (`localhost`, `127.0.0.0/8`, `::1`).
+///
+/// Rejects control characters, whitespace, embedded userinfo (`http://localhost@evil.com`),
+/// and subdomain spoofing (`127.0.0.1.evil.com`).
+pub fn is_loopback_host_or_endpoint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+
+    let authority = if let Some(sep) = trimmed.find("://") {
+        let after = &trimmed[sep + 3..];
+        let auth_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        &after[..auth_end]
+    } else {
+        if trimmed.contains(['/', '?', '#']) {
+            return false;
+        }
+        trimmed
+    };
+
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(close_idx) = rest.find(']') else {
+            return false;
+        };
+        let ip_str = &rest[..close_idx];
+        let after = &rest[close_idx + 1..];
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        return ip_str.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+    }
+
+    let colon_count = authority.bytes().filter(|&b| b == b':').count();
+    let host_part = if colon_count == 0 {
+        authority
+    } else if colon_count == 1 {
+        let Some((h, port_str)) = authority.split_once(':') else {
+            return false;
+        };
+        if port_str.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        return authority
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    };
+
+    is_loopback_host(host_part)
+}
+
+fn is_http_like_endpoint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || trimmed
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+}
+
+/// Enforce Air-Gapped offline policy across ALL engines resolved by MCP:
+/// - Local file / `:memory:` SQLite and local file / `:memory:` DuckDB are allowed.
+/// - Remote / network drivers are allowed ONLY when targeting an explicit loopback host
+///   (`127.0.0.1`, `::1`, `localhost`).
+pub fn enforce_mcp_air_gap(air_gapped: bool, profile: &ConnectionConfig) -> CairnResult<()> {
+    if !air_gapped {
+        return Ok(());
+    }
+
+    match profile.engine {
+        EngineId::Sqlite => Ok(()),
+        EngineId::DuckDb => {
+            let explicit_host = profile
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let file_as_http = profile
+                .file_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_http_like_endpoint(s));
+            if let Some(endpoint) = explicit_host.or(file_as_http) {
+                if !is_loopback_host_or_endpoint(endpoint) {
+                    return Err(CairnError::policy_denied(format!(
+                        "Air-Gapped mode blocks remote DuckDB MCP connection to `{endpoint}`"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        other => {
+            let host = profile
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match host {
+                Some(h) if is_loopback_host_or_endpoint(h) => Ok(()),
+                Some(h) => Err(CairnError::policy_denied(format!(
+                    "Air-Gapped mode blocks remote MCP `{other:?}` connection to `{h}` (only loopback endpoints are allowed)"
+                ))),
+                None => Err(CairnError::policy_denied(format!(
+                    "Air-Gapped mode blocks remote MCP `{other:?}` connection without an explicit loopback endpoint"
+                ))),
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl McpDriverResolver for StoreDriverResolver {
     async fn open_read_only(
@@ -163,6 +301,9 @@ impl McpDriverResolver for StoreDriverResolver {
         profile: &ConnectionConfig,
     ) -> CairnResult<Arc<dyn DataSourceDriver>> {
         ensure_rustls_ring_provider();
+
+        let air_gapped = self.effective_air_gapped();
+        enforce_mcp_air_gap(air_gapped, profile)?;
 
         if profile.ssh_enabled {
             return Err(CairnError::unsupported(
@@ -393,6 +534,133 @@ impl McpDriverResolver for StoreDriverResolver {
             other => Err(CairnError::unsupported(format!(
                 "MCP read-only SQL engine `{other:?}` is not yet supported for direct profile sessions"
             ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_core::{EnvironmentTag, MemoryCredentialProvider};
+    use uuid::Uuid;
+
+    fn sample_profile(
+        engine: EngineId,
+        host: Option<&str>,
+        file_path: Option<&str>,
+    ) -> ConnectionConfig {
+        ConnectionConfig {
+            profile_id: Uuid::new_v4(),
+            name: format!("test-{engine:?}"),
+            engine,
+            environment: EnvironmentTag::Development,
+            read_only: true,
+            host: host.map(str::to_string),
+            port: engine.default_port(),
+            database: Some("app".to_string()),
+            username: Some("reader".to_string()),
+            file_path: file_path.map(str::to_string),
+            tls_enabled: false,
+            ssh_enabled: false,
+            extra_options_json: None,
+            cloud_auth: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn air_gapped_mcp_blocks_all_remote_engines_and_spoofed_urls() {
+        let spill_dir = std::env::temp_dir().join(format!("cairn-mcp-ag-{}", Uuid::new_v4()));
+        let resolver =
+            StoreDriverResolver::new(Arc::new(MemoryCredentialProvider::new()), spill_dir)
+                .with_air_gapped(true);
+
+        let blocked_cases: &[(EngineId, Option<&str>, Option<&str>)] = &[
+            (EngineId::Postgres, Some("db.prod.example.com"), None),
+            (EngineId::CockroachDb, Some("roach.internal:26257"), None),
+            (
+                EngineId::Redshift,
+                Some("cluster.redshift.amazonaws.com"),
+                None,
+            ),
+            (EngineId::Mysql, Some("mysql.example.com"), None),
+            (EngineId::MariaDb, Some("10.0.0.5"), None),
+            (EngineId::TiDb, Some("tidb.cloud.example.com"), None),
+            (EngineId::ClickHouse, Some("clickhouse.example.com"), None),
+            (EngineId::Libsql, Some("libsql://my-db.turso.io"), None),
+            (EngineId::SqlServer, Some("sql.database.windows.net"), None),
+            (
+                EngineId::DuckDb,
+                Some("https://duckdb.example.com/sql"),
+                None,
+            ),
+            (
+                EngineId::DuckDb,
+                None,
+                Some("https://duckdb.example.com/sql"),
+            ),
+            (
+                EngineId::MongoDb,
+                Some("mongodb+srv://cluster.example.net"),
+                None,
+            ),
+            (EngineId::Redis, Some("redis.example.com"), None),
+            // Spoofing / missing host attempts
+            (
+                EngineId::Libsql,
+                Some("https://localhost@evil.example.com"),
+                None,
+            ),
+            (EngineId::Postgres, Some("127.0.0.1.evil.com"), None),
+            (EngineId::Mysql, Some("localhost.evil.com"), None),
+            (EngineId::Postgres, None, None),
+        ];
+
+        for &(engine, host, file_path) in blocked_cases {
+            let profile = sample_profile(engine, host, file_path);
+            let err = resolver
+                .open_read_only(&profile)
+                .await
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("expected PolicyDenied for {engine:?} host={host:?} file={file_path:?}")
+                });
+            assert!(
+                matches!(err, CairnError::PolicyDenied(_)),
+                "expected PolicyDenied for {engine:?} host={host:?}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn air_gapped_mcp_allows_local_sqlite_local_duckdb_and_loopback_hosts() {
+        let spill_dir = std::env::temp_dir().join(format!("cairn-mcp-ok-{}", Uuid::new_v4()));
+        let resolver =
+            StoreDriverResolver::new(Arc::new(MemoryCredentialProvider::new()), spill_dir)
+                .with_air_gapped(true);
+
+        // Local in-memory SQLite succeeds even under Air-Gap
+        let sqlite_mem = sample_profile(EngineId::Sqlite, None, Some(":memory:"));
+        assert!(resolver.open_read_only(&sqlite_mem).await.is_ok());
+
+        // Local file DuckDB passes Air-Gap policy check
+        let duckdb_local = sample_profile(EngineId::DuckDb, None, Some("/tmp/local.duckdb"));
+        assert!(enforce_mcp_air_gap(true, &duckdb_local).is_ok());
+
+        // Explicit loopback endpoints pass Air-Gap policy check
+        for (engine, host) in [
+            (EngineId::Postgres, "127.0.0.1"),
+            (EngineId::Mysql, "localhost"),
+            (EngineId::ClickHouse, "::1"),
+            (EngineId::SqlServer, "[::1]:1433"),
+            (EngineId::Libsql, "http://127.0.0.1:8080"),
+            (EngineId::Libsql, "libsql://localhost:8080/db"),
+            (EngineId::DuckDb, "http://[::1]:9000/sql"),
+        ] {
+            let profile = sample_profile(engine, Some(host), None);
+            assert!(
+                enforce_mcp_air_gap(true, &profile).is_ok(),
+                "expected loopback {engine:?} `{host}` to be allowed under air-gap"
+            );
         }
     }
 }

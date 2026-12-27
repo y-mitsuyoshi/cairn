@@ -3,7 +3,10 @@ import type { MessageKey } from "../i18n";
 import {
   copyToClipboard,
   formatBytes,
+  getSafeChecksumsHref,
+  getSafeDownloadHref,
   getSafeMicrosoftStoreUrl,
+  isSafeFilename,
   isValidSha256,
   selectPrimaryPlatform,
   type DownloadsManifest,
@@ -108,12 +111,13 @@ export function DownloadsSection({
 
   for (const spec of platformOrder) {
     const entry = manifest.platforms[spec.key];
-    const filename = entry?.filename ?? spec.fallbackFilename;
+    const filename =
+      entry && isSafeFilename(entry.filename) ? entry.filename : spec.fallbackFilename;
     rows.push({
       key: spec.key,
       labelKey: spec.labelKey,
       subKey: spec.subKey,
-      href: entry?.url ?? `/download/${filename}`,
+      href: getSafeDownloadHref(entry?.url, filename),
       filename,
       sizeText: entry ? formatBytes(entry.sizeBytes) : null,
       sha256: entry?.sha256 ?? "",
@@ -127,7 +131,7 @@ export function DownloadsSection({
     key: "checksums",
     labelKey: "hero.platform.checksums",
     subKey: "hero.platform.checksumsSub",
-    href: manifest.checksumsUrl || "/SHA256SUMS.txt",
+    href: getSafeChecksumsHref(manifest.checksumsUrl),
     filename: "SHA256SUMS.txt",
     sizeText: null,
     sha256: "",

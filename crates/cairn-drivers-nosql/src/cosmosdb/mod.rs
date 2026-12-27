@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -51,8 +51,9 @@ use crate::http_util::{error_body_preview, upgrade_to_https_if_requested};
 pub use protocol::{
     build_cosmos_aad_auth, build_cosmos_master_key_auth, build_cosmos_query_payload,
     extract_cosmos_doc_id, extract_cosmos_partition_key_header, format_rfc1123_date_from_unix_secs,
-    format_rfc1123_date_now, parse_cosmos_partition_key_paths, validate_cosmos_resource_id,
-    COSMOS_API_VERSION, DEFAULT_COSMOS_PAGE_SIZE, MAX_COSMOS_PAGE_SIZE,
+    format_rfc1123_date_now, get_cosmos_path_value, parse_cosmos_partition_key_paths,
+    set_cosmos_path_value, validate_cosmos_resource_id, COSMOS_API_VERSION,
+    DEFAULT_COSMOS_PAGE_SIZE, MAX_COSMOS_PAGE_SIZE,
 };
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Document];
@@ -379,6 +380,8 @@ pub struct CosmosDbDriver {
     active_database: RwLock<Option<String>>,
     partition_key_cache: RwLock<HashMap<(String, String), Vec<String>>>,
     token_cache: CloudTokenCache,
+    token_refresh_lock: tokio::sync::Mutex<()>,
+    token_epoch: AtomicU64,
     active_refresh_token: RwLock<Option<SecretString>>,
     policy: Arc<dyn PreExecutionPolicy>,
     spill_dir: PathBuf,
@@ -430,6 +433,8 @@ impl CosmosDbDriver {
             active_database: RwLock::new(default_db),
             partition_key_cache: RwLock::new(HashMap::new()),
             token_cache: CloudTokenCache::new(),
+            token_refresh_lock: tokio::sync::Mutex::new(()),
+            token_epoch: AtomicU64::new(0),
             active_refresh_token: RwLock::new(initial_refresh_token),
             policy,
             spill_dir,
@@ -514,7 +519,7 @@ impl CosmosDbDriver {
         let mut summary = CosmosMutationSummary::default();
         let pk_paths = self
             .get_or_fetch_partition_key_paths(&db, &coll, &ctx.cancel)
-            .await;
+            .await?;
 
         for mutation in mutations {
             if ctx.cancel.is_cancelled() {
@@ -526,11 +531,7 @@ impl CosmosDbDriver {
                     partition_key_json,
                 } => {
                     let mut doc_obj = parse_cosmos_document_object(document_json)?;
-                    if !doc_obj.contains_key("id") {
-                        doc_obj.insert("id".to_string(), Value::String(Uuid::new_v4().to_string()));
-                    } else {
-                        let _ = extract_cosmos_doc_id(&doc_obj)?;
-                    }
+                    let _ = normalize_cosmos_document_id(&mut doc_obj, true)?;
                     let pk_header = match partition_key_json
                         .as_deref()
                         .map(str::trim)
@@ -547,8 +548,8 @@ impl CosmosDbDriver {
                     document_json,
                     partition_key_json,
                 } => {
-                    let doc_obj = parse_cosmos_document_object(document_json)?;
-                    let _ = extract_cosmos_doc_id(&doc_obj)?;
+                    let mut doc_obj = parse_cosmos_document_object(document_json)?;
+                    let _ = normalize_cosmos_document_id(&mut doc_obj, false)?;
                     let pk_header = match partition_key_json
                         .as_deref()
                         .map(str::trim)
@@ -644,12 +645,19 @@ impl CosmosDbDriver {
         resource_link: &str,
         rfc1123_date: &str,
         cancel: &CancellationToken,
-    ) -> CairnResult<String> {
+    ) -> CairnResult<(String, u64)> {
         match &self.opts.auth {
-            CosmosDbAuth::MasterKey(key) => {
-                build_cosmos_master_key_auth(verb, resource_type, resource_link, rfc1123_date, key)
-            }
-            CosmosDbAuth::EntraAccessToken(token) => build_cosmos_aad_auth(token),
+            CosmosDbAuth::MasterKey(key) => Ok((
+                build_cosmos_master_key_auth(
+                    verb,
+                    resource_type,
+                    resource_link,
+                    rfc1123_date,
+                    key,
+                )?,
+                0,
+            )),
+            CosmosDbAuth::EntraAccessToken(token) => Ok((build_cosmos_aad_auth(token)?, 0)),
             CosmosDbAuth::EntraClientCredentials {
                 tenant_id,
                 client_id,
@@ -657,8 +665,19 @@ impl CosmosDbDriver {
                 scope,
                 authority_url_override,
             } => {
+                let fast_epoch = self.token_epoch.load(Ordering::Acquire);
                 if let Some(cached) = self.token_cache.get_valid(ENTRA_TOKEN_CACHE_KEY) {
-                    return build_cosmos_aad_auth(&cached);
+                    return Ok((build_cosmos_aad_auth(&cached)?, fast_epoch));
+                }
+                let _refresh_guard = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(CairnError::Cancelled),
+                    guard = self.token_refresh_lock.lock() => guard,
+                };
+                // Double-check cache under lock so concurrent callers do not stampede Entra ID.
+                let locked_epoch = self.token_epoch.load(Ordering::Acquire);
+                if let Some(cached) = self.token_cache.get_valid(ENTRA_TOKEN_CACHE_KEY) {
+                    return Ok((build_cosmos_aad_auth(&cached)?, locked_epoch));
                 }
                 let effective_scope = scope
                     .as_deref()
@@ -680,7 +699,8 @@ impl CosmosDbDriver {
                     resp.access_token.clone(),
                     resp.expires_in,
                 );
-                build_cosmos_aad_auth(&resp.access_token)
+                let new_epoch = self.token_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                Ok((build_cosmos_aad_auth(&resp.access_token)?, new_epoch))
             }
             CosmosDbAuth::EntraRefreshToken {
                 tenant_id,
@@ -689,8 +709,19 @@ impl CosmosDbDriver {
                 scope,
                 authority_url_override,
             } => {
+                let fast_epoch = self.token_epoch.load(Ordering::Acquire);
                 if let Some(cached) = self.token_cache.get_valid(ENTRA_TOKEN_CACHE_KEY) {
-                    return build_cosmos_aad_auth(&cached);
+                    return Ok((build_cosmos_aad_auth(&cached)?, fast_epoch));
+                }
+                let _refresh_guard = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(CairnError::Cancelled),
+                    guard = self.token_refresh_lock.lock() => guard,
+                };
+                // Double-check cache under lock so rolling Entra refresh tokens are never raced.
+                let locked_epoch = self.token_epoch.load(Ordering::Acquire);
+                if let Some(cached) = self.token_cache.get_valid(ENTRA_TOKEN_CACHE_KEY) {
+                    return Ok((build_cosmos_aad_auth(&cached)?, locked_epoch));
                 }
                 let current_refresh = self
                     .active_refresh_token
@@ -727,9 +758,26 @@ impl CosmosDbDriver {
                     resp.access_token.clone(),
                     resp.expires_in,
                 );
-                build_cosmos_aad_auth(&resp.access_token)
+                let new_epoch = self.token_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                Ok((build_cosmos_aad_auth(&resp.access_token)?, new_epoch))
             }
         }
+    }
+
+    async fn invalidate_cached_entra_token_if_epoch(
+        &self,
+        expected_epoch: u64,
+        cancel: &CancellationToken,
+    ) -> CairnResult<()> {
+        let _refresh_guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CairnError::Cancelled),
+            guard = self.token_refresh_lock.lock() => guard,
+        };
+        if self.token_epoch.load(Ordering::Acquire) == expected_epoch {
+            self.token_cache.invalidate(ENTRA_TOKEN_CACHE_KEY);
+        }
+        Ok(())
     }
 
     fn uses_cached_entra_token(&self) -> bool {
@@ -768,7 +816,7 @@ impl CosmosDbDriver {
         let mut body_opt = Some(body);
         for attempt in 0..2 {
             let rfc1123_date = format_rfc1123_date_now();
-            let auth_header = self
+            let (auth_header, used_epoch) = self
                 .resolve_authorization_header(
                     method,
                     resource_type,
@@ -795,8 +843,10 @@ impl CosmosDbDriver {
 
             let resp = self.client.send(&req, cancel).await?;
             if resp.status == 401 && attempt == 0 && can_retry_auth {
-                // Evict stale/revoked cached Entra token and retry once with a fresh token.
-                self.token_cache.invalidate(ENTRA_TOKEN_CACHE_KEY);
+                // Evict stale/revoked cached Entra token only if another task has not already
+                // rotated to a newer token epoch, then retry once.
+                self.invalidate_cached_entra_token_if_epoch(used_epoch, cancel)
+                    .await?;
                 continue;
             }
             if !resp.is_success() {
@@ -936,17 +986,20 @@ impl CosmosDbDriver {
         db: &str,
         coll: &str,
         cancel: &CancellationToken,
-    ) -> Vec<String> {
+    ) -> CairnResult<Vec<String>> {
+        if cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
         if let Ok(cache) = self.partition_key_cache.read() {
             if let Some(paths) = cache.get(&(db.to_string(), coll.to_string())) {
-                return paths.clone();
+                return Ok(paths.clone());
             }
         }
         let encoded_db = percent_encode_path_segment(db);
         let encoded_coll = percent_encode_path_segment(coll);
         let rel_path = format!("/dbs/{encoded_db}/colls/{encoded_coll}");
         let resource_link = format!("dbs/{db}/colls/{coll}");
-        if let Ok(resp) = self
+        match self
             .send_cosmos_request(
                 "GET",
                 &rel_path,
@@ -958,17 +1011,21 @@ impl CosmosDbDriver {
             )
             .await
         {
-            if let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body) {
-                let paths = parse_cosmos_partition_key_paths(&parsed);
-                if !paths.is_empty() {
-                    if let Ok(mut cache) = self.partition_key_cache.write() {
-                        cache.insert((db.to_string(), coll.to_string()), paths.clone());
+            Ok(resp) => {
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&resp.body) {
+                    let paths = parse_cosmos_partition_key_paths(&parsed);
+                    if !paths.is_empty() {
+                        if let Ok(mut cache) = self.partition_key_cache.write() {
+                            cache.insert((db.to_string(), coll.to_string()), paths.clone());
+                        }
+                        return Ok(paths);
                     }
-                    return paths;
                 }
+                Ok(vec!["/id".to_string()])
             }
+            Err(CairnError::Cancelled) => Err(CairnError::Cancelled),
+            Err(_) => Ok(vec!["/id".to_string()]),
         }
-        vec!["/id".to_string()]
     }
 
     async fn post_document(
@@ -1056,6 +1113,69 @@ fn parse_cosmos_document_object(raw_json: &str) -> CairnResult<Map<String, Value
             "Cosmos DB document payload must be a JSON object",
         )),
     }
+}
+
+/// Normalize a Cosmos DB document's `id` field before insert/upsert:
+/// - If `"id"` is present, validates it as a non-empty Cosmos resource ID.
+/// - Otherwise if `"_id"` is present, maps `"_id"` to Cosmos `"id"` (removing `"_id"`).
+/// - Otherwise generates a UUID v4 when `generate_if_missing` is `true`, or returns an error.
+fn normalize_cosmos_document_id(
+    doc_obj: &mut Map<String, Value>,
+    generate_if_missing: bool,
+) -> CairnResult<String> {
+    if let Some(raw_id) = doc_obj.get("id") {
+        let id_str = raw_id.as_str().ok_or_else(|| {
+            CairnError::invalid_input("Cosmos DB document `id` must be a non-empty string")
+        })?;
+        let valid = validate_cosmos_resource_id("document id", id_str)?.to_string();
+        doc_obj.insert("id".to_string(), Value::String(valid.clone()));
+        return Ok(valid);
+    }
+
+    if let Some(raw_underscore_id) = doc_obj.remove("_id") {
+        match raw_underscore_id {
+            Value::Null if generate_if_missing => {}
+            Value::String(s) => {
+                let valid = validate_cosmos_resource_id("document id", &s)?.to_string();
+                doc_obj.insert("id".to_string(), Value::String(valid.clone()));
+                return Ok(valid);
+            }
+            _ => {
+                return Err(CairnError::invalid_input(
+                    "Cosmos DB document `_id` must be a non-empty string",
+                ));
+            }
+        }
+    }
+
+    if generate_if_missing {
+        let generated = Uuid::new_v4().to_string();
+        doc_obj.insert("id".to_string(), Value::String(generated.clone()));
+        Ok(generated)
+    } else {
+        Err(CairnError::invalid_input(
+            "Cosmos DB document operation requires a non-empty string `id` field",
+        ))
+    }
+}
+
+/// Validate target document ID from a replace/delete filter, rejecting conflicting `id` vs `_id`.
+fn validate_cosmos_filter_doc_id(filter_obj: &Map<String, Value>) -> CairnResult<String> {
+    let target_id = extract_cosmos_doc_id(filter_obj)?;
+    if let (Some(id_val), Some(uid_val)) = (filter_obj.get("id"), filter_obj.get("_id")) {
+        if !uid_val.is_null() {
+            let id_str = id_val.as_str().map(str::trim).unwrap_or("");
+            let uid_str = uid_val.as_str().map(str::trim).ok_or_else(|| {
+                CairnError::invalid_input("Cosmos DB filter `_id` must be a string")
+            })?;
+            if id_str != uid_str {
+                return Err(CairnError::invalid_input(
+                    "Cosmos DB filter specifies conflicting `id` and `_id` values",
+                ));
+            }
+        }
+    }
+    Ok(target_id)
 }
 
 fn build_cosmos_client(opts: &CosmosDbConnectOptions) -> CairnResult<(HttpClient, String)> {
@@ -1379,17 +1499,11 @@ impl DocumentDriver for CosmosDbDriver {
             .await?;
 
         let mut doc_obj = parse_cosmos_document_object(document_json)?;
-        let doc_id = if doc_obj.contains_key("id") {
-            extract_cosmos_doc_id(&doc_obj)?
-        } else {
-            let generated = Uuid::new_v4().to_string();
-            doc_obj.insert("id".to_string(), Value::String(generated.clone()));
-            generated
-        };
+        let doc_id = normalize_cosmos_document_id(&mut doc_obj, true)?;
 
         let pk_paths = self
             .get_or_fetch_partition_key_paths(&db, &coll, &ctx.cancel)
-            .await;
+            .await?;
         let pk_header = extract_cosmos_partition_key_header(&doc_obj, &pk_paths)?;
         let resp_doc = self
             .post_document(&db, &coll, &doc_obj, &pk_header, false, &ctx.cancel)
@@ -1422,27 +1536,66 @@ impl DocumentDriver for CosmosDbDriver {
         self.enforce_policy(ctx, &db, &coll, DocumentOpKind::ReplaceOne, empty_filter)
             .await?;
 
-        let target_id = extract_cosmos_doc_id(&filter_obj)?;
+        let target_id = validate_cosmos_filter_doc_id(&filter_obj)?;
         let mut doc_obj = parse_cosmos_document_object(replacement_json)?;
-        if let Some(existing_id) = doc_obj.get("id").and_then(Value::as_str) {
+
+        if let Some(existing_id_val) = doc_obj.get("id") {
+            let existing_id = existing_id_val.as_str().ok_or_else(|| {
+                CairnError::invalid_input("Cosmos DB replace_document `id` must be a string")
+            })?;
             if existing_id.trim() != target_id {
                 return Err(CairnError::invalid_input(
                     "Cosmos DB replace_document cannot mutate document `id`",
                 ));
             }
-        } else {
+            doc_obj.insert("id".to_string(), Value::String(target_id.clone()));
+        }
+        if let Some(existing_uid_val) = doc_obj.get("_id") {
+            if !existing_uid_val.is_null() {
+                let existing_uid = existing_uid_val.as_str().ok_or_else(|| {
+                    CairnError::invalid_input("Cosmos DB replace_document `_id` must be a string")
+                })?;
+                if existing_uid.trim() != target_id {
+                    return Err(CairnError::invalid_input(
+                        "Cosmos DB replace_document cannot mutate document `_id`",
+                    ));
+                }
+            }
+            if !doc_obj.contains_key("id") {
+                doc_obj.remove("_id");
+            }
+        }
+        if !doc_obj.contains_key("id") {
             doc_obj.insert("id".to_string(), Value::String(target_id));
         }
 
         let pk_paths = self
             .get_or_fetch_partition_key_paths(&db, &coll, &ctx.cancel)
-            .await;
-        // Prefer partition key fields from the replacement doc, falling back to filter_obj.
-        let mut merged_for_pk = filter_obj;
-        for (k, v) in &doc_obj {
-            merged_for_pk.insert(k.clone(), v.clone());
+            .await?;
+        // Enforce partition key immutability so replace_document never silently upserts a
+        // duplicate document in a different logical partition.
+        for pk_path in &pk_paths {
+            let filter_pk = get_cosmos_path_value(&filter_obj, pk_path);
+            let doc_pk = get_cosmos_path_value(&doc_obj, pk_path);
+            match (filter_pk, doc_pk) {
+                (Some(fv), Some(dv)) if fv != dv => {
+                    return Err(CairnError::invalid_input(format!(
+                        "Cosmos DB replace_document cannot mutate partition key `{pk_path}`"
+                    )));
+                }
+                (Some(fv), None) => {
+                    set_cosmos_path_value(&mut doc_obj, pk_path, fv.clone())?;
+                }
+                (None, Some(_)) if pk_path.trim() != "/id" => {
+                    return Err(CairnError::invalid_input(format!(
+                        "Cosmos DB replace_document requires partition key `{pk_path}` in filter_json to prevent cross-partition upsert"
+                    )));
+                }
+                _ => {}
+            }
         }
-        let pk_header = extract_cosmos_partition_key_header(&merged_for_pk, &pk_paths)?;
+
+        let pk_header = extract_cosmos_partition_key_header(&doc_obj, &pk_paths)?;
 
         let _ = self
             .post_document(&db, &coll, &doc_obj, &pk_header, true, &ctx.cancel)
@@ -1469,10 +1622,10 @@ impl DocumentDriver for CosmosDbDriver {
         self.enforce_policy(ctx, &db, &coll, DocumentOpKind::DeleteOne, empty_filter)
             .await?;
 
-        let target_id = extract_cosmos_doc_id(&filter_obj)?;
+        let target_id = validate_cosmos_filter_doc_id(&filter_obj)?;
         let pk_paths = self
             .get_or_fetch_partition_key_paths(&db, &coll, &ctx.cancel)
-            .await;
+            .await?;
         let pk_header = extract_cosmos_partition_key_header(&filter_obj, &pk_paths)?;
 
         self.delete_document_by_id(&db, &coll, &target_id, &pk_header, &ctx.cancel)

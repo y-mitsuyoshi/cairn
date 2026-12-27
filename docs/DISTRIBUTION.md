@@ -106,15 +106,15 @@ chmod +x ./cairn-linux-x64.AppImage && ./cairn-linux-x64.AppImage
 
 ## 4. Triggering a Release
 
-1. Ensure `version` matches identically across all 4 manifests (`Cargo.toml`, `package.json`, `apps/desktop/package.json`, `apps/desktop/src-tauri/tauri.conf.json`).
-2. Push a semver tag (`git tag v0.1.0 && git push origin v0.1.0`) **or** run **Actions -> Release — cairn -> Run workflow** with `tag = v0.1.0`.
-3. Wait for all 3 stages (`verify`, 3-OS `build` matrix, `publish-release`) to succeed.
+1. Ensure `version` matches identically across all 5 manifests (`Cargo.toml`, `package.json`, `apps/desktop/package.json`, `apps/web/package.json`, `apps/desktop/src-tauri/tauri.conf.json`).
+2. Push a semver tag (`git tag v0.1.0 && git push origin v0.1.0`) **or** run **Actions -> Release — cairn -> Run workflow** with `tag = v0.1.0` against the commit pointed to by `refs/tags/v0.1.0` (the workflow verifies `refs/tags/<tag>` exists and points to `HEAD`, failing closed otherwise).
+3. Wait for all 3 stages (`verify`, 3-OS `build-windows` / `build-macos` / `build-linux`, `publish-release`) to succeed.
 
 ### Optional Future Signing Secrets (Zero-Fail When Unset)
-Configure these repository secrets in GitHub Settings to enable signed auto-updates and OS code signing automatically in `.github/workflows/release.yml`:
+Configure these repository secrets in GitHub Settings to enable signed auto-updates and OS code signing automatically in `.github/workflows/release.yml` (`downloads.json` only sets `windowsAuthenticode: true` or `macosNotarized: true` after real signing + cryptographic verification succeeds; default is strictly `false`):
 - **Tauri Signed Updater**: `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, `CAIRN_UPDATER_PUBKEY` (emits `.sig` files and `latest.json` automatically; checked-in `tauri.conf.json` intentionally stays at placeholder).
-- **macOS Developer ID & Notarization**: `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`.
-- **Windows Authenticode**: `WINDOWS_AUTHENTICODE_ENABLED` (plus your Authenticode / Azure Trusted Signing certificate hook).
+- **macOS Developer ID & Notarization**: `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` (for Developer ID signing — pre-signs `cairn-plugin-spanner` with `--options runtime --timestamp` before compiling `cairn-desktop` and signs `cairn.app` inside-out without `--deep` so `CAIRN_BUNDLED_SPANNER_SHA256` never drifts), plus `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` (for Apple Notary Service notarization + stapling + `spctl` verification).
+- **Windows Authenticode (SignPath Foundation)**: `SIGNPATH_API_TOKEN` and `SIGNPATH_ORGANIZATION_ID` (both required; verifies `Get-AuthenticodeSignature` status `Valid` on signed binaries and installers before setting `windowsAuthenticode: true`).
 
 ---
 
@@ -285,7 +285,7 @@ macOS Apple Silicon (`arm64`, macOS 12.0 Monterey+) users can install and upgrad
 
 ### 1. Install, Upgrade & Uninstall (Homebrew Cask)
 
-Until Apple Developer ID signing and notarization secrets are configured, `cairn` ships as a deep ad-hoc signed unsigned Apache-2.0 build. The Homebrew Cask automatically clears quarantine in its `postflight` hook (`xattr -dr com.apple.quarantine /Applications/cairn.app`, no `sudo`) so `cairn` opens right away on Apple Silicon:
+Until Apple Developer ID signing and notarization secrets are configured, `cairn` ships as an inside-out ad-hoc signed unsigned Apache-2.0 build (signing `cairn-plugin-spanner` first and `cairn.app` without `--deep` so the build-pinned sidecar SHA-256 stays intact). The Homebrew Cask automatically clears quarantine in its `postflight` hook (`xattr -dr com.apple.quarantine /Applications/cairn.app`, no `sudo`) so `cairn` opens right away on Apple Silicon:
 
 ```bash
 # Install (one-liner — automatically taps y-mitsuyoshi/homebrew-cairn)
@@ -310,7 +310,7 @@ In addition to the 3-OS release pipeline (`.github/workflows/release.yml`), `.gi
 1. Builds and stages the bundled Cloud Spanner sidecar (`cairn-plugin-spanner-aarch64-apple-darwin`) before compiling `cairn-desktop` so `build.rs` pins its exact SHA-256.
 2. Packages `cairn.app` via Tauri v2 (`--bundles "app"`).
 3. Verifies `cairn.app/Contents/MacOS/cairn-plugin-spanner` is present and executable, and checks `otool -L` on both the main Mach-O executable and `cairn-plugin-spanner` to guarantee **zero `libssl` / `libcrypto` (OpenSSL)** dynamic links (Pure-Rust `rustls` enforcement).
-4. Deep ad-hoc signs and strictly verifies `cairn.app` (`codesign --force --deep --sign -` & `codesign --verify --deep --strict --verbose=2`), then packages a clean UDZO `.dmg` with an `/Applications` symlink via `hdiutil create`.
+4. Signs `cairn.app` inside-out without `--deep` (`codesign --force --sign -`, leaving the pre-signed `cairn-plugin-spanner` sidecar untouched so its build-pinned SHA-256 never mutates) and strictly verifies the entire bundle with `codesign --verify --deep --strict --verbose=2`, then packages a clean UDZO `.dmg` with an `/Applications` symlink via `hdiutil create`.
 5. Publishes the normalized `cairn-macos-arm64-dmg` artifact with size and SHA-256 output.
 
 ### 3. Updating the Homebrew Tap on New Releases

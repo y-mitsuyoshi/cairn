@@ -1,6 +1,9 @@
 import { type ChangeEvent, useEffect, useMemo, useState } from "react";
 
+import { translate, useI18nStore } from "../../i18n";
 import type { EnvironmentTag, RelationalSchema } from "../../ipc/tauriClient";
+import { useToastStore } from "../../store/toastStore";
+import { writeTextToClipboard } from "../../utils/clipboard";
 import {
   type ImportColumnMapping,
   type ImportFormat,
@@ -208,13 +211,15 @@ export function ImportWizardModal({
 
   const handleCopySql = async () => {
     if (!generatedSql) return;
-    try {
-      await navigator.clipboard.writeText(generatedSql);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Clipboard unavailable
+    const ok = await writeTextToClipboard(generatedSql);
+    if (!ok) {
+      useToastStore
+        .getState()
+        .pushToast(translate(useI18nStore.getState().locale, "common.copyFailed"), "error", 3000);
+      return;
     }
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
   };
 
   const handleRunInTransaction = async () => {

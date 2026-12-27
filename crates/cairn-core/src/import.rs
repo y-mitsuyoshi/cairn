@@ -410,8 +410,74 @@ fn objects_to_row_batch(objects: &[serde_json::Map<String, Value>]) -> ImportRow
     ImportRowBatch { columns, rows }
 }
 
+/// Zero-allocation streaming validator ensuring a JSON slice is both syntactically valid JSON
+/// and has a JSON object (`{...}`) at its root.
+struct JsonObjectValidator;
+
+impl<'de> serde::Deserialize<'de> for JsonObjectValidator {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ObjVisitor;
+        impl<'de> serde::de::Visitor<'de> for ObjVisitor {
+            type Value = JsonObjectValidator;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(JsonObjectValidator)
+            }
+        }
+        deserializer.deserialize_map(ObjVisitor)
+    }
+}
+
+fn validate_json_object_streaming(slice: &str, pos: usize, is_ndjson: bool) -> CairnResult<()> {
+    if slice.starts_with('{') {
+        serde_json::from_str::<JsonObjectValidator>(slice).map_err(|e| {
+            if is_ndjson {
+                CairnError::invalid_input(format!("invalid NDJSON at line {pos}: {e}"))
+            } else {
+                CairnError::invalid_input(format!(
+                    "invalid JSON import element at index {pos}: {e}"
+                ))
+            }
+        })?;
+        return Ok(());
+    }
+
+    // Distinguish malformed JSON syntax from a valid non-object JSON value (number/array/string/etc.).
+    serde_json::from_str::<serde::de::IgnoredAny>(slice).map_err(|e| {
+        if is_ndjson {
+            CairnError::invalid_input(format!("invalid NDJSON at line {pos}: {e}"))
+        } else {
+            CairnError::invalid_input(format!("invalid JSON import element at index {pos}: {e}"))
+        }
+    })?;
+
+    if is_ndjson {
+        Err(CairnError::invalid_input(format!(
+            "NDJSON line {pos} must be a JSON object"
+        )))
+    } else {
+        Err(CairnError::invalid_input(format!(
+            "JSON import element at index {pos} must be a JSON object"
+        )))
+    }
+}
+
 /// Stream-scan a top-level JSON array, parsing only the first `max_sample` objects into memory
-/// while counting total elements in O(1) RAM.
+/// while validating every remaining element in O(1) RAM and counting total elements.
 fn preview_json_array_streaming(
     text: &str,
     max_sample: usize,
@@ -522,12 +588,14 @@ fn preview_json_array_streaming(
                     "invalid JSON import element at index {total_count}: {e}"
                 ))
             })?;
-            let obj = parsed.as_object().ok_or_else(|| {
-                CairnError::invalid_input(format!(
+            let Value::Object(obj) = parsed else {
+                return Err(CairnError::invalid_input(format!(
                     "JSON import element at index {total_count} must be a JSON object"
-                ))
-            })?;
-            sample_objects.push(obj.clone());
+                )));
+            };
+            sample_objects.push(obj);
+        } else {
+            validate_json_object_streaming(elem_slice, total_count, false)?;
         }
         total_count += 1;
 
@@ -569,13 +637,15 @@ fn preview_ndjson_streaming(
             let parsed: Value = serde_json::from_str(trimmed).map_err(|e| {
                 CairnError::invalid_input(format!("invalid NDJSON at line {}: {e}", line_no + 1))
             })?;
-            let obj = parsed.as_object().ok_or_else(|| {
-                CairnError::invalid_input(format!(
+            let Value::Object(obj) = parsed else {
+                return Err(CairnError::invalid_input(format!(
                     "NDJSON line {} must be a JSON object",
                     line_no + 1
-                ))
-            })?;
-            sample_objects.push(obj.clone());
+                )));
+            };
+            sample_objects.push(obj);
+        } else {
+            validate_json_object_streaming(trimmed, line_no + 1, true)?;
         }
         total_count += 1;
     }
@@ -962,5 +1032,61 @@ pub fn format_typed_sql_literal(
             }
         }
         TargetSqlType::Other => format_sql_literal(Some(raw), dialect),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_json_array_validates_rows_beyond_sample_cap() {
+        // Malformed JSON element beyond sample cap (sample_rows = 2)
+        let bad_syntax = r#"[{"id":1},{"id":2},{"id":3},{not_valid_json}]"#;
+        let err = preview_import_text(bad_syntax, Some(ImportFormat::Json), 2).unwrap_err();
+        assert!(matches!(err, CairnError::InvalidInput(_)));
+        assert!(
+            err.to_string().contains("index 3"),
+            "expected index 3 error, got: {err}"
+        );
+
+        // Non-object JSON element beyond sample cap
+        let non_object = r#"[{"id":1},{"id":2},42]"#;
+        let err = preview_import_text(non_object, Some(ImportFormat::Json), 2).unwrap_err();
+        assert!(matches!(err, CairnError::InvalidInput(_)));
+        assert!(
+            err.to_string().contains("index 2") && err.to_string().contains("JSON object"),
+            "expected index 2 non-object error, got: {err}"
+        );
+
+        // Valid JSON array with more rows than sample cap still bounds sample_rows cleanly
+        let valid = r#"[{"id":1},{"id":2},{"id":3},{"id":4}]"#;
+        let preview = preview_import_text(valid, Some(ImportFormat::Json), 2).unwrap();
+        assert_eq!(preview.sample_rows.len(), 2);
+        assert_eq!(preview.estimated_rows, 4);
+    }
+
+    #[test]
+    fn preview_ndjson_validates_lines_beyond_sample_cap() {
+        let bad_syntax = "{\"id\":1}\n{\"id\":2}\nnot-json-at-all\n";
+        let err = preview_import_text(bad_syntax, Some(ImportFormat::Ndjson), 1).unwrap_err();
+        assert!(matches!(err, CairnError::InvalidInput(_)));
+        assert!(
+            err.to_string().contains("line 3"),
+            "expected line 3 error, got: {err}"
+        );
+
+        let non_object = "{\"id\":1}\n{\"id\":2}\n[1, 2, 3]\n";
+        let err = preview_import_text(non_object, Some(ImportFormat::Ndjson), 1).unwrap_err();
+        assert!(matches!(err, CairnError::InvalidInput(_)));
+        assert!(
+            err.to_string().contains("line 3") && err.to_string().contains("JSON object"),
+            "expected line 3 non-object error, got: {err}"
+        );
+
+        let valid = "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n";
+        let preview = preview_import_text(valid, Some(ImportFormat::Ndjson), 1).unwrap();
+        assert_eq!(preview.sample_rows.len(), 1);
+        assert_eq!(preview.estimated_rows, 3);
     }
 }

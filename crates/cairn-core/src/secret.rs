@@ -136,23 +136,23 @@ const SECRET_KEY_SUFFIXES: &[&str] = &[
 
 fn normalize_secret_key(key: &str) -> String {
     let mut out = String::with_capacity(key.len() + 4);
-    let bytes = key.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'-' {
+    let chars: Vec<char> = key.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch == '-' {
             out.push('_');
-        } else if b.is_ascii_uppercase() {
+        } else if ch.is_ascii_uppercase() {
             let prev_lower_or_digit =
-                idx > 0 && (bytes[idx - 1].is_ascii_lowercase() || bytes[idx - 1].is_ascii_digit());
+                idx > 0 && (chars[idx - 1].is_ascii_lowercase() || chars[idx - 1].is_ascii_digit());
             let acronym_word_start = idx > 0
-                && bytes[idx - 1].is_ascii_uppercase()
-                && idx + 1 < bytes.len()
-                && bytes[idx + 1].is_ascii_lowercase();
+                && chars[idx - 1].is_ascii_uppercase()
+                && idx + 1 < chars.len()
+                && chars[idx + 1].is_ascii_lowercase();
             if prev_lower_or_digit || acronym_word_start {
                 out.push('_');
             }
-            out.push(b.to_ascii_lowercase() as char);
+            out.push(ch.to_ascii_lowercase());
         } else {
-            out.push(b as char);
+            out.push(ch);
         }
     }
     out
@@ -696,7 +696,11 @@ fn consume_quoted_literal(bytes: &[u8], quote_pos: usize, quote: u8) -> usize {
     let mut scan = quote_pos + 1;
     while scan < bytes.len() {
         if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+            // Skip the backslash and the entire escaped UTF-8 character safely.
             scan += 2;
+            while scan < bytes.len() && (bytes[scan] & 0xC0) == 0x80 {
+                scan += 1;
+            }
             continue;
         }
         if bytes[scan] == quote {
@@ -1034,6 +1038,7 @@ fn redact_encoded_or_query_params(input: &str) -> String {
     ];
 
     let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
@@ -1057,8 +1062,8 @@ fn redact_encoded_or_query_params(input: &str) -> String {
             true
         } else {
             let prev = bytes[pos - 1];
-            let prev_is_pct26 = pos >= 3 && lower[pos - 3..pos] == *"%26";
-            let prev_is_pct3f = pos >= 3 && lower[pos - 3..pos] == *"%3f";
+            let prev_is_pct26 = pos >= 3 && &lower_bytes[pos - 3..pos] == b"%26";
+            let prev_is_pct3f = pos >= 3 && &lower_bytes[pos - 3..pos] == b"%3f";
             prev_is_pct26
                 || prev_is_pct3f
                 || matches!(prev, b'?' | b'&' | b';' | b',' | b'"' | b'\'' | b'(' | b' ')
@@ -1087,10 +1092,15 @@ fn redact_encoded_or_query_params(input: &str) -> String {
             {
                 break;
             }
-            if is_encoded && val_end + 3 <= bytes.len() && lower[val_end..val_end + 3] == *"%26" {
+            if is_encoded && lower_bytes[val_end..].starts_with(b"%26") {
                 break;
             }
-            val_end += 1;
+            let ch_len = input[val_end..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(1);
+            val_end += ch_len;
         }
 
         out.push_str(&input[cursor..val_start]);
@@ -1101,4 +1111,51 @@ fn redact_encoded_or_query_params(input: &str) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_utf8_boundaries_around_sig_and_secrets_never_panics() {
+        // Exact H5 reproducers
+        assert_eq!(Redactor::redact("あxsig=x"), "あxsig=x");
+        assert_eq!(Redactor::redact("sig%3dあ&"), "sig%3d[REDACTED]&");
+
+        // Encoded %26 delimiter after multibyte UTF-8 secret value
+        assert_eq!(
+            Redactor::redact("sig%3dあ%26next=1"),
+            "sig%3d[REDACTED]%26next=1"
+        );
+        assert_eq!(
+            Redactor::redact("x-amz-signature%3d日本語%26other=1"),
+            "x-amz-signature%3d[REDACTED]%26other=1"
+        );
+
+        // Non-ASCII and emoji prefixes/values around secrets
+        assert_eq!(Redactor::redact("🔑sig=abc"), "🔑sig=abc");
+        assert_eq!(
+            Redactor::redact("🔑 sig=🔑secret&ok=1"),
+            "🔑 sig=[REDACTED]&ok=1"
+        );
+        assert_eq!(
+            Redactor::redact("日本語 sig=supersecret&foo=bar"),
+            "日本語 sig=[REDACTED]&foo=bar"
+        );
+        assert_eq!(
+            Redactor::redact("日本語 password='秘密' token=あいう"),
+            "日本語 password='[REDACTED]' token=[REDACTED]"
+        );
+        assert_eq!(
+            Redactor::redact("ALTER USER u WITH PASSWORD '\\あ'"),
+            "ALTER USER u WITH PASSWORD '[REDACTED]'"
+        );
+        assert_eq!(
+            Redactor::redact("https://user:秘密@example.com/db?sig=日本語トークン&x=1"),
+            "https://user:[REDACTED]@example.com/db?sig=[REDACTED]&x=1"
+        );
+        assert!(Redactor::is_secret_key("あ_password"));
+        assert!(!Redactor::is_secret_key("日本語"));
+    }
 }

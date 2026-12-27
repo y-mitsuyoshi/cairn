@@ -1741,7 +1741,11 @@ fn is_loopback_host(host: &str) -> bool {
 
 fn is_loopback_endpoint(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("mock://") {
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"mock://"))
+    {
         return true;
     }
     match extract_endpoints_strict(trimmed, None) {
@@ -4327,7 +4331,11 @@ pub fn is_local_spanner_emulator(host: &str) -> bool {
         return false;
     }
 
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("mock://") {
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"mock://"))
+    {
         return true;
     }
 
@@ -5720,6 +5728,24 @@ fn format_row_preview(columns: &[String], row: &[Option<String>]) -> String {
     truncate_chars(&parts.join(", "), MAX_SEARCH_PREVIEW_CHARS)
 }
 
+fn find_case_insensitive_char_index(haystack: &str, needle: &str) -> Option<usize> {
+    let needle_lower = needle.to_lowercase();
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    let mut lower = String::with_capacity(haystack.len());
+    let mut char_byte_starts: Vec<usize> = Vec::with_capacity(haystack.len());
+    for ch in haystack.chars() {
+        char_byte_starts.push(lower.len());
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+        }
+    }
+    let found_byte = lower.find(&needle_lower)?;
+    let idx = char_byte_starts.partition_point(|&b| b <= found_byte);
+    Some(idx.saturating_sub(1))
+}
+
 fn extract_match_snippet(text: &str, needle: &str, case_sensitive: bool) -> String {
     let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if compact.chars().count() <= MAX_SEARCH_PREVIEW_CHARS {
@@ -5728,18 +5754,16 @@ fn extract_match_snippet(text: &str, needle: &str, case_sensitive: bool) -> Stri
     let match_char_idx = if case_sensitive {
         compact.find(needle).map(|b| compact[..b].chars().count())
     } else {
-        let lower = compact.to_lowercase();
-        let needle_lower = needle.to_lowercase();
-        lower
-            .find(&needle_lower)
-            .map(|b| lower[..b].chars().count())
+        find_case_insensitive_char_index(&compact, needle)
     };
     let Some(pos) = match_char_idx else {
         return truncate_chars(&compact, MAX_SEARCH_PREVIEW_CHARS);
     };
-    let start = pos.saturating_sub(60);
     let chars: Vec<char> = compact.chars().collect();
-    let end = (start + MAX_SEARCH_PREVIEW_CHARS).min(chars.len());
+    let start = pos.min(chars.len()).saturating_sub(60);
+    let end = start
+        .saturating_add(MAX_SEARCH_PREVIEW_CHARS)
+        .min(chars.len());
     let mut snippet: String = chars[start..end].iter().collect();
     if start > 0 {
         snippet.insert_str(0, "...");
@@ -15211,5 +15235,36 @@ mod tests {
             classify_tx_control_statement("SELECT 1", SqlDialect::Postgres),
             None
         );
+    }
+
+    #[test]
+    fn loopback_and_spanner_emulator_checks_do_not_panic_on_non_ascii_prefixes() {
+        // Non-ASCII inputs where byte index 7 falls mid-character
+        for non_ascii in ["日本語", "éééé", "🔑🔑", "あいうえお"] {
+            assert!(!is_loopback_endpoint(non_ascii));
+            assert!(!is_local_spanner_emulator(non_ascii));
+        }
+        assert!(is_loopback_endpoint("MOCK://local"));
+        assert!(is_local_spanner_emulator("MOCK://local"));
+        assert!(is_local_spanner_emulator("http://127.0.0.1:9020"));
+        assert!(!is_local_spanner_emulator("https://spanner.googleapis.com"));
+    }
+
+    #[test]
+    fn extract_match_snippet_handles_unicode_lowercase_expansion_without_panicking() {
+        // U+0130 ('İ') expands from 1 char to 2 chars ('i' + U+0307) under to_lowercase().
+        let expanded_prefix = "İ".repeat(MAX_SEARCH_PREVIEW_CHARS + 120);
+        let text = format!("{expanded_prefix} TARGET_NEEDLE trailing");
+        let snippet = extract_match_snippet(&text, "target_needle", false);
+        assert!(
+            snippet.contains("TARGET_NEEDLE"),
+            "expected snippet to contain matched needle, got: {snippet}"
+        );
+        assert!(snippet.starts_with("..."));
+
+        // Also test multi-byte Japanese and combining characters
+        let jp = format!("{}検索キーワード{}", "あ".repeat(200), "い".repeat(200));
+        let jp_snip = extract_match_snippet(&jp, "検索キーワード", false);
+        assert!(jp_snip.contains("検索キーワード"));
     }
 }

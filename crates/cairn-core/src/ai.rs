@@ -11,7 +11,6 @@
 //! safety classifier, error redactor, and Air-Gap loopback guard are always compiled.
 //! Async HTTP/TLS wire execution is gated behind `#[cfg(feature = "http-tls")]`.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
@@ -25,6 +24,8 @@ use crate::error::{CairnError, CairnResult};
 use crate::lexer::{split_statements, StatementKind};
 use crate::secret::{Redactor, SecretString, REDACTED_MARKER};
 
+#[cfg(feature = "http-tls")]
+use std::borrow::Cow;
 #[cfg(feature = "http-tls")]
 use tokio_util::sync::CancellationToken;
 

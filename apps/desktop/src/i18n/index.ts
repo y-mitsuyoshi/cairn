@@ -142,7 +142,8 @@ export function translate(
   let template = dict[key] ?? en[key] ?? key;
   if (vars) {
     for (const [k, v] of Object.entries(vars)) {
-      template = template.replace(new RegExp(`\\{${k}\\}`, "g"), String(v));
+      const replacement = String(v);
+      template = template.replaceAll(`{${k}}`, () => replacement);
     }
   }
   return template;

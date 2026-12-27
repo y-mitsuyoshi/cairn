@@ -1,5 +1,6 @@
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useId, useRef } from "react";
 
+import { useI18n } from "../../i18n";
 import { IconClose } from "./Icons";
 
 export interface ModalShellProps {
@@ -67,6 +68,9 @@ export function ModalShell({
   variant = "modal",
   hideHeader = false,
 }: ModalShellProps) {
+  const { t } = useI18n();
+  const titleId = useId();
+  const subtitleId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -155,7 +159,9 @@ export function ModalShell({
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label={ariaLabel ?? title ?? "Dialog"}
+        aria-label={ariaLabel ?? (hideHeader || !title ? (title ?? t("common.dialog")) : undefined)}
+        aria-labelledby={!ariaLabel && !hideHeader && title ? titleId : undefined}
+        aria-describedby={!hideHeader && subtitle ? subtitleId : undefined}
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
         className={
@@ -169,19 +175,24 @@ export function ModalShell({
           <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-4 py-3">
             <div className="min-w-0">
               {title && (
-                <h2 className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                <h2
+                  id={titleId}
+                  className="truncate text-sm font-semibold text-[var(--text-primary)]"
+                >
                   {title}
                 </h2>
               )}
               {subtitle && (
-                <p className="truncate text-[11px] text-[var(--text-secondary)]">{subtitle}</p>
+                <p id={subtitleId} className="truncate text-[11px] text-[var(--text-secondary)]">
+                  {subtitle}
+                </p>
               )}
             </div>
             <div className="flex shrink-0 items-center gap-2">
               {headerRight}
               <button
                 type="button"
-                aria-label="Close dialog"
+                aria-label={t("common.closeDialog")}
                 onClick={() => onCloseRef.current()}
                 className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >

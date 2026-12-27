@@ -155,18 +155,21 @@ export function McpServerModal({
     async (text: string, key: string, toastMessage?: string) => {
       if (!text) return;
       try {
-        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(text);
+        if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+          throw new Error(t("common.copyFailed"));
         }
+        await navigator.clipboard.writeText(text);
         markCopied(key);
         if (toastMessage) {
           useToastStore.getState().pushToast(toastMessage, "success", 2200);
         }
       } catch (err) {
-        setError(extractErrorMessage(err));
+        const msg = extractErrorMessage(err);
+        setError(msg);
+        useToastStore.getState().pushToast(t("common.copyFailed"), "error", 3000);
       }
     },
-    [markCopied],
+    [markCopied, t],
   );
 
   const parseValidPort = (raw: string, fallback: number): number => {

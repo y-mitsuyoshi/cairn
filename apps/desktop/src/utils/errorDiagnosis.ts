@@ -3,6 +3,8 @@
  * into calm human-readable headlines, actionable hints, and contextual recovery actions.
  */
 
+import { type TranslationKey, useI18nStore } from "../i18n";
+
 export type ErrorRecoveryAction =
   | "open_connections"
   | "open_known_hosts"
@@ -16,14 +18,18 @@ export interface DiagnosedError {
   raw: string;
 }
 
-export function diagnoseError(rawMessage: string): DiagnosedError {
+export function diagnoseError(
+  rawMessage: string,
+  tFn?: (key: TranslationKey) => string,
+): DiagnosedError {
+  const t = tFn ?? ((key: TranslationKey) => useI18nStore.getState().t(key));
   const raw = rawMessage.trim();
   const lower = raw.toLowerCase();
 
   if (lower.includes("air-gapped") || lower.includes("air_gapped") || lower.includes("offline mode")) {
     return {
-      title: "Blocked by Air-Gapped mode",
-      hint: "External network actions are disabled while Air-Gapped mode is active. Check Security & Updates settings if you need to adjust this.",
+      title: t("error.airGappedTitle"),
+      hint: t("error.airGappedHint"),
       action: "open_security",
       raw,
     };
@@ -33,11 +39,11 @@ export function diagnoseError(rawMessage: string): DiagnosedError {
     lower.includes("host key") ||
     lower.includes("known_hosts") ||
     lower.includes("fingerprint") ||
-    lower.includes("ssh") && lower.includes("trust")
+    (lower.includes("ssh") && lower.includes("trust"))
   ) {
     return {
-      title: "SSH host fingerprint needs verification",
-      hint: "The bastion host key is not yet trusted or changed since your last connection. Inspect and trust the SHA-256 fingerprint in SSH Known Hosts.",
+      title: t("error.sshHostKeyTitle"),
+      hint: t("error.sshHostKeyHint"),
       action: "open_known_hosts",
       raw,
     };
@@ -49,8 +55,8 @@ export function diagnoseError(rawMessage: string): DiagnosedError {
     lower.includes("readonly")
   ) {
     return {
-      title: "Connection is in Read-Only mode",
-      hint: "Write statements, imports, and mutations are blocked for safety. Switch the header toggle to Read/Write if your environment policy allows it.",
+      title: t("error.readOnlyTitle"),
+      hint: t("error.readOnlyHint"),
       action: "none",
       raw,
     };
@@ -63,8 +69,8 @@ export function diagnoseError(rawMessage: string): DiagnosedError {
     lower.includes("handshake")
   ) {
     return {
-      title: "TLS / certificate verification failed",
-      hint: "Verify that TLS is enabled on the server and provide a custom CA certificate PEM under the TLS / Certificates section if using a private CA.",
+      title: t("error.tlsTitle"),
+      hint: t("error.tlsHint"),
       action: "open_connections",
       raw,
     };
@@ -80,8 +86,8 @@ export function diagnoseError(rawMessage: string): DiagnosedError {
     lower.includes("401")
   ) {
     return {
-      title: "Authentication was rejected",
-      hint: "Double-check your username, password, or API token in the Connection Manager. Saved passwords are loaded from your OS keychain.",
+      title: t("error.authTitle"),
+      hint: t("error.authHint"),
       action: "open_connections",
       raw,
     };
@@ -97,8 +103,8 @@ export function diagnoseError(rawMessage: string): DiagnosedError {
     lower.includes("unreachable")
   ) {
     return {
-      title: "Could not reach the database server",
-      hint: "Check the host, port, firewall/VPN, or SSH tunnel configuration, then try Test Connection.",
+      title: t("error.unreachableTitle"),
+      hint: t("error.unreachableHint"),
       action: "open_connections",
       raw,
     };
@@ -106,8 +112,8 @@ export function diagnoseError(rawMessage: string): DiagnosedError {
 
   if (lower.includes("no such table") || lower.includes("does not exist") || lower.includes("unknown table")) {
     return {
-      title: "Table or column was not found",
-      hint: "Refresh the schema tree or verify that the right database / schema namespace is active.",
+      title: t("error.notFoundTitle"),
+      hint: t("error.notFoundHint"),
       action: "none",
       raw,
     };
@@ -115,8 +121,8 @@ export function diagnoseError(rawMessage: string): DiagnosedError {
 
   if (lower.includes("syntax error") || lower.includes("parse error") || lower.includes("near \"")) {
     return {
-      title: "SQL syntax error",
-      hint: "Check the highlighted clause, quotes, and dialect keywords, then run again.",
+      title: t("error.syntaxTitle"),
+      hint: t("error.syntaxHint"),
       action: "none",
       raw,
     };
@@ -124,16 +130,16 @@ export function diagnoseError(rawMessage: string): DiagnosedError {
 
   if (lower.includes("cancelled") || lower.includes("canceled")) {
     return {
-      title: "Query was cancelled",
-      hint: "Execution stopped before completion. You can adjust the query and run it again anytime.",
+      title: t("error.cancelledTitle"),
+      hint: t("error.cancelledHint"),
       action: "none",
       raw,
     };
   }
 
   return {
-    title: "Operation failed",
-    hint: raw.length <= 160 ? raw : "Expand Technical Details below for the exact engine diagnostic.",
+    title: t("error.genericTitle"),
+    hint: raw.length <= 160 ? raw : t("error.genericHint"),
     action: "none",
     raw,
   };

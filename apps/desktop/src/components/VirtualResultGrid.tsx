@@ -18,10 +18,12 @@ import {
   useStagingStore,
 } from "../store/stagingStore";
 import { useToastStore } from "../store/toastStore";
+import { copyTextWithToast } from "../utils/clipboard";
 import {
   type BackendExportFormat,
   COPY_ROW_WARN_LIMIT,
   type ExportFormat,
+  buildRowJsonObject,
   downloadBinaryFile,
   downloadTextFile,
   exportArrowPage,
@@ -104,6 +106,8 @@ export interface GridFkJumpPayload {
 
 export interface VirtualResultGridProps {
   meta: QueryResultMeta | null;
+  /** Stable identifier for the active result set or snapshot (distinct from streaming meta updates). */
+  resultId?: string | number | null | undefined;
   pageData: DecodedArrowPage | null;
   pageCache?: Record<number, DecodedArrowPage> | undefined;
   pageOffset: number;
@@ -609,6 +613,7 @@ const GridRow = memo(function GridRow({
 
 export function VirtualResultGrid({
   meta,
+  resultId,
   pageData,
   pageCache,
   pageOffset,
@@ -643,6 +648,7 @@ export function VirtualResultGrid({
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const requestedPagesRef = useRef<Set<number>>(new Set());
   const statsReqSeqRef = useRef(0);
+  const pendingJumpAbsRef = useRef<number | null>(null);
 
   const [selectedCell, setSelectedCell] = useState<SelectedCellCoord | null>(null);
   const [selectionAnchor, setSelectionAnchor] = useState<{
@@ -689,8 +695,23 @@ export function VirtualResultGrid({
   const [visualSorts, setVisualSorts] = useState<VisualSortChip[]>([]);
 
   const tableName = useStagingStore((s) => s.tableName);
-  const setTableName = useStagingStore((s) => s.setTableName);
+  const renameTargetTable = useStagingStore((s) => s.renameTargetTable);
   const updates = useStagingStore((s) => s.updates);
+  const [tableNameDraft, setTableNameDraft] = useState(tableName);
+  useEffect(() => {
+    setTableNameDraft(tableName);
+  }, [tableName]);
+
+  const commitTableNameDraft = useCallback(() => {
+    const trimmed = tableNameDraft.trim();
+    if (!trimmed) {
+      setTableNameDraft(tableName);
+      return;
+    }
+    if (trimmed !== tableName) {
+      renameTargetTable(trimmed);
+    }
+  }, [tableNameDraft, tableName, renameTargetTable]);
   const inserts = useStagingStore((s) => s.inserts);
   const deletes = useStagingStore((s) => s.deletes);
   const stageCellEdit = useStagingStore((s) => s.stageCellEdit);
@@ -801,7 +822,40 @@ export function VirtualResultGrid({
     };
   }, []);
 
+  const effectiveResultId = resultId !== undefined ? resultId : (meta?.session_id ?? null);
+  const prevResultIdRef = useRef<string | number | null>(effectiveResultId);
+  const prevPageOffsetRef = useRef<number>(pageOffset);
+
+  // H4 + Medium fix: Reset scroll, selection, inspector, sort, and quick filter ONLY when
+  // the actual result set identity (`effectiveResultId`) changes — NEVER on 250ms streaming
+  // updates to `meta.elapsed_ms` or `meta.total_rows`.
   useEffect(() => {
+    if (prevResultIdRef.current === effectiveResultId) {
+      return;
+    }
+    prevResultIdRef.current = effectiveResultId;
+    statsReqSeqRef.current += 1;
+    pendingJumpAbsRef.current = null;
+    setSelectedCell(null);
+    setSelectionAnchor(null);
+    setMultiSelectedCells((prev) => (prev.size > 0 ? new Map() : prev));
+    setQuickLookOpen(false);
+    setRecordDrawerOpen(false);
+    setStatsState(null);
+    setSortState(null);
+    setQuickFilter("");
+    requestedPagesRef.current.clear();
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [effectiveResultId]);
+
+  // Reset transient page selection/scroll when paginating to a different page offset.
+  useEffect(() => {
+    if (prevPageOffsetRef.current === pageOffset) {
+      return;
+    }
+    prevPageOffsetRef.current = pageOffset;
     statsReqSeqRef.current += 1;
     setSelectedCell(null);
     setSelectionAnchor(null);
@@ -810,10 +864,10 @@ export function VirtualResultGrid({
     setRecordDrawerOpen(false);
     setStatsState(null);
     requestedPagesRef.current.clear();
-    if (scrollRef.current) {
+    if (scrollRef.current && pendingJumpAbsRef.current === null) {
       scrollRef.current.scrollTop = 0;
     }
-  }, [meta?.session_id, meta?.elapsed_ms, pageOffset]);
+  }, [pageOffset]);
 
   const colSignature = useMemo(
     () => columns.map((c) => `${c.name}:${c.typeLabel}`).join("|"),
@@ -1546,10 +1600,7 @@ export function VirtualResultGrid({
   };
 
   const copyToClipboard = (text: string, label: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).catch(() => undefined);
-    }
-    useToastStore.getState().pushToast(`Copied ${label}`, "info", 2200);
+    void copyTextWithToast(text, t("grid.copiedItem", { label }), 2200);
   };
 
   const handleCopyAs = (mode: "plain" | "csv" | "tsv" | "json" | "markdown" | "sql_insert" | "sql_in") => {
@@ -1644,17 +1695,77 @@ export function VirtualResultGrid({
     }
   };
 
+  useEffect(() => {
+    if (!isLocalTransformActive || !scrollRef.current) return;
+    const maxScrollPx = visibleRowIndices.length * ROW_HEIGHT_PX;
+    if (scrollRef.current.scrollTop > maxScrollPx) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [isLocalTransformActive, visibleRowIndices.length]);
+
+  useEffect(() => {
+    const pendingAbs = pendingJumpAbsRef.current;
+    if (pendingAbs === null || continuousMode) return;
+    if (pendingAbs >= pageOffset && pendingAbs < pageOffset + rows.length) {
+      pendingJumpAbsRef.current = null;
+      const rowInPage = pendingAbs - pageOffset;
+      const visIdx = visibleRowIndices.indexOf(rowInPage);
+      if (visIdx >= 0) {
+        rowVirtualizer.scrollToIndex(visIdx, { align: "center" });
+        handleSelectCell(pendingAbs, currentPageIdx, rowInPage, selectedCell?.colIdx ?? 0, false);
+      }
+    }
+  }, [
+    continuousMode,
+    pageOffset,
+    rows.length,
+    visibleRowIndices,
+    rowVirtualizer,
+    handleSelectCell,
+    currentPageIdx,
+    selectedCell?.colIdx,
+  ]);
+
   const handleJumpToRow = () => {
     const parsed = Number.parseInt(jumpRowDraft.trim(), 10);
     if (!Number.isFinite(parsed) || parsed < 1 || totalRows === 0) return;
     const clamped = Math.min(totalRows, Math.max(1, parsed));
     const targetAbs = clamped - 1;
+    const targetCol = selectedCell?.colIdx ?? 0;
+
     if (continuousMode) {
+      const targetPageIdx = Math.floor(targetAbs / Math.max(1, pageSize));
+      const targetRowInPage = targetAbs % Math.max(1, pageSize);
       rowVirtualizer.scrollToIndex(targetAbs, { align: "center" });
-    } else {
-      const targetOffset = Math.floor(targetAbs / Math.max(1, pageSize)) * pageSize;
-      onPageChange(targetOffset);
+      if (getPageByIndex(targetPageIdx)) {
+        handleSelectCell(targetAbs, targetPageIdx, targetRowInPage, targetCol, false);
+      } else if (onFetchCachePage) {
+        void Promise.resolve(onFetchCachePage(targetPageIdx)).then((loaded) => {
+          if (loaded) {
+            handleSelectCell(targetAbs, targetPageIdx, targetRowInPage, targetCol, false);
+          }
+        });
+      }
+      return;
     }
+
+    if (targetAbs >= pageOffset && targetAbs < pageOffset + rows.length) {
+      const rowInPage = targetAbs - pageOffset;
+      const visIdx = visibleRowIndices.indexOf(rowInPage);
+      if (visIdx >= 0) {
+        rowVirtualizer.scrollToIndex(visIdx, { align: "center" });
+        handleSelectCell(targetAbs, currentPageIdx, rowInPage, targetCol, false);
+      } else {
+        useToastStore
+          .getState()
+          .pushToast(t("grid.jumpRowFilteredOut", { row: clamped }), "info", 2400);
+      }
+      return;
+    }
+
+    const targetOffset = Math.floor(targetAbs / Math.max(1, pageSize)) * pageSize;
+    pendingJumpAbsRef.current = targetAbs;
+    onPageChange(targetOffset);
   };
 
   const stepSelectedRow = (delta: -1 | 1) => {
@@ -1719,10 +1830,7 @@ export function VirtualResultGrid({
         const page = getPageByIndex(selectedCell.pageIndex);
         const row = page?.rows[selectedCell.rowInPage] ?? [];
         const eff = getEffectiveRowCells(row, selectedCell.absRowIndex);
-        const obj: Record<string, string | null> = {};
-        columns.forEach((c, idx) => {
-          obj[c.name] = eff[idx] ?? null;
-        });
+        const obj = buildRowJsonObject(columns, eff);
         copyToClipboard(JSON.stringify(obj, null, 2), "row JSON");
       } else {
         copyToClipboard(selectedCellLiveValue ?? "NULL", "cell value");
@@ -1749,43 +1857,45 @@ export function VirtualResultGrid({
     if (!navKeys.includes(e.key)) return;
     e.preventDefault();
 
-    let currentVisRow = 0;
-    let currentCol = 0;
-    if (selectedCell) {
-      currentCol = selectedCell.colIdx;
-      if (continuousMode) {
-        currentVisRow = selectedCell.absRowIndex;
-      } else {
-        const found = visibleRowIndices.indexOf(selectedCell.rowInPage);
-        currentVisRow = found >= 0 ? found : 0;
-      }
-    }
+    let nextVisRow = 0;
+    let nextCol = 0;
 
-    let nextVisRow = currentVisRow;
-    let nextCol = currentCol;
+    if (!selectedCell) {
+      // On an unselected grid, ArrowDown / ArrowRight / ArrowUp / ArrowLeft / Tab / Home
+      // focus the first cell (row 0, col 0); End focuses row 0, last column.
+      nextVisRow = 0;
+      nextCol = e.key === "End" ? columns.length - 1 : 0;
+    } else {
+      const currentCol = selectedCell.colIdx;
+      const currentVisRow = continuousMode
+        ? selectedCell.absRowIndex
+        : Math.max(0, visibleRowIndices.indexOf(selectedCell.rowInPage));
+      nextVisRow = currentVisRow;
+      nextCol = currentCol;
 
-    if (e.key === "ArrowDown") {
-      nextVisRow = Math.min(maxVisRow, currentVisRow + 1);
-    } else if (e.key === "ArrowUp") {
-      nextVisRow = Math.max(0, currentVisRow - 1);
-    } else if (e.key === "ArrowRight" || (e.key === "Tab" && !e.shiftKey)) {
-      if (currentCol + 1 < columns.length) {
-        nextCol = currentCol + 1;
-      } else if (e.key === "Tab" && currentVisRow + 1 <= maxVisRow) {
-        nextVisRow = currentVisRow + 1;
+      if (e.key === "ArrowDown") {
+        nextVisRow = Math.min(maxVisRow, currentVisRow + 1);
+      } else if (e.key === "ArrowUp") {
+        nextVisRow = Math.max(0, currentVisRow - 1);
+      } else if (e.key === "ArrowRight" || (e.key === "Tab" && !e.shiftKey)) {
+        if (currentCol + 1 < columns.length) {
+          nextCol = currentCol + 1;
+        } else if (e.key === "Tab" && currentVisRow + 1 <= maxVisRow) {
+          nextVisRow = currentVisRow + 1;
+          nextCol = 0;
+        }
+      } else if (e.key === "ArrowLeft" || (e.key === "Tab" && e.shiftKey)) {
+        if (currentCol - 1 >= 0) {
+          nextCol = currentCol - 1;
+        } else if (e.key === "Tab" && currentVisRow - 1 >= 0) {
+          nextVisRow = currentVisRow - 1;
+          nextCol = columns.length - 1;
+        }
+      } else if (e.key === "Home") {
         nextCol = 0;
-      }
-    } else if (e.key === "ArrowLeft" || (e.key === "Tab" && e.shiftKey)) {
-      if (currentCol - 1 >= 0) {
-        nextCol = currentCol - 1;
-      } else if (e.key === "Tab" && currentVisRow - 1 >= 0) {
-        nextVisRow = currentVisRow - 1;
+      } else if (e.key === "End") {
         nextCol = columns.length - 1;
       }
-    } else if (e.key === "Home") {
-      nextCol = 0;
-    } else if (e.key === "End") {
-      nextCol = columns.length - 1;
     }
 
     rowVirtualizer.scrollToIndex(nextVisRow, { align: "auto" });
@@ -1852,10 +1962,10 @@ export function VirtualResultGrid({
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-1.5 text-sm text-[var(--text-primary)]">
         <p className="font-medium text-[var(--env-dev)]">
-          Statement completed ({meta.rows_affected ?? 0} rows affected)
+          {t("grid.statementCompleted", { count: meta.rows_affected ?? 0 })}
         </p>
         <p className="font-mono text-xs tabular-nums text-[var(--text-muted)]">
-          Elapsed: {meta.elapsed_ms} ms
+          {t("grid.elapsedMs", { ms: meta.elapsed_ms })}
         </p>
       </div>
     );
@@ -1908,6 +2018,12 @@ export function VirtualResultGrid({
     const initial: Record<string, string | null> = {};
     for (const col of columns) initial[col.name] = null;
     stageRowInsert(initial);
+    // Switch back to Table view automatically so the newly staged row is immediately visible
+    if (viewMode !== "table") setViewMode("table");
+    if (transposed) setTransposed(false);
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
   };
 
   const handleDuplicateSelectedRow = () => {
@@ -1921,6 +2037,11 @@ export function VirtualResultGrid({
       map[col.name] = effRow[idx] ?? null;
     });
     duplicateRowAsInsert(map, pkResolution.hasVerifiedPk ? pkColNames : []);
+    if (viewMode !== "table") setViewMode("table");
+    if (transposed) setTransposed(false);
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
     useToastStore.getState().pushToast("Duplicated row into staged inserts", "info", 2200);
   };
 
@@ -2070,9 +2191,39 @@ export function VirtualResultGrid({
             </button>
           )}
 
-          <span className="font-mono text-[11px] tabular-nums text-[var(--text-primary)]">
-            Rows {pageStart}–{pageEnd} of {totalRows.toLocaleString()}
+          <span
+            data-testid="grid-row-summary"
+            className="font-mono text-[11px] tabular-nums text-[var(--text-primary)]"
+          >
+            {quickFilter.trim().length > 0
+              ? isPartialPage
+                ? t("grid.rowsFilteredPage", {
+                    matched: visibleRowIndices.length.toLocaleString(),
+                    loaded: rows.length.toLocaleString(),
+                    total: totalRows.toLocaleString(),
+                  })
+                : t("grid.rowsFilteredSingle", {
+                    matched: visibleRowIndices.length.toLocaleString(),
+                    total: totalRows.toLocaleString(),
+                  })
+              : t("grid.rowsRange", {
+                  start: pageStart,
+                  end: pageEnd,
+                  total: totalRows.toLocaleString(),
+                })}
           </span>
+          {isLocalTransformActive && isPartialPage ? (
+            <span
+              data-testid="grid-page-local-scope-badge"
+              title={t("grid.pageOnlyScopeTitle", {
+                loaded: rows.length.toLocaleString(),
+                total: totalRows.toLocaleString(),
+              })}
+              className="inline-flex items-center rounded-full border border-[var(--env-staging)]/40 bg-[var(--env-staging-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--env-staging)]"
+            >
+              {t("grid.pageOnlyScope")}
+            </span>
+          ) : null}
           <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
             {meta.elapsed_ms} ms
           </span>
@@ -2109,7 +2260,9 @@ export function VirtualResultGrid({
             aria-label="Filter grid rows"
             value={quickFilter}
             onChange={(e) => setQuickFilter(e.target.value)}
-            placeholder={isPartialPage ? t("grid.filterPlaceholder") : "Filter rows…"}
+            placeholder={
+              isPartialPage ? t("grid.filterPlaceholder") : t("grid.filterRowsPlaceholder")
+            }
             className="w-32 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
           />
 
@@ -2123,7 +2276,7 @@ export function VirtualResultGrid({
                   : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               }`}
             >
-              Visual Filter
+              {t("grid.visualFilter")}
             </button>
           ) : null}
 
@@ -2141,7 +2294,7 @@ export function VirtualResultGrid({
               }`}
             >
               <IconSparkles size={11} />
-              <span>AI Filter</span>
+              <span>{t("grid.aiFilter")}</span>
             </button>
           ) : null}
 
@@ -2153,7 +2306,7 @@ export function VirtualResultGrid({
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--env-dev)]/40 bg-[var(--env-dev-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--env-dev)] hover:opacity-90"
               >
                 <IconPlus size={11} />
-                + Add Row
+                {t("grid.addRow")}
               </button>
               {selectedCell && (
                 <button
@@ -2169,9 +2322,21 @@ export function VirtualResultGrid({
                 type="text"
                 aria-label="Grid target table"
                 list="cairn-grid-tables"
-                value={tableName}
-                onChange={(e) => setTableName(e.target.value)}
-                title="Target table for staged edits & SQL export"
+                value={tableNameDraft}
+                onChange={(e) => setTableNameDraft(e.target.value)}
+                onBlur={commitTableNameDraft}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitTableNameDraft();
+                    e.currentTarget.blur();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    setTableNameDraft(tableName);
+                    e.currentTarget.blur();
+                  }
+                }}
+                title="Target table for staged edits & SQL export (Enter to apply)"
                 className="w-28 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
               />
               <datalist id="cairn-grid-tables">
@@ -2189,7 +2354,7 @@ export function VirtualResultGrid({
             <button
               type="button"
               data-testid="grid-record-inspector-btn"
-              aria-label="Inspect Row"
+              aria-label={t("grid.inspectRow")}
               title="Inspect selected row vertically"
               onClick={handleOpenRecordInspectorFromToolbar}
               className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] transition ${
@@ -2199,7 +2364,7 @@ export function VirtualResultGrid({
               }`}
             >
               <IconList size={12} />
-              <span className="hidden lg:inline">Inspect Row</span>
+              <span className="hidden lg:inline">{t("grid.inspectRow")}</span>
             </button>
           ) : null}
 
@@ -2224,7 +2389,7 @@ export function VirtualResultGrid({
             >
               {viewMode === "chart" ? <IconTable size={12} /> : <IconBarChart size={12} />}
               <span className="hidden lg:inline">
-                {viewMode === "chart" ? "Table" : "Chart"}
+                {viewMode === "chart" ? t("grid.viewTable") : t("grid.viewChart")}
               </span>
             </button>
           ) : null}
@@ -2313,7 +2478,7 @@ export function VirtualResultGrid({
               <div className="space-y-1 px-1.5 text-xs">
                 <div className="flex items-center justify-between gap-2 px-2 py-1">
                   <span className="text-[10px] font-semibold tracking-wide text-[var(--text-muted)] uppercase">
-                    Scope
+                    {t("grid.exportScope")}
                   </span>
                   <select
                     aria-label="Export scope"
@@ -2321,16 +2486,18 @@ export function VirtualResultGrid({
                     onChange={(e) => setExportScope(e.target.value as "page" | "all")}
                     className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[10px]"
                   >
-                    <option value="page">Page ({rows.length})</option>
+                    <option value="page">
+                      {t("grid.exportScopePage", { count: rows.length })}
+                    </option>
                     <option value="all" disabled={Boolean(meta.is_streaming)}>
-                      All ({totalRows.toLocaleString()})
+                      {t("grid.exportScopeAll", { count: totalRows.toLocaleString() })}
                       {meta.is_streaming ? ` — ${t("grid.streaming")}` : ""}
                     </option>
                   </select>
                 </div>
 
                 <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
-                  <span>Safe CSV (Formula Guard)</span>
+                  <span>{t("grid.safeCsvGuard")}</span>
                   <input
                     type="checkbox"
                     aria-label="CSV Formula Guard"
@@ -2390,7 +2557,7 @@ export function VirtualResultGrid({
                           }}
                           className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 text-[10px] font-medium uppercase hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                         >
-                          Save .{fmt}
+                          {t("grid.saveExt", { ext: fmt })}
                         </button>
                       ))}
                     </div>
@@ -2427,7 +2594,7 @@ export function VirtualResultGrid({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") handleJumpToRow();
                 }}
-                placeholder="Row #"
+                placeholder={t("grid.jumpToRowPlaceholder")}
                 className="w-16 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] tabular-nums"
               />
             </div>
@@ -2490,7 +2657,7 @@ export function VirtualResultGrid({
         >
           <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--accent)]">
             <IconSparkles size={11} />
-            <span>AI Filter</span>
+            <span>{t("grid.aiFilter")}</span>
           </span>
           <input
             type="text"
@@ -2504,7 +2671,7 @@ export function VirtualResultGrid({
                 setAiFilterOpen(false);
               }
             }}
-            placeholder="Describe filter or sort (e.g. orders over 500 sorted newest first)…"
+            placeholder={t("grid.aiFilterPlaceholder")}
             className="min-w-[200px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
           />
           <button
@@ -2513,7 +2680,7 @@ export function VirtualResultGrid({
             disabled={!aiFilterDraft.trim()}
             className="rounded-lg bg-[var(--accent-solid)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)] disabled:opacity-45"
           >
-            Draft Filter SQL
+            {t("grid.aiFilterSubmit")}
           </button>
           <button
             type="button"
@@ -2530,7 +2697,9 @@ export function VirtualResultGrid({
       {visualBarOpen && onRunVisualSql ? (
         <div className="space-y-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-[var(--text-primary)]">Visual Query Builder:</span>
+            <span className="font-semibold text-[var(--text-primary)]">
+              {t("grid.visualQueryBuilder")}
+            </span>
             <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[10px]">
               {(["AND", "OR"] as const).map((comb) => (
                 <button
@@ -2842,7 +3011,7 @@ export function VirtualResultGrid({
 
       {isLoading ? (
         <div className="border-b border-[var(--accent)]/30 bg-[var(--accent-soft)] px-3 py-1 text-[11px] text-[var(--accent)]">
-          Loading Apache Arrow result page…
+          {t("grid.loadingPage")}
         </div>
       ) : null}
 
@@ -2863,7 +3032,10 @@ export function VirtualResultGrid({
           >
             {visibleRowIndices.length > 50 ? (
               <div className="sticky left-0 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-1 font-sans text-[11px] text-[var(--text-muted)]">
-                Showing first 50 of {visibleRowIndices.length.toLocaleString()} loaded rows in Transpose view.
+                {t("grid.transposeTruncated", {
+                  shown: 50,
+                  total: visibleRowIndices.length.toLocaleString(),
+                })}
               </div>
             ) : null}
             <table className="w-max min-w-full border-collapse">
@@ -3228,8 +3400,8 @@ export function VirtualResultGrid({
             ) : (
               <div className="p-8 text-center text-xs text-[var(--text-muted)]">
                 {quickFilter.trim()
-                  ? "No rows match filter on this page."
-                  : "Result set has 0 rows."}
+                  ? t("grid.noMatchingRows")
+                  : t("grid.emptyResultSet")}
               </div>
             )}
           </div>
@@ -3295,7 +3467,7 @@ export function VirtualResultGrid({
                     onClick={() => setSelectedCell(null)}
                     className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-sans text-[10px] hover:bg-[var(--bg-hover)]"
                   >
-                    Close
+                    {t("common.close")}
                   </button>
                 </div>
               </div>
@@ -3445,7 +3617,7 @@ export function VirtualResultGrid({
                         }}
                         className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-sans text-[10px] hover:bg-[var(--bg-hover)]"
                       >
-                        Copy Cell
+                        {t("grid.copyCell")}
                       </button>
                       <button
                         type="button"
@@ -3453,15 +3625,12 @@ export function VirtualResultGrid({
                           const page = getPageByIndex(selectedCell.pageIndex);
                           const row = page?.rows[selectedCell.rowInPage] ?? [];
                           const eff = getEffectiveRowCells(row, selectedCell.absRowIndex);
-                          const obj: Record<string, string | null> = {};
-                          columns.forEach((c, idx) => {
-                            obj[c.name] = eff[idx] ?? null;
-                          });
+                          const obj = buildRowJsonObject(columns, eff);
                           copyToClipboard(JSON.stringify(obj, null, 2), "row JSON");
                         }}
                         className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-sans text-[10px] hover:bg-[var(--bg-hover)]"
                       >
-                        Copy Row
+                        {t("grid.copyRow")}
                       </button>
                     </div>
                   </div>
@@ -3481,13 +3650,13 @@ export function VirtualResultGrid({
                   {!readOnly ? (
                     selectedCell.rawBytes ? (
                       <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2 font-sans text-[11px] text-[var(--text-muted)]">
-                        Binary blob (read-only) — switch to the HEX tab above to inspect or copy raw bytes.
+                        {t("grid.binaryReadOnlyHint")}
                       </div>
                     ) : (
                       <div className="mt-2.5 space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
                         <div className="flex items-center justify-between font-sans">
                           <label className="text-[10px] font-medium uppercase text-[var(--text-muted)]">
-                            Stage Cell Edit
+                            {t("grid.stageCellEdit")}
                           </label>
                           <label className="flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-secondary)]">
                             <input
@@ -3531,7 +3700,7 @@ export function VirtualResultGrid({
                             }}
                             className="flex-1 rounded-lg bg-[var(--accent-solid)] px-2 py-1.5 text-xs font-semibold text-[var(--accent-fg)] hover:bg-[var(--accent-solid-hover)]"
                           >
-                            Stage Change (Local Buffer)
+                            {t("grid.stageChange")}
                           </button>
                           {selectedStaged ? (
                             <button
@@ -3541,7 +3710,7 @@ export function VirtualResultGrid({
                               }
                               className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
                             >
-                              Revert
+                              {t("grid.revert")}
                             </button>
                           ) : null}
                         </div>
@@ -3565,21 +3734,21 @@ export function VirtualResultGrid({
         >
           <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
             <span>
-              Count:{" "}
+              {t("grid.statsCount")}{" "}
               <strong className="font-semibold text-[var(--text-primary)]">
                 {selectionStats.count.toLocaleString("en-US")}
               </strong>
             </span>
             {selectionStats.nullCount > 0 ? (
               <span>
-                Nulls:{" "}
+                {t("grid.statsNulls")}{" "}
                 <strong className="font-semibold text-[var(--text-primary)]">
                   {selectionStats.nullCount.toLocaleString("en-US")}
                 </strong>
               </span>
             ) : null}
             <span>
-              Distinct:{" "}
+              {t("grid.statsDistinct")}{" "}
               <strong className="font-semibold text-[var(--text-primary)]">
                 {selectionStats.distinctCount.toLocaleString("en-US")}
               </strong>
@@ -3591,25 +3760,25 @@ export function VirtualResultGrid({
             selectionStats.max !== null ? (
               <>
                 <span className="border-l border-[var(--border-subtle)] pl-3">
-                  Sum:{" "}
+                  {t("grid.statsSum")}{" "}
                   <strong className="font-semibold text-[var(--accent)]">
                     {formatAggregateNumber(selectionStats.sum)}
                   </strong>
                 </span>
                 <span>
-                  Avg:{" "}
+                  {t("grid.statsAvg")}{" "}
                   <strong className="font-semibold text-[var(--text-primary)]">
                     {formatAggregateNumber(selectionStats.avg)}
                   </strong>
                 </span>
                 <span>
-                  Min:{" "}
+                  {t("grid.statsMin")}{" "}
                   <strong className="font-semibold text-[var(--text-primary)]">
                     {formatAggregateNumber(selectionStats.min)}
                   </strong>
                 </span>
                 <span>
-                  Max:{" "}
+                  {t("grid.statsMax")}{" "}
                   <strong className="font-semibold text-[var(--text-primary)]">
                     {formatAggregateNumber(selectionStats.max)}
                   </strong>
@@ -3625,7 +3794,7 @@ export function VirtualResultGrid({
               className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-hover)]"
             >
               <IconCopy size={10} />
-              <span>Copy Stats</span>
+              <span>{t("grid.copyStats")}</span>
             </button>
             <button
               type="button"

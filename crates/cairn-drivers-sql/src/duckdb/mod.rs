@@ -221,6 +221,80 @@ impl DuckArrowKind {
     }
 }
 
+fn arrow_type_from_duckdb_type(duck_type: &str) -> DataType {
+    let upper = duck_type.trim().to_ascii_uppercase();
+    let base = upper.split('(').next().unwrap_or(&upper).trim();
+    match base {
+        "BOOLEAN" | "BOOL" => DataType::Boolean,
+        "TINYINT" | "INT1" | "SMALLINT" | "INT2" | "SHORT" | "INTEGER" | "INT4" | "INT"
+        | "SIGNED" | "BIGINT" | "INT8" | "LONG" => DataType::Int64,
+        "FLOAT" | "FLOAT4" | "REAL" | "DOUBLE" | "FLOAT8" => DataType::Float64,
+        _ => DataType::Utf8,
+    }
+}
+
+/// Extract column metadata embedded in an HTTP JSON response envelope such as
+/// `{"columns":[{"name":"id","type":"INTEGER"}],"rows":[]}` or `{"meta":[...],"data":[]}`
+/// so 0-row HTTP responses preserve column names and types without an extra round-trip.
+fn extract_columns_from_json_metadata(raw: &str) -> Option<(Arc<Schema>, Vec<ColumnSummary>)> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = val.as_object()?;
+    let meta_arr = obj
+        .get("columns")
+        .or_else(|| obj.get("meta"))
+        .and_then(serde_json::Value::as_array)?;
+    if meta_arr.is_empty() {
+        return None;
+    }
+
+    let mut fields = Vec::with_capacity(meta_arr.len());
+    let mut summaries = Vec::with_capacity(meta_arr.len());
+    for (idx, item) in meta_arr.iter().enumerate() {
+        let (name, dtype, nullable) = match item {
+            serde_json::Value::String(s) => (s.clone(), "VARCHAR".to_string(), true),
+            serde_json::Value::Object(m) => {
+                let name = m
+                    .get("name")
+                    .or_else(|| m.get("column_name"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("col_{idx}"));
+                let dtype = m
+                    .get("type")
+                    .or_else(|| m.get("column_type"))
+                    .or_else(|| m.get("data_type"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "VARCHAR".to_string());
+                let nullable = m
+                    .get("nullable")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                (name, dtype, nullable)
+            }
+            _ => continue,
+        };
+        fields.push(Field::new(
+            &name,
+            arrow_type_from_duckdb_type(&dtype),
+            nullable,
+        ));
+        summaries.push(ColumnSummary {
+            name,
+            data_type: dtype,
+            nullable,
+        });
+    }
+
+    if fields.is_empty() {
+        None
+    } else {
+        Some((Arc::new(Schema::new(fields)), summaries))
+    }
+}
+
 /// Parse DuckDB JSON output (single JSON array, concatenated multi-line JSON arrays from
 /// multi-statement scripts like `BEGIN; ...; SELECT ...; COMMIT;`, `{"data":[...]}`,
 /// `{"rows":[...]}`, or NDJSON lines of objects) into a vector of JSON row maps.
@@ -984,9 +1058,15 @@ impl DuckDbDriver {
         let (columns, handle) = match (layout, writer) {
             (Some((_, cols, _, _)), Some(w)) => (cols, w.finish()?),
             _ => {
-                let empty_schema = Arc::new(Schema::empty());
-                let w = ArrowPageWriter::create(&self.spill_dir, empty_schema)?;
-                (Vec::new(), w.finish()?)
+                let (schema, cols) = if is_read {
+                    self.describe_zero_row_query_schema(sql, enforce_ro, cancel)
+                        .await
+                        .unwrap_or_else(|| (Arc::new(Schema::empty()), Vec::new()))
+                } else {
+                    (Arc::new(Schema::empty()), Vec::new())
+                };
+                let w = ArrowPageWriter::create(&self.spill_dir, schema)?;
+                (cols, w.finish()?)
             }
         };
 
@@ -995,6 +1075,62 @@ impl DuckDbDriver {
             columns,
             elapsed_ms,
         })
+    }
+
+    /// Resolve column metadata for a 0-row `SELECT`/`WITH`/`VALUES`/`FROM`/`TABLE` query
+    /// via DuckDB `DESCRIBE <query>` so empty result sets preserve column names and types.
+    async fn describe_zero_row_query_schema(
+        &self,
+        sql: &str,
+        enforce_ro: bool,
+        cancel: &CancellationToken,
+    ) -> Option<(Arc<Schema>, Vec<ColumnSummary>)> {
+        let stmts = split_statements(sql, SqlDialect::DuckDb);
+        let last_read = stmts.iter().rev().find(|s| s.kind == StatementKind::Read)?;
+        let kw = last_read.first_keyword.as_deref()?.to_ascii_uppercase();
+        if !matches!(
+            kw.as_str(),
+            "SELECT" | "WITH" | "VALUES" | "FROM" | "TABLE" | "PIVOT" | "UNPIVOT"
+        ) {
+            return None;
+        }
+        let clean = last_read.raw_slice.trim().trim_end_matches(';').trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let desc_sql = format!("DESCRIBE {clean}");
+        let desc_rows = self.query_rows(&desc_sql, enforce_ro, cancel).await.ok()?;
+        if desc_rows.is_empty() {
+            return None;
+        }
+
+        let mut fields = Vec::with_capacity(desc_rows.len());
+        let mut summaries = Vec::with_capacity(desc_rows.len());
+        for row in desc_rows {
+            let Some(name) = Self::json_row_str(&row, &["column_name", "Field", "name"]) else {
+                continue;
+            };
+            let dtype = Self::json_row_str(&row, &["column_type", "Type", "type"])
+                .unwrap_or_else(|| "VARCHAR".to_string());
+            let nullable = Self::json_row_str(&row, &["null", "Null"])
+                .map(|s| !s.eq_ignore_ascii_case("NO") && !s.eq_ignore_ascii_case("FALSE"))
+                .unwrap_or(true);
+            fields.push(Field::new(
+                &name,
+                arrow_type_from_duckdb_type(&dtype),
+                nullable,
+            ));
+            summaries.push(ColumnSummary {
+                name,
+                data_type: dtype,
+                nullable,
+            });
+        }
+        if fields.is_empty() {
+            None
+        } else {
+            Some((Arc::new(Schema::new(fields)), summaries))
+        }
     }
 
     async fn query_rows(
@@ -1338,16 +1474,28 @@ impl RelationalDriver for DuckDbDriver {
             }
         }
 
-        let (schema, columns, full_batch) = duckdb_json_rows_to_arrow(&rows)?;
-        let mut writer = ArrowPageWriter::create(&self.spill_dir, Arc::clone(&schema))?;
-        let total = full_batch.num_rows();
-        let mut offset = 0usize;
-        while offset < total {
-            let len = (total - offset).min(STREAM_BATCH_ROWS);
-            writer.write_batch(&full_batch.slice(offset, len))?;
-            offset += len;
-        }
-        let handle = writer.finish()?;
+        let (schema, columns, handle) = if rows.is_empty() && is_read {
+            let (meta_schema, meta_cols) = extract_columns_from_json_metadata(&raw)
+                .or(self
+                    .describe_zero_row_query_schema(sql, effective_ro, &req_cancel)
+                    .await)
+                .unwrap_or_else(|| (Arc::new(Schema::empty()), Vec::new()));
+            let w = ArrowPageWriter::create(&self.spill_dir, Arc::clone(&meta_schema))?;
+            (meta_schema, meta_cols, w.finish()?)
+        } else {
+            let (schema, columns, full_batch) = duckdb_json_rows_to_arrow(&rows)?;
+            let mut writer = ArrowPageWriter::create(&self.spill_dir, Arc::clone(&schema))?;
+            let total = full_batch.num_rows();
+            let mut offset = 0usize;
+            while offset < total {
+                let len = (total - offset).min(STREAM_BATCH_ROWS);
+                writer.write_batch(&full_batch.slice(offset, len))?;
+                offset += len;
+            }
+            let handle = writer.finish()?;
+            (schema, columns, handle)
+        };
+        let _ = schema;
 
         Ok(RelationalExecutionOutcome::ResultSet {
             handle,
@@ -1440,5 +1588,218 @@ impl RelationalDriver for DuckDbDriver {
             SqlDialect::DuckDb,
             analyze,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_core::EnvironmentTag;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn duckdb_http_zero_row_select_preserves_columns_via_describe_and_metadata() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_len: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let sql = String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                        .trim()
+                        .to_string();
+
+                    let body = if sql.contains("version()") {
+                        r#"[{"version":"v1.1.3"}]"#.to_string()
+                    } else if sql.starts_with("DESCRIBE ") {
+                        serde_json::json!([
+                            {"column_name": "id", "column_type": "INTEGER", "null": "NO"},
+                            {"column_name": "name", "column_type": "VARCHAR", "null": "YES"},
+                            {"column_name": "active", "column_type": "BOOLEAN", "null": "YES"},
+                            {"column_name": "score", "column_type": "DOUBLE", "null": "YES"}
+                        ])
+                        .to_string()
+                    } else if sql.contains("WITH_META_ENVELOPE") {
+                        serde_json::json!({
+                            "columns": [
+                                {"name": "k", "type": "BIGINT", "nullable": false},
+                                {"name": "v", "type": "VARCHAR", "nullable": true}
+                            ],
+                            "rows": []
+                        })
+                        .to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let spill = std::env::temp_dir().join(format!("cairn-duck-0row-http-{}", Uuid::new_v4()));
+        let driver = DuckDbDriver::connect(DuckDbConnectOptions {
+            endpoint_url: Some(format!("http://127.0.0.1:{port}")),
+            read_only: true,
+            spill_dir: Some(spill),
+            ..DuckDbConnectOptions::default()
+        })
+        .await
+        .unwrap();
+
+        let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, true);
+
+        // 1. 0-row SELECT returning `[]` falls back to DESCRIBE and preserves all 4 columns + types
+        let out = driver
+            .execute_query(
+                &ctx,
+                "SELECT 1 AS id, 'a' AS name, true AS active, 1.5 AS score WHERE 1 = 0",
+            )
+            .await
+            .unwrap();
+        let RelationalExecutionOutcome::ResultSet {
+            handle, columns, ..
+        } = out
+        else {
+            panic!("expected ResultSet");
+        };
+        assert_eq!(handle.total_rows, 0);
+        assert_eq!(columns.len(), 4);
+        assert_eq!(columns[0].name, "id");
+        assert_eq!(columns[0].data_type, "INTEGER");
+        assert!(!columns[0].nullable);
+        assert_eq!(columns[1].name, "name");
+        assert_eq!(columns[2].name, "active");
+        assert_eq!(columns[3].name, "score");
+        assert_eq!(handle.schema.fields().len(), 4);
+        assert_eq!(handle.schema.field(0).data_type(), &DataType::Int64);
+        assert_eq!(handle.schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(handle.schema.field(2).data_type(), &DataType::Boolean);
+        assert_eq!(handle.schema.field(3).data_type(), &DataType::Float64);
+
+        // 2. 0-row SELECT with inline JSON metadata envelope preserves columns directly
+        let out2 = driver
+            .execute_query(&ctx, "SELECT k, v FROM t WHERE 1 = 0 -- WITH_META_ENVELOPE")
+            .await
+            .unwrap();
+        let RelationalExecutionOutcome::ResultSet {
+            handle: h2,
+            columns: c2,
+            ..
+        } = out2
+        else {
+            panic!("expected ResultSet");
+        };
+        assert_eq!(h2.total_rows, 0);
+        assert_eq!(c2.len(), 2);
+        assert_eq!(c2[0].name, "k");
+        assert_eq!(c2[1].name, "v");
+        assert_eq!(h2.schema.field(0).data_type(), &DataType::Int64);
+
+        driver.disconnect().await.unwrap();
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn duckdb_local_cli_streaming_zero_row_select_preserves_columns() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("cairn-duck-0row-cli-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-duckdb.sh");
+        let body = r#"#!/bin/sh
+# Last argument is SQL passed after -c
+for arg in "$@"; do sql="$arg"; done
+case "$sql" in
+  *"version()"*)
+    printf '[{"version":"v1.1.3"}]\n'
+    ;;
+  "DESCRIBE "*)
+    printf '[{"column_name":"user_id","column_type":"BIGINT","null":"NO"},{"column_name":"email","column_type":"VARCHAR","null":"YES"}]\n'
+    ;;
+  *)
+    # 0-row SELECT emits empty stdout under -jsonlines
+    :
+    ;;
+esac
+"#;
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let driver = DuckDbDriver::connect(DuckDbConnectOptions {
+            file_path: Some(":memory:".to_string()),
+            cli_path: Some(script.to_string_lossy().into_owned()),
+            read_only: true,
+            spill_dir: Some(dir.join("spill")),
+            ..DuckDbConnectOptions::default()
+        })
+        .await
+        .unwrap();
+
+        let ctx = ExecutionContext::new(Uuid::new_v4(), EnvironmentTag::Development, true);
+        let out = driver
+            .execute_query(&ctx, "SELECT 1 AS user_id, 'a@b.c' AS email WHERE 1 = 0")
+            .await
+            .unwrap();
+        let RelationalExecutionOutcome::ResultSet {
+            handle, columns, ..
+        } = out
+        else {
+            panic!("expected ResultSet");
+        };
+        assert_eq!(handle.total_rows, 0);
+        assert_eq!(columns.len(), 2);
+        assert_eq!(columns[0].name, "user_id");
+        assert_eq!(columns[0].data_type, "BIGINT");
+        assert_eq!(columns[1].name, "email");
+        assert_eq!(columns[1].data_type, "VARCHAR");
+        assert_eq!(handle.schema.fields().len(), 2);
+        assert_eq!(handle.schema.field(0).data_type(), &DataType::Int64);
+        assert_eq!(handle.schema.field(1).data_type(), &DataType::Utf8);
+
+        driver.disconnect().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

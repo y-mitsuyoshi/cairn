@@ -8,6 +8,12 @@ import {
   HOMEBREW_INSTALL_CMD,
   MACOS_CURL_INSTALL_CMD,
   MACOS_XATTR_CMD,
+  fetchDownloadsManifest,
+  getSafeChecksumsHref,
+  getSafeDownloadHref,
+  getSafeExternalHttpsUrl,
+  isSafeManifestUrl,
+  sanitizeManifest,
   type DownloadsManifest,
 } from "../lib/downloads";
 
@@ -702,9 +708,9 @@ describe("cairn Landing Page (App.tsx)", () => {
     }
   });
 
-  it("ships up-to-date v0.3.0 FALLBACK_MANIFEST with Microsoft Store URL and preserves OS badge for Linux/macOS", () => {
-    expect(FALLBACK_MANIFEST.version).toBe("0.3.0");
-    expect(FALLBACK_MANIFEST.tag).toBe("v0.3.0");
+  it("ships up-to-date v0.3.1 FALLBACK_MANIFEST with Microsoft Store URL and preserves OS badge for Linux/macOS", () => {
+    expect(FALLBACK_MANIFEST.version).toBe("0.3.1");
+    expect(FALLBACK_MANIFEST.tag).toBe("v0.3.1");
     expect(FALLBACK_MANIFEST.microsoftStoreUrl).toBe(
       "https://apps.microsoft.com/detail/9NBF1X9TBDKD",
     );
@@ -724,5 +730,144 @@ describe("cairn Landing Page (App.tsx)", () => {
     const downloadsSection = container.querySelector("#downloads");
     expect(downloadsSection?.textContent).toContain("For your OS");
     expect(downloadsSection?.textContent).toContain("Debian / Ubuntu (.deb)");
+  });
+
+  it("validates manifest URLs strictly and never renders unsafe href schemes in the DOM", async () => {
+    // Direct URL validator unit checks
+    expect(isSafeManifestUrl("https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.3.0")).toBe(
+      true,
+    );
+    expect(isSafeManifestUrl("/download/cairn-windows-x64-setup.exe")).toBe(true);
+    expect(isSafeManifestUrl("/download/cairn-macos-arm64.dmg?channel=beta")).toBe(true);
+    expect(
+      isSafeManifestUrl("/SHA256SUMS.txt", { allowChecksumsRelative: true }),
+    ).toBe(true);
+
+    const dangerousUrls = [
+      "javascript:alert(1)",
+      "JAVASCRIPT:alert(1)",
+      " \tjavascript:alert(1)",
+      "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+      "http://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.0/cairn-windows-x64-setup.exe",
+      "//evil.example/cairn-windows-x64-setup.exe",
+      "https://user:pass@evil.example/cairn-windows-x64-setup.exe",
+      "vbscript:msgbox(1)",
+      "file:///etc/passwd",
+      "/download/../etc/passwd",
+      "/download/cairn-windows-x64-setup.exe?channel=evil",
+      "/not-download/payload.exe",
+    ];
+    for (const bad of dangerousUrls) {
+      expect(isSafeManifestUrl(bad), `isSafeManifestUrl should reject ${bad}`).toBe(false);
+      expect(
+        getSafeDownloadHref(bad, "cairn-windows-x64-setup.exe"),
+        `getSafeDownloadHref fallback for ${bad}`,
+      ).toBe("/download/cairn-windows-x64-setup.exe");
+      expect(getSafeChecksumsHref(bad), `getSafeChecksumsHref fallback for ${bad}`).toBe(
+        "/SHA256SUMS.txt",
+      );
+      expect(
+        getSafeExternalHttpsUrl(bad, "https://github.com/y-mitsuyoshi/cairn/releases"),
+        `getSafeExternalHttpsUrl fallback for ${bad}`,
+      ).toBe("https://github.com/y-mitsuyoshi/cairn/releases");
+    }
+
+    // Build a poisoned manifest with every dangerous URL class
+    const poisonedManifest: DownloadsManifest = {
+      ...FALLBACK_MANIFEST,
+      repository: "evil/../../escape",
+      releaseNotesUrl: "javascript:alert('notes')",
+      checksumsUrl: "data:text/html,<script>alert(1)</script>",
+      microsoftStoreUrl: "http://apps.microsoft.com/detail/insecure",
+      platforms: {
+        "windows-x64-nsis": {
+          ...FALLBACK_MANIFEST.platforms["windows-x64-nsis"]!,
+          url: "javascript:alert('nsis')",
+          versionedUrl: "//evil.example/cairn-windows-x64-setup.exe",
+        },
+        "windows-x64-msi": {
+          ...FALLBACK_MANIFEST.platforms["windows-x64-msi"]!,
+          url: "//evil.example/cairn-windows-x64.msi",
+        },
+        "macos-arm64-dmg": {
+          ...FALLBACK_MANIFEST.platforms["macos-arm64-dmg"]!,
+          url: "http://evil.example/cairn-macos-arm64.dmg",
+        },
+        "linux-x64-deb": {
+          ...FALLBACK_MANIFEST.platforms["linux-x64-deb"]!,
+          url: "data:application/octet-stream,evil",
+        },
+        "linux-x64-appimage": {
+          ...FALLBACK_MANIFEST.platforms["linux-x64-appimage"]!,
+          url: "vbscript:evil",
+        },
+      },
+    };
+
+    const sanitized = sanitizeManifest(poisonedManifest);
+    expect(sanitized.repository).toBe("y-mitsuyoshi/cairn");
+    expect(sanitized.releaseNotesUrl).toBe("https://github.com/y-mitsuyoshi/cairn/releases");
+    expect(sanitized.checksumsUrl).toBe("/SHA256SUMS.txt");
+    expect(sanitized.microsoftStoreUrl).toBeUndefined();
+    expect(sanitized.platforms["windows-x64-nsis"]?.url).toBe(
+      "/download/cairn-windows-x64-setup.exe",
+    );
+
+    // Render poisoned manifest directly (bypassing fetchDownloadsManifest) to verify render-time defense-in-depth
+    act(() => {
+      root.render(
+        <App
+          key="poisoned-render"
+          initialLocale="en"
+          initialTheme="light"
+          initialOs="windows"
+          initialManifest={poisonedManifest}
+          skipManifestFetch
+        />,
+      );
+    });
+
+    const anchors = Array.from(container.querySelectorAll<HTMLAnchorElement>("a[href]"));
+    expect(anchors.length).toBeGreaterThan(5);
+    for (const anchor of anchors) {
+      const href = anchor.getAttribute("href") ?? "";
+      const isAllowed =
+        href.startsWith("#") ||
+        href.startsWith("/download/") ||
+        href === "/SHA256SUMS.txt" ||
+        href === "/install.sh" ||
+        href.startsWith("https://");
+      expect(isAllowed, `rendered unsafe anchor href="${href}"`).toBe(true);
+      expect(href.toLowerCase()).not.toContain("javascript:");
+      expect(href.toLowerCase()).not.toContain("data:");
+      expect(href.toLowerCase()).not.toContain("vbscript:");
+      expect(href.startsWith("//"), `protocol-relative href="${href}"`).toBe(false);
+      expect(href.startsWith("http://"), `insecure http href="${href}"`).toBe(false);
+    }
+
+    const primaryCta = container.querySelector<HTMLAnchorElement>(
+      '[data-testid="primary-download-cta"]',
+    );
+    expect(primaryCta?.getAttribute("href")).toBe("/download/cairn-windows-x64-setup.exe");
+
+    // Verify fetchDownloadsManifest also sanitizes API responses
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify(poisonedManifest), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    try {
+      const loaded = await fetchDownloadsManifest();
+      expect(loaded.repository).toBe("y-mitsuyoshi/cairn");
+      expect(loaded.releaseNotesUrl).toBe("https://github.com/y-mitsuyoshi/cairn/releases");
+      expect(loaded.checksumsUrl).toBe("/SHA256SUMS.txt");
+      expect(loaded.platforms["windows-x64-nsis"]?.url).toBe(
+        "/download/cairn-windows-x64-setup.exe",
+      );
+      expect(loaded.platforms["macos-arm64-dmg"]?.url).toBe("/download/cairn-macos-arm64.dmg");
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

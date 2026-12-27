@@ -4,7 +4,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import type { CollectionMeta, EngineId, EnvironmentTag } from "../../ipc/tauriClient";
 import type { DocumentQueryMode, PendingDocConfirmation } from "../../store/sessionStore";
-import { useToastStore } from "../../store/toastStore";
+import { copyTextWithToast } from "../../utils/clipboard";
 import {
   type FlattenedDocumentTable,
   computeBoundedPageWindow,
@@ -363,10 +363,7 @@ export function DocumentViewer({
   const totalTableWidth = Math.max(flatTable.columns.length * FLAT_COL_WIDTH_PX, FLAT_COL_WIDTH_PX);
 
   const copyJson = (text: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).catch(() => undefined);
-    }
-    useToastStore.getState().pushToast("Copied document JSON", "info", 2000);
+    void copyTextWithToast(text, "Copied document JSON", 2000);
   };
 
   const renderDocCard = (doc: Record<string, unknown>, idx: number) => {

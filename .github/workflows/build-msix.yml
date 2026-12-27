@@ -6,7 +6,7 @@ on:
       msix_version:
         description: "4-part MSIX Identity Version (revision must be 0, and strictly greater than the published Store version)"
         required: false
-        default: "0.3.0.0"
+        default: "0.3.1.0"
         type: string
 
 permissions:
@@ -24,21 +24,40 @@ jobs:
     name: Build Microsoft Store MSIX (windows-latest)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Verify MSIX repository variables are configured
+      - name: Verify MSIX repository variables and strict MSIX version format
         shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_VERSION: ${{ inputs.msix_version || '0.3.1.0' }}
         run: |
-          if ([string]::IsNullOrWhiteSpace("${{ vars.MSIX_IDENTITY_NAME }}") -or [string]::IsNullOrWhiteSpace("${{ vars.MSIX_PUBLISHER }}")) {
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:MSIX_IDENTITY_NAME) -or [string]::IsNullOrWhiteSpace($env:MSIX_PUBLISHER)) {
             Write-Error "MSIX_IDENTITY_NAME and MSIX_PUBLISHER repository variables must be set."
             exit 1
           }
+          $ver = $env:MSIX_VERSION.Trim()
+          if ($ver -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+\.0$') {
+            Write-Error "FAIL: msix_version '$ver' must match strict 4-part Store format '^[0-9]+\.[0-9]+\.[0-9]+\.0$' (revision must be 0)."
+            exit 1
+          }
+          foreach ($part in $ver.Split('.')) {
+            if ([uint64]$part -gt 65535) {
+              Write-Error "FAIL: msix_version component '$part' exceeds MSIX UInt16 limit (65535)."
+              exit 1
+            }
+          }
+          Write-Host "OK: validated MSIX version '$ver'"
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 9.15.4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: pnpm
@@ -49,9 +68,9 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter @cairn/desktop build
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build and stage Cloud Spanner sidecar binary
         shell: bash
@@ -98,18 +117,30 @@ jobs:
 
       - name: Package unsigned Store-ready MSIX
         shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME || 'Yuma Mitsuyoshi' }}
+          MSIX_DISPLAY_NAME: ${{ vars.MSIX_DISPLAY_NAME || 'cairn DB' }}
+          MSIX_VERSION: ${{ inputs.msix_version || '0.3.1.0' }}
         run: |
-          $msixVer = "${{ inputs.msix_version || '0.3.0.0' }}"
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $msixVer = $env:MSIX_VERSION.Trim()
+          if ($msixVer -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+\.0$') {
+            throw "FAIL: msix_version '$msixVer' must match '^[0-9]+\.[0-9]+\.[0-9]+\.0$'"
+          }
           .\scripts\build-msix.ps1 `
-            -IdentityName "${{ vars.MSIX_IDENTITY_NAME }}" `
-            -Publisher "${{ vars.MSIX_PUBLISHER }}" `
-            -PublisherDisplayName "${{ vars.MSIX_PUBLISHER_DISPLAY_NAME || 'Yuma Mitsuyoshi' }}" `
-            -DisplayName "${{ vars.MSIX_DISPLAY_NAME || 'cairn DB' }}" `
+            -IdentityName "$env:MSIX_IDENTITY_NAME" `
+            -Publisher "$env:MSIX_PUBLISHER" `
+            -PublisherDisplayName "$env:MSIX_PUBLISHER_DISPLAY_NAME" `
+            -DisplayName "$env:MSIX_DISPLAY_NAME" `
             -Version "$msixVer" `
             -OutFile "msix-store/cairn-windows-x64.msix"
 
       - name: Upload Microsoft Store MSIX artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cairn-msix-store-windows-x64
           if-no-files-found: error

@@ -218,12 +218,19 @@ pub fn extract_mysql_use_database(sql: &str) -> Option<String> {
     let mut s = sql.trim();
     loop {
         if let Some(rest) = s.strip_prefix("--") {
-            s = rest
-                .split_once('\n')
-                .map(|(_, tail)| tail)
-                .unwrap_or("")
-                .trim_start();
-            continue;
+            if rest.is_empty()
+                || rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                s = rest
+                    .split_once('\n')
+                    .map(|(_, tail)| tail)
+                    .unwrap_or("")
+                    .trim_start();
+                continue;
+            }
         }
         if let Some(rest) = s.strip_prefix('#') {
             s = rest
@@ -243,7 +250,11 @@ pub fn extract_mysql_use_database(sql: &str) -> Option<String> {
         break;
     }
 
-    if s.len() < 4 || !s[..3].eq_ignore_ascii_case("USE") {
+    if !s
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"USE"))
+    {
         return None;
     }
     let after_use = &s[3..];
@@ -1785,5 +1796,34 @@ impl RelationalDriver for MysqlDriver {
             parent_table: None,
             ddl,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_mysql_use_database_handles_non_ascii_safely_without_panicking() {
+        // Non-ASCII inputs where byte index 3 splits a multibyte UTF-8 character
+        assert_eq!(extract_mysql_use_database("éé"), None);
+        assert_eq!(extract_mysql_use_database("あいう"), None);
+        assert_eq!(extract_mysql_use_database("日本語テスト"), None);
+        assert_eq!(extract_mysql_use_database("🔑🔑"), None);
+        assert_eq!(extract_mysql_use_database("--コメント\nUSE db"), None);
+
+        // Standard USE statements and valid MySQL comments still parse cleanly
+        assert_eq!(
+            extract_mysql_use_database("USE analytics;"),
+            Some("analytics".to_string())
+        );
+        assert_eq!(
+            extract_mysql_use_database("-- switch db\nUSE `my``db`"),
+            Some("my`db".to_string())
+        );
+        assert_eq!(
+            extract_mysql_use_database("/* comment */ use `日本語DB` ;"),
+            Some("日本語DB".to_string())
+        );
     }
 }

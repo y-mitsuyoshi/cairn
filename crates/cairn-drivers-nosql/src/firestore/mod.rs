@@ -52,10 +52,11 @@ use uuid::Uuid;
 use crate::http_util::{error_body_preview, upgrade_to_https_if_requested};
 
 pub use codec::{
-    build_firestore_structured_query, ext_json_to_firestore_fields, ext_json_to_firestore_value,
-    extract_firestore_doc_id, firestore_document_to_ext_json, firestore_value_to_ext_json,
-    validate_firestore_collection_path, validate_firestore_segment, MAX_JS_SAFE_INT,
-    MIN_JS_SAFE_INT,
+    build_firestore_structured_query, compile_firestore_structured_query,
+    ext_json_to_firestore_fields, ext_json_to_firestore_value, extract_firestore_doc_id,
+    firestore_document_to_ext_json, firestore_value_to_ext_json,
+    validate_firestore_collection_path, validate_firestore_segment, CompiledFirestoreQuery,
+    FIRESTORE_USER_FIELDS_KEY, MAX_JS_SAFE_INT, MIN_JS_SAFE_INT,
 };
 
 /// Default production Google Cloud Firestore REST API v1 origin.
@@ -521,6 +522,7 @@ impl FirestoreDriver {
                 } => {
                     let valid_id = validate_firestore_segment("document id", document_id)?;
                     let doc_obj = parse_firestore_document_object(document_json)?;
+                    self.validate_replacement_identity(&db, &coll_segments, valid_id, &doc_obj)?;
                     let (_, fields) = ext_json_to_firestore_fields(&doc_obj)?;
                     let _ = self
                         .patch_document_raw(&db, &coll_segments, valid_id, fields, &ctx.cancel)
@@ -564,6 +566,104 @@ impl FirestoreDriver {
             }
         }
         path
+    }
+
+    fn expected_document_resource_name(
+        &self,
+        db: &str,
+        coll_segments: &[String],
+        doc_id: &str,
+    ) -> String {
+        format!(
+            "projects/{}/databases/{}/documents/{}/{}",
+            self.project_id,
+            db,
+            coll_segments.join("/"),
+            doc_id
+        )
+    }
+
+    /// Validate document identity in a replace/delete filter (`_id`, `id`, `_name`) so that
+    /// conflicting IDs or cross-collection/cross-database `_name` paths are rejected before writes.
+    fn validate_filter_identity(
+        &self,
+        db: &str,
+        coll_segments: &[String],
+        filter_obj: &Map<String, Value>,
+    ) -> CairnResult<String> {
+        let doc_id = extract_firestore_doc_id(filter_obj)?;
+
+        if let (Some(uid_val), Some(id_val)) = (filter_obj.get("_id"), filter_obj.get("id")) {
+            if !uid_val.is_null() && !id_val.is_null() {
+                let uid_str = uid_val.as_str().map(str::trim).ok_or_else(|| {
+                    CairnError::invalid_input("Firestore filter `_id` must be a string")
+                })?;
+                let id_str = id_val.as_str().map(str::trim).ok_or_else(|| {
+                    CairnError::invalid_input("Firestore filter `id` must be a string")
+                })?;
+                if uid_str != id_str {
+                    return Err(CairnError::invalid_input(
+                        "Firestore filter specifies conflicting `_id` and `id` values",
+                    ));
+                }
+            }
+        }
+
+        if let Some(raw_name) = filter_obj.get("_name") {
+            if !raw_name.is_null() {
+                let name_str = raw_name.as_str().map(str::trim).ok_or_else(|| {
+                    CairnError::invalid_input("Firestore filter `_name` must be a string")
+                })?;
+                let expected = self.expected_document_resource_name(db, coll_segments, &doc_id);
+                if name_str != expected {
+                    return Err(CairnError::invalid_input(format!(
+                        "Firestore filter `_name` does not match target document path `{expected}`"
+                    )));
+                }
+            }
+        }
+
+        Ok(doc_id)
+    }
+
+    /// Validate that replacement JSON does not attempt to mutate `_id` or `_name` to a different
+    /// document or collection path (which could silently upsert a duplicate document).
+    fn validate_replacement_identity(
+        &self,
+        db: &str,
+        coll_segments: &[String],
+        target_doc_id: &str,
+        doc_obj: &Map<String, Value>,
+    ) -> CairnResult<()> {
+        if let Some(raw_id) = doc_obj.get("_id") {
+            if !raw_id.is_null() {
+                let id_str = raw_id.as_str().map(str::trim).ok_or_else(|| {
+                    CairnError::invalid_input("Firestore replace_document `_id` must be a string")
+                })?;
+                if id_str != target_doc_id {
+                    return Err(CairnError::invalid_input(
+                        "Firestore replace_document cannot mutate document `_id`",
+                    ));
+                }
+            }
+        }
+
+        if let Some(raw_name) = doc_obj.get("_name") {
+            if !raw_name.is_null() {
+                let name_str = raw_name.as_str().map(str::trim).ok_or_else(|| {
+                    CairnError::invalid_input("Firestore replace_document `_name` must be a string")
+                })?;
+                let expected =
+                    self.expected_document_resource_name(db, coll_segments, target_doc_id);
+                if name_str != expected {
+                    return Err(CairnError::invalid_input(format!(
+                        "Firestore replace_document `_name` does not match target document path `{expected}`"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn resolve_database(&self, requested: &str) -> CairnResult<String> {
@@ -1171,7 +1271,19 @@ impl DocumentDriver for FirestoreDriver {
             });
         }
 
-        let query_body = build_firestore_structured_query(&spec)?;
+        let compiled_query = compile_firestore_structured_query(&spec)?;
+        let query_body = match compiled_query {
+            CompiledFirestoreQuery::MatchNone => {
+                // Statically unsatisfiable filter (e.g. `{"$or": []}`): short-circuit to 0 rows
+                // cleanly without issuing a network request or falling back to an unfiltered scan.
+                let handle = writer.finish()?;
+                return Ok(DocumentExecutionOutcome {
+                    handle,
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                });
+            }
+            CompiledFirestoreQuery::Query(body) => body,
+        };
         let query_payload = serde_json::to_vec(&query_body)?;
         let run_query_path = format!(
             "{}:runQuery",
@@ -1299,8 +1411,9 @@ impl DocumentDriver for FirestoreDriver {
         )
         .await?;
 
-        let doc_id = extract_firestore_doc_id(&filter_obj)?;
+        let doc_id = self.validate_filter_identity(&db, &coll_segments, &filter_obj)?;
         let doc_obj = parse_firestore_document_object(replacement_json)?;
+        self.validate_replacement_identity(&db, &coll_segments, &doc_id, &doc_obj)?;
         let (_, fields) = ext_json_to_firestore_fields(&doc_obj)?;
 
         let _ = self
@@ -1335,7 +1448,7 @@ impl DocumentDriver for FirestoreDriver {
         )
         .await?;
 
-        let doc_id = extract_firestore_doc_id(&filter_obj)?;
+        let doc_id = self.validate_filter_identity(&db, &coll_segments, &filter_obj)?;
         self.delete_document_raw(&db, &coll_segments, &doc_id, &ctx.cancel)
             .await
     }

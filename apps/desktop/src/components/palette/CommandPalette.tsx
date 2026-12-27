@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { IconSearch } from "../ui/Icons";
@@ -58,6 +58,7 @@ interface CommandPaletteProps {
 
 export function CommandPalette({ open, onClose, commands }: CommandPaletteProps) {
   const { t } = useI18n();
+  const listboxId = useId();
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<PaletteScope>("all");
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -150,11 +151,15 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
     { id: "actions", label: t("palette.scopeActions") },
   ];
 
+  const activeOptionId = filtered[clampedIndex]
+    ? `${listboxId}-opt-${clampedIndex}`
+    : undefined;
+
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Command Palette"
+      aria-label={t("welcome.commandPalette")}
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 pt-16 backdrop-blur-[2px]"
       onClick={onClose}
       onKeyDown={(e) => {
@@ -193,7 +198,12 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
           <input
             ref={inputRef}
             type="text"
-            aria-label="Command palette search"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls={listboxId}
+            aria-autocomplete="list"
+            aria-activedescendant={activeOptionId}
+            aria-label={t("palette.searchLabel")}
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -248,14 +258,15 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
                 </button>
               ))}
             <span className="ml-auto hidden text-[10px] text-[var(--text-muted)] sm:inline">
-              Shift+Enter inserts identifier
+              {t("palette.shiftEnterHint")}
             </span>
           </div>
         )}
 
         <ul
+          id={listboxId}
           role="listbox"
-          aria-label="Matching commands"
+          aria-label={t("palette.matchingCommands")}
           className="max-h-96 overflow-auto py-1.5 text-xs"
         >
           {filtered.length === 0 ? (
@@ -264,7 +275,12 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
             </li>
           ) : (
             filtered.map((cmd, idx) => (
-              <li key={cmd.id} role="option" aria-selected={idx === clampedIndex}>
+              <li
+                key={cmd.id}
+                id={`${listboxId}-opt-${idx}`}
+                role="option"
+                aria-selected={idx === clampedIndex}
+              >
                 <button
                   ref={(el) => {
                     itemRefs.current[idx] = el;
@@ -298,8 +314,10 @@ export function CommandPalette({ open, onClose, commands }: CommandPaletteProps)
 
         {filteredAll.length > MAX_RENDERED_RESULTS && (
           <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-4 py-1 text-right text-[10px] text-[var(--text-muted)]">
-            Showing top {MAX_RENDERED_RESULTS} of {filteredAll.length} matches — keep typing to
-            narrow.
+            {t("palette.showingTopMatches", {
+              shown: MAX_RENDERED_RESULTS,
+              total: filteredAll.length,
+            })}
           </div>
         )}
       </div>

@@ -10,7 +10,7 @@ import type {
   KvValueType,
 } from "../../ipc/tauriClient";
 import type { PendingKvConfirmation } from "../../store/sessionStore";
-import { useToastStore } from "../../store/toastStore";
+import { copyTextWithToast } from "../../utils/clipboard";
 import { matchKvCommandHints, parseCliCommandArgs } from "../../utils/cliUtils";
 import { getEngineMeta } from "../../utils/engineCatalog";
 
@@ -333,10 +333,7 @@ export function KeyValueBrowser({
   };
 
   const copyText = (text: string, label: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).catch(() => undefined);
-    }
-    useToastStore.getState().pushToast(`Copied ${label}`, "info", 2000);
+    void copyTextWithToast(text, `Copied ${label}`, 2000);
   };
 
   const saveEditedValue = async () => {

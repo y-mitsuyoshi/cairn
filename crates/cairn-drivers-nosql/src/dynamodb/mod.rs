@@ -409,16 +409,17 @@ impl DynamoDbDriver {
         &self,
         table_name: &str,
         cancel: &CancellationToken,
-    ) -> Vec<DynamoKeyAttr> {
+    ) -> CairnResult<Vec<DynamoKeyAttr>> {
+        if cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
         if let Ok(cache) = self.key_schema_cache.read() {
             if let Some(schema) = cache.get(table_name) {
-                return schema.clone();
+                return Ok(schema.clone());
             }
         }
-        match self.describe_table_info(table_name, cancel).await {
-            Ok(info) => info.key_schema,
-            Err(_) => Vec::new(),
-        }
+        let info = self.describe_table_info(table_name, cancel).await?;
+        Ok(info.key_schema)
     }
 }
 
@@ -626,32 +627,44 @@ impl DocumentDriver for DynamoDbDriver {
     }
 
     async fn list_collections(&self, ctx: &ExecutionContext) -> CairnResult<Vec<CollectionMeta>> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
         let region = self.active_region()?;
         let table_names = self.list_all_table_names(&ctx.cancel).await?;
 
-        let results: Vec<CollectionMeta> = stream::iter(table_names.into_iter().map(|name| {
+        let describe_cancel = ctx.cancel.child_token();
+        let mut describe_stream = stream::iter(table_names.into_iter().map(|name| {
             let region = region.clone();
-            let cancel = ctx.cancel.clone();
+            let cancel = describe_cancel.clone();
             async move {
-                let count = self
-                    .describe_table_info(&name, &cancel)
-                    .await
-                    .ok()
-                    .and_then(|info| info.item_count);
-                CollectionMeta {
+                let info = self.describe_table_info(&name, &cancel).await?;
+                Ok::<CollectionMeta, CairnError>(CollectionMeta {
                     database: region,
                     name,
-                    estimated_document_count: count,
-                }
+                    estimated_document_count: info.item_count,
+                })
             }
         }))
-        .buffer_unordered(DESCRIBE_CONCURRENCY)
-        .collect()
-        .await;
+        .buffer_unordered(DESCRIBE_CONCURRENCY);
 
-        let mut sorted = results;
-        sorted.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(sorted)
+        let mut results = Vec::new();
+        while let Some(res) = describe_stream.next().await {
+            if ctx.cancel.is_cancelled() {
+                describe_cancel.cancel();
+                return Err(CairnError::Cancelled);
+            }
+            match res {
+                Ok(meta) => results.push(meta),
+                Err(err) => {
+                    describe_cancel.cancel();
+                    return Err(err);
+                }
+            }
+        }
+
+        results.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(results)
     }
 
     async fn execute_find(
@@ -677,7 +690,7 @@ impl DocumentDriver for DynamoDbDriver {
             });
         }
 
-        let key_schema = self.get_or_fetch_key_schema(&table, &op_cancel).await;
+        let key_schema = self.get_or_fetch_key_schema(&table, &op_cancel).await?;
         let mut written: u64 = 0;
         let mut last_key: Option<Value> = None;
 
@@ -754,6 +767,7 @@ impl DocumentDriver for DynamoDbDriver {
         }
         let table = validate_table_name(collection)?;
         let encoded_item = parse_and_encode_dynamodb_item(document_json)?;
+        let key_schema = self.get_or_fetch_key_schema(table, &ctx.cancel).await?;
         let body = serde_json::json!({
             "TableName": table,
             "Item": Value::Object(encoded_item.clone()),
@@ -762,7 +776,6 @@ impl DocumentDriver for DynamoDbDriver {
             .call_target("DynamoDB_20120810.PutItem", &body, &ctx.cancel)
             .await?;
 
-        let key_schema = self.get_or_fetch_key_schema(table, &ctx.cancel).await;
         let summary = if !key_schema.is_empty() {
             let mut key_obj = Map::new();
             for attr in &key_schema {
@@ -791,7 +804,7 @@ impl DocumentDriver for DynamoDbDriver {
             ));
         }
         let table = validate_table_name(collection)?;
-        let key_schema = self.get_or_fetch_key_schema(table, &ctx.cancel).await;
+        let key_schema = self.get_or_fetch_key_schema(table, &ctx.cancel).await?;
         let key_map = build_dynamodb_key_map(filter_json, &key_schema)?;
         let mut item = parse_and_encode_dynamodb_item(replacement_json)?;
         // Enforce primary key immutability: reject conflicting key values in `replacement_json`
@@ -830,7 +843,7 @@ impl DocumentDriver for DynamoDbDriver {
             ));
         }
         let table = validate_table_name(collection)?;
-        let key_schema = self.get_or_fetch_key_schema(table, &ctx.cancel).await;
+        let key_schema = self.get_or_fetch_key_schema(table, &ctx.cancel).await?;
         let key_map = build_dynamodb_key_map(filter_json, &key_schema)?;
 
         let body = serde_json::json!({
@@ -936,23 +949,39 @@ impl DocumentDriver for DynamoDbDriver {
     }
 
     async fn server_metrics(&self, ctx: &ExecutionContext) -> CairnResult<ServerMetricsSnapshot> {
+        if ctx.cancel.is_cancelled() {
+            return Err(CairnError::Cancelled);
+        }
         let region = self.active_region()?;
         let table_names = self.list_all_table_names(&ctx.cancel).await?;
         let total_tables = table_names.len();
 
-        let described: Vec<TableDescribeInfo> = stream::iter(
+        let describe_cancel = ctx.cancel.child_token();
+        let mut describe_stream = stream::iter(
             table_names
                 .into_iter()
                 .take(MAX_METRICS_TABLES)
                 .map(|name| {
-                    let cancel = ctx.cancel.clone();
-                    async move { self.describe_table_info(&name, &cancel).await.ok() }
+                    let cancel = describe_cancel.clone();
+                    async move { self.describe_table_info(&name, &cancel).await }
                 }),
         )
-        .buffer_unordered(DESCRIBE_CONCURRENCY)
-        .filter_map(|opt| async move { opt })
-        .collect()
-        .await;
+        .buffer_unordered(DESCRIBE_CONCURRENCY);
+
+        let mut described = Vec::new();
+        while let Some(res) = describe_stream.next().await {
+            if ctx.cancel.is_cancelled() {
+                describe_cancel.cancel();
+                return Err(CairnError::Cancelled);
+            }
+            match res {
+                Ok(info) => described.push(info),
+                Err(err) => {
+                    describe_cancel.cancel();
+                    return Err(err);
+                }
+            }
+        }
 
         let mut total_items = 0u64;
         let mut total_size_bytes = 0u64;

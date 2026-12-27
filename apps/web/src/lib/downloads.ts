@@ -52,7 +52,7 @@ const DEFAULT_WINDOWS_PLATFORM: PlatformDownload = {
   filename: "cairn-windows-x64-setup.exe",
   url: "/download/cairn-windows-x64-setup.exe",
   versionedUrl:
-    "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.0/cairn-windows-x64-setup.exe",
+    "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.1/cairn-windows-x64-setup.exe",
   sizeBytes: 0,
   sha256: "",
   osRequirement: "Windows 10 / 11 (64-bit)",
@@ -62,12 +62,12 @@ const DEFAULT_WINDOWS_PLATFORM: PlatformDownload = {
 export const FALLBACK_MANIFEST: DownloadsManifest = {
   schemaVersion: 1,
   product: "cairn",
-  version: "0.3.0",
-  tag: "v0.3.0",
+  version: "0.3.1",
+  tag: "v0.3.1",
   channel: "stable",
   releaseDate: "2026-12-16T00:00:00Z",
   repository: "y-mitsuyoshi/cairn",
-  releaseNotesUrl: "https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.3.0",
+  releaseNotesUrl: "https://github.com/y-mitsuyoshi/cairn/releases/tag/v0.3.1",
   checksumsUrl: "/SHA256SUMS.txt",
   microsoftStoreUrl: "https://apps.microsoft.com/detail/9NBF1X9TBDKD",
   signed: {
@@ -86,7 +86,7 @@ export const FALLBACK_MANIFEST: DownloadsManifest = {
       filename: "cairn-windows-x64.msi",
       url: "/download/cairn-windows-x64.msi",
       versionedUrl:
-        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.0/cairn-windows-x64.msi",
+        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.1/cairn-windows-x64.msi",
       sizeBytes: 0,
       sha256: "",
       osRequirement: "Windows 10 / 11 (64-bit)",
@@ -101,7 +101,7 @@ export const FALLBACK_MANIFEST: DownloadsManifest = {
       filename: "cairn-macos-arm64.dmg",
       url: "/download/cairn-macos-arm64.dmg",
       versionedUrl:
-        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.0/cairn-macos-arm64.dmg",
+        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.1/cairn-macos-arm64.dmg",
       sizeBytes: 0,
       sha256: "",
       osRequirement: "macOS 12.0+ (Apple Silicon)",
@@ -116,7 +116,7 @@ export const FALLBACK_MANIFEST: DownloadsManifest = {
       filename: "cairn-linux-x64.deb",
       url: "/download/cairn-linux-x64.deb",
       versionedUrl:
-        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.0/cairn-linux-x64.deb",
+        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.1/cairn-linux-x64.deb",
       sizeBytes: 0,
       sha256: "",
       osRequirement: "Ubuntu 22.04+ / Debian 12+ (x86_64)",
@@ -131,7 +131,7 @@ export const FALLBACK_MANIFEST: DownloadsManifest = {
       filename: "cairn-linux-x64.AppImage",
       url: "/download/cairn-linux-x64.AppImage",
       versionedUrl:
-        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.0/cairn-linux-x64.AppImage",
+        "https://github.com/y-mitsuyoshi/cairn/releases/download/v0.3.1/cairn-linux-x64.AppImage",
       sizeBytes: 0,
       sha256: "",
       osRequirement: "Linux x86_64 (FUSE2)",
@@ -141,19 +141,160 @@ export const FALLBACK_MANIFEST: DownloadsManifest = {
 };
 
 const SHA256_REGEX = /^[0-9a-f]{64}$/i;
+const GITHUB_REPO_SLUG_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const SAFE_DOWNLOAD_FILENAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_CHANNEL_QUERY_REGEX = /^(?:\?channel=(?:stable|beta))?$/;
+const MAX_MANIFEST_URL_LENGTH = 2048;
+
+export function isSafeFilename(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  if (!SAFE_DOWNLOAD_FILENAME_REGEX.test(raw)) return false;
+  if (raw.includes("..") || raw.includes("/") || raw.includes("\\") || raw.includes("%")) {
+    return false;
+  }
+  return true;
+}
+
+export function isSafeHttpsUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MAX_MANIFEST_URL_LENGTH ||
+    /[\u0000-\u001F\u007F\s\\]/.test(trimmed) ||
+    !trimmed.startsWith("https://")
+  ) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname.length > 0 &&
+      parsed.username === "" &&
+      parsed.password === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strictly validates a manifest URL before rendering `<a href>`:
+ * allows ONLY `https://` URLs or safe relative `/download/<filename>` paths
+ * (plus optional `/SHA256SUMS.txt` when `allowChecksumsRelative` is enabled).
+ * Explicitly rejects `javascript:`, `data:`, `http:`, protocol-relative `//`,
+ * embedded credentials, whitespace, control characters, and traversal.
+ */
+export function isSafeManifestUrl(
+  raw: unknown,
+  options?: { readonly allowChecksumsRelative?: boolean | undefined },
+): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MAX_MANIFEST_URL_LENGTH ||
+    /[\u0000-\u001F\u007F\s\\]/.test(trimmed)
+  ) {
+    return false;
+  }
+  if (trimmed.startsWith("//")) {
+    return false;
+  }
+  if (trimmed.startsWith("/download/")) {
+    const rest = trimmed.slice("/download/".length);
+    const queryIdx = rest.indexOf("?");
+    const filename = queryIdx >= 0 ? rest.slice(0, queryIdx) : rest;
+    const query = queryIdx >= 0 ? rest.slice(queryIdx) : "";
+    if (!SAFE_CHANNEL_QUERY_REGEX.test(query)) {
+      return false;
+    }
+    return isSafeFilename(filename);
+  }
+  if (options?.allowChecksumsRelative && trimmed.startsWith("/SHA256SUMS.txt")) {
+    const query = trimmed.slice("/SHA256SUMS.txt".length);
+    return SAFE_CHANNEL_QUERY_REGEX.test(query);
+  }
+  return isSafeHttpsUrl(trimmed);
+}
+
+export function sanitizeRepositorySlug(raw: unknown): string {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (GITHUB_REPO_SLUG_REGEX.test(trimmed) && !trimmed.includes("..")) {
+      return trimmed;
+    }
+  }
+  return "y-mitsuyoshi/cairn";
+}
+
+export function getSafeDownloadHref(rawUrl: unknown, fallbackFilename: string): string {
+  if (isSafeManifestUrl(rawUrl)) {
+    return rawUrl.trim();
+  }
+  const safeFile = isSafeFilename(fallbackFilename)
+    ? fallbackFilename
+    : DEFAULT_WINDOWS_PLATFORM.filename;
+  return `/download/${safeFile}`;
+}
+
+export function getSafeChecksumsHref(rawUrl: unknown): string {
+  if (isSafeManifestUrl(rawUrl, { allowChecksumsRelative: true })) {
+    return rawUrl.trim();
+  }
+  return "/SHA256SUMS.txt";
+}
+
+export function getSafeExternalHttpsUrl(rawUrl: unknown, fallbackHttpsUrl: string): string {
+  if (isSafeHttpsUrl(rawUrl)) {
+    return rawUrl.trim();
+  }
+  return fallbackHttpsUrl;
+}
 
 export function getSafeMicrosoftStoreUrl(manifest: DownloadsManifest): string | null {
   const raw = manifest.microsoftStoreUrl?.trim();
-  if (!raw || raw.length > 256 || /\s/.test(raw)) {
+  if (!raw || raw.length > 256 || !isSafeHttpsUrl(raw)) {
     return null;
   }
-  if (
-    raw.startsWith("https://apps.microsoft.com/") ||
-    raw.startsWith("https://www.microsoft.com/")
-  ) {
-    return raw;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.hostname === "apps.microsoft.com" || parsed.hostname === "www.microsoft.com") {
+      return raw;
+    }
+  } catch {
+    return null;
   }
   return null;
+}
+
+export function sanitizeManifest(manifest: DownloadsManifest): DownloadsManifest {
+  const safeRepo = sanitizeRepositorySlug(manifest.repository);
+  const safeRepoUrl = `https://github.com/${safeRepo}`;
+  const sanitizedPlatforms: Record<string, PlatformDownload> = {};
+
+  for (const [key, entry] of Object.entries(manifest.platforms)) {
+    if (!entry || typeof entry !== "object") continue;
+    const fallbackFile = FALLBACK_MANIFEST.platforms[key]?.filename ?? DEFAULT_WINDOWS_PLATFORM.filename;
+    const safeFilename = isSafeFilename(entry.filename) ? entry.filename : fallbackFile;
+    sanitizedPlatforms[key] = {
+      ...entry,
+      filename: safeFilename,
+      url: getSafeDownloadHref(entry.url, safeFilename),
+      versionedUrl: getSafeDownloadHref(entry.versionedUrl, safeFilename),
+    };
+  }
+
+  return {
+    ...manifest,
+    repository: safeRepo,
+    releaseNotesUrl: getSafeExternalHttpsUrl(manifest.releaseNotesUrl, `${safeRepoUrl}/releases`),
+    checksumsUrl: getSafeChecksumsHref(manifest.checksumsUrl),
+    microsoftStoreUrl: getSafeMicrosoftStoreUrl(manifest) ?? undefined,
+    platforms:
+      Object.keys(sanitizedPlatforms).length > 0 ? sanitizedPlatforms : FALLBACK_MANIFEST.platforms,
+  };
 }
 
 export function isValidSha256(hash: string | undefined): boolean {
@@ -197,7 +338,7 @@ export async function fetchDownloadsManifest(
       if (!response.ok) continue;
       const data: unknown = await response.json();
       if (isValidManifest(data)) {
-        return data;
+        return sanitizeManifest(data);
       }
     } catch {
       if (signal?.aborted) {

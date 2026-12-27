@@ -1,12 +1,14 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 
 import { useI18n } from "../../i18n";
-import { useToastStore } from "../../store/toastStore";
+import { copyTextWithToast } from "../../utils/clipboard";
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from "../ui/ModalShell";
 
 export interface TableDdlModalProps {
   open: boolean;
   title: string;
   ddl: string | null;
+  error?: string | null | undefined;
   isLoading: boolean;
   onClose: () => void;
 }
@@ -15,10 +17,12 @@ export function TableDdlModal({
   open,
   title,
   ddl,
+  error = null,
   isLoading,
   onClose,
 }: TableDdlModalProps) {
   const { t } = useI18n();
+  const headingId = useId();
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
@@ -27,23 +31,30 @@ export function TableDdlModal({
 
   useEffect(() => {
     if (!open) {
-      if (previouslyFocusedRef.current) {
+      if (previouslyFocusedRef.current?.isConnected) {
         previouslyFocusedRef.current.focus();
-        previouslyFocusedRef.current = null;
       }
+      previouslyFocusedRef.current = null;
       return;
     }
+    const layerToken = Symbol("table-ddl-modal");
+    pushEscapeLayer(layerToken);
     previouslyFocusedRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    requestAnimationFrame(() => closeBtnRef.current?.focus());
+    const rafId = requestAnimationFrame(() => closeBtnRef.current?.focus());
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && isTopEscapeLayer(layerToken)) {
         e.preventDefault();
+        e.stopPropagation();
         onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      popEscapeLayer(layerToken);
+      cancelAnimationFrame(rafId);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [open]);
 
   if (!open) {
@@ -54,7 +65,7 @@ export function TableDdlModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`Table DDL ${title}`}
+      aria-labelledby={headingId}
       className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-6 backdrop-blur-[2px]"
       onClick={onClose}
       onKeyDown={(e) => {
@@ -83,7 +94,7 @@ export function TableDdlModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-4 py-3">
-          <h3 className="font-mono text-sm font-semibold text-[var(--text-primary)]">
+          <h3 id={headingId} className="font-mono text-sm font-semibold text-[var(--text-primary)]">
             {t("modal.tableDdl")} — {title}
           </h3>
           <div className="flex items-center gap-2">
@@ -91,10 +102,7 @@ export function TableDdlModal({
               <button
                 type="button"
                 onClick={() => {
-                  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-                    void navigator.clipboard.writeText(ddl).catch(() => undefined);
-                  }
-                  useToastStore.getState().pushToast("Copied DDL to clipboard", "info", 2000);
+                  void copyTextWithToast(ddl, t("grid.copiedItem", { label: "DDL" }), 2000);
                 }}
                 className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
@@ -112,9 +120,18 @@ export function TableDdlModal({
           </div>
         </div>
 
-        <pre className="min-h-40 flex-1 overflow-auto bg-[var(--bg-canvas)] p-4 font-mono text-xs leading-relaxed text-[var(--text-primary)]">
-          {isLoading ? t("common.loading") : (ddl || "-- DDL unavailable for this table.")}
-        </pre>
+        {error && !isLoading ? (
+          <div
+            role="alert"
+            className="m-4 rounded-lg border border-[var(--env-prod)]/40 bg-[var(--env-prod-soft)] p-3 font-mono text-xs text-[var(--env-prod)]"
+          >
+            {error}
+          </div>
+        ) : (
+          <pre className="min-h-40 flex-1 overflow-auto bg-[var(--bg-canvas)] p-4 font-mono text-xs leading-relaxed text-[var(--text-primary)]">
+            {isLoading ? t("common.loading") : (ddl || "-- DDL unavailable for this table.")}
+          </pre>
+        )}
       </div>
     </div>
   );

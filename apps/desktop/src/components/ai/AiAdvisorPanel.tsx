@@ -8,6 +8,9 @@ import type {
   EngineId,
   RelationalSchema,
 } from "../../ipc/tauriClient";
+import { translate, useI18nStore } from "../../i18n";
+import { useToastStore } from "../../store/toastStore";
+import { writeTextToClipboard } from "../../utils/clipboard";
 import {
   IconAlertTriangle,
   IconCheck,
@@ -299,9 +302,13 @@ export function AiAdvisorPanel({
     onModeChange?.(next);
   };
 
-  const handleCopySql = (id: string, sql: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(sql).catch(() => undefined);
+  const handleCopySql = async (id: string, sql: string) => {
+    const ok = await writeTextToClipboard(sql);
+    if (!ok) {
+      useToastStore
+        .getState()
+        .pushToast(translate(useI18nStore.getState().locale, "common.copyFailed"), "error", 3000);
+      return;
     }
     setCopiedId(id);
     setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 1500);

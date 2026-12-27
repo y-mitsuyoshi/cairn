@@ -47,7 +47,7 @@ pub fn format_rfc1123_date_from_unix_secs(unix_secs: u64) -> String {
 
     // 1970-01-01 was a Thursday (index 4 in Sun=0..Sat=6).
     let dow_idx = (days + 4).rem_euclid(7) as usize;
-    let dow = DAYS_OF_WEEK[dow_idx];
+    let dow = DAYS_OF_WEEK.get(dow_idx).copied().unwrap_or("Thu");
 
     // Howard Hinnant civil-from-days algorithm (days since 1970-01-01).
     let z = days + 719_468;
@@ -185,15 +185,36 @@ impl CosmosSqlParamBuilder {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CosmosFilterExpr {
+    AlwaysTrue,
+    AlwaysFalse,
+    Clause(String),
+}
+
+fn is_raw_cosmos_select_query(raw_filter: &str) -> bool {
+    let Some(prefix) = raw_filter.get(..6) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("SELECT") {
+        return false;
+    }
+    match raw_filter.as_bytes().get(6) {
+        None => true,
+        Some(b) => b.is_ascii_whitespace() || *b == b'*',
+    }
+}
+
 fn compile_filter_object(
     obj: &Map<String, Value>,
     params: &mut CosmosSqlParamBuilder,
-) -> CairnResult<Option<String>> {
+) -> CairnResult<CosmosFilterExpr> {
     if obj.is_empty() {
-        return Ok(None);
+        return Ok(CosmosFilterExpr::AlwaysTrue);
     }
 
     let mut clauses = Vec::new();
+    let mut always_false = false;
     for (key, val) in obj {
         match key.as_str() {
             "$and" => {
@@ -201,17 +222,24 @@ fn compile_filter_object(
                     CairnError::invalid_input("Cosmos DB `$and` operator requires a JSON array")
                 })?;
                 let mut sub = Vec::new();
+                let mut branch_false = false;
                 for item in arr {
                     let sub_obj = item.as_object().ok_or_else(|| {
                         CairnError::invalid_input(
                             "Cosmos DB `$and` array elements must be JSON objects",
                         )
                     })?;
-                    if let Some(c) = compile_filter_object(sub_obj, params)? {
-                        sub.push(format!("({c})"));
+                    match compile_filter_object(sub_obj, params)? {
+                        CosmosFilterExpr::AlwaysTrue => {}
+                        CosmosFilterExpr::AlwaysFalse => {
+                            branch_false = true;
+                        }
+                        CosmosFilterExpr::Clause(c) => sub.push(format!("({c})")),
                     }
                 }
-                if !sub.is_empty() {
+                if branch_false {
+                    always_false = true;
+                } else if !sub.is_empty() {
                     clauses.push(format!("({})", sub.join(" AND ")));
                 }
             }
@@ -220,19 +248,57 @@ fn compile_filter_object(
                     CairnError::invalid_input("Cosmos DB `$or` operator requires a JSON array")
                 })?;
                 let mut sub = Vec::new();
+                let mut branch_true = false;
                 for item in arr {
                     let sub_obj = item.as_object().ok_or_else(|| {
                         CairnError::invalid_input(
                             "Cosmos DB `$or` array elements must be JSON objects",
                         )
                     })?;
-                    if let Some(c) = compile_filter_object(sub_obj, params)? {
-                        sub.push(format!("({c})"));
+                    match compile_filter_object(sub_obj, params)? {
+                        CosmosFilterExpr::AlwaysTrue => {
+                            branch_true = true;
+                        }
+                        CosmosFilterExpr::AlwaysFalse => {}
+                        CosmosFilterExpr::Clause(c) => sub.push(format!("({c})")),
                     }
                 }
-                if !sub.is_empty() {
+                if branch_true {
+                    // Disjunction with an unconditional branch is vacuously true.
+                } else if sub.is_empty() {
+                    // Empty `$or: []` (or all-false branches) matches 0 documents.
+                    always_false = true;
+                } else {
                     clauses.push(format!("({})", sub.join(" OR ")));
                 }
+            }
+            "$nor" => {
+                let arr = val.as_array().ok_or_else(|| {
+                    CairnError::invalid_input("Cosmos DB `$nor` operator requires a JSON array")
+                })?;
+                let mut sub = Vec::new();
+                let mut branch_true = false;
+                for item in arr {
+                    let sub_obj = item.as_object().ok_or_else(|| {
+                        CairnError::invalid_input(
+                            "Cosmos DB `$nor` array elements must be JSON objects",
+                        )
+                    })?;
+                    match compile_filter_object(sub_obj, params)? {
+                        CosmosFilterExpr::AlwaysTrue => {
+                            branch_true = true;
+                        }
+                        CosmosFilterExpr::AlwaysFalse => {}
+                        CosmosFilterExpr::Clause(c) => sub.push(format!("({c})")),
+                    }
+                }
+                if branch_true {
+                    // NOT (true OR ...) = false.
+                    always_false = true;
+                } else if !sub.is_empty() {
+                    clauses.push(format!("NOT ({})", sub.join(" OR ")));
+                }
+                // Empty `$nor: []` (or all-false branches) is NOT(false) = true (no restriction).
             }
             other if other.starts_with('$') => {
                 return Err(CairnError::invalid_input(format!(
@@ -278,7 +344,7 @@ fn compile_filter_object(
                                         )
                                     })?;
                                     if arr.is_empty() {
-                                        clauses.push("false".to_string());
+                                        always_false = true;
                                     } else {
                                         let mut placeholders = Vec::with_capacity(arr.len());
                                         for elem in arr {
@@ -339,10 +405,12 @@ fn compile_filter_object(
         }
     }
 
-    if clauses.is_empty() {
-        Ok(None)
+    if always_false {
+        Ok(CosmosFilterExpr::AlwaysFalse)
+    } else if clauses.is_empty() {
+        Ok(CosmosFilterExpr::AlwaysTrue)
     } else {
-        Ok(Some(clauses.join(" AND ")))
+        Ok(CosmosFilterExpr::Clause(clauses.join(" AND ")))
     }
 }
 
@@ -357,8 +425,8 @@ fn compile_filter_object(
 pub fn build_cosmos_query_payload(spec: &DocumentQuerySpec) -> CairnResult<Value> {
     let raw_filter = spec.filter_json.trim();
 
-    // Case 1: Raw SQL string starting with SELECT
-    if raw_filter.len() >= 6 && raw_filter[..6].eq_ignore_ascii_case("SELECT") {
+    // Case 1: Raw SQL string starting with SELECT (UTF-8 char-boundary safe).
+    if is_raw_cosmos_select_query(raw_filter) {
         return Ok(serde_json::json!({
             "query": raw_filter,
             "parameters": [],
@@ -443,9 +511,16 @@ pub fn build_cosmos_query_payload(spec: &DocumentQuerySpec) -> CairnResult<Value
 
     let mut sql = format!("{select_clause} {projection_expr} FROM c");
     let mut params = CosmosSqlParamBuilder::new();
-    if let Some(where_clause) = compile_filter_object(&filter_obj, &mut params)? {
-        sql.push_str(" WHERE ");
-        sql.push_str(&where_clause);
+    match compile_filter_object(&filter_obj, &mut params)? {
+        CosmosFilterExpr::AlwaysTrue => {}
+        CosmosFilterExpr::AlwaysFalse => {
+            sql.push_str(" WHERE 1 = 0");
+            params.params.clear();
+        }
+        CosmosFilterExpr::Clause(where_clause) => {
+            sql.push_str(" WHERE ");
+            sql.push_str(&where_clause);
+        }
     }
 
     if let Some(raw_sort) = spec
@@ -481,6 +556,59 @@ pub fn build_cosmos_query_payload(spec: &DocumentQuerySpec) -> CairnResult<Value
     }))
 }
 
+/// Read a nested JSON value at a Cosmos DB partition key path (e.g. `"/tenant/id"`).
+pub fn get_cosmos_path_value<'a>(doc: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
+    let trimmed = path.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut cursor: Option<&Value> = None;
+    for (idx, seg) in trimmed.split('/').enumerate() {
+        if idx == 0 {
+            cursor = doc.get(seg);
+        } else {
+            cursor = cursor.and_then(|v| v.get(seg));
+        }
+    }
+    cursor
+}
+
+/// Set a nested JSON value at a Cosmos DB partition key path (e.g. `"/tenant/id"`),
+/// creating intermediate JSON objects as needed.
+pub fn set_cosmos_path_value(
+    doc: &mut Map<String, Value>,
+    path: &str,
+    value: Value,
+) -> CairnResult<()> {
+    let trimmed = path.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Err(CairnError::invalid_input(
+            "Cosmos DB partition key path cannot be empty",
+        ));
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments.iter().any(|s| s.is_empty()) {
+        return Err(CairnError::invalid_input(format!(
+            "invalid Cosmos DB partition key path `{path}`"
+        )));
+    }
+    let mut current = doc;
+    for seg in &segments[..segments.len() - 1] {
+        let entry = current
+            .entry((*seg).to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        current = entry.as_object_mut().ok_or_else(|| {
+            CairnError::invalid_input(format!(
+                "cannot set Cosmos DB partition key `{path}` because `{seg}` is not a JSON object"
+            ))
+        })?;
+    }
+    if let Some(last) = segments.last() {
+        current.insert((*last).to_string(), value);
+    }
+    Ok(())
+}
+
 /// Extract the Cosmos DB partition key header JSON array (`x-ms-documentdb-partitionkey`)
 /// from a document or filter object using the container's partition key paths (e.g. `["/pk"]`).
 ///
@@ -498,20 +626,7 @@ pub fn extract_cosmos_partition_key_header(
 
     let mut values = Vec::with_capacity(paths.len());
     for path in paths {
-        let trimmed = path.trim().trim_start_matches('/');
-        if trimmed.is_empty() {
-            values.push(Value::Object(Map::new()));
-            continue;
-        }
-        let mut cursor: Option<&Value> = None;
-        for (idx, seg) in trimmed.split('/').enumerate() {
-            if idx == 0 {
-                cursor = doc.get(seg);
-            } else {
-                cursor = cursor.and_then(|v| v.get(seg));
-            }
-        }
-        match cursor {
+        match get_cosmos_path_value(doc, path) {
             Some(v) => values.push(v.clone()),
             None => {
                 // Cosmos DB represents an undefined partition key component as `{}` in the header.

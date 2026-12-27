@@ -29,7 +29,7 @@ Options:
   --bucket <name>         Cloudflare R2 bucket name (default: cairn-releases or $CAIRN_R2_BUCKET).
   --channel <stable|beta> Release channel prefix in R2 (stable -> latest/, beta -> beta/).
   --sync-public-fallback  Copy downloads.json & SHA256SUMS.txt into apps/web/public/
-                          before building and deploying apps/web.
+                          before building and deploying apps/web (stable channel only).
   --skip-deploy           Upload assets to R2 only; skip building/deploying apps/web.
   --dry-run               Validate release files and print wrangler commands without uploading.
   -h, --help              Show this help message.
@@ -97,6 +97,11 @@ case "${CHANNEL}" in
     ;;
 esac
 
+if [[ "${SYNC_PUBLIC_FALLBACK}" -eq 1 && "${CHANNEL}" != "stable" ]]; then
+  echo "Error: --sync-public-fallback is only allowed with --channel stable (got '${CHANNEL}'); refusing to overwrite stable fallback files in apps/web/public/." >&2
+  exit 2
+fi
+
 if [[ ! "${BUCKET}" =~ ^[a-z0-9][a-z0-9-]{1,62}$ ]]; then
   echo "Error: invalid R2 bucket name '${BUCKET}'." >&2
   exit 2
@@ -115,7 +120,7 @@ for required in "${SUMS_FILE}" "${DOWNLOADS_FILE}"; do
 done
 
 echo "==> Validating downloads.json schema and SHA-256 checksums in ${RELEASE_DIR}"
-python3 - "${RELEASE_DIR}" "${DOWNLOADS_FILE}" "${SUMS_FILE}" "${LATEST_FILE}" <<'PY'
+python3 - "${RELEASE_DIR}" "${DOWNLOADS_FILE}" "${SUMS_FILE}" "${LATEST_FILE}" "${CHANNEL}" "${SYNC_PUBLIC_FALLBACK}" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -125,10 +130,26 @@ release_dir = pathlib.Path(sys.argv[1])
 downloads_path = pathlib.Path(sys.argv[2])
 sums_path = pathlib.Path(sys.argv[3])
 latest_path = pathlib.Path(sys.argv[4])
+expected_channel = sys.argv[5]
+sync_public_fallback = sys.argv[6] == "1"
 
 manifest = json.loads(downloads_path.read_text(encoding="utf-8"))
 if manifest.get("schemaVersion") != 1 or manifest.get("product") != "cairn":
     raise SystemExit("Error: downloads.json must have schemaVersion=1 and product='cairn'")
+raw_manifest_channel = manifest.get("channel")
+manifest_channel = (
+    raw_manifest_channel.strip().lower()
+    if isinstance(raw_manifest_channel, str) and raw_manifest_channel.strip()
+    else "stable"
+)
+if manifest_channel != expected_channel:
+    raise SystemExit(
+        f"Error: downloads.json channel '{manifest_channel}' does not match --channel '{expected_channel}'"
+    )
+if sync_public_fallback and manifest_channel != "stable":
+    raise SystemExit(
+        f"Error: refusing --sync-public-fallback for non-stable manifest channel '{manifest_channel}'"
+    )
 platforms = manifest.get("platforms")
 if not isinstance(platforms, dict) or not platforms:
     raise SystemExit("Error: downloads.json contains no platforms")
@@ -204,20 +225,45 @@ content_type_for() {
   esac
 }
 
-UPLOAD_FILES=()
+# Upload ALL binary installers/archives/.sig files FIRST, and metadata manifests LAST
+# (SHA256SUMS.txt -> downloads.json -> latest.json) so clients never observe a checksum
+# or updater mismatch window during R2 deployment.
+BINARY_FILES=()
+MANIFEST_SEEN_SUMS=0
+MANIFEST_SEEN_DOWNLOADS=0
+MANIFEST_SEEN_LATEST=0
+
 while IFS= read -r -d '' file_path; do
   base="$(basename "${file_path}")"
-  if is_allowlisted_asset "${base}"; then
-    UPLOAD_FILES+=("${base}")
-  else
+  if ! is_allowlisted_asset "${base}"; then
     echo "Skipping non-allowlisted file: ${base}"
+    continue
   fi
-done < <(find "${RELEASE_DIR}" -maxdepth 1 -type f -print0 | sort -z)
+  case "${base}" in
+    SHA256SUMS.txt) MANIFEST_SEEN_SUMS=1 ;;
+    downloads.json) MANIFEST_SEEN_DOWNLOADS=1 ;;
+    latest.json)    MANIFEST_SEEN_LATEST=1 ;;
+    *)              BINARY_FILES+=("${base}") ;;
+  esac
+done < <(find "${RELEASE_DIR}" -maxdepth 1 -type f -print0 | LC_ALL=C sort -z)
 
-if [[ ${#UPLOAD_FILES[@]} -eq 0 ]]; then
-  echo "Error: no allowlisted release files found in ${RELEASE_DIR}" >&2
+MANIFEST_FILES=()
+if [[ "${MANIFEST_SEEN_SUMS}" -eq 1 ]]; then
+  MANIFEST_FILES+=("SHA256SUMS.txt")
+fi
+if [[ "${MANIFEST_SEEN_DOWNLOADS}" -eq 1 ]]; then
+  MANIFEST_FILES+=("downloads.json")
+fi
+if [[ "${MANIFEST_SEEN_LATEST}" -eq 1 ]]; then
+  MANIFEST_FILES+=("latest.json")
+fi
+
+if [[ ${#BINARY_FILES[@]} -eq 0 ]]; then
+  echo "Error: no allowlisted release binary files found in ${RELEASE_DIR}" >&2
   exit 1
 fi
+
+UPLOAD_FILES=("${BINARY_FILES[@]}" "${MANIFEST_FILES[@]}")
 
 run_cmd() {
   if [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -229,7 +275,7 @@ run_cmd() {
   fi
 }
 
-echo "==> Uploading ${#UPLOAD_FILES[@]} release asset(s) to r2://${BUCKET}/${R2_PREFIX}/"
+echo "==> Uploading ${#BINARY_FILES[@]} binary/signature asset(s) followed by ${#MANIFEST_FILES[@]} manifest(s) to r2://${BUCKET}/${R2_PREFIX}/"
 for filename in "${UPLOAD_FILES[@]}"; do
   full_path="${RELEASE_DIR}/${filename}"
   mime="$(content_type_for "${filename}")"
@@ -240,8 +286,8 @@ for filename in "${UPLOAD_FILES[@]}"; do
     --remote
 done
 
-if [[ "${SYNC_PUBLIC_FALLBACK}" -eq 1 ]]; then
-  echo "==> Syncing static fallback metadata into apps/web/public/"
+if [[ "${SYNC_PUBLIC_FALLBACK}" -eq 1 && "${CHANNEL}" == "stable" ]]; then
+  echo "==> Syncing stable static fallback metadata into apps/web/public/"
   run_cmd cp "${DOWNLOADS_FILE}" "${REPO_ROOT}/apps/web/public/downloads.json"
   run_cmd cp "${SUMS_FILE}" "${REPO_ROOT}/apps/web/public/SHA256SUMS.txt"
 fi

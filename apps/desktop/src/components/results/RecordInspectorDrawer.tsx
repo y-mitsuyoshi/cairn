@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 
+import { useI18n } from "../../i18n";
 import type { DecodedArrowColumn, EngineId } from "../../ipc/tauriClient";
+import { useToastStore } from "../../store/toastStore";
 import {
+  buildRowJsonObject,
   formatSqlLiteral,
   quoteQualifiedTableName,
   quoteSqlIdentifier,
@@ -137,6 +140,7 @@ export function RecordInspectorDrawer({
   onNextRow,
   onCopy,
 }: RecordInspectorDrawerProps) {
+  const { t } = useI18n();
   const [colFilter, setColFilter] = useState("");
   const [tzMode, setTzMode] = useState<"utc" | "local">("utc");
   const [collapsedJsonCols, setCollapsedJsonCols] = useState<Set<number>>(() => new Set());
@@ -167,9 +171,19 @@ export function RecordInspectorDrawer({
     [columns, rowValues],
   );
 
-  const performCopy = (key: string, kind: "json" | "insert" | "value", text: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).catch(() => undefined);
+  const performCopy = async (key: string, kind: "json" | "insert" | "value", text: string) => {
+    const hasClipboardApi =
+      typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function";
+    if (hasClipboardApi) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        useToastStore.getState().pushToast(t("common.copyFailed"), "error", 3200);
+        return;
+      }
+    } else if (!onCopy) {
+      useToastStore.getState().pushToast(t("common.copyFailed"), "error", 3200);
+      return;
     }
     onCopy?.(kind, text);
     setCopiedKey(key);
@@ -177,16 +191,13 @@ export function RecordInspectorDrawer({
   };
 
   const handleCopyJson = () => {
-    const obj: Record<string, string | null> = {};
-    columns.forEach((col, idx) => {
-      obj[col.name] = rowValues[idx] ?? null;
-    });
-    performCopy("json", "json", JSON.stringify(obj, null, 2));
+    const obj = buildRowJsonObject(columns, rowValues);
+    void performCopy("json", "json", JSON.stringify(obj, null, 2));
   };
 
   const handleCopyInsert = () => {
     const sql = buildRowInsertSql(columns, rowValues, tableName, engine, spannerDialect);
-    performCopy("insert", "insert", sql);
+    void performCopy("insert", "insert", sql);
   };
 
   const toggleJsonCollapse = (colIdx: number) => {

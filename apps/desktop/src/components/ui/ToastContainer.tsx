@@ -1,3 +1,4 @@
+import { useI18n } from "../../i18n";
 import { useToastStore, type ToastKind } from "../../store/toastStore";
 import { IconClose } from "./Icons";
 
@@ -9,6 +10,7 @@ const BORDER_BY_KIND: Record<ToastKind, string> = {
 };
 
 export function ToastContainer() {
+  const { t } = useI18n();
   const toasts = useToastStore((s) => s.toasts);
   const dismissToast = useToastStore((s) => s.dismissToast);
 
@@ -44,7 +46,7 @@ export function ToastContainer() {
             )}
             <button
               type="button"
-              aria-label="Dismiss notification"
+              aria-label={t("toast.dismiss")}
               onClick={() => dismissToast(toast.id)}
               className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >

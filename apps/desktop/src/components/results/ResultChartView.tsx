@@ -434,6 +434,20 @@ export function ResultChartView({
             </div>
           ) : null}
 
+          {/* Accessible Screen-Reader Summary of Chart Series */}
+          <div className="sr-only" data-testid="chart-a11y-summary" role="region" aria-label="Chart data summary">
+            <p>
+              {`${mode} chart of ${series.yColumn} by ${series.xColumn}, showing ${points.length} data points. Min ${formatAggregateNumber(series.minValue)}, max ${formatAggregateNumber(series.maxValue)}, total ${formatAggregateNumber(series.sumValue)}.`}
+            </p>
+            <ul>
+              {points.slice(0, 20).map((pt, idx) => (
+                <li key={idx}>
+                  {pt.rawLabel}: {formatAggregateNumber(pt.value)}
+                </li>
+              ))}
+            </ul>
+          </div>
+
           {mode === "pie" ? (
             pieData && pieData.slices.length > 0 ? (
               <div className="flex w-full max-w-4xl flex-col items-center justify-center gap-4 md:flex-row">
@@ -444,17 +458,29 @@ export function ResultChartView({
                   viewBox="0 0 360 320"
                   className="h-[300px] w-full max-w-[360px] shrink-0 select-none"
                 >
+                  <title>{`${series.yColumn} by ${series.xColumn} pie chart`}</title>
+                  <desc>{`${pieData.slices.length} slices totaling ${formatAggregateNumber(pieData.total)}`}</desc>
                   <rect width="360" height="320" fill="var(--bg-surface, #ffffff)" rx="8" />
                   {pieData.slices.length === 1 ? (
                     (() => {
                       const only = pieData.slices[0]!;
                       return (
                         <g
+                          tabIndex={0}
+                          role="button"
+                          aria-label={`${only.point.rawLabel}: ${formatAggregateNumber(only.point.value)} (100%)`}
                           onMouseEnter={() =>
                             setHovered({ point: only.point, index: 0, pct: 100 })
                           }
                           onMouseLeave={() => setHovered(null)}
-                          className="cursor-pointer"
+                          onFocus={() =>
+                            setHovered({ point: only.point, index: 0, pct: 100 })
+                          }
+                          onBlur={() => setHovered(null)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") setHovered(null);
+                          }}
+                          className="cursor-pointer outline-none"
                         >
                           <circle cx="180" cy="160" r="118" fill={only.color} />
                           <circle cx="180" cy="160" r="56" fill="var(--bg-surface, #ffffff)" />
@@ -475,11 +501,14 @@ export function ResultChartView({
                       return (
                         <path
                           key={slice.index}
+                          tabIndex={0}
+                          role="button"
+                          aria-label={`${slice.point.rawLabel}: ${formatAggregateNumber(slice.point.value)} (${slice.pct.toFixed(1)}%)`}
                           d={d}
                           fill={slice.color}
                           stroke="var(--bg-surface, #ffffff)"
                           strokeWidth="1.5"
-                          className="cursor-pointer transition-opacity"
+                          className="cursor-pointer outline-none transition-opacity"
                           opacity={hovered && !isActive ? 0.65 : 1}
                           onMouseEnter={() =>
                             setHovered({
@@ -489,6 +518,17 @@ export function ResultChartView({
                             })
                           }
                           onMouseLeave={() => setHovered(null)}
+                          onFocus={() =>
+                            setHovered({
+                              point: slice.point,
+                              index: slice.index,
+                              pct: slice.pct,
+                            })
+                          }
+                          onBlur={() => setHovered(null)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") setHovered(null);
+                          }}
                         />
                       );
                     })
@@ -570,6 +610,8 @@ export function ResultChartView({
               viewBox={`0 0 ${CHART_W} ${CHART_H}`}
               className="h-full max-h-[380px] w-full max-w-[820px] select-none"
             >
+              <title>{`${series.yColumn} by ${series.xColumn} ${mode} chart`}</title>
+              <desc>{`${points.length} data points ranging from ${formatAggregateNumber(series.minValue)} to ${formatAggregateNumber(series.maxValue)}`}</desc>
               <rect width={CHART_W} height={CHART_H} fill="var(--bg-surface, #ffffff)" rx="8" />
 
               {/* Horizontal Gridlines + Y-axis labels */}
@@ -639,9 +681,17 @@ export function ResultChartView({
                     return (
                       <g
                         key={idx}
-                        className="cursor-pointer"
+                        tabIndex={0}
+                        role="button"
+                        aria-label={`${pt.rawLabel}: ${formatAggregateNumber(pt.value)}`}
+                        className="cursor-pointer outline-none"
                         onMouseEnter={() => setHovered({ point: pt, index: idx, pct })}
                         onMouseLeave={() => setHovered(null)}
+                        onFocus={() => setHovered({ point: pt, index: idx, pct })}
+                        onBlur={() => setHovered(null)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") setHovered(null);
+                        }}
                       >
                         <rect
                           x={x}
@@ -718,11 +768,21 @@ export function ResultChartView({
                         return (
                           <g
                             key={c.idx}
-                            className="cursor-pointer"
+                            tabIndex={0}
+                            role="button"
+                            aria-label={`${c.pt.rawLabel}: ${formatAggregateNumber(c.pt.value)}`}
+                            className="cursor-pointer outline-none"
                             onMouseEnter={() =>
                               setHovered({ point: c.pt, index: c.idx, pct })
                             }
                             onMouseLeave={() => setHovered(null)}
+                            onFocus={() =>
+                              setHovered({ point: c.pt, index: c.idx, pct })
+                            }
+                            onBlur={() => setHovered(null)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") setHovered(null);
+                            }}
                           >
                             <circle
                               cx={c.x}

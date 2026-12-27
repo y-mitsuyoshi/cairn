@@ -310,8 +310,16 @@ const ES_QUERY_CLAUSE_KEYS: &[&str] = &[
     "nested",
 ];
 
-/// Build an Elasticsearch/OpenSearch `/_search` JSON body from `DocumentQuerySpec`.
-pub fn build_es_search_body(spec: &DocumentQuerySpec) -> CairnResult<Value> {
+/// Prepared pagination plan for Elasticsearch/OpenSearch `_search` execution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EsSearchPlan {
+    pub body: Map<String, Value>,
+    pub target_limit: Option<u64>,
+    pub initial_from: u64,
+    pub explicit_search_after: bool,
+}
+
+fn parse_es_base_search_body(spec: &DocumentQuerySpec) -> CairnResult<Map<String, Value>> {
     let trimmed = spec.filter_json.trim();
     let mut body = if trimmed.is_empty() || trimmed == "{}" {
         let mut m = Map::new();
@@ -353,8 +361,6 @@ pub fn build_es_search_body(spec: &DocumentQuerySpec) -> CairnResult<Value> {
             m
         }
     };
-
-    clamp_dsl_pagination(&mut body, spec.limit)?;
 
     if let Some(proj_raw) = spec
         .projection_json
@@ -432,7 +438,136 @@ pub fn build_es_search_body(spec: &DocumentQuerySpec) -> CairnResult<Value> {
         }
     }
 
+    Ok(body)
+}
+
+fn sort_clause_has_tiebreaker(clause: &Value) -> bool {
+    match clause {
+        Value::String(s) => matches!(s.as_str(), "_doc" | "_shard_doc" | "_id"),
+        Value::Object(map) => {
+            map.contains_key("_doc") || map.contains_key("_shard_doc") || map.contains_key("_id")
+        }
+        _ => false,
+    }
+}
+
+/// Ensure an Elasticsearch `_search` body carries a deterministic sort order with a `_doc`
+/// tie-breaker so `search_after` continuation paging works reliably past 100 and 10,000 docs.
+pub fn ensure_es_deterministic_sort(body: &mut Map<String, Value>) {
+    match body.get("sort").cloned() {
+        None => {
+            body.insert(
+                "sort".to_string(),
+                serde_json::json!([{ "_score": "desc" }, { "_doc": "asc" }]),
+            );
+        }
+        Some(Value::Array(mut arr)) => {
+            if !arr.iter().any(sort_clause_has_tiebreaker) {
+                arr.push(serde_json::json!({ "_doc": "asc" }));
+            }
+            body.insert("sort".to_string(), Value::Array(arr));
+        }
+        Some(single) => {
+            let mut arr = vec![single];
+            if !arr.iter().any(sort_clause_has_tiebreaker) {
+                arr.push(serde_json::json!({ "_doc": "asc" }));
+            }
+            body.insert("sort".to_string(), Value::Array(arr));
+        }
+    }
+}
+
+/// Build an Elasticsearch/OpenSearch `/_search` JSON body from `DocumentQuerySpec`.
+pub fn build_es_search_body(spec: &DocumentQuerySpec) -> CairnResult<Value> {
+    let mut body = parse_es_base_search_body(spec)?;
+    clamp_dsl_pagination(&mut body, spec.limit)?;
     Ok(Value::Object(body))
+}
+
+/// Build a paginated `_search` execution plan from `DocumentQuerySpec`.
+///
+/// Unlike single-page `build_es_search_body`, this distinguishes an omitted `limit` (`None`)
+/// from an explicit raw DSL `size`, enabling multi-page `search_after` / `from` continuation
+/// so `limit: None` never silently truncates at 100 documents.
+pub fn build_es_paginated_search_plan(spec: &DocumentQuerySpec) -> CairnResult<EsSearchPlan> {
+    let mut body = parse_es_base_search_body(spec)?;
+
+    let initial_from = match body.get("from") {
+        None => 0,
+        Some(v) => v.as_u64().ok_or_else(|| {
+            CairnError::invalid_input("Elasticsearch `from` must be a non-negative integer")
+        })?,
+    };
+    if initial_from >= MAX_ES_RESULT_WINDOW {
+        return Err(CairnError::invalid_input(format!(
+            "Elasticsearch `from` must be < {MAX_ES_RESULT_WINDOW} (use search_after for deep paging)"
+        )));
+    }
+
+    let dsl_size = match body.get("size") {
+        None => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            CairnError::invalid_input("Elasticsearch `size` must be a non-negative integer")
+        })?),
+    };
+
+    let explicit_search_after = body.contains_key("search_after");
+    let target_limit = match (spec.limit, dsl_size) {
+        (Some(lim), Some(ds)) => Some(lim.min(ds)),
+        (Some(lim), None) => Some(lim),
+        (None, Some(ds)) => Some(ds),
+        (None, None) => None,
+    };
+
+    let raw_first_size = match target_limit {
+        Some(0) => 0,
+        Some(lim) => lim.min(MAX_ES_SEARCH_SIZE),
+        None => DEFAULT_ES_SEARCH_SIZE,
+    };
+    let first_page_size = raw_first_size.min(MAX_ES_RESULT_WINDOW - initial_from);
+    body.insert("size".to_string(), Value::Number(first_page_size.into()));
+
+    let may_paginate =
+        !explicit_search_after && target_limit.is_none_or(|lim| lim > first_page_size);
+    if may_paginate {
+        ensure_es_deterministic_sort(&mut body);
+    }
+
+    Ok(EsSearchPlan {
+        body,
+        target_limit,
+        initial_from,
+        explicit_search_after,
+    })
+}
+
+/// Extract the `sort` cursor array of the last hit in an Elasticsearch `_search` response
+/// for `search_after` continuation paging.
+pub fn extract_es_last_hit_sort(response: &Value) -> Option<Vec<Value>> {
+    response
+        .get("hits")
+        .and_then(|h| h.get("hits"))
+        .and_then(Value::as_array)
+        .and_then(|hits| hits.last())
+        .and_then(|hit| hit.get("sort"))
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .cloned()
+}
+
+/// Extract the exact total hit count from an Elasticsearch `_search` response when reported
+/// with `"relation": "eq"` (ES 7+/8+/OpenSearch) or as a legacy integer `hits.total`.
+pub fn extract_es_exact_total_hits(response: &Value) -> Option<u64> {
+    let total = response.get("hits")?.get("total")?;
+    if let Some(n) = total.as_u64() {
+        return Some(n);
+    }
+    let obj = total.as_object()?;
+    if obj.get("relation").and_then(Value::as_str) == Some("eq") {
+        obj.get("value").and_then(Value::as_u64)
+    } else {
+        None
+    }
 }
 
 /// Build an Elasticsearch/OpenSearch aggregation search body (`size: 0, aggs: ...`).

@@ -24,7 +24,10 @@ const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const UPDATER_SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 
 const MAX_METADATA_BYTES = 256 * 1024;
+const MAX_MANIFEST_URL_LENGTH = 2048;
 const WORKER_USER_AGENT = "cairn-release-worker/1.0";
+const MUTABLE_RELEASE_CACHE_CONTROL = "public, max-age=60, s-maxage=60, must-revalidate";
+const SAFE_RELATIVE_CHANNEL_QUERY = /^(?:\?channel=(?:stable|beta))?$/;
 
 const HTML_CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
@@ -346,9 +349,75 @@ async function loadMetadataText(
   return null;
 }
 
-function extractFilenameFromUrl(rawUrl: string): string | null {
+function isSafeHttpsUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MAX_MANIFEST_URL_LENGTH ||
+    /[\u0000-\u001F\u007F\s\\]/.test(trimmed) ||
+    !trimmed.startsWith("https://")
+  ) {
+    return false;
+  }
   try {
-    const parsed = new URL(rawUrl);
+    const parsed = new URL(trimmed);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname.length > 0 &&
+      parsed.username === "" &&
+      parsed.password === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strict manifest URL validator allowing ONLY https:// URLs or safe relative
+ * `/download/<allowlisted-filename>` paths (with optional `?channel=stable|beta`).
+ * Explicitly rejects `javascript:`, `data:`, `http:`, protocol-relative `//`,
+ * embedded credentials, whitespace, control characters, backslashes, and traversal.
+ */
+export function isSafeManifestUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MAX_MANIFEST_URL_LENGTH ||
+    /[\u0000-\u001F\u007F\s\\]/.test(trimmed)
+  ) {
+    return false;
+  }
+  if (trimmed.startsWith("//")) {
+    return false;
+  }
+  if (trimmed.startsWith("/download/")) {
+    const rest = trimmed.slice("/download/".length);
+    const queryIdx = rest.indexOf("?");
+    const filename = queryIdx >= 0 ? rest.slice(0, queryIdx) : rest;
+    const query = queryIdx >= 0 ? rest.slice(queryIdx) : "";
+    if (!SAFE_RELATIVE_CHANNEL_QUERY.test(query)) {
+      return false;
+    }
+    return isAllowedDownloadFilename(filename);
+  }
+  return isSafeHttpsUrl(trimmed);
+}
+
+function extractFilenameFromUrl(rawUrl: string): string | null {
+  if (!isSafeManifestUrl(rawUrl)) {
+    return null;
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.startsWith("/download/")) {
+    const rest = trimmed.slice("/download/".length);
+    const queryIdx = rest.indexOf("?");
+    const candidate = queryIdx >= 0 ? rest.slice(0, queryIdx) : rest;
+    return isAllowedDownloadFilename(candidate) ? candidate : null;
+  }
+  try {
+    const parsed = new URL(trimmed);
     const segments = parsed.pathname.split("/").filter(Boolean);
     const last = segments[segments.length - 1];
     if (!last || !isAllowedDownloadFilename(last)) {
@@ -361,16 +430,28 @@ function extractFilenameFromUrl(rawUrl: string): string | null {
 }
 
 function sanitizeMicrosoftStoreUrl(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
+  if (!isSafeHttpsUrl(raw)) return undefined;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 256 || /\s/.test(trimmed)) return undefined;
-  if (
-    trimmed.startsWith("https://apps.microsoft.com/") ||
-    trimmed.startsWith("https://www.microsoft.com/")
-  ) {
-    return trimmed;
+  if (trimmed.length > 256) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.hostname === "apps.microsoft.com" || parsed.hostname === "www.microsoft.com") {
+      return trimmed;
+    }
+  } catch {
+    return undefined;
   }
   return undefined;
+}
+
+function sanitizeRepositorySlug(raw: unknown, fallbackRepo: string): string {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (GITHUB_REPO_PATTERN.test(trimmed) && !trimmed.includes("..")) {
+      return trimmed;
+    }
+  }
+  return fallbackRepo;
 }
 
 function rewriteDownloadsManifest(
@@ -378,6 +459,7 @@ function rewriteDownloadsManifest(
   origin: string,
   channel: ReleaseChannel,
   source: ReleaseSource,
+  defaultRepo: string,
   envStoreUrl?: string,
 ): DownloadsManifestRecord {
   const channelQuery = channel === "beta" && source === "r2" ? "?channel=beta" : "";
@@ -392,12 +474,33 @@ function rewriteDownloadsManifest(
           : typeof entry.url === "string"
             ? extractFilenameFromUrl(entry.url)
             : null;
-      rewrittenPlatforms[key] = {
+      const safeUrl = filename
+        ? `${origin}/download/${filename}${channelQuery}`
+        : isSafeManifestUrl(entry.url)
+          ? entry.url.trim()
+          : undefined;
+      if (!safeUrl) {
+        continue;
+      }
+      const nextEntry: DownloadsPlatformRecord = {
         ...entry,
-        ...(filename ? { url: `${origin}/download/${filename}${channelQuery}` } : {}),
+        url: safeUrl,
       };
+      if (entry.versionedUrl !== undefined) {
+        if (isSafeManifestUrl(entry.versionedUrl)) {
+          nextEntry.versionedUrl = entry.versionedUrl.trim();
+        } else {
+          delete nextEntry.versionedUrl;
+        }
+      }
+      rewrittenPlatforms[key] = nextEntry;
     }
   }
+
+  const safeRepo = sanitizeRepositorySlug(manifest.repository, defaultRepo);
+  const safeReleaseNotesUrl = isSafeHttpsUrl(manifest.releaseNotesUrl)
+    ? manifest.releaseNotesUrl.trim()
+    : `https://github.com/${safeRepo}/releases`;
 
   const microsoftStoreUrl =
     sanitizeMicrosoftStoreUrl(envStoreUrl) ??
@@ -405,6 +508,8 @@ function rewriteDownloadsManifest(
 
   const next: DownloadsManifestRecord = {
     ...manifest,
+    repository: safeRepo,
+    releaseNotesUrl: safeReleaseNotesUrl,
     checksumsUrl: `${origin}/SHA256SUMS.txt${channelQuery}`,
     platforms: rewrittenPlatforms,
   };
@@ -429,7 +534,11 @@ function isValidLatestManifest(value: unknown): value is TauriLatestManifest {
   for (const entry of Object.values(platforms as Record<string, unknown>)) {
     if (!entry || typeof entry !== "object") return false;
     const item = entry as Record<string, unknown>;
-    if (typeof item["signature"] !== "string" || typeof item["url"] !== "string") {
+    if (
+      typeof item["signature"] !== "string" ||
+      !item["signature"].trim() ||
+      !isSafeManifestUrl(item["url"])
+    ) {
       return false;
     }
   }
@@ -451,7 +560,7 @@ function rewriteLatestManifestUrls(
     const filename = extractFilenameFromUrl(platform.url);
     rewrittenPlatforms[targetKey] = {
       signature: platform.signature,
-      url: filename ? `${origin}/download/${filename}${channelQuery}` : platform.url,
+      url: filename ? `${origin}/download/${filename}${channelQuery}` : platform.url.trim(),
     };
   }
   return {
@@ -494,7 +603,7 @@ async function handleDownload(
 
   const contentType = contentTypeForFilename(rawFilename);
   const disposition = `attachment; filename="${rawFilename}"`;
-  const cacheControl = "public, max-age=300, s-maxage=3600";
+  const cacheControl = MUTABLE_RELEASE_CACHE_CONTROL;
 
   // 1. Prefer Cloudflare R2 binding for direct, zero-rate-limit streaming.
   if (env.RELEASES_BUCKET) {
@@ -638,17 +747,29 @@ async function handleDownloadsJson(request: Request, env: Env, url: URL): Promis
     return jsonResponse({ error: "Release manifest is malformed" }, 502);
   }
 
+  const manifestRecord = parsed as DownloadsManifestRecord;
+  // Never serve a non-stable manifest when the stable channel is requested.
+  if (
+    channel === "stable" &&
+    typeof manifestRecord.channel === "string" &&
+    manifestRecord.channel.trim() !== "" &&
+    manifestRecord.channel.trim().toLowerCase() !== "stable"
+  ) {
+    return jsonResponse({ error: "Release manifest unavailable" }, 404);
+  }
+
   const rewritten = rewriteDownloadsManifest(
-    parsed as DownloadsManifestRecord,
+    manifestRecord,
     url.origin,
     channel,
     loaded.source,
+    resolveGithubRepo(env),
     env.MICROSOFT_STORE_URL,
   );
 
   const headers = new Headers({
     "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "public, max-age=120, s-maxage=600",
+    "Cache-Control": MUTABLE_RELEASE_CACHE_CONTROL,
     "Access-Control-Allow-Origin": "*",
     "X-Cairn-Release-Source": loaded.source,
   });
@@ -694,7 +815,7 @@ async function handleStaticLatestJson(request: Request, env: Env, url: URL): Pro
   const rewritten = rewriteLatestManifestUrls(parsed, url.origin, channel, loaded.source);
   const headers = new Headers({
     "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "public, max-age=60, s-maxage=300",
+    "Cache-Control": MUTABLE_RELEASE_CACHE_CONTROL,
     "Access-Control-Allow-Origin": "*",
     "X-Cairn-Release-Source": loaded.source,
   });
@@ -795,7 +916,7 @@ async function handleDynamicUpdater(
   const rewritten = rewriteLatestManifestUrls(parsed, url.origin, channel, loaded.source);
   const headers = new Headers({
     "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "public, max-age=60, s-maxage=300",
+    "Cache-Control": MUTABLE_RELEASE_CACHE_CONTROL,
     "Access-Control-Allow-Origin": "*",
     "X-Cairn-Release-Source": loaded.source,
   });
@@ -823,7 +944,7 @@ async function handleChecksums(request: Request, env: Env, url: URL): Promise<Re
 
   const headers = new Headers({
     "Content-Type": "text/plain; charset=utf-8",
-    "Cache-Control": "public, max-age=300, s-maxage=3600",
+    "Cache-Control": MUTABLE_RELEASE_CACHE_CONTROL,
     "Access-Control-Allow-Origin": "*",
     "X-Cairn-Release-Source": loaded.source,
   });
@@ -844,7 +965,7 @@ async function handleInstallScript(request: Request, env: Env): Promise<Response
   }
   const headers = new Headers(assetResponse.headers);
   headers.set("Content-Type", "text/plain; charset=utf-8");
-  headers.set("Cache-Control", "public, max-age=300, s-maxage=3600");
+  headers.set("Cache-Control", MUTABLE_RELEASE_CACHE_CONTROL);
   applySecurityHeaders(headers, false);
   return new Response(request.method === "HEAD" ? null : assetResponse.body, {
     status: 200,

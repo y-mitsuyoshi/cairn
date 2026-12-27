@@ -11,7 +11,7 @@ import {
   isTauriRuntime,
 } from "../../ipc/tauriClient";
 import type { WorkspaceTab } from "../../store/sessionStore";
-import { useToastStore } from "../../store/toastStore";
+import { copyTextWithToast } from "../../utils/clipboard";
 import { type SpannerDialectKind, engineToSqlDialect } from "../../utils/sqlUtils";
 import { IconAlertTriangle, IconCopy, IconSparkles } from "../ui/Icons";
 import { ModalShell } from "../ui/ModalShell";
@@ -234,10 +234,7 @@ export function SchemaDiffModal({
 
   const copySql = () => {
     if (!migrationText) return;
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(migrationText).catch(() => undefined);
-    }
-    useToastStore.getState().pushToast("Copied migration DDL", "info", 2000);
+    void copyTextWithToast(migrationText, "Copied migration DDL", 2000);
   };
 
   const handleOpenInNewTab = () => {

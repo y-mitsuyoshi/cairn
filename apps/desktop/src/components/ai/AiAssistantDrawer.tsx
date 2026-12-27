@@ -12,6 +12,8 @@ import {
   isAiProviderConfigured,
 } from "../../ipc/tauriClient";
 import { type SessionState, useSessionStore } from "../../store/sessionStore";
+import { useToastStore } from "../../store/toastStore";
+import { writeTextToClipboard } from "../../utils/clipboard";
 import {
   IconAlertTriangle,
   IconCheck,
@@ -424,9 +426,11 @@ export function AiAssistantDrawer({
     await dispatchAiSend(text, inferredTask, promptOverride === undefined);
   };
 
-  const handleCopyQuery = (key: string, query: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(query).catch(() => undefined);
+  const handleCopyQuery = async (key: string, query: string) => {
+    const ok = await writeTextToClipboard(query);
+    if (!ok) {
+      useToastStore.getState().pushToast(t("common.copyFailed"), "error", 3000);
+      return;
     }
     setCopiedKey(key);
     setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1500);

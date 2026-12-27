@@ -1,6 +1,6 @@
 import { useI18n } from "../i18n";
 import type { UpdateCheckStatus, UpdateProgressEvent } from "../ipc/tauriClient";
-import { useToastStore } from "../store/toastStore";
+import { copyTextWithToast } from "../utils/clipboard";
 import { IconClose, IconCopy, IconDownload, IconRefresh } from "./ui/Icons";
 
 export type UpdateInstallState = "idle" | "downloading" | "verifying" | "ready" | "error";
@@ -51,7 +51,7 @@ export function UpdateBanner({
 
   const isBusyOrReady =
     installState === "downloading" || installState === "verifying" || installState === "ready";
-  if (dismissed && !isBusyOrReady) {
+  if (dismissed) {
     return null;
   }
   if (!isBusyOrReady && skippedVersion && skippedVersion === version) {
@@ -68,10 +68,7 @@ export function UpdateBanner({
   const sha256 = updateStatus.checksumSha256?.trim() || null;
 
   const copyText = (text: string, label: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).catch(() => undefined);
-    }
-    useToastStore.getState().pushToast(`${t("common.copied")}: ${label}`, "info", 2200);
+    void copyTextWithToast(text, `${t("common.copied")}: ${label}`, 2200);
   };
 
   const pct =
@@ -83,7 +80,7 @@ export function UpdateBanner({
     <aside
       role="status"
       aria-live="polite"
-      aria-label="Application update notification"
+      aria-label={t("update.bannerAriaLabel")}
       className="fixed right-3 bottom-9 z-40 w-[348px] max-w-[calc(100vw-24px)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3.5 text-xs text-[var(--text-primary)]"
       style={{ boxShadow: "var(--shadow-modal)" }}
     >

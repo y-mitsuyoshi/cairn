@@ -38,15 +38,18 @@ use uuid::Uuid;
 use crate::http_util::{error_body_preview, upgrade_to_https_if_requested};
 
 pub use protocol::{
-    build_es_aggregate_body, build_es_bulk_ndjson, build_es_metrics_snapshot, build_es_search_body,
-    extract_es_doc_id_from_filter, extract_es_search_hits, find_es_task_id_by_opaque_id,
-    find_es_task_ids_by_opaque_id, parse_cat_indices, parse_es_document_body, parse_es_root_info,
-    parse_es_tasks, validate_es_doc_id, validate_es_index, validate_es_task_id, EsClusterInfo,
+    build_es_aggregate_body, build_es_bulk_ndjson, build_es_metrics_snapshot,
+    build_es_paginated_search_plan, build_es_search_body, ensure_es_deterministic_sort,
+    extract_es_doc_id_from_filter, extract_es_exact_total_hits, extract_es_last_hit_sort,
+    extract_es_search_hits, find_es_task_id_by_opaque_id, find_es_task_ids_by_opaque_id,
+    parse_cat_indices, parse_es_document_body, parse_es_root_info, parse_es_tasks,
+    validate_es_doc_id, validate_es_index, validate_es_task_id, EsClusterInfo, EsSearchPlan,
     DEFAULT_ES_SEARCH_SIZE, MAX_ES_RESULT_WINDOW, MAX_ES_SEARCH_SIZE,
 };
 
 const SUPPORTED_PARADIGMS: &[Paradigm] = &[Paradigm::Document];
 const BULK_CHUNK_SIZE: usize = 1_000;
+const MAX_ES_PAGINATION_PAGES: usize = 500;
 
 /// Authentication scheme for Elasticsearch / OpenSearch.
 #[derive(Clone, Default)]
@@ -476,7 +479,7 @@ impl DocumentDriver for ElasticsearchDriver {
                 elapsed_ms: 0,
             });
         }
-        let search_body = build_es_search_body(&spec)?;
+        let plan = build_es_paginated_search_plan(&spec)?;
         let opaque_id = format!("cairn_req:{}", ctx.request_id);
 
         let op_cancel = ctx.cancel.child_token();
@@ -491,20 +494,93 @@ impl DocumentDriver for ElasticsearchDriver {
         self.spawn_opaque_cancel_watcher(op_cancel.clone(), done, opaque_id.clone());
 
         let started = Instant::now();
-        let req = HttpRequest::post(format!("/{encoded_index}/_search"))
-            .header("X-Opaque-Id", opaque_id)
-            .json_body(serde_json::to_string(&search_body)?);
-
-        let resp_json = self.send_json(req, &op_cancel).await?;
-        let docs = extract_es_search_hits(&resp_json);
-
         let mut writer = NdjsonPageWriter::create(&self.spill_dir)?;
-        for doc in docs {
+        let mut page_body = plan.body;
+        let mut written = 0u64;
+        let mut total_raw_seen = 0u64;
+        let mut current_from = plan.initial_from;
+        let mut prev_search_after: Option<Vec<Value>> = None;
+
+        for _ in 0..MAX_ES_PAGINATION_PAGES {
             if op_cancel.is_cancelled() {
                 return Err(CairnError::Cancelled);
             }
-            writer.push_json_line(&serde_json::to_string(&doc)?)?;
+
+            let requested_size = page_body
+                .get("size")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_ES_SEARCH_SIZE);
+
+            let req = HttpRequest::post(format!("/{encoded_index}/_search"))
+                .header("X-Opaque-Id", opaque_id.clone())
+                .json_body(serde_json::to_string(&Value::Object(page_body.clone()))?);
+
+            let resp_json = self.send_json(req, &op_cancel).await?;
+            let raw_hits_len = resp_json
+                .get("hits")
+                .and_then(|h| h.get("hits"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let docs = extract_es_search_hits(&resp_json);
+
+            for doc in docs {
+                if op_cancel.is_cancelled() {
+                    return Err(CairnError::Cancelled);
+                }
+                if plan.target_limit.is_some_and(|lim| written >= lim) {
+                    break;
+                }
+                writer.push_json_line(&serde_json::to_string(&doc)?)?;
+                written = written.saturating_add(1);
+            }
+
+            total_raw_seen = total_raw_seen.saturating_add(raw_hits_len as u64);
+
+            if raw_hits_len == 0
+                || plan.explicit_search_after
+                || requested_size == 0
+                || plan.target_limit.is_some_and(|lim| written >= lim)
+                || (raw_hits_len as u64) < requested_size
+            {
+                break;
+            }
+
+            if let Some(exact_total) = extract_es_exact_total_hits(&resp_json) {
+                if plan.initial_from.saturating_add(total_raw_seen) >= exact_total {
+                    break;
+                }
+            }
+
+            let next_page_size = match plan.target_limit {
+                Some(lim) => lim.saturating_sub(written).clamp(1, MAX_ES_SEARCH_SIZE),
+                None => DEFAULT_ES_SEARCH_SIZE,
+            };
+
+            if let Some(last_sort) = extract_es_last_hit_sort(&resp_json) {
+                // Prefer `search_after` continuation (scales past MAX_ES_RESULT_WINDOW).
+                if prev_search_after.as_ref() == Some(&last_sort) {
+                    break;
+                }
+                prev_search_after = Some(last_sort.clone());
+                page_body.remove("from");
+                page_body.insert("search_after".to_string(), Value::Array(last_sort));
+                page_body.insert("size".to_string(), Value::Number(next_page_size.into()));
+            } else {
+                // Fallback to `from`/`size` paging within Elasticsearch's result window when
+                // the server omits per-hit `sort` values.
+                current_from = current_from.saturating_add(raw_hits_len as u64);
+                if current_from >= MAX_ES_RESULT_WINDOW {
+                    break;
+                }
+                let bounded_size = next_page_size.min(MAX_ES_RESULT_WINDOW - current_from);
+                if bounded_size == 0 {
+                    break;
+                }
+                page_body.insert("from".to_string(), Value::Number(current_from.into()));
+                page_body.insert("size".to_string(), Value::Number(bounded_size.into()));
+            }
         }
+
         let handle = writer.finish()?;
 
         Ok(DocumentExecutionOutcome {

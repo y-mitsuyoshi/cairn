@@ -38,9 +38,10 @@ jobs:
     outputs:
       tag: ${{ steps.resolve_tag.outputs.tag }}
       version: ${{ steps.resolve_tag.outputs.version }}
+      commit_sha: ${{ steps.resolve_tag.outputs.commit_sha }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Resolve release tag & verify version parity across all manifests
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Resolve release tag, bind to real git tag & verify version parity across all manifests
         id: resolve_tag
         shell: bash
         env:
@@ -48,14 +49,43 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          python3 - <<'PY'
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${REF_NAME}"
+          fi
+          TAG="$(printf '%s' "${TAG}" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "FAIL: release tag '${TAG}' must match semver 'vMAJOR.MINOR.PATCH[-prerelease]'" >&2
+            exit 1
+          fi
+
+          # Strictly bind release tag (including workflow_dispatch input) to a real git tag
+          # pointing to the exact checked-out HEAD commit.
+          if ! git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
+            echo "Fetching refs/tags/${TAG} from origin to verify real git tag binding..."
+            if ! git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"; then
+              echo "FAIL: git tag 'refs/tags/${TAG}' does not exist on origin. Create and push the tag before dispatching a release." >&2
+              exit 1
+            fi
+          fi
+
+          git rev-parse --verify "refs/tags/${TAG}" >/dev/null
+          TAG_COMMIT="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          HEAD_COMMIT="$(git rev-parse --verify HEAD)"
+          if [ "${TAG_COMMIT}" != "${HEAD_COMMIT}" ]; then
+            echo "FAIL: refs/tags/${TAG} points to ${TAG_COMMIT}, which does not match checked-out HEAD (${HEAD_COMMIT}). Dispatch this workflow from tag '${TAG}' or ensure '${TAG}' points to HEAD." >&2
+            exit 1
+          fi
+          echo "OK: refs/tags/${TAG} verified and matches HEAD (${HEAD_COMMIT})"
+
+          TAG="${TAG}" COMMIT_SHA="${TAG_COMMIT}" python3 - <<'PY'
           import json, os, pathlib, re, sys
 
-          tag = (os.environ["INPUT_TAG"] if os.environ["EVENT_NAME"] == "workflow_dispatch" else os.environ["REF_NAME"]).strip()
-          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", tag):
-              print(f"FAIL: release tag `{tag}` must match semver `vMAJOR.MINOR.PATCH[-prerelease]`", file=sys.stderr)
-              sys.exit(1)
-
+          tag = os.environ["TAG"]
+          commit_sha = os.environ["COMMIT_SHA"]
           expected_version = tag[1:]
           root = pathlib.Path(".")
 
@@ -80,7 +110,8 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"tag={tag}\n")
               out.write(f"version={expected_version}\n")
-          print(f"OK: tag `{tag}` matches all 5 manifests ({expected_version})")
+              out.write(f"commit_sha={commit_sha}\n")
+          print(f"OK: tag `{tag}` ({commit_sha}) matches all 5 manifests ({expected_version})")
           PY
       - name: Production Rust safety & unified naming gate (AGENTS.md §2, §6)
         shell: bash
@@ -231,10 +262,10 @@ jobs:
               sys.exit(1)
           print("OK: 0 forbidden prod safety patterns and 0 legacy naming occurrences")
           PY
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 9.15.4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: pnpm
@@ -253,14 +284,14 @@ jobs:
           pnpm typecheck
           pnpm test
           pnpm build
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check --hide-inclusion-graph
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-audit
       - name: RustSec advisory audit (vulnerabilities, unsound, yanked & new warnings denied)
@@ -286,81 +317,39 @@ jobs:
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
 
-  build:
-    name: Build Release Installers (${{ matrix.os }})
+  build-windows:
+    name: Build Release Installers (windows-latest)
     needs: verify
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            bundles: "nsis,msi"
-            artifact_name: release-assets-windows
-          - os: macos-latest
-            bundles: "app,dmg"
-            artifact_name: release-assets-macos
-          - os: ubuntu-latest
-            bundles: "deb,appimage"
-            artifact_name: release-assets-linux
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
+    outputs:
+      windows_signed: ${{ steps.windows_signing.outputs.windows_signed }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Free disk space (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.verify.outputs.commit_sha }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with:
           version: 9.15.4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: pnpm
-      - name: Install Linux Tauri & AppImage libraries
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
-            librsvg2-dev libayatana-appindicator3-dev patchelf libxdo-dev
-          sudo apt-get install -y --no-install-recommends libfuse2t64 || \
-            sudo apt-get install -y --no-install-recommends libfuse2
       - name: Install frontend dependencies & build dist
         shell: bash
         run: |
           pnpm install --frozen-lockfile
           pnpm build
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build and stage Cloud Spanner Sidecar binary
         shell: bash
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
           cargo build --release -p cairn-plugin-spanner
           TARGET_TRIPLE=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
-          EXT=""
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            EXT=".exe"
-          fi
           mkdir -p apps/desktop/src-tauri/binaries
-          STAGED_SIDECAR="apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}${EXT}"
-          cp "${CARGO_TARGET_DIR:-target}/release/cairn-plugin-spanner${EXT}" "${STAGED_SIDECAR}"
-          chmod +x "${STAGED_SIDECAR}" || true
-          if [ "${{ runner.os }}" = "macOS" ] && [ -z "${APPLE_CERTIFICATE:-}" ] && [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
-            # Ad-hoc sign the Mach-O sidecar BEFORE compiling cairn-desktop so build.rs pins the
-            # signed SHA-256 and subsequent .app signing never mutates it.
-            codesign --force --sign - "${STAGED_SIDECAR}"
-            codesign --verify --strict --verbose=2 "${STAGED_SIDECAR}"
-            SPANNER_PINNED_SHA256=$(shasum -a 256 "${STAGED_SIDECAR}" | awk '{print $1}')
-            echo "SPANNER_PINNED_SHA256=${SPANNER_PINNED_SHA256}" >> "${GITHUB_ENV}"
-            echo "Pre-build ad-hoc signed macOS sidecar SHA-256: ${SPANNER_PINNED_SHA256}"
-          fi
+          STAGED_SIDECAR="apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}.exe"
+          cp "${CARGO_TARGET_DIR:-target}/release/cairn-plugin-spanner.exe" "${STAGED_SIDECAR}"
       - name: Detect optional SignPath Foundation signing configuration
         id: signpath_cfg
         shell: bash
@@ -368,15 +357,18 @@ jobs:
           SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
           SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
         run: |
-          if [ "${{ runner.os }}" = "Windows" ] && [ -n "${SIGNPATH_API_TOKEN:-}" ] && [ -n "${SIGNPATH_ORGANIZATION_ID:-}" ]; then
+          if [ -n "${SIGNPATH_API_TOKEN:-}" ] && [ -n "${SIGNPATH_ORGANIZATION_ID:-}" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
+            if [ -n "${SIGNPATH_API_TOKEN:-}" ] || [ -n "${SIGNPATH_ORGANIZATION_ID:-}" ]; then
+              echo "::warning::Partial SignPath configuration detected; both SIGNPATH_API_TOKEN and SIGNPATH_ORGANIZATION_ID are required. Building unsigned OSS Windows installers."
+            fi
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Upload unsigned Windows Spanner sidecar for SignPath signing
         id: upload_unsigned_spanner
         if: steps.signpath_cfg.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: unsigned-windows-spanner-${{ needs.verify.outputs.tag }}
           if-no-files-found: error
@@ -384,7 +376,7 @@ jobs:
           path: apps/desktop/src-tauri/binaries/cairn-plugin-spanner-x86_64-pc-windows-msvc.exe
       - name: Sign Windows Spanner sidecar via SignPath Foundation
         if: steps.signpath_cfg.outputs.enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
@@ -393,23 +385,24 @@ jobs:
           github-artifact-id: ${{ steps.upload_unsigned_spanner.outputs.artifact-id }}
           wait-for-completion: true
           output-artifact-directory: signed-spanner
-      - name: Stage signed Windows Spanner sidecar before desktop compilation
+      - name: Stage & verify SignPath-signed Windows Spanner sidecar before desktop compilation
         if: steps.signpath_cfg.outputs.enabled == 'true'
-        shell: bash
+        shell: pwsh
         run: |
-          SIGNED_SIDECAR=$(find signed-spanner -type f -name '*.exe' | head -n 1)
-          test -s "$SIGNED_SIDECAR"
-          cp "$SIGNED_SIDECAR" apps/desktop/src-tauri/binaries/cairn-plugin-spanner-x86_64-pc-windows-msvc.exe
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $signedSidecar = Get-ChildItem -Path "signed-spanner" -Recurse -File -Filter "*.exe" | Select-Object -First 1
+          if (-not $signedSidecar -or $signedSidecar.Length -le 0) {
+            throw "FAIL: SignPath did not return a signed Spanner sidecar executable"
+          }
+          $sig = Get-AuthenticodeSignature -FilePath $signedSidecar.FullName
+          if ($sig.Status -ne "Valid" -or $null -eq $sig.SignerCertificate) {
+            throw "FAIL: SignPath-signed sidecar signature invalid (Status=$($sig.Status), Message=$($sig.StatusMessage))"
+          }
+          Copy-Item -Path $signedSidecar.FullName -Destination "apps\desktop\src-tauri\binaries\cairn-plugin-spanner-x86_64-pc-windows-msvc.exe" -Force
+          Write-Host "Verified SignPath-signed Spanner sidecar (Subject=$($sig.SignerCertificate.Subject))"
       - name: Run workspace Rust tests
         run: cargo test --workspace
-      - name: Prune debug target if Linux disk space is low
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          AVAIL_KB=$(df -k . | awk 'NR==2 {print $4}')
-          if [ "$AVAIL_KB" -lt 8388608 ]; then
-            rm -rf target/debug
-          fi
       - name: Build Tauri desktop binary only (Windows SignPath pre-bundle step)
         if: steps.signpath_cfg.outputs.enabled == 'true'
         shell: bash
@@ -420,11 +413,15 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           CAIRN_UPDATER_PUBKEY: ${{ secrets.CAIRN_UPDATER_PUBKEY }}
         run: |
+          set -euo pipefail
           for var in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD CAIRN_UPDATER_PUBKEY; do
             if [ -z "${!var:-}" ]; then unset "$var"; fi
           done
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${CAIRN_UPDATER_PUBKEY:-}" ]; then
             CONFIG_JSON=$(python3 -c 'import json, os; print(json.dumps({"build": {"beforeBuildCommand": ""}, "bundle": {"createUpdaterArtifacts": True}, "plugins": {"updater": {"pubkey": os.environ["CAIRN_UPDATER_PUBKEY"]}}}))')
+          elif [ "${ALLOW_UNSIGNED_RELEASE:-true}" != "true" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY and CAIRN_UPDATER_PUBKEY are required when ALLOW_UNSIGNED_RELEASE != true"
+            exit 1
           else
             CONFIG_JSON='{"build":{"beforeBuildCommand":""}}'
           fi
@@ -432,7 +429,7 @@ jobs:
       - name: Upload unsigned Windows desktop executable for SignPath signing
         id: upload_unsigned_desktop
         if: steps.signpath_cfg.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: unsigned-windows-desktop-${{ needs.verify.outputs.tag }}
           if-no-files-found: error
@@ -440,7 +437,7 @@ jobs:
           path: target/release/cairn-desktop.exe
       - name: Sign Windows desktop executable via SignPath Foundation
         if: steps.signpath_cfg.outputs.enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
@@ -449,7 +446,7 @@ jobs:
           github-artifact-id: ${{ steps.upload_unsigned_desktop.outputs.artifact-id }}
           wait-for-completion: true
           output-artifact-directory: signed-desktop
-      - name: Stage signed Windows desktop executable & bundle NSIS/MSI
+      - name: Stage & verify SignPath-signed Windows desktop executable & bundle NSIS/MSI
         if: steps.signpath_cfg.outputs.enabled == 'true'
         shell: bash
         env:
@@ -458,6 +455,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           CAIRN_UPDATER_PUBKEY: ${{ secrets.CAIRN_UPDATER_PUBKEY }}
         run: |
+          set -euo pipefail
           SIGNED_EXE=$(find signed-desktop -type f -name '*.exe' | head -n 1)
           test -s "$SIGNED_EXE"
           cp "$SIGNED_EXE" target/release/cairn-desktop.exe
@@ -469,38 +467,20 @@ jobs:
           else
             CONFIG_JSON='{"build":{"beforeBuildCommand":""}}'
           fi
-          pnpm --filter @cairn/desktop exec tauri bundle --bundles "${{ matrix.bundles }}" --config "$CONFIG_JSON"
-      - name: Build Tauri desktop installers (${{ matrix.os }})
+          pnpm --filter @cairn/desktop exec tauri bundle --bundles "nsis,msi" --config "$CONFIG_JSON"
+      - name: Build Tauri desktop installers (windows-latest, unsigned OSS)
         if: steps.signpath_cfg.outputs.enabled != 'true'
         shell: bash
         env:
           CI: "true"
-          NO_STRIP: "true"
-          APPIMAGE_EXTRACT_AND_RUN: "1"
           ALLOW_UNSIGNED_RELEASE: ${{ vars.ALLOW_UNSIGNED_RELEASE || 'true' }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           CAIRN_UPDATER_PUBKEY: ${{ secrets.CAIRN_UPDATER_PUBKEY }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          for var in \
-            TAURI_SIGNING_PRIVATE_KEY \
-            TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
-            CAIRN_UPDATER_PUBKEY \
-            APPLE_CERTIFICATE \
-            APPLE_CERTIFICATE_PASSWORD \
-            APPLE_SIGNING_IDENTITY \
-            APPLE_ID \
-            APPLE_PASSWORD \
-            APPLE_TEAM_ID; do
-            if [ -z "${!var:-}" ]; then
-              unset "$var"
-            fi
+          set -euo pipefail
+          for var in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD CAIRN_UPDATER_PUBKEY; do
+            if [ -z "${!var:-}" ]; then unset "$var"; fi
           done
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${CAIRN_UPDATER_PUBKEY:-}" ]; then
             echo "Updater signing secrets configured: enabling createUpdaterArtifacts + signed pubkey"
@@ -512,27 +492,88 @@ jobs:
             echo "ALLOW_UNSIGNED_RELEASE=true and updater signing secrets unset: building unsigned OSS release bundles"
             CONFIG_JSON='{"build":{"beforeBuildCommand":""}}'
           fi
-          pnpm --filter @cairn/desktop exec tauri build --bundles "${{ matrix.bundles }}" --config "$CONFIG_JSON"
-      - name: Verify Spanner sidecar & normalize Windows installers
-        if: runner.os == 'Windows'
-        shell: bash
+          pnpm --filter @cairn/desktop exec tauri build --bundles "nsis,msi" --config "$CONFIG_JSON"
+      - name: Strictly verify Spanner sidecar inside NSIS & MSI installers and normalize Windows assets
+        shell: pwsh
         run: |
-          mkdir -p release-assets
-          NSIS_FILES=(target/release/bundle/nsis/*.exe)
-          MSI_FILES=(target/release/bundle/msi/*.msi)
-          test -s "${NSIS_FILES[0]}"
-          test -s "${MSI_FILES[0]}"
-          grep -Rqi "cairn-plugin-spanner" target/release/bundle/nsis/ target/release/bundle/msi/ || test -f "target/release/cairn-plugin-spanner.exe"
-          cp "${NSIS_FILES[0]}" release-assets/cairn-windows-x64-setup.exe
-          cp "${MSI_FILES[0]}" release-assets/cairn-windows-x64.msi
-          if [ -f "${NSIS_FILES[0]}.sig" ]; then
-            cp "${NSIS_FILES[0]}.sig" release-assets/cairn-windows-x64-setup.exe.sig
-          fi
-          ls -lh release-assets/
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $nsisFile = Get-ChildItem "target\release\bundle\nsis\*.exe" -File -ErrorAction Stop | Select-Object -First 1
+          $msiFile = Get-ChildItem "target\release\bundle\msi\*.msi" -File -ErrorAction Stop | Select-Object -First 1
+          if (-not $nsisFile -or $nsisFile.Length -le 0) {
+            throw "FAIL: NSIS installer missing or empty in target\release\bundle\nsis\"
+          }
+          if (-not $msiFile -or $msiFile.Length -le 0) {
+            throw "FAIL: MSI installer missing or empty in target\release\bundle\msi\"
+          }
+
+          $stagedSidecar = Resolve-Path "apps\desktop\src-tauri\binaries\cairn-plugin-spanner-x86_64-pc-windows-msvc.exe"
+          $expectedHash = (Get-FileHash -Algorithm SHA256 -Path $stagedSidecar).Hash.ToLowerInvariant()
+
+          $desktopExe = Resolve-Path "target\release\cairn-desktop.exe"
+          $desktopAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($desktopExe))
+          if ($desktopAscii.IndexOf($expectedHash, [System.StringComparison]::Ordinal) -lt 0) {
+            throw "FAIL: staged sidecar SHA-256 ($expectedHash) is not pinned in $desktopExe"
+          }
+
+          $sevenZip = (Get-Command 7z.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
+          if (-not $sevenZip -and (Test-Path "C:\Program Files\7-Zip\7z.exe")) {
+            $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          }
+          if (-not $sevenZip) {
+            throw "FAIL: 7z.exe not found on Windows runner; cannot inspect NSIS installer contents"
+          }
+
+          $nsisExtractDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cairn-nsis-verify-" + [Guid]::NewGuid().ToString("N"))
+          $msiExtractDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cairn-msi-verify-" + [Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $nsisExtractDir, $msiExtractDir | Out-Null
+          try {
+            & $sevenZip x -tnsis -y "-o$nsisExtractDir" "$($nsisFile.FullName)" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              throw "FAIL: 7z failed to unpack NSIS installer $($nsisFile.FullName) (exit $LASTEXITCODE)"
+            }
+            $nsisSidecar = Get-ChildItem -Path $nsisExtractDir -Recurse -File -Filter "cairn-plugin-spanner.exe" | Select-Object -First 1
+            if (-not $nsisSidecar -or $nsisSidecar.Length -le 0) {
+              throw "FAIL: cairn-plugin-spanner.exe is NOT packaged inside NSIS installer $($nsisFile.FullName)"
+            }
+            $nsisHash = (Get-FileHash -Algorithm SHA256 -Path $nsisSidecar.FullName).Hash.ToLowerInvariant()
+            if ($nsisHash -ne $expectedHash) {
+              throw "FAIL: NSIS cairn-plugin-spanner.exe SHA-256 ($nsisHash) != staged sidecar ($expectedHash)"
+            }
+            Write-Host "OK: verified cairn-plugin-spanner.exe inside NSIS $($nsisFile.Name) (SHA-256: $nsisHash)"
+
+            $msiProc = Start-Process -FilePath "msiexec.exe" `
+              -ArgumentList "/a `"$($msiFile.FullName)`" /qn TARGETDIR=`"$msiExtractDir`"" `
+              -Wait -PassThru
+            if ($msiProc.ExitCode -ne 0) {
+              throw "FAIL: msiexec /a failed extracting $($msiFile.FullName) (exit $($msiProc.ExitCode))"
+            }
+            $msiSidecar = Get-ChildItem -Path $msiExtractDir -Recurse -File -Filter "cairn-plugin-spanner.exe" | Select-Object -First 1
+            if (-not $msiSidecar -or $msiSidecar.Length -le 0) {
+              throw "FAIL: cairn-plugin-spanner.exe is NOT packaged inside MSI installer $($msiFile.FullName)"
+            }
+            $msiHash = (Get-FileHash -Algorithm SHA256 -Path $msiSidecar.FullName).Hash.ToLowerInvariant()
+            if ($msiHash -ne $expectedHash) {
+              throw "FAIL: MSI cairn-plugin-spanner.exe SHA-256 ($msiHash) != staged sidecar ($expectedHash)"
+            }
+            Write-Host "OK: verified cairn-plugin-spanner.exe inside MSI $($msiFile.Name) (SHA-256: $msiHash)"
+          } finally {
+            Remove-Item -Recurse -Force -Path $nsisExtractDir, $msiExtractDir -ErrorAction SilentlyContinue
+          }
+
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+          Copy-Item -Path $nsisFile.FullName -Destination "release-assets\cairn-windows-x64-setup.exe" -Force
+          Copy-Item -Path $msiFile.FullName -Destination "release-assets\cairn-windows-x64.msi" -Force
+          $nsisSig = "$($nsisFile.FullName).sig"
+          if (Test-Path $nsisSig) {
+            Copy-Item -Path $nsisSig -Destination "release-assets\cairn-windows-x64-setup.exe.sig" -Force
+          }
+          Get-ChildItem "release-assets" | Format-Table Name, Length
       - name: Upload unsigned Windows installers for SignPath signing
         id: upload_unsigned_installers
         if: steps.signpath_cfg.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: unsigned-windows-installers-${{ needs.verify.outputs.tag }}
           if-no-files-found: error
@@ -542,7 +583,7 @@ jobs:
             release-assets/cairn-windows-x64.msi
       - name: Sign Windows installers via SignPath Foundation
         if: steps.signpath_cfg.outputs.enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
@@ -558,30 +599,265 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           SIGNED_EXE=$(find signed-installers -type f -name 'cairn-windows-x64-setup.exe' | head -n 1)
           SIGNED_MSI=$(find signed-installers -type f -name 'cairn-windows-x64.msi' | head -n 1)
           test -s "$SIGNED_EXE"
           test -s "$SIGNED_MSI"
           cp "$SIGNED_EXE" release-assets/cairn-windows-x64-setup.exe
           cp "$SIGNED_MSI" release-assets/cairn-windows-x64.msi
+          for var in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then unset "$var"; fi
+          done
           if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
             rm -f release-assets/cairn-windows-x64-setup.exe.sig
             pnpm --filter @cairn/desktop exec tauri signer sign release-assets/cairn-windows-x64-setup.exe
+            test -s release-assets/cairn-windows-x64-setup.exe.sig
           fi
           ls -lh release-assets/
-      - name: Verify Spanner sidecar & normalize macOS installer
-        if: runner.os == 'macOS'
-        shell: bash
+      - name: Verify Windows Authenticode signatures & emit explicit signing status
+        id: windows_signing
+        shell: pwsh
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          SIGNPATH_ENABLED: ${{ steps.signpath_cfg.outputs.enabled }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $signed = "false"
+          if ($env:SIGNPATH_ENABLED -eq "true") {
+            $targets = @(
+              "apps\desktop\src-tauri\binaries\cairn-plugin-spanner-x86_64-pc-windows-msvc.exe",
+              "target\release\cairn-desktop.exe",
+              "release-assets\cairn-windows-x64-setup.exe",
+              "release-assets\cairn-windows-x64.msi"
+            )
+            foreach ($file in $targets) {
+              if (-not (Test-Path $file)) {
+                throw "FAIL: expected SignPath-signed file missing: $file"
+              }
+              $sig = Get-AuthenticodeSignature -FilePath $file
+              if ($sig.Status -ne "Valid" -or $null -eq $sig.SignerCertificate) {
+                throw "FAIL: Authenticode signature verification failed for $file (Status=$($sig.Status), Message=$($sig.StatusMessage))"
+              }
+              Write-Host "OK: Valid Authenticode signature on $file (Subject=$($sig.SignerCertificate.Subject))"
+            }
+            $signed = "true"
+          } else {
+            Write-Host "Unsigned OSS Windows build: windows_signed=false"
+          }
+          "windows_signed=$signed" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: Build Microsoft Store MSIX package (when MSIX variables are configured)
+        if: vars.MSIX_IDENTITY_NAME != '' && vars.MSIX_PUBLISHER != '' && !contains(needs.verify.outputs.version, '-')
+        shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME || 'cairn' }}
+          MSIX_DISPLAY_NAME: ${{ vars.MSIX_DISPLAY_NAME || 'cairn DB' }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
+          $msixVer = "$($env:RELEASE_VERSION.Trim()).0"
+          if ($msixVer -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+\.0$') {
+            throw "FAIL: derived MSIX version '$msixVer' does not match strict Store format '^[0-9]+\.[0-9]+\.[0-9]+\.0$'"
+          }
+          foreach ($part in $msixVer.Split('.')) {
+            if ([uint64]$part -gt 65535) {
+              throw "FAIL: MSIX version component '$part' exceeds UInt16 limit (65535)"
+            }
+          }
+          .\scripts\build-msix.ps1 `
+            -IdentityName "$env:MSIX_IDENTITY_NAME" `
+            -Publisher "$env:MSIX_PUBLISHER" `
+            -PublisherDisplayName "$env:MSIX_PUBLISHER_DISPLAY_NAME" `
+            -DisplayName "$env:MSIX_DISPLAY_NAME" `
+            -Version "$msixVer" `
+            -OutFile "msix-store/cairn-windows-x64.msix"
+      - name: Upload Microsoft Store MSIX artifact
+        if: vars.MSIX_IDENTITY_NAME != '' && vars.MSIX_PUBLISHER != '' && !contains(needs.verify.outputs.version, '-')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cairn-msix-store-${{ needs.verify.outputs.tag }}
+          if-no-files-found: error
+          path: msix-store/cairn-windows-x64.msix
+      - name: Upload normalized Windows release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-assets-windows
+          if-no-files-found: error
+          path: release-assets/*
+
+  build-macos:
+    name: Build Release Installers (macos-latest)
+    needs: verify
+    runs-on: macos-latest
+    outputs:
+      macos_signed: ${{ steps.macos_signing.outputs.macos_signed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.verify.outputs.commit_sha }}
+      - name: Verify Apple Silicon arm64 runner
+        shell: bash
         run: |
           set -euo pipefail
           ARCH=$(uname -m)
           if [ "$ARCH" != "arm64" ]; then
-            echo "FAIL: expected Apple Silicon arm64 runner, got $ARCH"
+            echo "FAIL: expected Apple Silicon arm64 runner, got $ARCH" >&2
             exit 1
           fi
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 9.15.4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install frontend dependencies & build dist
+        shell: bash
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Detect Apple Developer ID signing & notarization configuration
+        id: macos_sign_cfg
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          DEV_ID="false"
+          NOTARIZE="false"
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            DEV_ID="true"
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+              NOTARIZE="true"
+            elif [ -n "${APPLE_ID:-}" ] || [ -n "${APPLE_PASSWORD:-}" ] || [ -n "${APPLE_TEAM_ID:-}" ]; then
+              echo "::warning::Partial Apple notarization secrets detected; APPLE_ID, APPLE_PASSWORD, and APPLE_TEAM_ID are all required for notarization. macos_signed will remain false."
+            fi
+          elif [ -n "${APPLE_CERTIFICATE:-}" ] || [ -n "${APPLE_SIGNING_IDENTITY:-}" ] || [ -n "${APPLE_ID:-}" ]; then
+            echo "::warning::Partial Apple signing/notarization secrets detected; APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, and APPLE_SIGNING_IDENTITY are all required for Developer ID signing. Falling back to inside-out ad-hoc signing with macos_signed=false."
+          fi
+          echo "developer_id_enabled=${DEV_ID}" >> "${GITHUB_OUTPUT}"
+          echo "notarization_enabled=${NOTARIZE}" >> "${GITHUB_OUTPUT}"
+          echo "macOS signing config: developer_id_enabled=${DEV_ID}, notarization_enabled=${NOTARIZE}"
+      - name: Import Apple Developer ID certificate into isolated temporary keychain
+        if: steps.macos_sign_cfg.outputs.developer_id_enabled == 'true'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/cairn-signing.keychain-db"
+          CERT_PATH="${RUNNER_TEMP}/cairn-devid.p12"
+          KEYCHAIN_PASS="$(openssl rand -base64 32)"
+          trap 'rm -f "${CERT_PATH}"' EXIT
+
+          printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "${CERT_PATH}"
+          chmod 600 "${CERT_PATH}"
+
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" -P "${APPLE_CERTIFICATE_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+          security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | grep -F "${APPLE_SIGNING_IDENTITY}" >/dev/null
+
+          echo "MACOS_KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "${GITHUB_ENV}"
+          echo "OK: Developer ID identity imported into temporary keychain"
+      - name: Build, pre-sign & stage Cloud Spanner Sidecar binary (before pinning SHA-256)
+        shell: bash
+        env:
+          DEVELOPER_ID_ENABLED: ${{ steps.macos_sign_cfg.outputs.developer_id_enabled }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          cargo build --release -p cairn-plugin-spanner
+          TARGET_TRIPLE=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
+          if [ "${TARGET_TRIPLE}" != "aarch64-apple-darwin" ]; then
+            echo "FAIL: expected aarch64-apple-darwin target triple, got ${TARGET_TRIPLE}" >&2
+            exit 1
+          fi
+          mkdir -p apps/desktop/src-tauri/binaries
+          STAGED_SIDECAR="apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}"
+          cp "${CARGO_TARGET_DIR:-target}/release/cairn-plugin-spanner" "${STAGED_SIDECAR}"
+          chmod +x "${STAGED_SIDECAR}"
+
+          # Sign the Mach-O sidecar BEFORE compiling cairn-desktop so build.rs pins the final
+          # signed SHA-256 and subsequent inside-out .app signing (without --deep) never mutates it.
+          if [ "${DEVELOPER_ID_ENABLED}" = "true" ]; then
+            codesign --force --options runtime --timestamp \
+              --keychain "${MACOS_KEYCHAIN_PATH}" \
+              --sign "${APPLE_SIGNING_IDENTITY}" \
+              "${STAGED_SIDECAR}"
+            codesign --verify --strict --verbose=2 "${STAGED_SIDECAR}"
+            codesign -dvv "${STAGED_SIDECAR}" 2>&1 | grep -q "Authority=Developer ID Application:"
+          else
+            codesign --force --sign - "${STAGED_SIDECAR}"
+            codesign --verify --strict --verbose=2 "${STAGED_SIDECAR}"
+          fi
+
+          SPANNER_PINNED_SHA256=$(shasum -a 256 "${STAGED_SIDECAR}" | awk '{print $1}')
+          echo "SPANNER_PINNED_SHA256=${SPANNER_PINNED_SHA256}" >> "${GITHUB_ENV}"
+          echo "CAIRN_SPANNER_SIDECAR_SHA256=${SPANNER_PINNED_SHA256}" >> "${GITHUB_ENV}"
+          echo "Pre-build signed macOS sidecar SHA-256 (developer_id=${DEVELOPER_ID_ENABLED}): ${SPANNER_PINNED_SHA256}"
+      - name: Run workspace Rust tests
+        run: cargo test --workspace
+      - name: Build Tauri macOS .app bundle (preserving pre-signed sidecar SHA-256)
+        shell: bash
+        env:
+          CI: "true"
+          ALLOW_UNSIGNED_RELEASE: ${{ vars.ALLOW_UNSIGNED_RELEASE || 'true' }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          CAIRN_UPDATER_PUBKEY: ${{ secrets.CAIRN_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
+          # Deliberately keep APPLE_* unset during `tauri build` and `createUpdaterArtifacts=false`
+          # so Tauri bundler never re-signs the pre-signed sidecar with a new timestamp and never
+          # packages an updater tarball before final inside-out signing & notarization.
+          for var in TAURI_SIGNING_PRIVATE_KEY CAIRN_UPDATER_PUBKEY; do
+            if [ -z "${!var:-}" ]; then unset "$var"; fi
+          done
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${CAIRN_UPDATER_PUBKEY:-}" ]; then
+            echo "Updater signing secrets configured: injecting signed pubkey (updater tarball created after final .app signing)"
+            CONFIG_JSON=$(python3 -c 'import json, os; print(json.dumps({"build": {"beforeBuildCommand": ""}, "bundle": {"createUpdaterArtifacts": False}, "plugins": {"updater": {"pubkey": os.environ["CAIRN_UPDATER_PUBKEY"]}}}))')
+          elif [ "${ALLOW_UNSIGNED_RELEASE:-true}" != "true" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY and CAIRN_UPDATER_PUBKEY are required when ALLOW_UNSIGNED_RELEASE != true"
+            exit 1
+          else
+            echo "ALLOW_UNSIGNED_RELEASE=true and updater signing secrets unset: building unsigned OSS macOS .app"
+            CONFIG_JSON='{"build":{"beforeBuildCommand":""},"bundle":{"createUpdaterArtifacts":false}}'
+          fi
+          pnpm --filter @cairn/desktop exec tauri build --bundles "app" --config "$CONFIG_JSON"
+      - name: Inside-out sign, verify sidecar SHA-256 pinning, notarize/staple & package macOS DMG
+        id: macos_signing
+        shell: bash
+        env:
+          DEVELOPER_ID_ENABLED: ${{ steps.macos_sign_cfg.outputs.developer_id_enabled }}
+          NOTARIZATION_ENABLED: ${{ steps.macos_sign_cfg.outputs.notarization_enabled }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          CAIRN_UPDATER_PUBKEY: ${{ secrets.CAIRN_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
+          MACOS_SIGNED="false"
+
           APP_DIR="target/release/bundle/macos/cairn.app"
           MACOS_DIR="${APP_DIR}/Contents/MacOS"
           SIDECAR_BIN="${MACOS_DIR}/cairn-plugin-spanner"
@@ -589,77 +865,278 @@ jobs:
           MAIN_EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "${APP_DIR}/Contents/Info.plist")
           MAIN_BIN="${MACOS_DIR}/${MAIN_EXEC_NAME}"
           test -x "${MAIN_BIN}"
-          mkdir -p release-assets
-          if [ -z "${APPLE_CERTIFICATE:-}" ] && [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
-            echo "Unsigned OSS macOS build: inside-out ad-hoc signing cairn.app without mutating pre-signed sidecar"
-            SPANNER_BEFORE_SHA256=$(shasum -a 256 "${SIDECAR_BIN}" | awk '{print $1}')
-            echo "Bundled sidecar SHA-256 before .app signing: ${SPANNER_BEFORE_SHA256}"
-            if [ -n "${SPANNER_PINNED_SHA256:-}" ] && [ "${SPANNER_BEFORE_SHA256}" != "${SPANNER_PINNED_SHA256}" ]; then
-              echo "FAIL: bundled sidecar SHA-256 (${SPANNER_BEFORE_SHA256}) != pre-build pinned SHA-256 (${SPANNER_PINNED_SHA256})" >&2
+
+          for bin in "${MAIN_BIN}" "${SIDECAR_BIN}"; do
+            OTOOL_OUT=$(otool -L "${bin}")
+            if echo "${OTOOL_OUT}" | grep -Eiq 'libssl|libcrypto|openssl'; then
+              echo "FAIL: forbidden OpenSSL dynamic link detected in ${bin}" >&2
+              echo "${OTOOL_OUT}" >&2
               exit 1
-            fi
-            codesign --verify --strict --verbose=2 "${SIDECAR_BIN}"
-            if [ -d "${APP_DIR}/Contents/Frameworks" ]; then
-              find "${APP_DIR}/Contents/Frameworks" -type f \( -name "*.dylib" -o -perm -111 \) -print0 | \
-                while IFS= read -r -d '' item; do
-                  codesign --force --sign - "${item}"
-                done
-              find "${APP_DIR}/Contents/Frameworks" -maxdepth 2 -name "*.framework" -print0 | \
-                while IFS= read -r -d '' fw; do
-                  codesign --force --sign - "${fw}"
-                done
-            fi
-            for exe in "${MACOS_DIR}"/*; do
-              if [ -f "${exe}" ] && [ -x "${exe}" ] && [ "${exe}" != "${SIDECAR_BIN}" ] && [ "${exe}" != "${MAIN_BIN}" ]; then
-                codesign --force --sign - "${exe}"
-              fi
-            done
-            codesign --force --sign - "${APP_DIR}"
-            codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
-            SPANNER_AFTER_SHA256=$(shasum -a 256 "${SIDECAR_BIN}" | awk '{print $1}')
-            echo "Bundled sidecar SHA-256 after .app signing:  ${SPANNER_AFTER_SHA256}"
-            if [ "${SPANNER_AFTER_SHA256}" != "${SPANNER_BEFORE_SHA256}" ]; then
-              echo "FAIL: codesign mutated cairn-plugin-spanner SHA-256 (before=${SPANNER_BEFORE_SHA256}, after=${SPANNER_AFTER_SHA256})" >&2
-              exit 1
-            fi
-            if ! python3 -c 'import pathlib, sys; sys.exit(0 if sys.argv[2].encode() in pathlib.Path(sys.argv[1]).read_bytes() else 1)' "${MAIN_BIN}" "${SPANNER_AFTER_SHA256}"; then
-              echo "FAIL: pinned sidecar SHA-256 (${SPANNER_AFTER_SHA256}) not found embedded in ${MAIN_BIN}" >&2
-              exit 1
-            fi
-            DMG_STAGE=$(mktemp -d)
-            trap 'rm -rf "${DMG_STAGE}"' EXIT
-            cp -R "${APP_DIR}" "${DMG_STAGE}/cairn.app"
-            ln -s /Applications "${DMG_STAGE}/Applications"
-            hdiutil create -volname "cairn" -srcfolder "${DMG_STAGE}" -ov -format UDZO release-assets/cairn-macos-arm64.dmg
-          else
-            DMG_FILES=(target/release/bundle/dmg/*.dmg)
-            test -s "${DMG_FILES[0]}"
-            cp "${DMG_FILES[0]}" release-assets/cairn-macos-arm64.dmg
-          fi
-          test -s release-assets/cairn-macos-arm64.dmg
-          for sig in target/release/bundle/macos/*.app.tar.gz.sig; do
-            if [ -f "$sig" ]; then
-              tarball="${sig%.sig}"
-              cp "$tarball" release-assets/cairn-macos-arm64.dmg.tar.gz
-              cp "$sig" release-assets/cairn-macos-arm64.dmg.tar.gz.sig
             fi
           done
+
+          SPANNER_BEFORE_SHA256=$(shasum -a 256 "${SIDECAR_BIN}" | awk '{print $1}')
+          echo "Bundled sidecar SHA-256 before .app signing: ${SPANNER_BEFORE_SHA256}"
+          if [ -z "${CAIRN_SPANNER_SIDECAR_SHA256:-}" ] || [ "${SPANNER_BEFORE_SHA256}" != "${CAIRN_SPANNER_SIDECAR_SHA256}" ]; then
+            echo "FAIL: bundled sidecar SHA-256 (${SPANNER_BEFORE_SHA256}) != pre-build pinned SHA-256 (${CAIRN_SPANNER_SIDECAR_SHA256:-unset})" >&2
+            exit 1
+          fi
+          codesign --verify --strict --verbose=2 "${SIDECAR_BIN}"
+
+          sign_macho() {
+            local target="$1"
+            if [ "${DEVELOPER_ID_ENABLED}" = "true" ]; then
+              codesign --force --options runtime --timestamp \
+                --keychain "${MACOS_KEYCHAIN_PATH}" \
+                --sign "${APPLE_SIGNING_IDENTITY}" \
+                "${target}"
+            else
+              codesign --force --sign - "${target}"
+            fi
+          }
+
+          if [ -d "${APP_DIR}/Contents/Frameworks" ]; then
+            find "${APP_DIR}/Contents/Frameworks" -type f \( -name "*.dylib" -o -perm -111 \) -print0 | \
+              while IFS= read -r -d '' item; do
+                sign_macho "${item}"
+              done
+            find "${APP_DIR}/Contents/Frameworks" -maxdepth 2 -name "*.framework" -print0 | \
+              while IFS= read -r -d '' fw; do
+                sign_macho "${fw}"
+              done
+          fi
+          for exe in "${MACOS_DIR}"/*; do
+            if [ -f "${exe}" ] && [ -x "${exe}" ] && [ "${exe}" != "${SIDECAR_BIN}" ] && [ "${exe}" != "${MAIN_BIN}" ]; then
+              sign_macho "${exe}"
+            fi
+          done
+
+          # Sign the .app bundle (main binary + bundle seal) WITHOUT --deep so the pre-signed
+          # cairn-plugin-spanner sidecar keeps its exact build-pinned SHA-256 intact.
+          sign_macho "${APP_DIR}"
+          codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+
+          SPANNER_AFTER_SHA256=$(shasum -a 256 "${SIDECAR_BIN}" | awk '{print $1}')
+          echo "Bundled sidecar SHA-256 after .app signing:  ${SPANNER_AFTER_SHA256}"
+          if [ "${SPANNER_AFTER_SHA256}" != "${CAIRN_SPANNER_SIDECAR_SHA256}" ]; then
+            echo "FAIL: codesign mutated cairn-plugin-spanner SHA-256 (pinned=${CAIRN_SPANNER_SIDECAR_SHA256}, after=${SPANNER_AFTER_SHA256})" >&2
+            exit 1
+          fi
+          if ! python3 -c 'import pathlib, sys; sys.exit(0 if sys.argv[2].encode() in pathlib.Path(sys.argv[1]).read_bytes() else 1)' "${MAIN_BIN}" "${SPANNER_AFTER_SHA256}"; then
+            echo "FAIL: pinned sidecar SHA-256 (${SPANNER_AFTER_SHA256}) not found embedded in ${MAIN_BIN}" >&2
+            exit 1
+          fi
+
+          if [ "${DEVELOPER_ID_ENABLED}" = "true" ]; then
+            codesign -dvv "${SIDECAR_BIN}" 2>&1 | grep -q "Authority=Developer ID Application:"
+            codesign -dvv "${APP_DIR}" 2>&1 | grep -q "Authority=Developer ID Application:"
+          fi
+
+          WORK_STAGE=$(mktemp -d)
+          trap 'rm -rf "${WORK_STAGE}"' EXIT
+
+          if [ "${NOTARIZATION_ENABLED}" = "true" ]; then
+            NOTARY_ZIP="${WORK_STAGE}/cairn-app-notary.zip"
+            ditto -c -k --keepParent "${APP_DIR}" "${NOTARY_ZIP}"
+            APP_NOTARY_JSON=$(xcrun notarytool submit "${NOTARY_ZIP}" \
+              --apple-id "${APPLE_ID}" \
+              --password "${APPLE_PASSWORD}" \
+              --team-id "${APPLE_TEAM_ID}" \
+              --wait \
+              --output-format json)
+            echo "${APP_NOTARY_JSON}"
+            APP_NOTARY_STATUS=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("status", ""))' "${APP_NOTARY_JSON}")
+            if [ "${APP_NOTARY_STATUS}" != "Accepted" ]; then
+              echo "FAIL: Apple notarization for cairn.app failed (status=${APP_NOTARY_STATUS})" >&2
+              exit 1
+            fi
+            xcrun stapler staple "${APP_DIR}"
+            xcrun stapler validate "${APP_DIR}"
+            spctl --assess --type execute --verbose=2 "${APP_DIR}"
+            SPANNER_POST_STAPLE_SHA256=$(shasum -a 256 "${SIDECAR_BIN}" | awk '{print $1}')
+            if [ "${SPANNER_POST_STAPLE_SHA256}" != "${CAIRN_SPANNER_SIDECAR_SHA256}" ]; then
+              echo "FAIL: stapler mutated cairn-plugin-spanner SHA-256" >&2
+              exit 1
+            fi
+          fi
+
+          mkdir -p release-assets
+          DMG_STAGE="${WORK_STAGE}/dmg"
+          mkdir -p "${DMG_STAGE}"
+          cp -R "${APP_DIR}" "${DMG_STAGE}/cairn.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create -volname "cairn" -srcfolder "${DMG_STAGE}" -ov -format UDZO release-assets/cairn-macos-arm64.dmg
+          test -s release-assets/cairn-macos-arm64.dmg
+
+          if [ "${DEVELOPER_ID_ENABLED}" = "true" ]; then
+            codesign --force --timestamp \
+              --keychain "${MACOS_KEYCHAIN_PATH}" \
+              --sign "${APPLE_SIGNING_IDENTITY}" \
+              release-assets/cairn-macos-arm64.dmg
+            codesign --verify --verbose=2 release-assets/cairn-macos-arm64.dmg
+          fi
+
+          if [ "${NOTARIZATION_ENABLED}" = "true" ]; then
+            DMG_NOTARY_JSON=$(xcrun notarytool submit release-assets/cairn-macos-arm64.dmg \
+              --apple-id "${APPLE_ID}" \
+              --password "${APPLE_PASSWORD}" \
+              --team-id "${APPLE_TEAM_ID}" \
+              --wait \
+              --output-format json)
+            echo "${DMG_NOTARY_JSON}"
+            DMG_NOTARY_STATUS=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("status", ""))' "${DMG_NOTARY_JSON}")
+            if [ "${DMG_NOTARY_STATUS}" != "Accepted" ]; then
+              echo "FAIL: Apple notarization for cairn-macos-arm64.dmg failed (status=${DMG_NOTARY_STATUS})" >&2
+              exit 1
+            fi
+            xcrun stapler staple release-assets/cairn-macos-arm64.dmg
+            xcrun stapler validate release-assets/cairn-macos-arm64.dmg
+            spctl --assess --type open --context context:primary-signature --verbose=2 release-assets/cairn-macos-arm64.dmg
+            MACOS_SIGNED="true"
+          fi
+
+          for var in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD CAIRN_UPDATER_PUBKEY; do
+            if [ -z "${!var:-}" ]; then unset "$var"; fi
+          done
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${CAIRN_UPDATER_PUBKEY:-}" ]; then
+            tar -czf release-assets/cairn-macos-arm64.dmg.tar.gz -C "$(dirname "${APP_DIR}")" "$(basename "${APP_DIR}")"
+            pnpm --filter @cairn/desktop exec tauri signer sign release-assets/cairn-macos-arm64.dmg.tar.gz
+            test -s release-assets/cairn-macos-arm64.dmg.tar.gz.sig
+          fi
+
+          echo "macos_signed=${MACOS_SIGNED}" >> "${GITHUB_OUTPUT}"
           ls -lh release-assets/
-      - name: Verify Spanner sidecar & normalize Linux installers
-        if: runner.os == 'Linux'
+      - name: Clean up temporary Apple signing keychain
+        if: always() && steps.macos_sign_cfg.outputs.developer_id_enabled == 'true'
         shell: bash
         run: |
+          if [ -n "${MACOS_KEYCHAIN_PATH:-}" ] && [ -f "${MACOS_KEYCHAIN_PATH}" ]; then
+            security delete-keychain "${MACOS_KEYCHAIN_PATH}" || rm -f "${MACOS_KEYCHAIN_PATH}"
+          fi
+      - name: Upload normalized macOS release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-assets-macos
+          if-no-files-found: error
+          path: release-assets/*
+
+  build-linux:
+    name: Build Release Installers (ubuntu-latest)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.verify.outputs.commit_sha }}
+      - name: Free disk space (Linux)
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 9.15.4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install Linux Tauri & AppImage libraries
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev \
+            librsvg2-dev libayatana-appindicator3-dev patchelf libxdo-dev
+          sudo apt-get install -y --no-install-recommends libfuse2t64 || \
+            sudo apt-get install -y --no-install-recommends libfuse2
+      - name: Install frontend dependencies & build dist
+        shell: bash
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build and stage Cloud Spanner Sidecar binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p cairn-plugin-spanner
+          TARGET_TRIPLE=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
+          mkdir -p apps/desktop/src-tauri/binaries
+          STAGED_SIDECAR="apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}"
+          cp "${CARGO_TARGET_DIR:-target}/release/cairn-plugin-spanner" "${STAGED_SIDECAR}"
+          chmod +x "${STAGED_SIDECAR}"
+      - name: Run workspace Rust tests
+        run: cargo test --workspace
+      - name: Prune debug target if Linux disk space is low
+        shell: bash
+        run: |
+          AVAIL_KB=$(df -k . | awk 'NR==2 {print $4}')
+          if [ "$AVAIL_KB" -lt 8388608 ]; then
+            rm -rf target/debug
+          fi
+      - name: Build Tauri desktop installers (ubuntu-latest)
+        shell: bash
+        env:
+          CI: "true"
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          ALLOW_UNSIGNED_RELEASE: ${{ vars.ALLOW_UNSIGNED_RELEASE || 'true' }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          CAIRN_UPDATER_PUBKEY: ${{ secrets.CAIRN_UPDATER_PUBKEY }}
+        run: |
+          set -euo pipefail
+          for var in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD CAIRN_UPDATER_PUBKEY; do
+            if [ -z "${!var:-}" ]; then unset "$var"; fi
+          done
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${CAIRN_UPDATER_PUBKEY:-}" ]; then
+            echo "Updater signing secrets configured: enabling createUpdaterArtifacts + signed pubkey"
+            CONFIG_JSON=$(python3 -c 'import json, os; print(json.dumps({"build": {"beforeBuildCommand": ""}, "bundle": {"createUpdaterArtifacts": True}, "plugins": {"updater": {"pubkey": os.environ["CAIRN_UPDATER_PUBKEY"]}}}))')
+          elif [ "${ALLOW_UNSIGNED_RELEASE:-true}" != "true" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY and CAIRN_UPDATER_PUBKEY are required when ALLOW_UNSIGNED_RELEASE != true"
+            exit 1
+          else
+            echo "ALLOW_UNSIGNED_RELEASE=true and updater signing secrets unset: building unsigned OSS release bundles"
+            CONFIG_JSON='{"build":{"beforeBuildCommand":""}}'
+          fi
+          pnpm --filter @cairn/desktop exec tauri build --bundles "deb,appimage" --config "$CONFIG_JSON"
+      - name: Verify Spanner sidecar & normalize Linux installers
+        shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p release-assets
+          TARGET_TRIPLE=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
+          STAGED_SIDECAR="apps/desktop/src-tauri/binaries/cairn-plugin-spanner-${TARGET_TRIPLE}"
+          EXPECTED_SHA256=$(sha256sum "${STAGED_SIDECAR}" | awk '{print $1}')
+
           DEB_FILES=(target/release/bundle/deb/*.deb)
           APPIMAGE_FILES=(target/release/bundle/appimage/*.AppImage)
           test -s "${DEB_FILES[0]}"
           test -x "${APPIMAGE_FILES[0]}"
-          DEB_CONTENTS=$(dpkg-deb -c "${DEB_FILES[0]}")
-          grep -q "cairn-plugin-spanner" <<< "$DEB_CONTENTS"
+
           TMP_DIR=$(mktemp -d)
-          (cd "$TMP_DIR" && "$GITHUB_WORKSPACE/${APPIMAGE_FILES[0]}" --appimage-extract >/dev/null)
-          test -x "$TMP_DIR/squashfs-root/usr/bin/cairn-plugin-spanner"
-          rm -rf "$TMP_DIR"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+
+          dpkg-deb -x "${DEB_FILES[0]}" "${TMP_DIR}/deb-root"
+          DEB_SIDECAR=$(find "${TMP_DIR}/deb-root" -type f -name 'cairn-plugin-spanner' | head -n 1)
+          test -x "${DEB_SIDECAR}"
+          DEB_SHA256=$(sha256sum "${DEB_SIDECAR}" | awk '{print $1}')
+          if [ "${DEB_SHA256}" != "${EXPECTED_SHA256}" ]; then
+            echo "FAIL: .deb cairn-plugin-spanner SHA-256 (${DEB_SHA256}) != staged sidecar (${EXPECTED_SHA256})" >&2
+            exit 1
+          fi
+
+          mkdir -p "${TMP_DIR}/appimage"
+          (cd "${TMP_DIR}/appimage" && "$GITHUB_WORKSPACE/${APPIMAGE_FILES[0]}" --appimage-extract >/dev/null)
+          APPIMAGE_SIDECAR="${TMP_DIR}/appimage/squashfs-root/usr/bin/cairn-plugin-spanner"
+          test -x "${APPIMAGE_SIDECAR}"
+          APPIMAGE_SHA256=$(sha256sum "${APPIMAGE_SIDECAR}" | awk '{print $1}')
+          if [ "${APPIMAGE_SHA256}" != "${EXPECTED_SHA256}" ]; then
+            echo "FAIL: AppImage cairn-plugin-spanner SHA-256 (${APPIMAGE_SHA256}) != staged sidecar (${EXPECTED_SHA256})" >&2
+            exit 1
+          fi
+
           cp "${DEB_FILES[0]}" release-assets/cairn-linux-x64.deb
           cp "${APPIMAGE_FILES[0]}" release-assets/cairn-linux-x64.AppImage
           chmod +x release-assets/cairn-linux-x64.AppImage
@@ -667,41 +1144,25 @@ jobs:
             cp "${APPIMAGE_FILES[0]}.sig" release-assets/cairn-linux-x64.AppImage.sig
           fi
           ls -lh release-assets/
-      - name: Build Microsoft Store MSIX package (when MSIX variables are configured)
-        if: runner.os == 'Windows' && vars.MSIX_IDENTITY_NAME != '' && vars.MSIX_PUBLISHER != ''
-        shell: pwsh
-        run: |
-          .\scripts\build-msix.ps1 `
-            -IdentityName "${{ vars.MSIX_IDENTITY_NAME }}" `
-            -Publisher "${{ vars.MSIX_PUBLISHER }}" `
-            -PublisherDisplayName "${{ vars.MSIX_PUBLISHER_DISPLAY_NAME || 'cairn' }}" `
-            -DisplayName "${{ vars.MSIX_DISPLAY_NAME || 'cairn DB' }}" `
-            -Version "${{ needs.verify.outputs.version }}" `
-            -OutFile "msix-store/cairn-windows-x64.msix"
-      - name: Upload Microsoft Store MSIX artifact
-        if: runner.os == 'Windows' && vars.MSIX_IDENTITY_NAME != '' && vars.MSIX_PUBLISHER != ''
-        uses: actions/upload-artifact@v4
+      - name: Upload normalized Linux release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: cairn-msix-store-${{ needs.verify.outputs.tag }}
-          if-no-files-found: error
-          path: msix-store/cairn-windows-x64.msix
-      - name: Upload normalized OS release assets
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact_name }}
+          name: release-assets-linux
           if-no-files-found: error
           path: release-assets/*
 
   publish-release:
     name: Generate Checksums, LP Manifest & Publish GitHub Release
-    needs: [verify, build]
+    needs: [verify, build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.verify.outputs.commit_sha }}
       - name: Download all normalized 3-OS release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-assets-*
           path: release-stage
@@ -710,10 +1171,11 @@ jobs:
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
-          HAS_WIN_SIGN: ${{ secrets.WINDOWS_AUTHENTICODE_ENABLED || secrets.SIGNPATH_API_TOKEN }}
-          HAS_MAC_NOTARIZE: ${{ secrets.APPLE_ID }}
+          WINDOWS_SIGNED: ${{ needs.build-windows.outputs.windows_signed }}
+          MACOS_SIGNED: ${{ needs.build-macos.outputs.macos_signed }}
           MS_STORE_URL: ${{ vars.MICROSOFT_STORE_URL }}
         run: |
+          set -euo pipefail
           for f in \
             cairn-windows-x64-setup.exe \
             cairn-windows-x64.msi \
@@ -724,10 +1186,10 @@ jobs:
           done
 
           EXTRA_FLAGS=()
-          if [ -n "${HAS_WIN_SIGN:-}" ]; then
+          if [ "${WINDOWS_SIGNED:-false}" = "true" ]; then
             EXTRA_FLAGS+=(--windows-authenticode)
           fi
-          if [ -n "${HAS_MAC_NOTARIZE:-}" ]; then
+          if [ "${MACOS_SIGNED:-false}" = "true" ]; then
             EXTRA_FLAGS+=(--macos-notarized)
           fi
           if [ -n "${MS_STORE_URL:-}" ]; then
@@ -745,16 +1207,16 @@ jobs:
           cat release-stage/SHA256SUMS.txt
           cat release-stage/downloads.json
       - name: Upload combined release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cairn-release-bundle-${{ needs.verify.outputs.tag }}
           if-no-files-found: error
           path: release-stage/*
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ needs.verify.outputs.tag }}
-          target_commitish: ${{ github.sha }}
+          target_commitish: ${{ needs.verify.outputs.commit_sha }}
           name: "cairn ${{ needs.verify.outputs.tag }}"
           generate_release_notes: true
           draft: ${{ inputs.draft || false }}

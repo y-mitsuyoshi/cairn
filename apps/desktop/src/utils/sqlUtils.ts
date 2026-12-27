@@ -262,31 +262,225 @@ export function findTableMeta(
   return null;
 }
 
+interface SqlScanToken {
+  kind: "word" | "ident" | "dot" | "other";
+  text: string;
+  parenDepth: number;
+}
+
+const DOLLAR_QUOTE_TAG_RE = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/;
+
+function tokenizeSqlIgnoringLiteralsAndComments(sql: string): SqlScanToken[] {
+  const tokens: SqlScanToken[] = [];
+  const len = sql.length;
+  let i = 0;
+  let parenDepth = 0;
+
+  while (i < len) {
+    const ch = sql[i] ?? "";
+    const next = sql[i + 1] ?? "";
+
+    // Whitespace
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+
+    // Line comment -- ...
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < len && sql[i] !== "\n") i += 1;
+      continue;
+    }
+
+    // Block comment /* ... */ (supports nested comments)
+    if (ch === "/" && next === "*") {
+      i += 2;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        if (sql[i] === "/" && sql[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+
+    // Single-quoted string literal ('...' with '' or \' escapes) — skip completely!
+    if (ch === "'") {
+      i += 1;
+      while (i < len) {
+        if (sql[i] === "\\" && i + 1 < len && sql[i + 1] === "'") {
+          let bs = 0;
+          let k = i;
+          while (k >= 0 && sql[k] === "\\") {
+            bs += 1;
+            k -= 1;
+          }
+          if (bs % 2 === 1) {
+            i += 2;
+            continue;
+          }
+        }
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    // PostgreSQL dollar-quoted string ($$...$$ or $tag$...$tag$) — skip completely!
+    if (ch === "$") {
+      const m = DOLLAR_QUOTE_TAG_RE.exec(sql.slice(i, Math.min(len, i + 64)));
+      if (m) {
+        const tag = m[0];
+        const closePos = sql.indexOf(tag, i + tag.length);
+        i = closePos === -1 ? len : closePos + tag.length;
+        continue;
+      }
+    }
+
+    // Quoted identifiers ("...", `...`, [...]) — emitted as single `ident` token so keywords inside them never match!
+    if (ch === '"' || ch === "`") {
+      const quote = ch;
+      let raw = "";
+      i += 1;
+      while (i < len) {
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) {
+            raw += quote;
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        raw += sql[i];
+        i += 1;
+      }
+      tokens.push({ kind: "ident", text: raw.trim(), parenDepth });
+      continue;
+    }
+
+    if (ch === "[") {
+      let raw = "";
+      i += 1;
+      while (i < len) {
+        if (sql[i] === "]") {
+          if (sql[i + 1] === "]") {
+            raw += "]";
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        raw += sql[i];
+        i += 1;
+      }
+      tokens.push({ kind: "ident", text: raw.trim(), parenDepth });
+      continue;
+    }
+
+    if (ch === "(") {
+      parenDepth += 1;
+      tokens.push({ kind: "other", text: "(", parenDepth });
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDepth > 0) parenDepth -= 1;
+      tokens.push({ kind: "other", text: ")", parenDepth });
+      i += 1;
+      continue;
+    }
+    if (ch === ".") {
+      tokens.push({ kind: "dot", text: ".", parenDepth });
+      i += 1;
+      continue;
+    }
+
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && /[A-Za-z0-9_$-]/.test(sql[i] ?? "")) {
+        i += 1;
+      }
+      tokens.push({ kind: "word", text: sql.slice(start, i), parenDepth });
+      continue;
+    }
+
+    tokens.push({ kind: "other", text: ch, parenDepth });
+    i += 1;
+  }
+
+  return tokens;
+}
+
+const FROM_SKIP_MODIFIERS = new Set(["ONLY", "LATERAL"]);
+
 /**
  * Infer the primary target table and its real PK columns from a SQL query + introspected schema.
+ * Quote-, dollar-quote-, comment-, and parenthesis-aware so string literals like
+ * `SELECT 'FROM customers' AS note;` or scalar `EXTRACT(DAY FROM ts)` never misparse as a table.
  */
 export function inferTargetTableFromSql(
   sql: string,
   schema: RelationalSchema | null | undefined,
 ): InferredTableTarget | null {
-  const stripped = sql
-    .replace(/--[^\n]*/g, " ")
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .trim();
-
-  const match = /\bFROM\s+((?:["`\[]?[A-Za-z0-9_$-]+["`\]]?\.)?["`\[]?[A-Za-z0-9_$-]+["`\]]?)/i.exec(
-    stripped,
-  );
-  const rawIdent = match?.[1];
-  if (!rawIdent) {
+  const tokens = tokenizeSqlIgnoringLiteralsAndComments(sql);
+  if (tokens.length === 0) {
     return null;
   }
 
-  const segments = rawIdent
-    .split(".")
-    .map((part) => part.replace(/^["`[]|["`\]]$/g, "").trim())
-    .filter((p) => p.length > 0);
-  if (segments.length === 0) {
+  const extractQualifiedAt = (fromIdx: number): string[] | null => {
+    let cursor = fromIdx + 1;
+    while (
+      cursor < tokens.length &&
+      tokens[cursor]?.kind === "word" &&
+      FROM_SKIP_MODIFIERS.has(tokens[cursor]!.text.toUpperCase())
+    ) {
+      cursor += 1;
+    }
+    const first = tokens[cursor];
+    if (!first || (first.kind !== "word" && first.kind !== "ident") || !first.text) {
+      return null;
+    }
+    const segments: string[] = [first.text];
+    cursor += 1;
+    while (
+      cursor + 1 < tokens.length &&
+      tokens[cursor]?.kind === "dot" &&
+      (tokens[cursor + 1]?.kind === "word" || tokens[cursor + 1]?.kind === "ident")
+    ) {
+      const seg = tokens[cursor + 1]!.text;
+      if (seg) segments.push(seg);
+      cursor += 2;
+    }
+    return segments;
+  };
+
+  let segments: string[] | null = null;
+  for (let idx = 0; idx < tokens.length; idx += 1) {
+    const tok = tokens[idx]!;
+    if (tok.kind === "word" && tok.parenDepth === 0 && tok.text.toUpperCase() === "FROM") {
+      segments = extractQualifiedAt(idx);
+      if (segments) break;
+    }
+  }
+
+  if (!segments || segments.length === 0) {
     return null;
   }
 
@@ -445,21 +639,65 @@ export function buildVisualBrowseSql(opts: VisualBrowseSqlOptions): string {
   });
 }
 
+const UNQUOTED_SQL_SAFE_VALUES_RE = /^(?:NULL|DEFAULT|TRUE|FALSE|UNKNOWN)$/i;
+const BIND_PARAM_OR_COLUMN_REF_RE =
+  /^(?:\?|\$\d+|:[A-Za-z_][A-Za-z0-9_]*|@[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]+\}\}|[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)$/;
+
+const SECRET_KEY_NAMES =
+  "PASSWORD|SECRET|SECRET_KEY|CLIENT_SECRET|API_KEY|APIKEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|SESSION_TOKEN|TOKEN|PRIVATE_KEY|PASSPHRASE|AWS_SECRET_ACCESS_KEY|MASTER_KEY";
+
+const SECRET_ASSIGNMENT_RE = new RegExp(
+  `(["\`]?)\\b(${SECRET_KEY_NAMES})\\b\\1(\\s*(?::=|=>|!=|<>|=|(?<!:):(?!:))\\s*)('(?:''|[^'])*'|"(?:""|[^"])*"|\\$[A-Za-z_0-9]*\\$[\\s\\S]*?\\$[A-Za-z_0-9]*\\$|[^\\s,;)'"]+)`,
+  "gi",
+);
+
+const SECRET_CLAUSE_LITERAL_RE = new RegExp(
+  `\\b(${SECRET_KEY_NAMES})\\b(\\s+)('(?:''|[^'])*'|\\$[A-Za-z_0-9]*\\$[\\s\\S]*?\\$[A-Za-z_0-9]*\\$)`,
+  "gi",
+);
+
 /**
- * Security (H3): Redact embedded secrets, credentials, tokens, and URI passwords before writing
+ * Security (H1/H3): Redact embedded secrets, credentials, tokens, and URI passwords before writing
  * SQL or commands into `localStorage` or the in-memory Activity Console ring buffer.
+ *
+ * Strictly redacts secret VALUES (URI credentials, `IDENTIFIED BY ...`, explicit `key = value`
+ * / `key: value` assignments, DDL `PASSWORD '...'` / `SECRET '...'` string literals, and `Bearer ...`)
+ * without ever corrupting ordinary column identifiers or SQL keywords (`SELECT password FROM users;`).
  */
 export function redactSqlForClientStorage(raw: string): string {
   if (!raw) return raw;
   let out = raw;
-  // Redact URI credentials (including passwords containing `/`, `?`, `#`)
+  // 1. Redact URI / DSN credentials (including passwords containing `/`, `?`, `#`)
   out = out.replace(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'<>]+/g, (uri) => sanitizeUriPassword(uri));
-  // Redact SQL DDL / auth clauses: IDENTIFIED BY '...', PASSWORD '...', PASSWORD = '...'
+  // 2. Redact SQL DDL IDENTIFIED [WITH plugin] BY clauses (quoted or unquoted password)
   out = out.replace(
-    /\b(IDENTIFIED\s+BY|PASSWORD|SECRET|API_KEY|ACCESS_TOKEN|TOKEN|PRIVATE_KEY|PASSPHRASE)\b(\s*(?:=|:)?\s*)('(?:''|[^'])*'|"(?:""|[^"])*"|\S+)/gi,
+    /\b(IDENTIFIED(?:\s+WITH\s+[A-Za-z0-9_'"`-]+)?\s+BY)(\s+)('(?:''|[^'])*'|"(?:""|[^"])*"|[^\s,;)]+)/gi,
     (_m, kw: string, sep: string) => `${kw}${sep}'[REDACTED]'`,
   );
-  // Redact Bearer tokens
+  // 3. Redact explicit assignments / key-value pairs (`password = '...'`, `"api_key": "..."`, `password=raw`)
+  //    Never matches PostgreSQL `::` casts, SQL keywords (`NULL`/`DEFAULT`), bind params, or qualified column refs.
+  out = out.replace(
+    SECRET_ASSIGNMENT_RE,
+    (match, quote: string, kw: string, sep: string, val: string) => {
+      if (val.startsWith("'") || /^\$[A-Za-z_0-9]*\$/.test(val)) {
+        return `${quote}${kw}${quote}${sep}'[REDACTED]'`;
+      }
+      if (val.startsWith('"')) {
+        return `${quote}${kw}${quote}${sep}"[REDACTED]"`;
+      }
+      if (UNQUOTED_SQL_SAFE_VALUES_RE.test(val) || BIND_PARAM_OR_COLUMN_REF_RE.test(val)) {
+        return match;
+      }
+      return `${quote}${kw}${quote}${sep}'[REDACTED]'`;
+    },
+  );
+  // 4. Redact DDL clause string literals without `=` (e.g. `WITH PASSWORD '...'`, `SECRET '...'`)
+  //    Strictly requires a quoted/dollar-quoted literal so `SELECT password FROM users` stays intact.
+  out = out.replace(
+    SECRET_CLAUSE_LITERAL_RE,
+    (_m, kw: string, sep: string) => `${kw}${sep}'[REDACTED]'`,
+  );
+  // 5. Redact Bearer tokens
   out = out.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]");
   return out;
 }

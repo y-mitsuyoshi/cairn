@@ -192,15 +192,65 @@ function trimStartWhitespace(sql: string, start: number, end: number): number {
   return s;
 }
 
+const DELIMITER_DIRECTIVE_RE = /^[ \t]*DELIMITER[ \t]+(\S+)[ \t]*(?:\r?\n|$)/i;
+const TSQL_GO_SEPARATOR_RE = /^[ \t]*GO(?:[ \t]+\d+)?[ \t]*(?:--[^\r\n]*)?(?:\r?\n|$)/i;
+
+const TX_BEGIN_FOLLOWERS = new Set([
+  "TRANSACTION",
+  "TRAN",
+  "WORK",
+  "DEFERRED",
+  "IMMEDIATE",
+  "EXCLUSIVE",
+  "DISTRIBUTED",
+  "ISOLATION",
+  "READ",
+]);
+
+const END_NON_BLOCK_FOLLOWERS = new Set(["IF", "LOOP", "WHILE", "REPEAT", "FOR"]);
+
+/** Peek at the next non-whitespace/non-comment character or identifier word after `pos`. */
+function peekNextCodeWord(sql: string, pos: number): { char: string; word: string } {
+  const len = sql.length;
+  let i = pos;
+  while (i < len) {
+    const ch = sql[i] ?? "";
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if ((ch === "-" && sql[i + 1] === "-") || (ch === "/" && sql[i + 1] === "*")) {
+      const skipped = skipNonCodeToken(sql, i);
+      if (skipped > i) {
+        i = skipped;
+        continue;
+      }
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && /[A-Za-z0-9_]/.test(sql[i] ?? "")) i += 1;
+      return { char: ch, word: sql.slice(start, i).toUpperCase() };
+    }
+    return { char: ch, word: "" };
+  }
+  return { char: "", word: "" };
+}
+
 /**
  * Split a SQL script into individual top-level statements while respecting quotes,
- * comments, parentheses, and PostgreSQL dollar-quoted blocks (`$$...$$`).
+ * comments, parentheses, PostgreSQL dollar-quoted blocks (`$$...$$`),
+ * MySQL `DELIMITER` directives and `BEGIN ... END` compound blocks,
+ * and T-SQL `GO` batch separators.
  */
 export function splitSqlStatements(sql: string): SqlStatementSpan[] {
   const spans: SqlStatementSpan[] = [];
   const len = sql.length;
   let stmtStart = 0;
   let parenDepth = 0;
+  let activeDelimiter = ";";
+  let atLineStart = true;
+  const blockStack: Array<"BEGIN" | "CASE"> = [];
   let i = 0;
 
   const pushSlice = (rawStart: number, rawEnd: number) => {
@@ -230,13 +280,71 @@ export function splitSqlStatements(sql: string): SqlStatementSpan[] {
   };
 
   while (i < len) {
+    // Handle line-oriented directives (MySQL DELIMITER, T-SQL GO) at top level
+    if (atLineStart && parenDepth === 0) {
+      const rest = sql.slice(i);
+      if (blockStack.length === 0) {
+        const delimMatch = DELIMITER_DIRECTIVE_RE.exec(rest);
+        if (delimMatch && delimMatch[1]) {
+          pushSlice(stmtStart, i);
+          activeDelimiter = delimMatch[1];
+          i += delimMatch[0].length;
+          stmtStart = i;
+          atLineStart = true;
+          continue;
+        }
+      }
+
+      if (activeDelimiter === ";") {
+        const goMatch = TSQL_GO_SEPARATOR_RE.exec(rest);
+        if (goMatch) {
+          pushSlice(stmtStart, i);
+          blockStack.length = 0;
+          i += goMatch[0].length;
+          stmtStart = i;
+          atLineStart = true;
+          continue;
+        }
+      }
+    }
+
+    // Custom MySQL DELIMITER check runs BEFORE dollar-quote scanning (handles `DELIMITER $$`)
+    if (activeDelimiter !== ";" && parenDepth === 0 && sql.startsWith(activeDelimiter, i)) {
+      pushSlice(stmtStart, i);
+      blockStack.length = 0;
+      i += activeDelimiter.length;
+      stmtStart = i;
+      atLineStart = false;
+      continue;
+    }
+
     const skipped = skipNonCodeToken(sql, i);
     if (skipped !== -1) {
+      const segment = sql.slice(i, skipped);
+      if (segment.endsWith("\n")) {
+        atLineStart = true;
+      } else if (segment.includes("\n")) {
+        atLineStart = false;
+      } else {
+        atLineStart = false;
+      }
       i = skipped;
       continue;
     }
 
-    const ch = sql[i];
+    const ch = sql[i] ?? "";
+    if (ch === "\n") {
+      atLineStart = true;
+      i += 1;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      i += 1;
+      continue;
+    }
+
+    atLineStart = false;
+
     if (ch === "(") {
       parenDepth += 1;
       i += 1;
@@ -247,12 +355,49 @@ export function splitSqlStatements(sql: string): SqlStatementSpan[] {
       i += 1;
       continue;
     }
-    if (ch === ";" && parenDepth === 0) {
+    if (activeDelimiter === ";" && ch === ";" && parenDepth === 0 && blockStack.length === 0) {
       pushSlice(stmtStart, i);
       stmtStart = i + 1;
       i += 1;
       continue;
     }
+
+    // Track BEGIN ... END compound blocks (and nested CASE ... END) when using default `;` delimiter
+    if (activeDelimiter === ";" && parenDepth === 0 && /[A-Za-z_]/.test(ch)) {
+      const wordStart = i;
+      i += 1;
+      while (i < len && /[A-Za-z0-9_]/.test(sql[i] ?? "")) {
+        i += 1;
+      }
+      const upper = sql.slice(wordStart, i).toUpperCase();
+      if (upper === "BEGIN") {
+        const nextTok = peekNextCodeWord(sql, i);
+        const isTxStart =
+          nextTok.char === "" ||
+          nextTok.char === ";" ||
+          (nextTok.word !== "" && TX_BEGIN_FOLLOWERS.has(nextTok.word));
+        if (!isTxStart) {
+          blockStack.push("BEGIN");
+        }
+      } else if (upper === "CASE" && blockStack.length > 0) {
+        blockStack.push("CASE");
+      } else if (upper === "END" && blockStack.length > 0) {
+        const nextTok = peekNextCodeWord(sql, i);
+        if (nextTok.word === "CASE") {
+          if (blockStack[blockStack.length - 1] === "CASE") {
+            blockStack.pop();
+          }
+        } else if (nextTok.word === "TRY" || nextTok.word === "CATCH") {
+          if (blockStack[blockStack.length - 1] === "BEGIN") {
+            blockStack.pop();
+          }
+        } else if (!END_NON_BLOCK_FOLLOWERS.has(nextTok.word)) {
+          blockStack.pop();
+        }
+      }
+      continue;
+    }
+
     i += 1;
   }
 
@@ -355,14 +500,33 @@ const EXPLICIT_BLOCK_NAME_RE = /^\/\*\s*(?:@name\b\s*:?|name\s*:)\s*([\s\S]+?)\s
 const DECORATIVE_COMMENT_RE = /^[-=*#/~_\s]+$/;
 
 function inferTableTarget(codeSql: string): string | null {
-  const stripped = codeSql
-    .replace(/--[^\n]*/g, " ")
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .trim();
+  // Blank out comments and string literals while keeping quoted identifiers intact
+  let sanitized = "";
+  let i = 0;
+  const len = codeSql.length;
+  while (i < len) {
+    const ch = codeSql[i] ?? "";
+    const next = codeSql[i + 1] ?? "";
+    if (
+      (ch === "-" && next === "-") ||
+      (ch === "/" && next === "*") ||
+      ch === "'" ||
+      (ch === "$" && matchDollarTag(codeSql, i) !== null)
+    ) {
+      const skipped = skipNonCodeToken(codeSql, i);
+      if (skipped > i) {
+        sanitized += " ";
+        i = skipped;
+        continue;
+      }
+    }
+    sanitized += ch;
+    i += 1;
+  }
 
   const match =
     /\b(?:FROM|INTO|UPDATE|TABLE)\s+((?:["`\[]?[A-Za-z0-9_$-]+["`\]]?\.)?["`\[]?[A-Za-z0-9_$-]+["`\]]?)/i.exec(
-      stripped,
+      sanitized.trim(),
     );
   const raw = match?.[1];
   if (!raw) return null;

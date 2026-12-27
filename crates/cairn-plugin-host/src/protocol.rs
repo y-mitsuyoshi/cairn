@@ -63,13 +63,27 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Read the next `CRNP` frame from an async stream; returns `Ok(None)` on clean EOF.
+/// Read the next `CRNP` frame from an async stream; returns `Ok(None)` ONLY on clean
+/// 0-byte EOF at a frame boundary. Unexpected EOF mid-header or mid-payload returns
+/// `CairnError::Protocol`.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> CairnResult<Option<SidecarFrame>> {
     let mut header = [0u8; 9];
-    match reader.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(CairnError::io(err)),
+    let mut read_so_far = 0usize;
+    while read_so_far < header.len() {
+        let n = reader
+            .read(&mut header[read_so_far..])
+            .await
+            .map_err(CairnError::io)?;
+        if n == 0 {
+            if read_so_far == 0 {
+                return Ok(None);
+            }
+            return Err(CairnError::protocol(format!(
+                "unexpected EOF reading sidecar frame header ({read_so_far}/{} bytes)",
+                header.len()
+            )));
+        }
+        read_so_far += n;
     }
 
     if header[0..4] != FRAME_MAGIC {
@@ -86,7 +100,15 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> CairnResult<Opt
     }
 
     let mut payload = vec![0u8; payload_len as usize];
-    reader.read_exact(&mut payload).await?;
+    reader.read_exact(&mut payload).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            CairnError::protocol(format!(
+                "unexpected EOF reading sidecar frame payload (expected {payload_len} bytes)"
+            ))
+        } else {
+            CairnError::io(err)
+        }
+    })?;
 
     Ok(Some(SidecarFrame {
         frame_type,
@@ -180,5 +202,50 @@ impl JsonRpcResponse {
                 message: message.into(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn read_frame_returns_none_on_clean_eof_and_error_on_truncated_frame() {
+        // 0-byte clean EOF -> Ok(None)
+        let mut empty = Cursor::new(Vec::<u8>::new());
+        assert_eq!(read_frame(&mut empty).await.unwrap(), None);
+
+        // Partial header EOF (1, 4, and 8 bytes) -> Err(CairnError::Protocol)
+        for partial in [&b"C"[..], &b"CRNP"[..], &b"CRNP\x01\x00\x00\x00"[..]] {
+            let mut cur = Cursor::new(partial.to_vec());
+            let err = read_frame(&mut cur).await.unwrap_err();
+            assert!(
+                matches!(err, CairnError::Protocol(_)),
+                "expected Protocol error for partial header len {}, got: {err}",
+                partial.len()
+            );
+        }
+
+        // Valid 9-byte header claiming 16 bytes, but only 5 bytes present -> Err(CairnError::Protocol)
+        let mut trunc_payload = Vec::new();
+        trunc_payload.extend_from_slice(&FRAME_MAGIC);
+        trunc_payload.push(FrameType::JsonRpc as u8);
+        trunc_payload.extend_from_slice(&16u32.to_be_bytes());
+        trunc_payload.extend_from_slice(b"hello");
+        let mut cur = Cursor::new(trunc_payload);
+        let err = read_frame(&mut cur).await.unwrap_err();
+        assert!(matches!(err, CairnError::Protocol(_)), "got: {err}");
+
+        // Valid round-trip frame followed by clean EOF -> Some(frame) then None
+        let mut buf = Vec::new();
+        write_frame(&mut buf, FrameType::JsonRpc, br#"{"ok":true}"#)
+            .await
+            .unwrap();
+        let mut cur = Cursor::new(buf);
+        let frame = read_frame(&mut cur).await.unwrap().unwrap();
+        assert_eq!(frame.frame_type, FrameType::JsonRpc);
+        assert_eq!(frame.payload, br#"{"ok":true}"#);
+        assert_eq!(read_frame(&mut cur).await.unwrap(), None);
     }
 }

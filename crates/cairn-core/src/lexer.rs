@@ -111,6 +111,7 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
             | SqlDialect::Snowflake
     );
     let mysql_conditional_comment = matches!(dialect, SqlDialect::Mysql);
+    let mysql_dash_comment_requires_ws = matches!(dialect, SqlDialect::Mysql);
     let dollar_quotes_enabled = matches!(
         dialect,
         SqlDialect::Postgres
@@ -156,7 +157,16 @@ pub fn lex_sql(sql: &str, dialect: SqlDialect) -> Vec<SqlToken> {
         }
 
         // 3. Line comment `-- ...`
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+        // Per MySQL / MariaDB / TiDB specification, `--` starts a comment only when followed
+        // by ASCII whitespace, an ASCII control character, or end-of-input.
+        if b == b'-'
+            && i + 1 < len
+            && bytes[i + 1] == b'-'
+            && (!mysql_dash_comment_requires_ws
+                || i + 2 >= len
+                || bytes[i + 2].is_ascii_whitespace()
+                || bytes[i + 2].is_ascii_control())
+        {
             i += 2;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
@@ -1789,4 +1799,59 @@ pub fn format_sql(sql: &str, dialect: SqlDialect) -> String {
     }
 
     out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mysql_double_dash_requires_trailing_whitespace_or_control() {
+        // MySQL: `SELECT 1--1` is arithmetic (`1 - (-1)`), NOT a comment.
+        let mysql_tokens = lex_sql("SELECT 1--1", SqlDialect::Mysql);
+        assert!(
+            !mysql_tokens
+                .iter()
+                .any(|t| t.kind == SqlTokenKind::LineComment),
+            "MySQL must not treat `--1` as a line comment: {mysql_tokens:?}"
+        );
+        let ops: Vec<&str> = mysql_tokens
+            .iter()
+            .filter(|t| t.kind == SqlTokenKind::Operator)
+            .map(|t| &"SELECT 1--1"[t.start..t.end])
+            .collect();
+        assert_eq!(ops, vec!["-", "-"]);
+
+        // Security check: `; DROP TABLE users` after `1--1` must split into a second DDL statement in MySQL!
+        let stmts = split_statements("SELECT 1--1; DROP TABLE users;", SqlDialect::Mysql);
+        assert_eq!(stmts.len(), 2);
+        assert_eq!(stmts[0].kind, StatementKind::Read);
+        assert_eq!(stmts[1].kind, StatementKind::Ddl);
+
+        // MySQL: `-- ` (space), `--\t`, `--\n`, and trailing `--` at EOF ARE line comments.
+        for sql in [
+            "SELECT 1 -- comment",
+            "SELECT 1--\tcomment",
+            "SELECT 1--\nSELECT 2",
+            "SELECT 1--",
+        ] {
+            let toks = lex_sql(sql, SqlDialect::Mysql);
+            assert!(
+                toks.iter().any(|t| t.kind == SqlTokenKind::LineComment),
+                "expected LineComment in MySQL for `{sql}`"
+            );
+        }
+
+        // PostgreSQL: `--1` IS a line comment per SQL standard.
+        let pg_tokens = lex_sql("SELECT 1--1", SqlDialect::Postgres);
+        assert!(
+            pg_tokens
+                .iter()
+                .any(|t| t.kind == SqlTokenKind::LineComment),
+            "PostgreSQL must treat `--1` as a line comment"
+        );
+        let pg_stmts = split_statements("SELECT 1--1; DROP TABLE users;", SqlDialect::Postgres);
+        assert_eq!(pg_stmts.len(), 1);
+        assert_eq!(pg_stmts[0].kind, StatementKind::Read);
+    }
 }

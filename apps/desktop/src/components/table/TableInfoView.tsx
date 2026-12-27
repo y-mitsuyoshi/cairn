@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { TableInfoSummary, TableMeta } from "../../ipc/tauriClient";
-import { useToastStore } from "../../store/toastStore";
+import { copyTextWithToast } from "../../utils/clipboard";
 import type { LocalDdlOperation } from "../../utils/sqlUtils";
 import { IconAlertTriangle, IconCopy, IconDownload, IconRefresh } from "../ui/Icons";
 
@@ -62,10 +62,7 @@ export function TableInfoView({
   const copyDdl = () => {
     const ddl = tableInfo?.ddl ?? "";
     if (!ddl) return;
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(ddl).catch(() => undefined);
-    }
-    useToastStore.getState().pushToast("Copied table DDL", "info", 2000);
+    void copyTextWithToast(ddl, "Copied table DDL", 2000);
   };
 
   const runDanger = async (kind: "truncate_table" | "drop_table") => {
