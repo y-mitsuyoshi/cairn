@@ -1103,6 +1103,11 @@ jobs:
           pnpm --filter @cairn/desktop exec tauri build --bundles "deb,appimage" --config "$CONFIG_JSON"
       - name: Verify Spanner sidecar & normalize Linux installers
         shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          CAIRN_UPDATER_PUBKEY: ${{ secrets.CAIRN_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
@@ -1127,20 +1132,49 @@ jobs:
             exit 1
           fi
 
+          # linuxdeploy runs patchelf on usr/bin/* inside AppImage, which mutates the
+          # standalone Pure-Rust cairn-plugin-spanner binary and breaks runtime SHA-256
+          # pinning against cairn-desktop. Restore the verbatim staged sidecar (which
+          # links only system libc/libm/libgcc_s) and repack via cached appimage plugin
+          # if patchelf altered its digest.
           mkdir -p "${TMP_DIR}/appimage"
           (cd "${TMP_DIR}/appimage" && "$GITHUB_WORKSPACE/${APPIMAGE_FILES[0]}" --appimage-extract >/dev/null)
           APPIMAGE_SIDECAR="${TMP_DIR}/appimage/squashfs-root/usr/bin/cairn-plugin-spanner"
           test -x "${APPIMAGE_SIDECAR}"
           APPIMAGE_SHA256=$(sha256sum "${APPIMAGE_SIDECAR}" | awk '{print $1}')
+          FINAL_APPIMAGE="${APPIMAGE_FILES[0]}"
           if [ "${APPIMAGE_SHA256}" != "${EXPECTED_SHA256}" ]; then
-            echo "FAIL: AppImage cairn-plugin-spanner SHA-256 (${APPIMAGE_SHA256}) != staged sidecar (${EXPECTED_SHA256})" >&2
-            exit 1
+            echo "AppImage sidecar was mutated by linuxdeploy (${APPIMAGE_SHA256}); restoring verbatim staged sidecar (${EXPECTED_SHA256}) and repacking..."
+            cp "${STAGED_SIDECAR}" "${APPIMAGE_SIDECAR}"
+            chmod +x "${APPIMAGE_SIDECAR}"
+            PLUGIN_APPIMAGE=$(ls -1 "$HOME"/.cache/tauri/linuxdeploy-plugin-appimage-*.AppImage 2>/dev/null | head -n 1 || true)
+            test -x "${PLUGIN_APPIMAGE}"
+            REPACKED_APPIMAGE="${TMP_DIR}/cairn-repacked.AppImage"
+            ARCH=x86_64 OUTPUT="${REPACKED_APPIMAGE}" "${PLUGIN_APPIMAGE}" --appdir "${TMP_DIR}/appimage/squashfs-root"
+            chmod +x "${REPACKED_APPIMAGE}"
+            mkdir -p "${TMP_DIR}/appimage-verify"
+            (cd "${TMP_DIR}/appimage-verify" && "${REPACKED_APPIMAGE}" --appimage-extract >/dev/null)
+            VERIFY_SIDECAR="${TMP_DIR}/appimage-verify/squashfs-root/usr/bin/cairn-plugin-spanner"
+            test -x "${VERIFY_SIDECAR}"
+            VERIFY_SHA256=$(sha256sum "${VERIFY_SIDECAR}" | awk '{print $1}')
+            if [ "${VERIFY_SHA256}" != "${EXPECTED_SHA256}" ]; then
+              echo "FAIL: Repacked AppImage cairn-plugin-spanner SHA-256 (${VERIFY_SHA256}) != staged sidecar (${EXPECTED_SHA256})" >&2
+              exit 1
+            fi
+            FINAL_APPIMAGE="${REPACKED_APPIMAGE}"
           fi
 
           cp "${DEB_FILES[0]}" release-assets/cairn-linux-x64.deb
-          cp "${APPIMAGE_FILES[0]}" release-assets/cairn-linux-x64.AppImage
+          cp "${FINAL_APPIMAGE}" release-assets/cairn-linux-x64.AppImage
           chmod +x release-assets/cairn-linux-x64.AppImage
-          if [ -f "${APPIMAGE_FILES[0]}.sig" ]; then
+
+          for var in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD CAIRN_UPDATER_PUBKEY; do
+            if [ -z "${!var:-}" ]; then unset "$var"; fi
+          done
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${CAIRN_UPDATER_PUBKEY:-}" ]; then
+            pnpm --filter @cairn/desktop exec tauri signer sign release-assets/cairn-linux-x64.AppImage
+            test -s release-assets/cairn-linux-x64.AppImage.sig
+          elif [ "${FINAL_APPIMAGE}" = "${APPIMAGE_FILES[0]}" ] && [ -f "${APPIMAGE_FILES[0]}.sig" ]; then
             cp "${APPIMAGE_FILES[0]}.sig" release-assets/cairn-linux-x64.AppImage.sig
           fi
           ls -lh release-assets/
