@@ -2099,8 +2099,30 @@ async fn tauri_ipc_round2_saved_queries_params_sqli_explain_and_10k_column_stats
     )
     .await
     .unwrap();
-    assert_eq!(big_res.result.total_rows, 10_500);
     let big_sid = big_res.result.session_id.unwrap();
+    if big_res.result.is_streaming {
+        use cairn_desktop_lib::commands::get_result_session_status_impl;
+        use std::time::{Duration, Instant};
+
+        let wait_start = Instant::now();
+        let mut status = get_result_session_status_impl(&state, big_sid)
+            .await
+            .unwrap();
+        while status.is_streaming && wait_start.elapsed() < Duration::from_secs(15) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            status = get_result_session_status_impl(&state, big_sid)
+                .await
+                .unwrap();
+        }
+        assert!(
+            !status.is_streaming,
+            "10.5k progressive stream should complete within timeout"
+        );
+        assert_eq!(status.error, None);
+        assert_eq!(status.total_rows, 10_500);
+    } else {
+        assert_eq!(big_res.result.total_rows, 10_500);
+    }
 
     let num_stats = compute_column_stats_impl(&state, big_sid, 0, Some(5))
         .await

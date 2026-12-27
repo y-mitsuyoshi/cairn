@@ -1146,6 +1146,7 @@ jobs:
           if [ "${APPIMAGE_SHA256}" != "${EXPECTED_SHA256}" ]; then
             echo "AppImage sidecar was mutated by linuxdeploy (${APPIMAGE_SHA256}); restoring verbatim staged sidecar (${EXPECTED_SHA256}) and repacking..."
             cp "${STAGED_SIDECAR}" "${APPIMAGE_SIDECAR}"
+            chmod -R a+rX "${TMP_DIR}/appimage/squashfs-root"
             chmod +x "${APPIMAGE_SIDECAR}"
             PLUGIN_APPIMAGE=$(find "$HOME/.cache/tauri" -maxdepth 3 -type f -name 'linuxdeploy-plugin-appimage*.AppImage' 2>/dev/null | head -n 1 || true)
             if [ -z "${PLUGIN_APPIMAGE}" ]; then
